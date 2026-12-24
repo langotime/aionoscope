@@ -415,3 +415,86 @@ def test_cuda_phase2_covariates_interventions_and_controls() -> None:
     assert torch.isfinite(amp_obs.x).all()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device not available")
+def test_cuda_phase3_hybrid_shards_and_oracle_hygiene(tmp_path) -> None:
+    from aiono import (
+        HybridShardPrefetchDataset,
+        build_hybrid_multivariate_pipeline,
+        make_hybrid_dataloader,
+    )
+    from aiono.offline import build_chaotic_ode_bank, build_exact_gp_bank
+
+    device = torch.device("cuda:0")
+    ode_dir = tmp_path / "ode_bank"
+    gp_dir = tmp_path / "gp_bank"
+    stage_dir = tmp_path / "nvme_stage"
+
+    m_ode = build_chaotic_ode_bank(
+        ode_dir,
+        split="train",
+        num_trajectories=64,
+        channels=4,
+        total_len=160,
+        min_history_len=32,
+        burn_in=40,
+        device=device,
+        master_seed=101,
+    )
+    build_exact_gp_bank(
+        gp_dir,
+        split="train",
+        num_trajectories=16,
+        channels=4,
+        total_len=160,
+        min_history_len=32,
+        device=device,
+        master_seed=102,
+    )
+
+    ds = HybridShardPrefetchDataset(
+        banks={"offline": ode_dir},
+        node_total_lens={"offline": 160},
+        staging_dir=stage_dir,
+        batch_size=16,
+        master_seed=777,
+        max_batches=2,
+        world_size=1,
+        rank=0,
+    )
+    loader = make_hybrid_dataloader(ds, num_workers=2, prefetch_factor=2, pin_memory=True)
+    pipe = build_hybrid_multivariate_pipeline(
+        seq_len=128,
+        history_len=32,
+        channels=4,
+        offline_node_path="offline",
+        offline_expected_manifest_sha256=m_ode.manifest_sha256,
+        online_weight=0.5,
+        offline_weight=0.5,
+        with_coupling=True,
+        with_covariates=True,
+        p_future_cut=0.5,
+    ).to(device)
+
+    seen_rows: set[int] = set()
+    for cpu_batch in loader:
+        assert cpu_batch["offline"].data.is_pinned()
+        gpu_batch = cpu_batch.to(device, non_blocking=True)
+        assert gpu_batch["offline"].data.device == device
+        assert gpu_batch["offline"].row_ids.device.type == "cpu"
+        obs = pipe(
+            batch_size=16,
+            device=device,
+            batch_seed=5000 + cpu_batch.global_batch_id,
+            preloaded_shards=gpu_batch,
+        )["cutoff"]
+        assert obs.x.device == device
+        assert obs.x.dtype == torch.float32
+        assert torch.isfinite(obs.x).all()
+        mi = ModelInput.from_observation(obs)
+        assert torch.isfinite(mi.x).all()
+        assert cpu_batch["offline"].reuse_stats["within_batch_duplicates"] == 0
+        seen_rows.update(cpu_batch["offline"].row_ids.tolist())
+    assert len(seen_rows) == 32
+
+
+

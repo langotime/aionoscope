@@ -40,6 +40,15 @@ from .core.types import (
     SUPPORTED_INTERVENTION_MODES,
     apply_channel_intervention,
 )
+from .datasets.hybrid import (
+    HybridBatchPlan,
+    HybridBatchPlanner,
+    HybridShardPrefetchDataset,
+    PrefetchedShardBatch,
+    PrefetchedShardTensor,
+    compute_plan_digest,
+    make_hybrid_dataloader,
+)
 from .kernels.pqrst import make_pqrst_kernel_bank, pqrst_kernel_size
 from .kernels.ptbxl import make_ptbxl_kernel_bank, ptbxl_kernel_size
 from .processes.coupling import (
@@ -211,6 +220,9 @@ __all__ = [
     "GateEventsNode",
     "HeavyTailNode",
     "HistoryCropNode",
+    "HybridBatchPlan",
+    "HybridBatchPlanner",
+    "HybridShardPrefetchDataset",
     "IdentityCouplingNode",
     "InterventionMode",
     "InterventionSet",
@@ -233,6 +245,8 @@ __all__ = [
     "Parallel",
     "NormalizeView",
     "Observation",
+    "PrefetchedShardBatch",
+    "PrefetchedShardTensor",
     "PersistentSampleHoldView",
     "PiecewiseLinearTrendView",
     "Process",
@@ -298,6 +312,8 @@ __all__ = [
     "build_hybrid_multivariate_pipeline",
     "build_tier1_covariate_pipeline",
     "build_tier1_root_mixture",
+    "compute_plan_digest",
+    "make_hybrid_dataloader",
     "make_ptbxl_kernel_bank",
     "make_pqrst_kernel_bank",
     "curriculum_sample_stage_id",

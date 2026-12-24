@@ -1380,8 +1380,12 @@ class PackedMixtureNode(ProcessOp):
         )
         new_family_label_names: dict[str, Any] = {}
 
+        consumed_preloaded = set(state.meta.get("_consumed_preloaded_shards", []))
+        newly_consumed: list[str] = []
         if state.preloaded_shards is not None:
             for s_key, shard in state.preloaded_shards.items():
+                if s_key in consumed_preloaded:
+                    continue
                 if shard.batch_size != batch_size and s_key not in self.families:
                     raise ValueError(
                         f"PackedMixtureNode received pre-sliced shard '{s_key}' "
@@ -1407,6 +1411,8 @@ class PackedMixtureNode(ProcessOp):
             if state.preloaded_shards is not None:
                 sub_preloaded = {}
                 for s_key, shard in state.preloaded_shards.items():
+                    if s_key in consumed_preloaded:
+                        continue
                     if shard.batch_size == batch_size:
                         sub_preloaded[s_key] = shard.slice_batch(row_indices)
                     elif s_key == family_name:
@@ -1416,6 +1422,7 @@ class PackedMixtureNode(ProcessOp):
                                 f"{active_count} pre-sliced shard rows, got {shard.batch_size}."
                             )
                         sub_preloaded[s_key] = shard
+                        newly_consumed.append(s_key)
 
             sub_data_snapshot = {
                 key: _slice_value(val, row_indices, batch_size)
@@ -1610,6 +1617,11 @@ class PackedMixtureNode(ProcessOp):
             packed_entry["family_meta"] = family_meta
         merged_meta.setdefault("packed_mixtures", {})[self.family_key] = packed_entry
 
+        if newly_consumed:
+            target_consumed = merged_meta.setdefault("_consumed_preloaded_shards", [])
+            for s_key in newly_consumed:
+                if s_key not in target_consumed:
+                    target_consumed.append(s_key)
         _merge_oracle_and_shard_meta(
             merged_meta=merged_meta,
             parent_meta=state.meta,
@@ -1689,6 +1701,7 @@ class ProcessGraph(Process):
 
         matched_nodes = set(state.meta.pop("_matched_intervention_nodes", []))
         state.meta.pop("_in_packed_subbatch", None)
+        state.meta.pop("_consumed_preloaded_shards", None)
         if validated_interventions:
             for spec in validated_interventions:
                 if spec.node_name is not None and spec.node_name not in matched_nodes:
