@@ -10,6 +10,8 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 
+from typing import Any
+
 import torch
 
 from ..core.rng import rng_make_generator
@@ -22,6 +24,7 @@ from ..core.samplers import (
 )
 from ..core.types import ChannelContract, LatentState, Observation
 from ..core.utils import utils_extract_process_meta
+from ..processes._scan import _autocast_device_type
 from .base import View
 
 SUPPORTED_QUANT_MODES: tuple[str, ...] = (
@@ -30,6 +33,49 @@ SUPPORTED_QUANT_MODES: tuple[str, ...] = (
     "causal_quantile",
     "power_law",
 )
+
+
+def _check_input_firewall(input_meta: dict[str, Any], *, name: str) -> bool:
+    """Reject EventStreamView inputs and propagate upstream ``contract_dropped`` flags."""
+    views = input_meta.get("views")
+    entries: list[dict[str, Any]] = []
+    if isinstance(views, list):
+        entries = [entry for entry in views if isinstance(entry, dict)]
+    elif input_meta.get("view") is not None:
+        entries = [input_meta]
+
+    contract_dropped = input_meta.get("contract_dropped") is True
+    for entry in entries:
+        if entry.get("view") == "EventStreamView":
+            raise TypeError(
+                f"{name} expects a dense signal Observation [B, C, L], not EventStreamView output."
+            )
+        if entry.get("contract_dropped") is True:
+            contract_dropped = True
+    return contract_dropped
+
+
+def _sample_scalar_int_fast(
+    sampler: object,
+    *,
+    rng: torch.Generator,
+    device: torch.device,
+    name: str,
+) -> tuple[torch.Tensor, int]:
+    """Read constant int samplers directly on host without GPU-to-CPU ``.item()`` sync."""
+    if isinstance(sampler, ConstantSampler):
+        val = int(sampler.value)
+        return torch.tensor([val], dtype=torch.int64, device=device), val
+    tensor, raw = sampler_sample_scalar(
+        sampler=sampler,  # type: ignore[arg-type]
+        rng=rng,
+        device=device,
+        dtype=torch.int64,
+        name=name,
+    )
+    if isinstance(raw, bool):
+        raise ValueError(f"{name} must be an integer.")
+    return tensor, int(raw)
 
 
 def _validate_prob_sampler(sampler: object, *, name: str) -> None:
@@ -95,6 +141,7 @@ class CorrelatedDropoutView(View):
         if isinstance(input_state, LatentState):
             raise TypeError("CorrelatedDropoutView expects an Observation, got LatentState.")
         process_meta = utils_extract_process_meta(input_state.meta)
+        contract_dropped = _check_input_firewall(input_state.meta, name="CorrelatedDropoutView")
         signal = input_state.x  # [B, C, L]
         if signal.ndim != 3:
             raise ValueError(
@@ -140,34 +187,31 @@ class CorrelatedDropoutView(View):
             dtype=torch.float32,
             name="outage_channel_frac",
         )  # [B]
-        block_len_t, block_len_raw = sampler_sample_scalar(
-            sampler=self.block_length_sampler,
-            rng=generator,
-            device=device,
-            dtype=torch.int64,
-            name="block_length",
+        block_len_t, block_len = _sample_scalar_int_fast(
+            self.block_length_sampler, rng=generator, device=device, name="block_length"
         )
-        outage_len_t, outage_len_raw = sampler_sample_scalar(
-            sampler=self.outage_length_sampler,
-            rng=generator,
-            device=device,
-            dtype=torch.int64,
-            name="outage_length",
+        outage_len_t, outage_len = _sample_scalar_int_fast(
+            self.outage_length_sampler, rng=generator, device=device, name="outage_length"
         )
-        block_len = int(block_len_raw)
-        outage_len = int(outage_len_raw)
         if block_len < 0 or block_len > seq_len:
             raise ValueError(f"block_length {block_len} must lie in [0, {seq_len}].")
         if outage_len < 0 or outage_len > seq_len:
             raise ValueError(f"outage_length {outage_len} must lie in [0, {seq_len}].")
-        if torch.any((point_p < 0.0) | (point_p > 1.0)):
-            raise ValueError("point_dropout_prob must lie in [0, 1].")
-        if torch.any((block_p < 0.0) | (block_p > 1.0)):
-            raise ValueError("block_prob must lie in [0, 1].")
-        if torch.any((outage_p < 0.0) | (outage_p > 1.0)):
-            raise ValueError("outage_prob must lie in [0, 1].")
-        if torch.any((outage_frac < 0.0) | (outage_frac > 1.0)):
-            raise ValueError("outage_channel_frac must lie in [0, 1].")
+        prob_checks: list[tuple[str, torch.Tensor]] = []
+        for pname, psampler, ptensor in (
+            ("point_dropout_prob", self.point_dropout_sampler, point_p),
+            ("block_prob", self.block_prob_sampler, block_p),
+            ("outage_prob", self.outage_prob_sampler, outage_p),
+            ("outage_channel_frac", self.outage_channel_frac_sampler, outage_frac),
+        ):
+            if not isinstance(psampler, ConstantSampler):
+                prob_checks.append((pname, torch.any((ptensor < 0.0) | (ptensor > 1.0))))
+        if prob_checks:
+            flags = torch.stack([flag for _, flag in prob_checks])
+            if torch.any(flags):
+                for (pname, _), bad in zip(prob_checks, flags.tolist(), strict=True):
+                    if bad:
+                        raise ValueError(f"{pname} must lie in [0, 1].")
 
         # 1. MCAR point dropout (fixed RNG shape).
         keep_point = (
@@ -249,6 +293,8 @@ class CorrelatedDropoutView(View):
             },
             "process": process_meta,
         }
+        if contract_dropped:
+            meta["contract_dropped"] = True
         return input_state.with_updates(x=out_x, meta=meta, contract=out_contract)
 
 
@@ -268,7 +314,7 @@ class PersistentSampleHoldView(View):
         channel_strides: Sequence[int] | None = None,
         min_stride: int = 1,
         max_stride: int = 1,
-        mark_held_observed: bool = True,
+        mark_held_observed: bool = False,
         fill_leading_nan: bool = False,
     ) -> None:
         super().__init__()
@@ -298,6 +344,7 @@ class PersistentSampleHoldView(View):
         if isinstance(input_state, LatentState):
             raise TypeError("PersistentSampleHoldView expects an Observation, got LatentState.")
         process_meta = utils_extract_process_meta(input_state.meta)
+        contract_dropped = _check_input_firewall(input_state.meta, name="PersistentSampleHoldView")
         signal = input_state.x  # [B, C, L]
         if signal.ndim != 3:
             raise ValueError(
@@ -319,7 +366,9 @@ class PersistentSampleHoldView(View):
             dtype=torch.float32,
             name="hold_prob",
         )  # [B]
-        if torch.any((hold_p < 0.0) | (hold_p > 1.0)):
+        if not isinstance(self.hold_prob_sampler, ConstantSampler) and torch.any(
+            (hold_p < 0.0) | (hold_p > 1.0)
+        ):
             raise ValueError("hold_prob must lie in [0, 1].")
 
         time_idx = torch.arange(seq_len, device=device, dtype=torch.int64)[None, None, :]  # [1, 1, L]
@@ -385,6 +434,8 @@ class PersistentSampleHoldView(View):
             "spec": {"hold_prob": self.hold_prob_sampler.spec()},
             "process": process_meta,
         }
+        if contract_dropped:
+            meta["contract_dropped"] = True
         return input_state.with_updates(x=out_x, meta=meta, contract=out_contract)
 
 
@@ -450,54 +501,66 @@ class DiscretizationView(View):
         contract: ChannelContract | None,
     ) -> torch.Tensor:
         device = signal.device
-        work_x = signal if signal.is_floating_point() else signal.to(torch.float32)
-        low, high = self.value_range
-        span = high - low
+        with torch.amp.autocast(device_type=_autocast_device_type(device), enabled=False):
+            work_x = signal if signal.is_floating_point() else signal.to(torch.float32)
+            low, high = self.value_range
+            span = high - low
 
-        if self.mode == "uniform":
-            clamped = work_x.clamp(low, high)
-            step = span / float(num_levels - 1)
-            return torch.round((clamped - low) / step) * step + low
+            if self.mode == "uniform":
+                clamped = work_x.clamp(low, high)
+                step = span / float(num_levels - 1)
+                quant = torch.round((clamped - low) / step) * step + low
+            elif self.mode == "power_law":
+                half = 0.5 * span
+                center = 0.5 * (low + high)
+                norm = ((work_x - center) / half).clamp(-1.0, 1.0)
+                log_denom = math.log1p(self.mu_law)
+                comp = torch.sign(norm) * torch.log1p(self.mu_law * norm.abs()) / log_denom
+                step = 2.0 / float(num_levels - 1)
+                comp_q = torch.round((comp + 1.0) / step) * step - 1.0
+                inv = torch.sign(comp_q) * (torch.expm1(comp_q.abs() * log_denom) / self.mu_law)
+                quant = inv * half + center
+            elif self.mode == "fixed_quantile":
+                probs = (
+                    torch.arange(num_levels, device=device, dtype=torch.float32) + 0.5
+                ) / float(num_levels)  # [Q]
+                centers = torch.special.ndtri(probs) * self.quantile_scale  # [Q]
+                edges = 0.5 * (centers[:-1] + centers[1:])  # [Q - 1]
+                bins = torch.bucketize(work_x.contiguous(), edges)  # [B, C, L]
+                mapped = centers[bins]
+                quant = torch.where(torch.isnan(work_x), work_x, mapped)
+            else:
+                # mode == "causal_quantile": strictly causal expanding min/max (cummin/cummax)
+                # over observed entries so perturbing t_0 never alters outputs for t < t_0,
+                # even when contract.origin == seq_len.
+                if contract is None:
+                    raise ValueError(
+                        "DiscretizationView(mode='causal_quantile') requires a ChannelContract."
+                    )
+                obs = contract.obs_mask & contract.channel_mask[:, :, None]  # [B, C, L]
+                pos_inf = torch.full_like(work_x, float("inf"))
+                neg_inf = torch.full_like(work_x, float("-inf"))
+                run_min = torch.cummin(torch.where(obs, work_x, pos_inf), dim=-1).values  # [B, C, L]
+                run_max = torch.cummax(torch.where(obs, work_x, neg_inf), dim=-1).values  # [B, C, L]
+                valid = obs & torch.isfinite(run_min) & torch.isfinite(run_max) & (run_max > run_min)
+                safe_min = torch.where(valid, run_min, torch.full_like(run_min, low))
+                safe_span = torch.where(valid, run_max - run_min, torch.full_like(run_min, span))
+                step = safe_span / float(num_levels - 1)
+                q_causal = (
+                    torch.round(
+                        ((work_x - safe_min) / step.clamp(min=1e-6)).clamp(
+                            0.0, float(num_levels - 1)
+                        )
+                    )
+                    * step
+                    + safe_min
+                )
+                quant = torch.where(valid, q_causal, work_x)
 
-        if self.mode == "power_law":
-            half = 0.5 * span
-            center = 0.5 * (low + high)
-            norm = ((work_x - center) / half).clamp(-1.0, 1.0)
-            log_denom = math.log1p(self.mu_law)
-            comp = torch.sign(norm) * torch.log1p(self.mu_law * norm.abs()) / log_denom
-            step = 2.0 / float(num_levels - 1)
-            comp_q = torch.round((comp + 1.0) / step) * step - 1.0
-            inv = torch.sign(comp_q) * (torch.expm1(comp_q.abs() * log_denom) / self.mu_law)
-            return inv * half + center
-
-        if self.mode == "fixed_quantile":
-            probs = (torch.arange(num_levels, device=device, dtype=torch.float32) + 0.5) / float(num_levels)  # [Q]
-            centers = torch.special.ndtri(probs) * self.quantile_scale  # [Q]
-            edges = 0.5 * (centers[:-1] + centers[1:])  # [Q - 1]
-            bins = torch.bucketize(work_x.contiguous(), edges)  # [B, C, L]
-            return centers[bins]
-
-        # mode == "causal_quantile": strictly historical observed range t < min(origin, future_cutoff)
-        if contract is None:
-            raise ValueError(
-                "DiscretizationView(mode='causal_quantile') requires a ChannelContract "
-                "to bound historical quantiles causally."
-            )
-        seq_len = signal.shape[2]
-        time_idx = torch.arange(seq_len, device=device, dtype=torch.int64)[None, None, :]  # [1, 1, L]
-        hist_cutoff = torch.minimum(contract.origin[:, None], contract.future_cutoff)  # [B, C]
-        hist_mask = contract.obs_mask & (time_idx < hist_cutoff[:, :, None])  # [B, C, L]
-        count = hist_mask.sum(dim=-1, keepdim=True)  # [B, C, 1]
-        pos_inf = torch.full_like(work_x, float("inf"))
-        neg_inf = torch.full_like(work_x, float("-inf"))
-        h_min = torch.where(hist_mask, work_x, pos_inf).amin(dim=-1, keepdim=True)  # [B, C, 1]
-        h_max = torch.where(hist_mask, work_x, neg_inf).amax(dim=-1, keepdim=True)  # [B, C, 1]
-        valid_ch = (count > 0) & (h_max > h_min) & contract.channel_mask[:, :, None]  # [B, C, 1]
-        safe_min = torch.where(valid_ch, h_min, torch.full_like(h_min, low))
-        safe_span = torch.where(valid_ch, h_max - h_min, torch.full_like(h_min, span))
-        step = safe_span / float(num_levels - 1)
-        quant = torch.round(((work_x - safe_min) / step.clamp(min=1e-6)).clamp(0.0, float(num_levels - 1))) * step + safe_min
-        return torch.where(valid_ch, quant, work_x)
+            # Never corrupt declared binary channels ({0, 1}) with continuous bin centers.
+            if contract is not None:
+                quant = torch.where(contract.is_binary[:, :, None], signal, quant)
+            return quant
 
     def forward(
         self,
@@ -509,6 +572,7 @@ class DiscretizationView(View):
         if isinstance(input_state, LatentState):
             raise TypeError("DiscretizationView expects an Observation, got LatentState.")
         process_meta = utils_extract_process_meta(input_state.meta)
+        contract_dropped = _check_input_firewall(input_state.meta, name="DiscretizationView")
         signal = input_state.x  # [B, C, L]
         if signal.ndim != 3:
             raise ValueError(
@@ -522,26 +586,14 @@ class DiscretizationView(View):
         device = signal.device
         generator, seed, _ = rng_make_generator(rng=rng, device=device)
 
-        levels_t, levels_raw = sampler_sample_scalar(
-            sampler=self.num_levels_sampler,
-            rng=generator,
-            device=device,
-            dtype=torch.int64,
-            name="num_levels",
+        levels_t, num_levels = _sample_scalar_int_fast(
+            self.num_levels_sampler, rng=generator, device=device, name="num_levels"
         )
-        stride_t, stride_raw = sampler_sample_scalar(
-            sampler=self.staircase_stride_sampler,
-            rng=generator,
-            device=device,
-            dtype=torch.int64,
-            name="staircase_stride",
+        stride_t, stride = _sample_scalar_int_fast(
+            self.staircase_stride_sampler, rng=generator, device=device, name="staircase_stride"
         )
-        freeze_len_t, freeze_len_raw = sampler_sample_scalar(
-            sampler=self.freeze_length_sampler,
-            rng=generator,
-            device=device,
-            dtype=torch.int64,
-            name="freeze_length",
+        freeze_len_t, freeze_len = _sample_scalar_int_fast(
+            self.freeze_length_sampler, rng=generator, device=device, name="freeze_length"
         )
         freeze_p = sampler_sample(
             sampler=self.freeze_prob_sampler,
@@ -551,16 +603,15 @@ class DiscretizationView(View):
             dtype=torch.float32,
             name="freeze_prob",
         )  # [B]
-        num_levels = int(levels_raw)
-        stride = int(stride_raw)
-        freeze_len = int(freeze_len_raw)
         if num_levels < 2:
             raise ValueError(f"num_levels must be >= 2, got {num_levels}.")
         if stride < 1:
             raise ValueError(f"staircase_stride must be >= 1, got {stride}.")
         if freeze_len < 0 or freeze_len > seq_len:
             raise ValueError(f"freeze_length {freeze_len} must lie in [0, {seq_len}].")
-        if torch.any((freeze_p < 0.0) | (freeze_p > 1.0)):
+        if not isinstance(self.freeze_prob_sampler, ConstantSampler) and torch.any(
+            (freeze_p < 0.0) | (freeze_p > 1.0)
+        ):
             raise ValueError("freeze_prob must lie in [0, 1].")
 
         out_x = self._quantize_values(signal, num_levels=num_levels, contract=contract)  # [B, C, L]
@@ -634,4 +685,6 @@ class DiscretizationView(View):
             },
             "process": process_meta,
         }
+        if contract_dropped:
+            meta["contract_dropped"] = True
         return input_state.with_updates(x=out_x, meta=meta, contract=out_contract)

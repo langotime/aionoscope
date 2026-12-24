@@ -216,3 +216,119 @@ def test_packed_mixture_inactive_family_skipped() -> None:
     mix(st, rng=torch.Generator().manual_seed(0))
     assert calls["active"] == 1
     assert calls["inactive"] == 0
+
+
+def test_couplings_preserve_padded_channels_no_resurrection() -> None:
+    device = torch.device("cpu")
+    history_len = 48
+    total_len = 160
+    signal = torch.randn((8, 4, total_len), generator=torch.Generator().manual_seed(5))
+    ch_mask = torch.tensor([[True, True, False, False]] * 8, dtype=torch.bool)
+    tgt_mask = torch.tensor([[True, False, False, False]] * 8, dtype=torch.bool)
+    contract = ChannelContract.default_univariate(8, 4, total_len, device).replace(
+        channel_mask=ch_mask,
+        target_mask=tgt_mask,
+        known_future_mask=torch.zeros((8, 4), dtype=torch.bool),
+    )
+    for node in _all_couplings(history_len=history_len):
+        st = ProcessState(
+            batch_size=8,
+            device=device,
+            data={"latent": signal.clone(), "channel_contract": contract},
+            y={},
+            meta={},
+        )
+        out = node(st, rng=torch.Generator().manual_seed(17))
+        out_contract = out.data["channel_contract"]
+        assert torch.equal(out_contract.channel_mask, ch_mask), (
+            f"{node.__class__.__name__} resurrected padded channels!"
+        )
+        if not isinstance(node, (IdentityCouplingNode, FunctionalCouplingNode)):
+            assert torch.all(out.data["latent"][:, 2:, :] == 0.0), (
+                f"{node.__class__.__name__} wrote nonzero values to padded channels!"
+            )
+
+
+def test_cointegration_stationary_spread_even_with_integrated_root() -> None:
+    from aiono import JumpDiffusionNode
+
+    device = torch.device("cpu")
+    root = JumpDiffusionNode(seq_len=512, history_len=64, channels=4, integrate=True)
+    st = root(ProcessState(batch_size=128, device=device, data={}, y={}, meta={}), rng=torch.Generator().manual_seed(3))
+    coint = CointegrationCouplingNode(rank=2, spread_ratio_range=(0.2, 0.4), spread_phi_range=(0.7, 0.85))
+    out = coint(st, rng=torch.Generator().manual_seed(19))
+    x = out.data["latent"]
+    loadings = out.meta["cointegration"]["loadings"]
+    proj = torch.einsum("bcr,bct->brt", loadings, x)
+    orth = x - torch.einsum("bcr,brt->bct", loadings, proj)
+    early_var = float(orth[:, :, 32:112].var().item())
+    late_var = float(orth[:, :, 432:512].var().item())
+    assert late_var < 2.0 * early_var, f"Spread drifted nonstationarily: {early_var:.4f} -> {late_var:.4f}"
+
+
+def test_scm_constant_prefix_no_amplification_blowup() -> None:
+    device = torch.device("cpu")
+    history_len = 48
+    total_len = 256
+    signal = torch.zeros((8, 4, total_len), dtype=torch.float32)
+    signal[:, 0, 5:] = 0.05  # tiny step inside prefix
+    signal[:, :, 120:] = 1.0
+    scm = CausalLaggedSCMNode(history_len=history_len, num_hops=3, min_lag=1, max_lag=8)
+    out = scm(
+        ProcessState(batch_size=8, device=device, data={"latent": signal}, y={}, meta={}),
+        rng=torch.Generator().manual_seed(11),
+    ).data["latent"]
+    assert torch.isfinite(out).all()
+    assert float(out.abs().max().item()) < 20.0
+
+
+def test_packed_mixture_preserves_family_meta_and_survives_bf16_autocast() -> None:
+    from aiono import build_tier1_root_mixture
+
+    device = torch.device("cpu")
+    history_len = 48
+    root_mix = build_tier1_root_mixture(seq_len=128, history_len=history_len, channels=4)
+    coupling_mix = PackedMixtureNode(
+        families={
+            "identity": IdentityCouplingNode(),
+            "linear": LinearFactorCouplingNode(mode="power_law"),
+            "dipole": LinearFactorCouplingNode(mode="dipole"),
+            "scm": CausalLaggedSCMNode(history_len=history_len, num_hops=3, min_lag=1, max_lag=8),
+            "coint": CointegrationCouplingNode(),
+            "regime": RegimeCouplingNode(lag=2),
+        },
+        output_keys={"latent", "channel_contract"},
+        family_key="coupling_family_id",
+        history_len=history_len,
+    )
+    graph = ProcessGraph(
+        name="PackedMetaAndAmp",
+        outputs={"latent", "channel_contract"},
+        graph=[root_mix, coupling_mix, HistoryCropNode(history_len=history_len)],
+    )
+    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+        ls = graph(batch_size=32, device=device, rng=torch.Generator().manual_seed(2026))
+    assert ls.latent is not None and ls.latent.dtype == torch.float32
+    assert torch.isfinite(ls.latent).all()
+    pm = ls.meta["packed_mixtures"]["coupling_family_id"]
+    assert "family_meta" in pm
+    if pm["family_counts"]["scm"] > 0:
+        assert "causal_dag" in pm["family_meta"]["scm"]
+        assert "row_indices" in pm["family_meta"]["scm"]
+    if pm["family_counts"]["coint"] > 0:
+        assert "cointegration" in pm["family_meta"]["coint"]
+
+
+def test_fp64_mgs_orthonormality_tail_and_haar_sign_balance() -> None:
+    from aiono.processes.coupling import _random_orthogonal_batch
+
+    device = torch.device("cpu")
+    q_mats = _random_orthogonal_batch(
+        8192, 12, 12, rng=torch.Generator().manual_seed(2026), device=device
+    ).to(dtype=torch.float64)
+    eye = torch.eye(12, dtype=torch.float64)[None, :, :]
+    gram_err = (torch.bmm(q_mats.transpose(-2, -1), q_mats) - eye).abs().amax(dim=(-2, -1))
+    assert float(gram_err.max().item()) < 1e-5
+    dets = torch.linalg.det(q_mats)
+    pos_frac = float((dets > 0).float().mean().item())
+    assert 0.45 <= pos_frac <= 0.55

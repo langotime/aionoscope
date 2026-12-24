@@ -324,4 +324,29 @@ def test_cuda_phase1_every_operator_parity_and_determinism() -> None:
         assert out.contract is not None and not out.contract.is_binary.any()
         assert torch.isfinite(out.x).all()
 
+    # 6. Full Tier-1 pipeline under ambient bf16/fp16 autocast on un-indexed cuda device
+    root_mix = build_tier1_root_mixture(seq_len=seq_len, history_len=history_len, channels=channels)
+    coupling_mix = PackedMixtureNode(
+        families={
+            "linear": LinearFactorCouplingNode(mode="power_law"),
+            "dipole": LinearFactorCouplingNode(mode="dipole"),
+            "scm": CausalLaggedSCMNode(history_len=history_len, num_hops=3, min_lag=1, max_lag=8),
+            "coint": CointegrationCouplingNode(),
+            "regime": RegimeCouplingNode(lag=2),
+        },
+        output_keys={"latent", "channel_contract"},
+        family_key="coupling_family_id",
+        history_len=history_len,
+    )
+    amp_graph = ProcessGraph(
+        name="CudaAmpTier1",
+        outputs={"latent", "channel_contract"},
+        graph=[root_mix, coupling_mix, HistoryCropNode(history_len=history_len)],
+    ).to(torch.device("cuda"))
+    for amp_dtype in (torch.bfloat16, torch.float16):
+        with torch.amp.autocast("cuda", dtype=amp_dtype):
+            ls = amp_graph(batch_size=24, device=torch.device("cuda"), rng=torch.Generator(device=device).manual_seed(17))
+        assert ls.latent is not None and ls.latent.dtype == torch.float32
+        assert torch.isfinite(ls.latent).all()
+
 

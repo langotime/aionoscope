@@ -143,3 +143,74 @@ def test_discretization_causal_quantile_requires_contract() -> None:
     view = DiscretizationView(mode="causal_quantile", num_levels=8)
     with pytest.raises(ValueError, match="requires a ChannelContract"):
         view(obs, rng=torch.Generator().manual_seed(0))
+
+
+def test_discretization_causal_quantile_strict_causality_with_origin_eq_len() -> None:
+    # Default contract has origin == seq_len; perturbing t >= 2 must NOT alter out[:, :, :2].
+    device = torch.device("cpu")
+    sig = torch.tensor([[[0.0, 1.0, 2.0, 3.0, 4.0, 5.0]]], dtype=torch.float32)
+    contract = ChannelContract.default_univariate(1, 1, 6, device)
+    view = DiscretizationView(mode="causal_quantile", num_levels=3)
+    assert_causal_operator(
+        lambda t, rng: view(
+            Observation(x=t, y={}, meta={"process": {"process": "D"}}, contract=contract), rng=rng
+        ).x,
+        sig,
+        origins=[1, 2, 3, 4, 5],
+        seed=0,
+    )
+
+
+def test_discretization_preserves_binary_values_and_fixed_quantile_nan() -> None:
+    device = torch.device("cpu")
+    sig = torch.tensor([[[0.2, 1.5, -0.7, 2.0], [0.0, 1.0, 0.0, 1.0]]], dtype=torch.float32)
+    is_bin = torch.tensor([[False, True]], dtype=torch.bool)
+    contract = ChannelContract.default_univariate(1, 2, 4, device).replace(is_binary=is_bin)
+    out = DiscretizationView(mode="uniform", num_levels=2, value_range=(-4.0, 4.0))(
+        Observation(x=sig, y={}, meta={"process": {"process": "D"}}, contract=contract),
+        rng=torch.Generator().manual_seed(0),
+    )
+    assert torch.equal(out.contract.is_binary, is_bin)
+    torch.testing.assert_close(out.x[:, 1, :], sig[:, 1, :], rtol=0.0, atol=0.0)
+
+    nan_sig = torch.tensor([[[0.1, float("nan"), -0.5, 0.9]]], dtype=torch.float32)
+    q_out = DiscretizationView(mode="fixed_quantile", num_levels=4)(
+        Observation(x=nan_sig, y={}, meta={"process": {"process": "D"}}, contract=None),
+        rng=torch.Generator().manual_seed(0),
+    )
+    assert torch.isnan(q_out.x[0, 0, 1])
+
+
+def test_artifact_views_preserve_event_impulse_contract_dropped_firewall() -> None:
+    from aiono import EventImpulseView, EventSchema, SingleEventNode, ProcessGraph, SynthPipeline
+
+    schema = EventSchema(type_names=["spike"], param_names=["amplitude"], time_unit="samples")
+    proc = ProcessGraph(
+        name="FirewallCheck",
+        outputs={"events"},
+        graph=[
+            SingleEventNode(
+                seq_len=8,
+                schema=schema,
+                type_name="spike",
+                time_min=4,
+                time_max=4,
+                amplitude=10.0,
+                amplitude_param="amplitude",
+                out_key="events",
+            )
+        ],
+    )
+    imp_obs = SynthPipeline(
+        process=proc,
+        views={"imp": EventImpulseView(seq_len=8, amplitude_param="amplitude", rounding="nearest")},
+    )(batch_size=1, device=torch.device("cpu"), batch_seed=1)["imp"]
+    dropped = imp_obs.with_updates(meta={**imp_obs.meta, "contract_dropped": True})
+    for view in (
+        CorrelatedDropoutView(),
+        PersistentSampleHoldView(),
+        DiscretizationView(mode="uniform", num_levels=4),
+    ):
+        direct = view(dropped, rng=torch.Generator().manual_seed(0))
+        with pytest.raises(ValueError, match="contract_dropped|dropped ChannelContract"):
+            ModelInput.from_observation(direct)

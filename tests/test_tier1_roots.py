@@ -224,3 +224,97 @@ def test_build_tier1_root_mixture_in_process_graph() -> None:
 def test_spectral_gp_rejects_insufficient_oversample(bad_oversample: int) -> None:
     with pytest.raises(ValueError, match="fft_oversample"):
         SpectralGPNode(seq_len=64, fft_oversample=bad_oversample)
+
+
+def test_fft_arma_strictly_causal_seasonal_impulse_no_wraparound() -> None:
+    # Mirror Codex C3 reproduction: seasonal period 16, coeff 0.75, impulse at t=16 -> t<16 must be 0.
+    import torch.nn.functional as F
+
+    node = FFTArmaNode(
+        seq_len=32,
+        history_len=0,
+        channels=1,
+        ar_pairs=0,
+        ma_order=0,
+        seasonal_prob=1.0,
+        seasonal_coeff_range=(0.75, 0.75),
+        seasonal_period_range=(16, 16),
+        diff_prob=0.0,
+    )
+    impulse = torch.zeros((1, 1, 32), dtype=torch.float32)
+    impulse[0, 0, 16] = 1.0
+    h_seas = torch.zeros((1, 1, 32), dtype=torch.float32)
+    h_seas[0, 0, 0] = 1.0
+    h_seas[0, 0, 16] = 0.75
+    resp = torch.fft.irfft(
+        torch.fft.rfft(impulse, n=node.fft_len, dim=-1)
+        * torch.fft.rfft(h_seas, n=node.fft_len, dim=-1),
+        n=node.fft_len,
+        dim=-1,
+    )[:, :, :32]
+    assert float(resp[0, 0, :16].abs().max().item()) < 1e-6
+    assert abs(float(resp[0, 0, 16].item()) - 1.0) < 1e-6
+    # Verify real FFTArmaNode emits finite unit-scale seasonal outputs.
+    out = node(ProcessState(batch_size=256, device=torch.device("cpu"), data={}, y={}, meta={}), rng=torch.Generator().manual_seed(7)).data["latent"]
+    assert torch.isfinite(out).all()
+    assert 0.8 <= float(out[:, :, 16:].var().item()) <= 1.25
+
+
+def test_egarch_and_garch_student_t_variance_targeting() -> None:
+    device = torch.device("cpu")
+    sv = StochasticVolNode(
+        seq_len=384,
+        history_len=128,
+        channels=1,
+        phi_range=(0.98, 0.98),
+        sigma_eta_range=(0.1, 0.1),
+        egarch_prob=1.0,
+        leverage_range=(-0.35, -0.35),
+    )
+    out_sv = sv(ProcessState(batch_size=512, device=device, data={}, y={}, meta={}), rng=torch.Generator().manual_seed(11)).data["latent"]
+    emp_var_sv = float(out_sv[:, :, 128:].square().mean().item())
+    assert 0.5 <= emp_var_sv <= 1.8, f"EGARCH empirical second moment {emp_var_sv:.3f} far from 1.0"
+
+    garch = GarchNode(
+        seq_len=384,
+        history_len=128,
+        channels=1,
+        persistence_range=(0.95, 0.95),
+        student_t_prob=1.0,
+        df_range=(2.5, 2.5),
+        target_std_range=(1.0, 1.0),
+    )
+    out_g = garch(ProcessState(batch_size=512, device=device, data={}, y={}, meta={}), rng=torch.Generator().manual_seed(13)).data["latent"]
+    emp_var_g = float(out_g[:, :, 128:].square().mean().item())
+    assert 0.4 <= emp_var_g <= 1.8, f"GARCH Student-t second moment {emp_var_g:.3f} collapsed"
+
+
+def test_roots_survive_float_and_bfloat16_buffer_casts() -> None:
+    device = torch.device("cpu")
+    for cls, kwargs in (
+        (SpectralGPNode, {"seq_len": 128, "history_len": 32, "channels": 2}),
+        (FFTArmaNode, {"seq_len": 128, "history_len": 32, "channels": 2}),
+        (TSINode, {"seq_len": 128, "history_len": 32, "channels": 2}),
+        (StepChangepointNode, {"seq_len": 128, "history_len": 32, "channels": 2}),
+        (NonSinusoidalWaveNode, {"seq_len": 128, "history_len": 32, "channels": 2}),
+        (AnalyticMorphPulseNode, {"seq_len": 128, "history_len": 32, "channels": 2}),
+    ):
+        node = cls(**kwargs).bfloat16()
+        out = node(ProcessState(batch_size=4, device=device, data={}, y={}, meta={}), rng=torch.Generator().manual_seed(3)).data["latent"]
+        assert out.dtype == torch.float32
+        assert torch.isfinite(out).all()
+
+
+def test_root_validation_rejects_duplicates_and_unstable_ranges() -> None:
+    with pytest.raises(ValueError, match="duplicate"):
+        SpectralGPNode(seq_len=64, kernels=("rbf", "rbf"))
+    with pytest.raises(ValueError, match="duplicate"):
+        HeavyTailNode(seq_len=64, distributions=("levy", "levy"))
+    with pytest.raises(ValueError, match="ar_phi_range"):
+        TSINode(seq_len=64, ar_phi_range=(1.5, 1.5))
+    with pytest.raises(ValueError, match="df_range"):
+        GarchNode(seq_len=64, df_range=(2.01, 3.0))
+    with pytest.raises(ValueError, match="damping_range"):
+        AdditiveETSNode(seq_len=64, damping_range=(0.9, 1.05))
+    with pytest.raises(ValueError, match="finite"):
+        SpectralGPNode(seq_len=64, lengthscale_range=(1.0, float("inf")))

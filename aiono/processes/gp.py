@@ -28,6 +28,7 @@ from ._tier1_common import (
     sample_uniform_range,
     validate_range,
     validate_tier1_dims,
+    validate_unique_names,
 )
 from .graph import ProcessNode, ProcessState
 
@@ -82,15 +83,10 @@ class SpectralGPNode(ProcessNode):
             history_len=history_len,
             channels=channels,
         )
-        if not kernels:
-            raise ValueError("SpectralGPNode requires at least one kernel name.")
         kernel_tuple = tuple(kernels)
-        unknown = [name for name in kernel_tuple if name not in SUPPORTED_GP_KERNELS]
-        if unknown:
-            raise ValueError(
-                f"Unsupported SpectralGPNode kernels {unknown}; "
-                f"allowed={SUPPORTED_GP_KERNELS}."
-            )
+        validate_unique_names(
+            kernel_tuple, allowed=SUPPORTED_GP_KERNELS, context="SpectralGPNode"
+        )
         if isinstance(fft_oversample, bool) or not isinstance(fft_oversample, int):
             raise TypeError(f"fft_oversample must be an int, got {type(fft_oversample).__name__}.")
         if fft_oversample < 2:
@@ -155,7 +151,7 @@ class SpectralGPNode(ProcessNode):
         self.register_buffer("time_idx", t_idx)
         t_rel = (t_idx - float(history_len)) / float(max(seq_len, 1))  # [H + L]
         self.register_buffer("time_rel", t_rel)
-        dh_lags = torch.arange(self.dh_pad_len + 1, dtype=torch.float64)  # [pad + 1]
+        dh_lags = torch.arange(self.dh_pad_len + 1, dtype=torch.int64)  # [pad + 1]
         self.register_buffer("dh_lags", dh_lags)
 
     def _sample_stationary_spectral(
@@ -166,7 +162,7 @@ class SpectralGPNode(ProcessNode):
         rng: torch.Generator,
         device: torch.device,
     ) -> torch.Tensor:
-        omega_sq = (self.omega.to(device=device) ** 2)[None, None, :]  # [1, 1, F]
+        omega_sq = (self.omega.to(device=device, dtype=torch.float32) ** 2)[None, None, :]  # [1, 1, F]
         ls = lengthscales[:, :, None]  # [B, C, 1]
         ls_sq = ls * ls  # [B, C, 1]
         psd = torch.zeros(
@@ -235,20 +231,15 @@ class SpectralGPNode(ProcessNode):
         ) * stds  # [B, C, Nh]
 
         base_phase = (
-            (2.0 * math.pi) * self.time_idx.to(device=device)[None, None, :] / periods[:, :, None]
+            (2.0 * math.pi)
+            * self.time_idx.to(device=device, dtype=torch.float32)[None, None, :]
+            / periods[:, :, None]
         )  # [B, C, H + L]
-        signal = torch.zeros(
-            (batch_size, self.channels, self.total_len),
-            device=device,
-            dtype=torch.float32,
-        )  # [B, C, H + L]
-        for harmonic_idx in range(self.num_harmonics):
-            angle = base_phase * float(harmonic_idx + 1)  # [B, C, H + L]
-            signal = (
-                signal
-                + cos_coeffs[:, :, harmonic_idx : harmonic_idx + 1] * torch.cos(angle)
-                + sin_coeffs[:, :, harmonic_idx : harmonic_idx + 1] * torch.sin(angle)
-            )
+        angles = base_phase[:, :, None, :] * harmonics[None, None, :, None]  # [B, C, Nh, H + L]
+        signal = (
+            cos_coeffs[:, :, :, None] * torch.cos(angles)
+            + sin_coeffs[:, :, :, None] * torch.sin(angles)
+        ).sum(dim=2)  # [B, C, H + L]
         return signal
 
     def _sample_fgn_davies_harte(
@@ -259,7 +250,7 @@ class SpectralGPNode(ProcessNode):
         device: torch.device,
     ) -> torch.Tensor:
         # Compute fGn autocovariance in float64 to avoid catastrophic cancellation at large lags.
-        lags = self.dh_lags.to(device=device)[None, None, :]  # [1, 1, pad + 1]
+        lags = self.dh_lags.to(device=device, dtype=torch.float64)[None, None, :]  # [1, 1, pad + 1]
         two_h = (2.0 * hurst.to(dtype=torch.float64))[:, :, None]  # [B, C, 1]
         gamma = 0.5 * (
             (lags + 1.0).pow(two_h)
@@ -291,7 +282,7 @@ class SpectralGPNode(ProcessNode):
 
         with torch.amp.autocast(device_type=_autocast_device_type(device), enabled=False):
             kernel_ids = torch.multinomial(
-                self.kernel_probs.to(device=device),
+                self.kernel_probs.to(device=device, dtype=torch.float32),
                 num_samples=batch_size * self.channels,
                 replacement=True,
                 generator=rng,
@@ -345,7 +336,7 @@ class SpectralGPNode(ProcessNode):
                     fbm_signal = torch.cumsum(fgn_signal, dim=-1) * fbm_scale  # [B, C, H + L]
                     signal = torch.where((kernel_ids == fbm_idx)[:, :, None], fbm_signal, signal)
 
-            t_rel = self.time_rel.to(device=device)[None, None, :]  # [1, 1, H + L]
+            t_rel = self.time_rel.to(device=device, dtype=torch.float32)[None, None, :]  # [1, 1, H + L]
             if self.linear_trend_prob > 0.0 and self.linear_trend_std > 0.0:
                 lin_on = (
                     torch.rand(shape_bc, generator=rng, device=device) < self.linear_trend_prob

@@ -11,15 +11,30 @@ Design note:
 
 from __future__ import annotations
 
+import functools
 import math
+from typing import Any, Callable, TypeVar
 
 import torch
+
+_FnT = TypeVar("_FnT", bound=Callable[..., Any])
 
 
 def _autocast_device_type(device: torch.device) -> str:
     if device.type in ("cuda", "cpu", "xpu"):
         return device.type
     return "cpu"
+
+
+def _fp32_no_autocast(fn: _FnT) -> _FnT:
+    """Disable ambient ``torch.amp.autocast`` around a Tier-1 ProcessNode ``forward``."""
+
+    @functools.wraps(fn)
+    def _wrapped(self: Any, state: Any, *, rng: torch.Generator) -> Any:
+        with torch.amp.autocast(device_type=_autocast_device_type(state.device), enabled=False):
+            return fn(self, state, rng=rng)
+
+    return _wrapped  # type: ignore[return-value]
 
 
 def blelloch_affine_scan(
@@ -127,9 +142,9 @@ def parallel_markov_chain(
     """Sample a finite-state Markov chain in ``ceil(log2(T))`` parallel steps.
 
     Uses associative composition of random transition maps
-    ``g_t: {0, ..., R-1} -> {0, ..., R-1}`` stored in ``int64`` so arbitrary
-    transition probabilities in ``[0, 1]`` run with zero Python loops over time
-    and fixed RNG consumption.
+    ``g_t: {0, ..., R-1} -> {0, ..., R-1}`` stored in ``uint8`` for ``R <= 256``
+    and ``int64`` for ``R > 256`` so arbitrary state counts run with zero
+    Python loops over time and fixed RNG consumption.
 
     Args:
         transition_probs: Per-batch transition matrix ``[..., R, R]`` where
@@ -177,7 +192,8 @@ def parallel_markov_chain(
         # Step map: g_t(i) = count of CDF thresholds strictly below u_t.
         cdf_expanded = cdf[..., None, :, :]  # [..., 1, R, R]
         map_cur = (uniform[..., None] >= cdf_expanded).sum(dim=-1).clamp(max=num_states - 1)  # [..., T, R]
-        map_cur = map_cur.to(dtype=torch.uint8)
+        map_dtype = torch.uint8 if num_states <= 256 else torch.int64
+        map_cur = map_cur.to(dtype=map_dtype)
 
         if seq_len > 1:
             num_steps = math.ceil(math.log2(seq_len))

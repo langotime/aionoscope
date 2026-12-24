@@ -42,15 +42,35 @@ def validate_tier1_dims(*, seq_len: int, history_len: int, channels: int) -> int
 
 
 def validate_range(pair: tuple[float, float], *, name: str, positive: bool = False) -> tuple[float, float]:
-    """Validate a ``(low, high)`` float range with ``low <= high``."""
+    """Validate a finite ``(low, high)`` float range with ``low <= high``."""
+    import math
+
     if len(pair) != 2:
         raise ValueError(f"{name} must be a 2-tuple (low, high), got {pair!r}.")
     low, high = float(pair[0]), float(pair[1])
+    if not math.isfinite(low) or not math.isfinite(high):
+        raise ValueError(f"{name} bounds must be finite, got ({low}, {high}).")
     if positive and low <= 0.0:
         raise ValueError(f"{name} low must be > 0, got {low}.")
     if high < low:
         raise ValueError(f"{name} must satisfy high >= low, got ({low}, {high}).")
     return low, high
+
+
+def validate_unique_names(
+    names: tuple[str, ...],
+    *,
+    allowed: tuple[str, ...],
+    context: str,
+) -> None:
+    """Validate non-empty, unique, allowlisted mode/kernel/distribution names."""
+    if not names:
+        raise ValueError(f"{context} requires at least one entry.")
+    if len(set(names)) != len(names):
+        raise ValueError(f"{context} contains duplicate entries: {list(names)}.")
+    unknown = [entry for entry in names if entry not in allowed]
+    if unknown:
+        raise ValueError(f"Unsupported {context} entries {unknown}; allowed={allowed}.")
 
 
 def sample_uniform_range(

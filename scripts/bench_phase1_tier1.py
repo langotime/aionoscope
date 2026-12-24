@@ -62,7 +62,10 @@ class BenchRow:
     seq_len: int
     history_len: int
     ms_per_batch: float
+    p50_ms: float
+    p95_ms: float
     peak_vram_mib: float
+    delta_vram_mib: float
     pct_of_30ms: float
     pct_of_60ms: float
     exceeds_30ms: bool
@@ -74,28 +77,37 @@ def _time_fn(
     device: torch.device,
     warmup: int,
     iters: int,
-) -> tuple[float, float]:
+) -> tuple[float, float, float, float, float]:
     for _ in range(warmup):
         fn()
     if device.type == "cuda":
+        torch.cuda.set_device(device)
         torch.cuda.synchronize(device)
+        base_mib = float(torch.cuda.memory_allocated(device)) / (1024.0 * 1024.0)
         torch.cuda.reset_peak_memory_stats(device)
-        start_ev = torch.cuda.Event(enable_timing=True)
-        end_ev = torch.cuda.Event(enable_timing=True)
-        start_ev.record()
+        samples_ms: list[float] = []
         for _ in range(iters):
+            start_ev = torch.cuda.Event(enable_timing=True)
+            end_ev = torch.cuda.Event(enable_timing=True)
+            start_ev.record()
             fn()
-        end_ev.record()
-        torch.cuda.synchronize(device)
-        elapsed_ms = float(start_ev.elapsed_time(end_ev)) / float(iters)
+            end_ev.record()
+            torch.cuda.synchronize(device)
+            samples_ms.append(float(start_ev.elapsed_time(end_ev)))
         peak_mib = float(torch.cuda.max_memory_allocated(device)) / (1024.0 * 1024.0)
-        return elapsed_ms, peak_mib
+        t_ms = torch.tensor(samples_ms, dtype=torch.float64)
+        mean_ms = float(t_ms.mean().item())
+        p50_ms = float(torch.quantile(t_ms, 0.50).item())
+        p95_ms = float(torch.quantile(t_ms, 0.95).item())
+        return mean_ms, p50_ms, p95_ms, peak_mib, max(0.0, peak_mib - base_mib)
 
-    start = time.perf_counter()
+    samples_ms = []
     for _ in range(iters):
+        start = time.perf_counter()
         fn()
-    elapsed_ms = (time.perf_counter() - start) * 1000.0 / float(iters)
-    return elapsed_ms, 0.0
+        samples_ms.append((time.perf_counter() - start) * 1000.0)
+    t_ms = torch.tensor(samples_ms, dtype=torch.float64)
+    return float(t_ms.mean().item()), float(torch.quantile(t_ms, 0.50).item()), float(torch.quantile(t_ms, 0.95).item()), 0.0, 0.0
 
 
 def _build_root_benchmarks(
@@ -244,7 +256,7 @@ def run_benchmark(
                     st = ProcessState(batch_size=batch_size, device=device, data={}, y={}, meta={})
                     n(st, rng=rng)
 
-                ms, vram = _time_fn(_run_root, device=device, warmup=warmup, iters=iters)
+                ms, p50, p95, vram, dvram = _time_fn(_run_root, device=device, warmup=warmup, iters=iters)
                 rows.append(
                     BenchRow(
                         category="root",
@@ -254,7 +266,10 @@ def run_benchmark(
                         seq_len=seq_len,
                         history_len=history_len,
                         ms_per_batch=ms,
+                        p50_ms=p50,
+                        p95_ms=p95,
                         peak_vram_mib=vram,
+                        delta_vram_mib=dvram,
                         pct_of_30ms=100.0 * ms / 30.0,
                         pct_of_60ms=100.0 * ms / 60.0,
                         exceeds_30ms=ms > 30.0,
@@ -278,7 +293,7 @@ def run_benchmark(
                     )
                     n(st, rng=rng)
 
-                ms, vram = _time_fn(_run_coupling, device=device, warmup=warmup, iters=iters)
+                ms, p50, p95, vram, dvram = _time_fn(_run_coupling, device=device, warmup=warmup, iters=iters)
                 rows.append(
                     BenchRow(
                         category="coupling",
@@ -288,7 +303,10 @@ def run_benchmark(
                         seq_len=seq_len,
                         history_len=history_len,
                         ms_per_batch=ms,
+                        p50_ms=p50,
+                        p95_ms=p95,
                         peak_vram_mib=vram,
+                        delta_vram_mib=dvram,
                         pct_of_30ms=100.0 * ms / 30.0,
                         pct_of_60ms=100.0 * ms / 60.0,
                         exceeds_30ms=ms > 30.0,
@@ -306,7 +324,7 @@ def run_benchmark(
                     rng = torch.Generator(device=device).manual_seed(42)
                     v(base_obs, rng=rng)
 
-                ms, vram = _time_fn(_run_view, device=device, warmup=warmup, iters=iters)
+                ms, p50, p95, vram, dvram = _time_fn(_run_view, device=device, warmup=warmup, iters=iters)
                 rows.append(
                     BenchRow(
                         category="view",
@@ -316,7 +334,10 @@ def run_benchmark(
                         seq_len=seq_len,
                         history_len=history_len,
                         ms_per_batch=ms,
+                        p50_ms=p50,
+                        p95_ms=p95,
                         peak_vram_mib=vram,
+                        delta_vram_mib=dvram,
                         pct_of_30ms=100.0 * ms / 30.0,
                         pct_of_60ms=100.0 * ms / 60.0,
                         exceeds_30ms=ms > 30.0,
@@ -331,19 +352,24 @@ def run_benchmark(
 
             def _run_full() -> None:
                 seed_counter[0] += 1
-                pipeline(batch_size=batch_size, device=device, batch_seed=1000 + seed_counter[0])
+                obs = pipeline(batch_size=batch_size, device=device, batch_seed=1000 + seed_counter[0])["tier1"]
+                from aiono import ModelInput
+                _ = ModelInput.from_observation(obs)
 
-            ms, vram = _time_fn(_run_full, device=device, warmup=warmup, iters=iters)
+            ms, p50, p95, vram, dvram = _time_fn(_run_full, device=device, warmup=warmup, iters=iters)
             rows.append(
                 BenchRow(
                     category="pipeline",
-                    name="FullTier1PackedMixture",
+                    name="FullTier1PackedMixture+ModelInput",
                     batch_size=batch_size,
                     channels=channels,
                     seq_len=seq_len,
                     history_len=history_len,
                     ms_per_batch=ms,
+                    p50_ms=p50,
+                    p95_ms=p95,
                     peak_vram_mib=vram,
+                    delta_vram_mib=dvram,
                     pct_of_30ms=100.0 * ms / 30.0,
                     pct_of_60ms=100.0 * ms / 60.0,
                     exceeds_30ms=ms > 30.0,
@@ -356,15 +382,16 @@ def render_markdown(rows: list[BenchRow], *, device_name: str, torch_version: st
     lines = [
         f"# Phase 1 Tier-1 GPU Core Benchmark ({device_name}, PyTorch {torch_version})",
         "",
-        "| Category | Name | B | C | L | H | ms/batch | Peak VRAM (MiB) | % of 30ms | % of 60ms | Flag |",
-        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+        "| Category | Name | B | C | L | H | mean ms | p50 ms | p95 ms | Peak MiB | Delta MiB | % of 30ms | % of 60ms | Flag |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
     for row in rows:
         flag = "OVER_30MS" if row.exceeds_30ms else "ok"
         lines.append(
             f"| {row.category} | `{row.name}` | {row.batch_size} | {row.channels} | "
             f"{row.seq_len} | {row.history_len} | {row.ms_per_batch:.3f} | "
-            f"{row.peak_vram_mib:.1f} | {row.pct_of_30ms:.1f}% | {row.pct_of_60ms:.1f}% | {flag} |"
+            f"{row.p50_ms:.3f} | {row.p95_ms:.3f} | {row.peak_vram_mib:.1f} | "
+            f"{row.delta_vram_mib:.1f} | {row.pct_of_30ms:.1f}% | {row.pct_of_60ms:.1f}% | {flag} |"
         )
     return "\n".join(lines) + "\n"
 
@@ -375,7 +402,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--channels", type=int, nargs="+", default=[1, 4, 12])
     parser.add_argument("--lengths", type=int, nargs="+", default=[512, 2048])
-    parser.add_argument("--history-len", type=int, default=64)
+    parser.add_argument("--history-len", type=int, default=128)
     parser.add_argument("--warmup", type=int, default=3)
     parser.add_argument("--iters", type=int, default=10)
     parser.add_argument("--quick", action="store_true", help="Fast CPU smoke config (B=4, C=2, L=64).")
@@ -391,7 +418,7 @@ def main() -> None:
         batch_size = 4
         channels_list = [2]
         lengths = [64]
-        history_len = 16
+        history_len = 64
         warmup = 1
         iters = 2
     else:

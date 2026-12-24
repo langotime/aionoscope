@@ -26,7 +26,7 @@ from aiono import (
 def build_tier1_pipeline(
     *,
     seq_len: int = 256,
-    history_len: int = 64,
+    history_len: int = 128,
     channels: int = 4,
 ) -> SynthPipeline:
     """Build the complete Phase 1 Tier-1 multivariate ``H + L`` pipeline."""
@@ -82,16 +82,24 @@ def main() -> None:
     batch = pipeline(batch_size=16, device=device, batch_seed=2026)
 
     clean = batch["clean"]
-    artifacts = batch["artifacts"]
+    raw_artifacts = batch["artifacts"]
+    # Exercise a mid-window forecasting origin so ModelInput masks future targets.
+    assert raw_artifacts.contract is not None
+    seq_len = raw_artifacts.x.shape[2]
+    forecast_contract = raw_artifacts.contract.replace(
+        origin=torch.full((raw_artifacts.x.shape[0],), seq_len // 2, dtype=torch.int64, device=device)
+    )
+    artifacts = raw_artifacts.with_updates(contract=forecast_contract)
     model_input = ModelInput.from_observation(artifacts)
     assert model_input.contract is not None
     assert torch.isfinite(model_input.x).all()
+    assert torch.all(model_input.x[:, :, seq_len // 2 :] == 0.0)
     assert not model_input.contract.is_binary.any()
 
-    replay = pipeline(batch_size=16, device=device, batch_seed=int(artifacts.meta["pipeline_seed"]))[
+    replay = pipeline(batch_size=16, device=device, batch_seed=int(raw_artifacts.meta["pipeline_seed"]))[
         "artifacts"
     ]
-    torch.testing.assert_close(replay.x, artifacts.x, rtol=0.0, atol=0.0, equal_nan=True)
+    torch.testing.assert_close(replay.x, raw_artifacts.x, rtol=0.0, atol=0.0, equal_nan=True)
 
     print(
         f"device={device} clean_shape={tuple(clean.x.shape)} "

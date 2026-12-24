@@ -24,7 +24,7 @@ from collections.abc import Sequence
 import torch
 import torch.nn.functional as F
 
-from ._scan import _autocast_device_type, blelloch_affine_scan, parallel_markov_chain
+from ._scan import _autocast_device_type, _fp32_no_autocast, blelloch_affine_scan, parallel_markov_chain
 from ._tier1_common import (
     emit_root_outputs,
     next_7_smooth,
@@ -35,6 +35,7 @@ from ._tier1_common import (
     sample_uniform_range,
     validate_range,
     validate_tier1_dims,
+    validate_unique_names,
 )
 from .gp import SpectralGPNode
 from .graph import PackedMixtureNode, ProcessNode, ProcessState
@@ -58,9 +59,13 @@ def _sample_standardized_student_t(
     *,
     rng: torch.Generator,
     device: torch.device,
-    clip_abs: float | None = 15.0,
+    clip_abs: float | None = 30.0,
 ) -> torch.Tensor:
-    """Sample unit-variance Student-t innovations (requires ``df > 2``)."""
+    """Sample approximately unit-variance Student-t innovations (requires ``df > 2``).
+
+    When clipped to ``[-clip_abs, clip_abs]``, extreme low-``df`` values lose
+    tail variance; ``GarchNode`` constrains ``df >= 2.5`` and uses ``clip_abs=30.0``.
+    """
     z = torch.randn(shape, generator=rng, device=device, dtype=torch.float32)  # [*shape]
     conc = (0.5 * df).expand(shape).contiguous()  # [*shape]
     gamma_draw = torch._standard_gamma(conc, generator=rng).clamp(min=1e-6)  # [*shape]
@@ -74,7 +79,13 @@ def _sample_standardized_student_t(
 
 
 class FFTArmaNode(ProcessNode):
-    """Causal padded frequency-domain ARMA / SARIMA root emitting ``[B, C, H + L]``."""
+    """Strictly causal linear-convolution ARMA / SARIMA root emitting ``[B, C, H + L]``.
+
+    Uses exact closed-form causal AR(2) conjugate-pole impulse responses and
+    sparse seasonal AR impulse responses convolved linearly on zero-padded
+    7-smooth FFT buffers (``conv_len >= 2 * (H + L)``) so circular wrap-around
+    into ``[0, H + L)`` is mathematically impossible.
+    """
 
     def __init__(
         self,
@@ -109,8 +120,10 @@ class FFTArmaNode(ProcessNode):
         s_low, s_high = validate_range(
             seasonal_coeff_range, name="seasonal_coeff_range", positive=False
         )
-        if s_high >= 0.95:
-            raise ValueError(f"seasonal_coeff_range high must be < 0.95, got {s_high}.")
+        if s_high >= 0.95 or s_low <= -0.95:
+            raise ValueError(
+                f"seasonal_coeff_range must lie strictly inside (-0.95, 0.95), got {seasonal_coeff_range}."
+            )
         if not (0.0 <= float(seasonal_prob) <= 1.0) or not (0.0 <= float(diff_prob) <= 1.0):
             raise ValueError("seasonal_prob and diff_prob must lie in [0, 1].")
         if seasonal_period_range is None:
@@ -133,29 +146,28 @@ class FFTArmaNode(ProcessNode):
         self.seasonal_coeff_range = (s_low, s_high)
         self.seasonal_period_range = period_bounds
         self.diff_prob = float(diff_prob)
-        self.fft_len = next_7_smooth(max(fft_oversample * total_len, 4 * period_bounds[1], 64))
+        self.fft_len = next_7_smooth(max(fft_oversample * total_len, 64))
         self.out_key = out_key
         self.contract_out_key = contract_out_key
         self.node_name = node_name
 
-        omega = 2.0 * math.pi * torch.fft.rfftfreq(self.fft_len, d=1.0)  # [F]
-        self.register_buffer("omega", omega.to(dtype=torch.float32))
+        self.register_buffer("time_idx", torch.arange(total_len, dtype=torch.int64))
 
+    @_fp32_no_autocast
     def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
-        """Sample stationary ARMA/SARIMA series with analytical Parseval scaling."""
+        """Sample strictly causal ARMA/SARIMA series with analytical IR variance scaling."""
         self._record_seed(state, rng)
         batch_size = state.batch_size
         device = state.device
         shape_bc = (batch_size, self.channels)
+        shape_bcl = (batch_size, self.channels, self.total_len)
 
         with torch.amp.autocast(device_type=_autocast_device_type(device), enabled=False):
-            omega = self.omega.to(device=device)[None, None, :]  # [1, 1, F]
-            z_inv = torch.complex(torch.cos(omega), -torch.sin(omega))  # [1, 1, F]
-            ar_poly = torch.ones(
-                (batch_size, self.channels, omega.shape[-1]),
-                device=device,
-                dtype=torch.complex64,
-            )  # [B, C, F]
+            cur = torch.randn(shape_bcl, generator=rng, device=device, dtype=torch.float32)  # [B, C, H + L]
+            ir_accum = torch.zeros(shape_bcl, device=device, dtype=torch.float32)  # [B, C, H + L]
+            ir_accum[:, :, 0] = 1.0
+
+            lags_k = self.time_idx.to(device=device, dtype=torch.float32)[None, None, :]  # [1, 1, H + L]
             for _ in range(self.ar_pairs):
                 radius = sample_uniform_range(
                     self.ar_radius_range, shape_bc, rng=rng, device=device
@@ -163,13 +175,21 @@ class FFTArmaNode(ProcessNode):
                 angle = sample_uniform_range(
                     (0.08, math.pi - 0.08), shape_bc, rng=rng, device=device
                 )[:, :, None]  # [B, C, 1]
-                # Second-order causal conjugate-pole factor: 1 - 2 r cos(theta) z^-1 + r^2 z^-2
-                factor = (
-                    1.0
-                    - (2.0 * radius * torch.cos(angle)) * z_inv
-                    + (radius * radius) * (z_inv * z_inv)
-                )  # [B, C, F]
-                ar_poly = ar_poly * factor
+                # Exact closed-form causal impulse response for (1 - 2r cos(theta) z^-1 + r^2 z^-2)^-1.
+                h_pair = radius.pow(lags_k) * (
+                    torch.sin((lags_k + 1.0) * angle) / torch.sin(angle).clamp(min=1e-4)
+                )  # [B, C, H + L]
+                h_fft = torch.fft.rfft(h_pair, n=self.fft_len, dim=-1)  # [B, C, F]
+                cur = torch.fft.irfft(
+                    torch.fft.rfft(cur, n=self.fft_len, dim=-1) * h_fft,
+                    n=self.fft_len,
+                    dim=-1,
+                )[:, :, : self.total_len]
+                ir_accum = torch.fft.irfft(
+                    torch.fft.rfft(ir_accum, n=self.fft_len, dim=-1) * h_fft,
+                    n=self.fft_len,
+                    dim=-1,
+                )[:, :, : self.total_len]
 
             s_on = (
                 torch.rand(shape_bc, generator=rng, device=device) < self.seasonal_prob
@@ -185,35 +205,48 @@ class FFTArmaNode(ProcessNode):
                 generator=rng,
                 device=device,
                 dtype=torch.int64,
-            ).to(dtype=torch.float32)[:, :, None]  # [B, C, 1]
-            s_angle = s_period * omega  # [B, C, F]
-            ar_poly = ar_poly * (1.0 - s_coeff * torch.complex(torch.cos(s_angle), -torch.sin(s_angle)))
+            )[:, :, None]  # [B, C, 1]
+            max_m = math.ceil(self.total_len / self.seasonal_period_range[0])
+            m_idx = torch.arange(max_m, device=device, dtype=torch.int64)[None, None, :]  # [1, 1, M]
+            pos = m_idx * s_period  # [B, C, M]
+            valid_m = (pos < self.total_len) & ((m_idx == 0) | s_on[:, :, None].bool())  # [B, C, M]
+            safe_pos = torch.where(valid_m, pos, torch.zeros_like(pos))
+            seas_vals = torch.where(
+                valid_m,
+                s_coeff.pow(m_idx.to(dtype=torch.float32)),
+                torch.zeros((*shape_bc, max_m), device=device, dtype=torch.float32),
+            )  # [B, C, M]
+            h_seas = torch.zeros(shape_bcl, device=device, dtype=torch.float32)  # [B, C, H + L]
+            h_seas.scatter_add_(dim=-1, index=safe_pos, src=seas_vals)
+            hs_fft = torch.fft.rfft(h_seas, n=self.fft_len, dim=-1)  # [B, C, F]
+            cur = torch.fft.irfft(
+                torch.fft.rfft(cur, n=self.fft_len, dim=-1) * hs_fft,
+                n=self.fft_len,
+                dim=-1,
+            )[:, :, : self.total_len]
+            ir_accum = torch.fft.irfft(
+                torch.fft.rfft(ir_accum, n=self.fft_len, dim=-1) * hs_fft,
+                n=self.fft_len,
+                dim=-1,
+            )[:, :, : self.total_len]
 
-            ma_poly = torch.ones_like(ar_poly)  # [B, C, F]
             if self.ma_order > 0 and self.ma_coeff_std > 0.0:
-                z_pow = z_inv.expand_as(ar_poly)  # [B, C, F]
-                for lag_idx in range(self.ma_order):
+                cur_ma = cur
+                ir_ma = ir_accum
+                for lag_idx in range(1, self.ma_order + 1):
                     coeff = (
                         torch.randn(shape_bc, generator=rng, device=device, dtype=torch.float32)
                         * self.ma_coeff_std
                     )[:, :, None]  # [B, C, 1]
-                    ma_poly = ma_poly + coeff * z_pow
-                    if lag_idx + 1 < self.ma_order:
-                        z_pow = z_pow * z_inv
+                    if lag_idx < self.total_len:
+                        cur_ma = cur_ma + coeff * F.pad(cur[:, :, :-lag_idx], (lag_idx, 0))
+                        ir_ma = ir_ma + coeff * F.pad(ir_accum[:, :, :-lag_idx], (lag_idx, 0))
+                cur = cur_ma
+                ir_accum = ir_ma
 
-            transfer = ma_poly / ar_poly  # [B, C, F]
-            mag_sq = transfer.real.square() + transfer.imag.square()  # [B, C, F]
-            if self.fft_len % 2 == 0:
-                denom = mag_sq[..., 0] + 2.0 * mag_sq[..., 1:-1].sum(dim=-1) + mag_sq[..., -1]  # [B, C]
-            else:
-                denom = mag_sq[..., 0] + 2.0 * mag_sq[..., 1:].sum(dim=-1)  # [B, C]
-            gain = torch.sqrt(float(self.fft_len) / denom.clamp(min=1e-12))[:, :, None]  # [B, C, 1]
-
-            noise = sample_hermitian_unit_noise(
-                shape_bc, self.fft_len, rng=rng, device=device, dtype=torch.float32
-            )  # [B, C, F]
-            full = torch.fft.irfft(noise * transfer * gain, n=self.fft_len, norm="ortho")  # [B, C, fft_len]
-            signal = full[:, :, : self.total_len]  # [B, C, H + L]
+            # Exact analytical causal IR norm (zero whole-window standardization!).
+            ir_norm = ir_accum.square().sum(dim=-1, keepdim=True).sqrt().clamp(min=1e-6)  # [B, C, 1]
+            signal = cur / ir_norm  # [B, C, H + L]
 
             if self.diff_prob > 0.0:
                 integrate_mask = (
@@ -262,12 +295,17 @@ class TSINode(ProcessNode):
         total_len = validate_tier1_dims(seq_len=seq_len, history_len=history_len, channels=channels)
         if not (0.0 <= float(multiplicative_prob) <= 1.0):
             raise ValueError("multiplicative_prob must lie in [0, 1].")
+        if num_harmonics < 0:
+            raise ValueError(f"num_harmonics must be non-negative, got {num_harmonics}.")
+        phi_low, phi_high = validate_range(ar_phi_range, name="ar_phi_range", positive=False)
+        if phi_low <= -1.0 or phi_high >= 1.0:
+            raise ValueError(f"ar_phi_range must lie strictly inside (-1, 1), got {ar_phi_range}.")
         self.seq_len = seq_len
         self.history_len = history_len
         self.total_len = total_len
         self.channels = channels
         self.multiplicative_prob = float(multiplicative_prob)
-        self.ar_phi_range = validate_range(ar_phi_range, name="ar_phi_range", positive=False)
+        self.ar_phi_range = (phi_low, phi_high)
         self.num_harmonics = num_harmonics
         self.out_key = out_key
         self.contract_out_key = contract_out_key
@@ -278,14 +316,15 @@ class TSINode(ProcessNode):
         self.register_buffer("time_idx", t_idx)
         self.register_buffer("time_rel", t_rel)
 
+    @_fp32_no_autocast
     def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
         """Emit ``[B, C, H + L]`` Trend + Seasonality + Irregularity signals."""
         self._record_seed(state, rng)
         batch_size = state.batch_size
         device = state.device
         shape_bc = (batch_size, self.channels)
-        t_rel = self.time_rel.to(device=device)[None, None, :]  # [1, 1, H + L]
-        t_idx = self.time_idx.to(device=device)[None, None, :]  # [1, 1, H + L]
+        t_rel = self.time_rel.to(device=device, dtype=torch.float32)[None, None, :]  # [1, 1, H + L]
+        t_idx = self.time_idx.to(device=device, dtype=torch.float32)[None, None, :]  # [1, 1, H + L]
 
         slope = torch.randn(shape_bc, generator=rng, device=device) * 0.8  # [B, C]
         quad = torch.randn(shape_bc, generator=rng, device=device) * 0.3  # [B, C]
@@ -383,6 +422,7 @@ class RegimeOUNode(ProcessNode):
         self.contract_out_key = contract_out_key
         self.node_name = node_name
 
+    @_fp32_no_autocast
     def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
         """Emit ``[B, C, H + L]`` regime-switching OU paths."""
         self._record_seed(state, rng)
@@ -418,11 +458,13 @@ class RegimeOUNode(ProcessNode):
         sigma_t = torch.gather(sigma_r, dim=-1, index=regimes)  # [B, C, H + L]
 
         coeff_a = torch.exp(-theta_t * self.dt)  # [B, C, H + L]
-        exact_std = sigma_t * torch.sqrt((1.0 - coeff_a * coeff_a) / (2.0 * theta_t))  # [B, C, H + L]
+        one_minus_a = -torch.expm1(-theta_t * self.dt)  # [B, C, H + L]
+        one_minus_a2 = -torch.expm1(-2.0 * theta_t * self.dt)  # [B, C, H + L]
+        exact_std = sigma_t * torch.sqrt(one_minus_a2 / (2.0 * theta_t))  # [B, C, H + L]
         noise = torch.randn(
             (batch_size, self.channels, self.total_len), generator=rng, device=device
         )  # [B, C, H + L]
-        bias_b = mu_t * (1.0 - coeff_a) + exact_std * noise  # [B, C, H + L]
+        bias_b = mu_t * one_minus_a + exact_std * noise  # [B, C, H + L]
         init_mu = torch.gather(mu_r, dim=-1, index=init_state[..., None]).squeeze(-1)  # [B, C]
         init_var = (
             torch.gather(sigma_r, dim=-1, index=init_state[..., None]).squeeze(-1).square()
@@ -479,8 +521,10 @@ class GarchNode(ProcessNode):
         if pers_high >= 0.995:
             raise ValueError(f"persistence_range high must be < 0.995, got {pers_high}.")
         df_low, df_high = validate_range(df_range, name="df_range", positive=True)
-        if df_low <= 2.0:
-            raise ValueError(f"df_range low must be > 2.0 for finite variance, got {df_low}.")
+        if df_low < 2.5:
+            raise ValueError(
+                f"df_range low must be >= 2.5 for stable variance targeting, got {df_low}."
+            )
         for name, val in (
             ("gjr_prob", gjr_prob),
             ("student_t_prob", student_t_prob),
@@ -505,6 +549,7 @@ class GarchNode(ProcessNode):
         self.contract_out_key = contract_out_key
         self.node_name = node_name
 
+    @_fp32_no_autocast
     def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
         """Solve ``h_t = omega + (alpha + gamma * I[z_{t-1}<0]) z_{t-1}^2 h_{t-1} + beta h_{t-1}``."""
         self._record_seed(state, rng)
@@ -533,7 +578,7 @@ class GarchNode(ProcessNode):
         df = sample_uniform_range(self.df_range, shape_bc, rng=rng, device=device)  # [B, C]
         if self.student_t_prob > 0.0:
             stud_z = _sample_standardized_student_t(
-                shape_bcl, df[:, :, None], rng=rng, device=device, clip_abs=12.0
+                shape_bcl, df[:, :, None], rng=rng, device=device, clip_abs=30.0
             )  # [B, C, H + L]
             use_t = (
                 torch.rand(shape_bc, generator=rng, device=device) < self.student_t_prob
@@ -630,6 +675,7 @@ class StochasticVolNode(ProcessNode):
         self.contract_out_key = contract_out_key
         self.node_name = node_name
 
+    @_fp32_no_autocast
     def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
         """Emit ``[B, C, H + L]`` log-AR SV / EGARCH returns with analytical variance."""
         self._record_seed(state, rng)
@@ -649,8 +695,11 @@ class StochasticVolNode(ProcessNode):
             sample_uniform_range(self.leverage_range, shape_bc, rng=rng, device=device) * lev_on
         )  # [B, C]
 
-        stat_var = sigma_eta.square() / (1.0 - phi.square()).clamp(min=1e-4)  # [B, C]
-        mu = -0.5 * stat_var  # [B, C] (so E[exp(log_var)] = 1 analytically)
+        # Include EGARCH forcing variance: Var(0.25*(|z|-sqrt(2/pi)) + leverage*z)
+        # = 0.0625*(1 - 2/pi) + leverage^2 (|z| and z are uncorrelated for symmetric z).
+        egarch_var = lev_on * (0.0625 * (1.0 - 2.0 / math.pi) + leverage.square())  # [B, C]
+        stat_var = (sigma_eta.square() + egarch_var) / (1.0 - phi.square()).clamp(min=1e-4)  # [B, C]
+        mu = -0.5 * stat_var  # [B, C] (so E[exp(log_var)] ~= 1 analytically)
 
         z = torch.randn(shape_bcl, generator=rng, device=device, dtype=torch.float32)  # [B, C, H + L]
         eta = torch.randn(shape_bcl, generator=rng, device=device, dtype=torch.float32)  # [B, C, H + L]
@@ -682,7 +731,12 @@ class StochasticVolNode(ProcessNode):
 
 
 class AdditiveETSNode(ProcessNode):
-    """Linear state-space damped Holt-Winters ETS (level + trend + seasonal)."""
+    """Custom damped additive level-trend-seasonal state-space root.
+
+    Uses a damped level multiplier (``0.995``), damped trend, independent
+    damped seasonal innovations, and additive observation noise solved in
+    parallel via ``blelloch_affine_scan`` (not textbook Holt-Winters ETS).
+    """
 
     def __init__(
         self,
@@ -712,14 +766,19 @@ class AdditiveETSNode(ProcessNode):
         self.alpha_range = validate_range(alpha_range, name="alpha_range", positive=True)
         self.beta_range = validate_range(beta_range, name="beta_range", positive=True)
         self.gamma_range = validate_range(gamma_range, name="gamma_range", positive=True)
-        self.damping_range = validate_range(damping_range, name="damping_range", positive=True)
-        self.seasonal_damping_range = validate_range(
+        d_low, d_high = validate_range(damping_range, name="damping_range", positive=True)
+        sd_low, sd_high = validate_range(
             seasonal_damping_range, name="seasonal_damping_range", positive=True
         )
+        if d_high >= 1.0 or sd_high >= 1.0:
+            raise ValueError("damping_range and seasonal_damping_range high must be < 1.0.")
+        self.damping_range = (d_low, d_high)
+        self.seasonal_damping_range = (sd_low, sd_high)
         self.out_key = out_key
         self.contract_out_key = contract_out_key
         self.node_name = node_name
 
+    @_fp32_no_autocast
     def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
         """Solve damped level, trend, and seasonal state equations via parallel scans."""
         self._record_seed(state, rng)
@@ -828,6 +887,7 @@ class JumpDiffusionNode(ProcessNode):
         self.contract_out_key = contract_out_key
         self.node_name = node_name
 
+    @_fp32_no_autocast
     def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
         """Emit Merton or Kou jump-diffusion increments or integrated paths."""
         self._record_seed(state, rng)
@@ -888,10 +948,19 @@ class JumpDiffusionNode(ProcessNode):
             out_key=self.out_key,
             contract_out_key=self.contract_out_key,
         )
+        kou_overflow_rate = (
+            (jump_counts > float(self.max_kou_jumps_per_step)).to(dtype=torch.float32).mean(dim=-1)
+            * use_kou.squeeze(-1).to(dtype=torch.float32)
+        )  # [B, C]
         record_tier1_meta(
             state,
             node_key=self.node_name,
-            payload={"jump_rate": rate, "jump_scale": jump_scale, "integrate": self.integrate},
+            payload={
+                "jump_rate": rate,
+                "jump_scale": jump_scale,
+                "integrate": self.integrate,
+                "kou_overflow_rate": kou_overflow_rate,
+            },
         )
         return state
 
@@ -915,11 +984,9 @@ class HeavyTailNode(ProcessNode):
         super().__init__()
         total_len = validate_tier1_dims(seq_len=seq_len, history_len=history_len, channels=channels)
         dist_tuple = tuple(distributions)
-        if not dist_tuple:
-            raise ValueError("HeavyTailNode requires at least one distribution.")
-        unknown = [name for name in dist_tuple if name not in SUPPORTED_HEAVY_TAILS]
-        if unknown:
-            raise ValueError(f"Unsupported HeavyTailNode distributions {unknown}.")
+        validate_unique_names(
+            dist_tuple, allowed=SUPPORTED_HEAVY_TAILS, context="HeavyTailNode"
+        )
         if clip_abs <= 0.0:
             raise ValueError(f"clip_abs must be positive, got {clip_abs}.")
         self.seq_len = seq_len
@@ -936,6 +1003,7 @@ class HeavyTailNode(ProcessNode):
             sample_normalized_probs(weights, len(dist_tuple), name="HeavyTailNode"),
         )
 
+    @_fp32_no_autocast
     def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
         """Emit ``[B, C, H + L]`` heavy-tailed, count, or intermittent sparse pulses."""
         self._record_seed(state, rng)
@@ -945,7 +1013,7 @@ class HeavyTailNode(ProcessNode):
         shape_bcl = (batch_size, self.channels, self.total_len)
 
         dist_ids = torch.multinomial(
-            self.dist_probs.to(device=device),
+            self.dist_probs.to(device=device, dtype=torch.float32),
             num_samples=batch_size * self.channels,
             replacement=True,
             generator=rng,
@@ -1055,8 +1123,9 @@ class StepChangepointNode(ProcessNode):
         if max_changepoints < 1:
             raise ValueError("max_changepoints must be >= 1.")
         mode_tuple = tuple(modes)
-        if not mode_tuple or any(m not in SUPPORTED_STEP_MODES for m in mode_tuple):
-            raise ValueError(f"Unsupported StepChangepointNode modes {modes!r}.")
+        validate_unique_names(
+            mode_tuple, allowed=SUPPORTED_STEP_MODES, context="StepChangepointNode"
+        )
         self.seq_len = seq_len
         self.history_len = history_len
         self.total_len = total_len
@@ -1071,13 +1140,14 @@ class StepChangepointNode(ProcessNode):
         t_norm = torch.arange(total_len, dtype=torch.float32) / float(max(total_len - 1, 1))  # [H + L]
         self.register_buffer("time_norm", t_norm)
 
+    @_fp32_no_autocast
     def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
         """Emit ``[B, C, H + L]`` piecewise step, ramp, plateau, or sigmoid series."""
         self._record_seed(state, rng)
         batch_size = state.batch_size
         device = state.device
         shape_bc = (batch_size, self.channels)
-        t_norm = self.time_norm.to(device=device)[None, None, :]  # [1, 1, H + L]
+        t_norm = self.time_norm.to(device=device, dtype=torch.float32)[None, None, :]  # [1, 1, H + L]
 
         mode_ids = torch.randint(
             0, len(self.modes), shape_bc, generator=rng, device=device, dtype=torch.int64
@@ -1086,10 +1156,10 @@ class StepChangepointNode(ProcessNode):
             (batch_size, self.channels, self.total_len), device=device, dtype=torch.float32
         )  # [B, C, H + L]
 
-        # Shared random sorted changepoint positions in [0.08, 0.92].
+        # Shared random sorted changepoint positions covering nearly the full window.
         cps, _ = torch.sort(
             sample_uniform_range(
-                (0.08, 0.92), (*shape_bc, self.max_changepoints), rng=rng, device=device
+                (0.02, 0.98), (*shape_bc, self.max_changepoints), rng=rng, device=device
             ),
             dim=-1,
         )  # [B, C, Kcp]
@@ -1218,6 +1288,7 @@ class SpikeEventNode(ProcessNode):
         self.node_name = node_name
         self.register_buffer("time_idx", torch.arange(total_len, dtype=torch.int64))
 
+    @_fp32_no_autocast
     def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
         """Emit ``[B, C, H + L]`` spikes, bursts, shocks, and recovery trajectories."""
         self._record_seed(state, rng)
@@ -1303,8 +1374,9 @@ class NonSinusoidalWaveNode(ProcessNode):
         super().__init__()
         total_len = validate_tier1_dims(seq_len=seq_len, history_len=history_len, channels=channels)
         mode_tuple = tuple(modes)
-        if not mode_tuple or any(m not in SUPPORTED_WAVE_MODES for m in mode_tuple):
-            raise ValueError(f"Unsupported NonSinusoidalWaveNode modes {modes!r}.")
+        validate_unique_names(
+            mode_tuple, allowed=SUPPORTED_WAVE_MODES, context="NonSinusoidalWaveNode"
+        )
         self.seq_len = seq_len
         self.history_len = history_len
         self.total_len = total_len
@@ -1321,13 +1393,14 @@ class NonSinusoidalWaveNode(ProcessNode):
         self.node_name = node_name
         self.register_buffer("time_idx", torch.arange(total_len, dtype=torch.float32))
 
+    @_fp32_no_autocast
     def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
         """Emit ``[B, C, H + L]`` non-sinusoidal waves and multi-layer rhythms."""
         self._record_seed(state, rng)
         batch_size = state.batch_size
         device = state.device
         shape_bc = (batch_size, self.channels)
-        t_idx = self.time_idx.to(device=device)[None, None, :]  # [1, 1, H + L]
+        t_idx = self.time_idx.to(device=device, dtype=torch.float32)[None, None, :]  # [1, 1, H + L]
 
         mode_ids = torch.randint(
             0, len(self.modes), shape_bc, generator=rng, device=device, dtype=torch.int64
@@ -1389,7 +1462,7 @@ class NonSinusoidalWaveNode(ProcessNode):
 class CounterResetNode(ProcessNode):
     """Monotonic rate accumulation with sharp resets to zero (observability counters).
 
-    Solves ``y_t = (1 - reset_t) * y_{t-1} + rate_t`` via ``blelloch_affine_scan``.
+    Solves ``y_t = (1 - reset_t) * (y_{t-1} + rate_t)`` via ``blelloch_affine_scan``.
     """
 
     def __init__(
@@ -1425,6 +1498,7 @@ class CounterResetNode(ProcessNode):
         self.contract_out_key = contract_out_key
         self.node_name = node_name
 
+    @_fp32_no_autocast
     def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
         """Emit ``[B, C, H + L]`` monotonic counters with sharp zero resets."""
         self._record_seed(state, rng)
@@ -1515,6 +1589,7 @@ class AnalyticMorphPulseNode(ProcessNode):
         self.node_name = node_name
         self.register_buffer("kernel_grid", torch.linspace(0.0, 1.0, steps=kernel_len))
 
+    @_fp32_no_autocast
     def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
         """Emit ``[B, C, H + L]`` causally convolved renewal-process morph pulses."""
         self._record_seed(state, rng)
@@ -1562,7 +1637,7 @@ class AnalyticMorphPulseNode(ProcessNode):
             torch.randn((*shape_bc, self.max_gaussians), generator=rng, device=device) * slot_active
         )  # [B, C, G]
 
-        grid = self.kernel_grid.to(device=device)[None, None, None, :]  # [1, 1, 1, K]
+        grid = self.kernel_grid.to(device=device, dtype=torch.float32)[None, None, None, :]  # [1, 1, 1, K]
         gaussians = torch.exp(
             -0.5 * ((grid - centers[:, :, :, None]) / widths[:, :, :, None]) ** 2
         )  # [B, C, G, K]

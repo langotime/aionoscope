@@ -142,3 +142,18 @@ def test_parallel_markov_chain_absorbing_and_deterministic_toggle() -> None:
     time_idx = torch.arange(17, dtype=torch.int64)[None, :]
     expected = (init[:, None] + 1 + time_idx) % 2
     torch.testing.assert_close(states, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("num_states", [255, 256, 257])
+def test_parallel_markov_chain_large_state_space_no_uint8_overflow(num_states: int) -> None:
+    eye = torch.eye(num_states, dtype=torch.float32)[None, :, :]
+    init = torch.tensor([num_states - 1], dtype=torch.int64)
+    states = parallel_markov_chain(eye, init, 4, rng=torch.Generator().manual_seed(0))
+    assert torch.all(states == num_states - 1)
+
+
+def test_parallel_markov_chain_empty_and_singleton() -> None:
+    trans = torch.tensor([[[0.5, 0.5], [0.5, 0.5]]], dtype=torch.float32)
+    init = torch.tensor([1], dtype=torch.int64)
+    assert parallel_markov_chain(trans, init, 0, rng=torch.Generator().manual_seed(0)).shape == (1, 0)
+    assert parallel_markov_chain(trans, init, 1, rng=torch.Generator().manual_seed(0)).shape == (1, 1)
