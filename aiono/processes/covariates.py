@@ -25,8 +25,14 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from ..core.types import ChannelContract
-from ._scan import _autocast_device_type, _fp32_no_autocast, blelloch_affine_scan
+from ..core.rng import rng_derive_seed
+from ..core.types import (
+    ChannelContract,
+    InterventionSet,
+    InterventionSpec,
+    apply_channel_intervention,
+)
+from ._scan import _fp32_no_autocast, blelloch_affine_scan
 from ._tier1_common import (
     sample_log_uniform_range,
     sample_normalized_probs,
@@ -69,6 +75,13 @@ SUPPORTED_COVARIATE_ROLES: tuple[str, ...] = (
 COVARIATE_ROLE_TO_ID: dict[str, int] = {
     role: idx for idx, role in enumerate(SUPPORTED_COVARIATE_ROLES)
 }
+SUPPORTED_EFFECT_MODES: tuple[str, ...] = (
+    "additive_shift",
+    "multiplicative_closure",
+    "capacity_clip",
+    "rebound",
+    "pairwise_gate",
+)
 
 _DEFAULT_CALENDAR_PERIODS: tuple[int, ...] = (7, 12, 14, 24, 28, 30, 52, 96, 168, 365)
 
@@ -1331,3 +1344,1005 @@ class LinkedDriversNode(ProcessNode):
         if self.emit_role_label:
             state.y["covariate_roles"] = role_ids
         return state
+
+
+def _partition_interventions_for_effects(
+    interventions: InterventionSet | None,
+    *,
+    num_targets: int,
+    num_covariates: int,
+    node_name: str,
+) -> tuple[list[InterventionSpec], list[InterventionSpec]]:
+    """Split specs matching this node into target-local and covariate-local lists."""
+    if not interventions:
+        return [], []
+    total_channels = num_targets + num_covariates
+    tgt_specs: list[InterventionSpec] = []
+    cov_specs: list[InterventionSpec] = []
+    for spec in interventions:
+        if spec.node_name == "targets":
+            if spec.target_channel >= num_targets:
+                raise ValueError(
+                    f"InterventionSpec(node_name='targets') target_channel {spec.target_channel} "
+                    f"out of range for num_targets={num_targets}."
+                )
+            tgt_specs.append(spec)
+        elif spec.node_name == "covariates":
+            if spec.target_channel >= num_covariates:
+                raise ValueError(
+                    f"InterventionSpec(node_name='covariates') target_channel {spec.target_channel} "
+                    f"out of range for num_covariates={num_covariates}."
+                )
+            cov_specs.append(spec)
+        elif spec.node_name is None or spec.node_name == node_name:
+            if spec.target_channel >= total_channels:
+                raise ValueError(
+                    f"InterventionSpec target_channel {spec.target_channel} out of range "
+                    f"for combined [targets, covariates] with C={total_channels}."
+                )
+            if spec.target_channel < num_targets:
+                tgt_specs.append(spec)
+            else:
+                cov_specs.append(
+                    InterventionSpec(
+                        target_channel=spec.target_channel - num_targets,
+                        mode=spec.mode,
+                        value=spec.value,
+                        replacement=spec.replacement,
+                        t_start=spec.t_start,
+                        t_end=spec.t_end,
+                        node_name=spec.node_name,
+                    )
+                )
+    return tgt_specs, cov_specs
+
+
+def _compute_prefix_driver_stats(
+    drivers: torch.Tensor,
+    *,
+    is_binary: torch.Tensor,
+    history_len: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute prefix-``H`` median and std for continuous drivers (analytical for binary)."""
+    prefix = drivers[:, :, :history_len]  # [B, C_cov, H]
+    cont_thresh = torch.median(prefix, dim=-1).values  # [B, C_cov]
+    cont_std = prefix.std(dim=-1, unbiased=False).clamp(min=1e-4)  # [B, C_cov]
+    thresh = torch.where(is_binary, torch.full_like(cont_thresh, 0.5), cont_thresh)
+    std = torch.where(is_binary, torch.ones_like(cont_std), cont_std)
+    return thresh, std
+
+
+def _shift_lag_or_lead(
+    driver_ch: torch.Tensor,
+    *,
+    lag: torch.Tensor,
+    max_lag: int,
+    lead: torch.Tensor,
+    use_lead: torch.Tensor,
+    known_future_ch: torch.Tensor,
+    future_cutoff_ch: torch.Tensor,
+) -> torch.Tensor:
+    """Apply causal lag, or anticipation lead strictly bounded by ``known_future`` & ``future_cutoff``."""
+    batch_size, total_len = driver_ch.shape
+    lagged = _causal_shift_1d_batch(
+        driver_ch[:, None, :], lag[:, None], max_lag
+    ).squeeze(1)  # [B, T]
+    if lead.numel() == 0 or not bool(use_lead.any().item()):
+        return lagged
+    t = torch.arange(total_len, device=driver_ch.device, dtype=torch.int64)[None, :]  # [1, T]
+    future_idx = t + lead[:, None]  # [B, T]
+    valid_future = (
+        use_lead[:, None]
+        & known_future_ch[:, None]
+        & (future_idx < future_cutoff_ch[:, None])
+        & (future_idx < total_len)
+    )  # [B, T]
+    safe_idx = future_idx.clamp(min=0, max=total_len - 1)
+    lead_val = torch.gather(driver_ch, dim=-1, index=safe_idx)  # [B, T]
+    lead_val = torch.where(valid_future, lead_val, torch.zeros_like(lead_val))
+    return torch.where(use_lead[:, None], lead_val, lagged)
+
+
+def _evaluate_covariate_targets(
+    *,
+    base_targets: torch.Tensor,
+    confound_term: torch.Tensor,
+    drivers: torch.Tensor,
+    is_binary: torch.Tensor,
+    known_future: torch.Tensor,
+    future_cutoff: torch.Tensor,
+    drv_thresh: torch.Tensor,
+    drv_std: torch.Tensor,
+    tgt_cap_base: torch.Tensor,
+    tgt_safe_std: torch.Tensor,
+    genuine_indices: list[int],
+    edge_mask: torch.Tensor,
+    mode_ids: torch.Tensor,
+    modes: tuple[str, ...],
+    edge_weights: torch.Tensor,
+    edge_lags: torch.Tensor,
+    max_lag: int,
+    edge_leads: torch.Tensor,
+    use_lead: torch.Tensor,
+    closure_alpha: torch.Tensor,
+    rebound_rho: torch.Tensor,
+    rebound_frac: torch.Tensor,
+    partner_indices: dict[int, int],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pure deterministic structural evaluation of target equations from given drivers & frozen stats."""
+    batch_size, num_targets, total_len = base_targets.shape
+    device = base_targets.device
+    delta_add = torch.zeros_like(base_targets)  # [B, C_tgt, T]
+    closure_mult = torch.ones_like(base_targets)  # [B, C_tgt, T]
+    has_upper_clip = torch.zeros((batch_size, num_targets, 1), dtype=torch.bool, device=device)
+    has_lower_clip = torch.zeros((batch_size, num_targets, 1), dtype=torch.bool, device=device)
+    upper_ceil = torch.full_like(base_targets, float("inf"))
+    lower_floor = torch.full_like(base_targets, float("-inf"))
+    affected_tgt = torch.zeros((batch_size, num_targets), dtype=torch.bool, device=device)
+
+    for g_pos, drv_idx in enumerate(genuine_indices):
+        drv_raw = drivers[:, drv_idx, :]  # [B, T]
+        drv_bin = is_binary[:, drv_idx]  # [B]
+        drv_kf = known_future[:, drv_idx]  # [B]
+        drv_fc = future_cutoff[:, drv_idx]  # [B]
+        d_thresh = drv_thresh[:, drv_idx]  # [B]
+        d_std = drv_std[:, drv_idx]  # [B]
+
+        partner_idx = partner_indices.get(drv_idx, drv_idx)
+        p_raw = drivers[:, partner_idx, :]  # [B, T]
+        p_bin = is_binary[:, partner_idx]  # [B]
+        p_thresh = drv_thresh[:, partner_idx]  # [B]
+        p_std = drv_std[:, partner_idx]  # [B]
+
+        for tgt_idx in range(num_targets):
+            active = edge_mask[:, tgt_idx, g_pos]  # [B]
+            affected_tgt[:, tgt_idx] = affected_tgt[:, tgt_idx] | active
+            w_ij = edge_weights[:, tgt_idx, g_pos]  # [B]
+            lag_ij = edge_lags[:, tgt_idx, g_pos]  # [B]
+            lead_ij = edge_leads[:, tgt_idx, g_pos]  # [B]
+            ul_ij = use_lead[:, tgt_idx, g_pos]  # [B]
+            m_ij = mode_ids[:, tgt_idx, g_pos]  # [B]
+            eff_d = _shift_lag_or_lead(
+                drv_raw,
+                lag=lag_ij,
+                max_lag=max_lag,
+                lead=lead_ij,
+                use_lead=ul_ij,
+                known_future_ch=drv_kf,
+                future_cutoff_ch=drv_fc,
+            )  # [B, T]
+            norm_d = torch.where(
+                drv_bin[:, None],
+                eff_d,
+                (eff_d - d_thresh[:, None]) / d_std[:, None],
+            )  # [B, T]
+            t_std = tgt_safe_std[:, tgt_idx : tgt_idx + 1]  # [B, 1]
+            t_base = tgt_cap_base[:, tgt_idx : tgt_idx + 1]  # [B, 1]
+
+            if "additive_shift" in modes:
+                m_idx = modes.index("additive_shift")
+                sel = (active & (m_ij == m_idx))[:, None]  # [B, 1]
+                contrib = w_ij[:, None] * t_std * norm_d
+                delta_add[:, tgt_idx, :] = delta_add[:, tgt_idx, :] + torch.where(
+                    sel, contrib, torch.zeros_like(contrib)
+                )
+
+            if "multiplicative_closure" in modes:
+                m_idx = modes.index("multiplicative_closure")
+                sel = (active & (m_ij == m_idx))[:, None]
+                alpha_ij = closure_alpha[:, tgt_idx, g_pos][:, None]  # [B, 1]
+                gate = torch.where(
+                    drv_bin[:, None],
+                    eff_d.clamp(0.0, 1.0),
+                    torch.sigmoid(2.0 * norm_d),
+                )
+                factor = 1.0 - alpha_ij * gate
+                closure_mult[:, tgt_idx, :] = closure_mult[:, tgt_idx, :] * torch.where(
+                    sel, factor, torch.ones_like(factor)
+                )
+
+            if "capacity_clip" in modes:
+                m_idx = modes.index("capacity_clip")
+                sel = active & (m_ij == m_idx)  # [B]
+                pos_sel = (sel & (w_ij >= 0.0))[:, None]
+                neg_sel = (sel & (w_ij < 0.0))[:, None]
+                cap_hi = t_base + t_std * (0.25 + 1.25 * torch.sigmoid(norm_d))
+                cap_lo = t_base - t_std * (0.25 + 1.25 * torch.sigmoid(-norm_d))
+                has_upper_clip[:, tgt_idx, :] = has_upper_clip[:, tgt_idx, :] | pos_sel
+                has_lower_clip[:, tgt_idx, :] = has_lower_clip[:, tgt_idx, :] | neg_sel
+                upper_ceil[:, tgt_idx, :] = torch.where(
+                    pos_sel, torch.minimum(upper_ceil[:, tgt_idx, :], cap_hi), upper_ceil[:, tgt_idx, :]
+                )
+                lower_floor[:, tgt_idx, :] = torch.where(
+                    neg_sel, torch.maximum(lower_floor[:, tgt_idx, :], cap_lo), lower_floor[:, tgt_idx, :]
+                )
+
+            if "rebound" in modes:
+                m_idx = modes.index("rebound")
+                sel = (active & (m_ij == m_idx))[:, None]
+                pulse = torch.where(drv_bin[:, None], eff_d.clamp(min=0.0), F.relu(norm_d))
+                rho_ij = rebound_rho[:, tgt_idx, g_pos][:, None]  # [B, 1]
+                rf_ij = rebound_frac[:, tgt_idx, g_pos][:, None]  # [B, 1]
+                rec = blelloch_affine_scan(rho_ij.expand(batch_size, total_len), pulse)  # [B, T]
+                rec_prev = _causal_shift_const(rec, 1)
+                contrib = w_ij[:, None] * t_std * (pulse - rf_ij * rho_ij * rec_prev)
+                delta_add[:, tgt_idx, :] = delta_add[:, tgt_idx, :] + torch.where(
+                    sel, contrib, torch.zeros_like(contrib)
+                )
+
+            if "pairwise_gate" in modes:
+                m_idx = modes.index("pairwise_gate")
+                sel = (active & (m_ij == m_idx))[:, None]
+                gate_a = torch.where(
+                    drv_bin[:, None],
+                    eff_d.clamp(0.0, 1.0),
+                    torch.sigmoid(2.0 * norm_d),
+                )
+                # Partner uses strictly causal lag (same lag_ij) to preserve causality.
+                eff_p = _causal_shift_1d_batch(p_raw[:, None, :], lag_ij[:, None], max_lag).squeeze(1)
+                norm_p = torch.where(
+                    p_bin[:, None],
+                    eff_p,
+                    (eff_p - p_thresh[:, None]) / p_std[:, None],
+                )
+                gate_b = torch.where(
+                    p_bin[:, None],
+                    eff_p.clamp(0.0, 1.0),
+                    torch.sigmoid(2.0 * norm_p),
+                )
+                contrib = w_ij[:, None] * t_std * (gate_a * gate_b)
+                delta_add[:, tgt_idx, :] = delta_add[:, tgt_idx, :] + torch.where(
+                    sel, contrib, torch.zeros_like(contrib)
+                )
+
+    out = (base_targets + confound_term + delta_add) * closure_mult  # [B, C_tgt, T]
+    out = torch.where(has_upper_clip, torch.minimum(out, upper_ceil), out)
+    out = torch.where(has_lower_clip, torch.maximum(out, lower_floor), out)
+    return out, affected_tgt
+
+
+class CovariateEffectsNode(ProcessNode):
+    """Unified causal covariate-to-target operator with exact ``do(channel)`` semantics.
+
+    Combines ``targets [B, C_tgt, H + L]`` and ``covariates [B, C_cov, H + L]``
+    into ``[B, C_tgt + C_cov, H + L]`` with unified ``ChannelContract``:
+    - supports ``additive_shift``, ``multiplicative_closure``, ``capacity_clip``,
+      ``rebound`` (causal exponential decay via ``blelloch_affine_scan``), and
+      ``pairwise_gate``;
+    - restricts anticipation ``lead`` effects strictly to
+      ``known_future_mask=True`` covariates within ``future_cutoff``;
+    - calibrates all thresholds/scales on prefix ``H`` (or analytically) from
+      factual trajectories and freezes them under interventions;
+    - propagates structural interventions in topological order
+      ``indirect_cause -> intermediate -> target -> consequence`` while
+      preserving non-descendants bit-identically (``0.0`` diff).
+    """
+
+    def __init__(
+        self,
+        *,
+        history_len: int,
+        modes: Sequence[str] = SUPPORTED_EFFECT_MODES,
+        edge_prob: float = 0.6,
+        ensure_genuine_connected: bool = True,
+        min_lag: int = 0,
+        max_lag: int = 8,
+        enable_lead: bool = True,
+        lead_prob: float = 0.35,
+        max_lead: int = 6,
+        weight_range: tuple[float, float] = (0.35, 1.0),
+        closure_alpha_range: tuple[float, float] = (0.25, 0.8),
+        rebound_rho_range: tuple[float, float] = (0.55, 0.92),
+        rebound_frac_range: tuple[float, float] = (0.35, 0.85),
+        target_key: str = "latent",
+        target_contract_key: str | None = "channel_contract",
+        covariate_key: str = "covariates",
+        covariate_contract_key: str = "covariate_contract",
+        link_state_key: str = "_covariate_link_state",
+        out_key: str = "latent",
+        contract_out_key: str = "channel_contract",
+        node_name: str = "CovariateEffectsNode",
+    ) -> None:
+        super().__init__()
+        if isinstance(history_len, bool) or not isinstance(history_len, int) or history_len < 1:
+            raise ValueError(f"history_len must be a positive int, got {history_len!r}.")
+        mode_tuple = tuple(modes)
+        validate_unique_names(
+            mode_tuple, allowed=SUPPORTED_EFFECT_MODES, context="CovariateEffectsNode"
+        )
+        if not (0.0 < float(edge_prob) <= 1.0):
+            raise ValueError(f"edge_prob must lie in (0, 1], got {edge_prob}.")
+        if min_lag < 0 or max_lag < min_lag:
+            raise ValueError(f"Require 0 <= min_lag <= max_lag, got ({min_lag}, {max_lag}).")
+        if not (0.0 <= float(lead_prob) <= 1.0):
+            raise ValueError(f"lead_prob must lie in [0, 1], got {lead_prob}.")
+        if max_lead < 0:
+            raise ValueError(f"max_lead must be non-negative, got {max_lead}.")
+        c_lo, c_hi = validate_range(closure_alpha_range, name="closure_alpha_range", positive=True)
+        if c_hi >= 1.0:
+            raise ValueError(f"closure_alpha_range high must be < 1.0, got {c_hi}.")
+        r_lo, r_hi = validate_range(rebound_rho_range, name="rebound_rho_range", positive=True)
+        if r_hi >= 1.0:
+            raise ValueError(f"rebound_rho_range high must be < 1.0, got {r_hi}.")
+        rf_lo, rf_hi = validate_range(rebound_frac_range, name="rebound_frac_range", positive=True)
+
+        self.history_len = history_len
+        self.modes = mode_tuple
+        self.edge_prob = float(edge_prob)
+        self.ensure_genuine_connected = bool(ensure_genuine_connected)
+        self.min_lag = int(min_lag)
+        self.max_lag = int(max_lag)
+        self.enable_lead = bool(enable_lead)
+        self.lead_prob = float(lead_prob)
+        self.max_lead = int(max_lead)
+        self.weight_range = validate_range(weight_range, name="weight_range", positive=True)
+        self.closure_alpha_range = (c_lo, c_hi)
+        self.rebound_rho_range = (r_lo, r_hi)
+        self.rebound_frac_range = (rf_lo, rf_hi)
+        self.target_key = target_key
+        self.target_contract_key = target_contract_key
+        self.covariate_key = covariate_key
+        self.covariate_contract_key = covariate_contract_key
+        self.link_state_key = link_state_key
+        self.out_key = out_key
+        self.contract_out_key = contract_out_key
+        self.node_name = node_name
+
+    @_fp32_no_autocast
+    def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+        """Apply unified causal covariate effects and handle structural interventions."""
+        self._record_seed(state, rng)
+        if self.target_key not in state.data:
+            raise ValueError(f"{self.node_name} requires '{self.target_key}' in state.data.")
+        if self.covariate_key not in state.data:
+            raise ValueError(f"{self.node_name} requires '{self.covariate_key}' in state.data.")
+        if self.covariate_contract_key not in state.data:
+            raise ValueError(
+                f"{self.node_name} requires '{self.covariate_contract_key}' in state.data."
+            )
+
+        base_targets = state.data[self.target_key]  # [B, C_tgt, H + L]
+        cov_fact = state.data[self.covariate_key]  # [B, C_cov, H + L]
+        cov_contract = state.data[self.covariate_contract_key]
+        if not isinstance(cov_contract, ChannelContract):
+            raise TypeError(
+                f"{self.node_name} expects '{self.covariate_contract_key}' to be a ChannelContract."
+            )
+        cov_contract.validate_for_signal(cov_fact, name=self.node_name)
+
+        batch_size, num_targets, total_len = base_targets.shape
+        num_cov = int(cov_fact.shape[1])
+        device = base_targets.device
+        if cov_fact.shape[0] != batch_size or cov_fact.shape[2] != total_len:
+            raise ValueError(
+                f"{self.node_name} target shape {tuple(base_targets.shape)} incompatible "
+                f"with covariate shape {tuple(cov_fact.shape)}."
+            )
+        if total_len <= self.history_len:
+            raise ValueError(
+                f"{self.node_name} signal length {total_len} must exceed history_len={self.history_len}."
+            )
+
+        if self.target_contract_key is not None and self.target_contract_key in state.data:
+            tgt_contract = state.data[self.target_contract_key]
+            if not isinstance(tgt_contract, ChannelContract):
+                raise TypeError(
+                    f"{self.node_name} expects '{self.target_contract_key}' to be a ChannelContract."
+                )
+            tgt_contract.validate_for_signal(base_targets, name=self.node_name)
+        else:
+            tgt_contract = ChannelContract._construct_unchecked(
+                channel_mask=torch.ones((batch_size, num_targets), dtype=torch.bool, device=device),
+                target_mask=torch.ones((batch_size, num_targets), dtype=torch.bool, device=device),
+                known_future_mask=torch.zeros((batch_size, num_targets), dtype=torch.bool, device=device),
+                is_binary=torch.zeros((batch_size, num_targets), dtype=torch.bool, device=device),
+                obs_mask=torch.ones((batch_size, num_targets, total_len), dtype=torch.bool, device=device),
+                origin=cov_contract.origin,
+                future_cutoff=cov_contract.origin[:, None].expand(batch_size, num_targets),
+            )
+
+        link_state: dict[str, Any] | None = state.data.get(self.link_state_key)
+        if link_state is not None:
+            genuine_indices = list(link_state["genuine_indices"])
+            conseq_indices = list(link_state["consequence_indices"])
+            indirect_specs = list(link_state["indirect_specs"])
+            indirect_max_lag = int(link_state["indirect_max_lag"])
+            intermediate_base = dict(link_state["intermediate_base"])
+            confounder_u = link_state["confounder_u"]
+            proxy_target_weights = link_state["proxy_target_weights"]
+            conseq_base = link_state["consequence_base"]
+            conseq_lags = link_state["consequence_lags"]
+            conseq_weights = link_state["consequence_weights"]
+            conseq_max_lag = int(link_state["consequence_max_lag"])
+            drv_fam_names = list(link_state["driver_family_names"])
+            drv_fam_ids = link_state["driver_family_ids"]
+            exact_mask = link_state["exact_mask"]
+        else:
+            genuine_indices = list(range(num_cov))
+            conseq_indices = []
+            indirect_specs = []
+            indirect_max_lag = 0
+            intermediate_base = {}
+            confounder_u = None
+            proxy_target_weights = None
+            conseq_base = None
+            conseq_lags = None
+            conseq_weights = None
+            conseq_max_lag = 0
+            drv_meta = state.data.get("_covariate_driver_meta", {})
+            drv_fam_names = list(drv_meta.get("driver_family_names", []))
+            drv_fam_ids = drv_meta.get("driver_family_ids")
+            exact_mask = drv_meta.get(
+                "exact_mask",
+                torch.zeros((batch_size, num_cov), dtype=torch.bool, device=device),
+            )
+
+        # Hard ban invariant check: consequence channels must never be known_future.
+        if conseq_indices and bool(cov_contract.known_future_mask[:, conseq_indices].any().item()):
+            raise ValueError(
+                "Consequence covariate channels MUST NOT have known_future_mask=True."
+            )
+
+        # Unconditional parameter sampling (identical RNG stream with or without interventions).
+        num_genuine = len(genuine_indices)
+        confound_term = torch.zeros_like(base_targets)
+        if confounder_u is not None:
+            if proxy_target_weights is None:
+                raw_pw = torch.randn((batch_size, num_targets), generator=rng, device=device) * 0.6
+                sign_pt = torch.where(raw_pw >= 0.0, 1.0, -1.0)
+                proxy_target_weights = sign_pt * raw_pw.abs().clamp(min=0.35, max=1.0)
+            confound_term = proxy_target_weights[:, :, None] * confounder_u  # [B, C_tgt, T]
+
+        if num_genuine > 0:
+            edge_mask = (
+                torch.rand((batch_size, num_targets, num_genuine), generator=rng, device=device)
+                < self.edge_prob
+            )  # [B, C_tgt, n_gen]
+            if self.ensure_genuine_connected:
+                forced_tgt = torch.randint(
+                    0, num_targets, (batch_size, num_genuine), generator=rng, device=device
+                )  # [B, n_gen]
+                forced_mask = F.one_hot(forced_tgt, num_classes=num_targets).permute(0, 2, 1).to(
+                    dtype=torch.bool
+                )  # [B, C_tgt, n_gen]
+                edge_mask = edge_mask | forced_mask
+
+            mode_ids = torch.randint(
+                0,
+                len(self.modes),
+                (batch_size, num_targets, num_genuine),
+                generator=rng,
+                device=device,
+                dtype=torch.int64,
+            )  # [B, C_tgt, n_gen]
+            w_mag = sample_uniform_range(
+                self.weight_range, (batch_size, num_targets, num_genuine), rng=rng, device=device
+            )
+            w_sign = torch.where(
+                torch.rand((batch_size, num_targets, num_genuine), generator=rng, device=device) < 0.5,
+                -torch.ones((1,), device=device),
+                torch.ones((1,), device=device),
+            )
+            edge_weights = (w_sign * w_mag) / math.sqrt(float(max(1, num_genuine)))  # [B, C_tgt, n_gen]
+            edge_lags = torch.randint(
+                self.min_lag,
+                self.max_lag + 1,
+                (batch_size, num_targets, num_genuine),
+                generator=rng,
+                device=device,
+                dtype=torch.int64,
+            )  # [B, C_tgt, n_gen]
+            if self.enable_lead and self.max_lead > 0:
+                edge_leads = torch.randint(
+                    1,
+                    self.max_lead + 1,
+                    (batch_size, num_targets, num_genuine),
+                    generator=rng,
+                    device=device,
+                    dtype=torch.int64,
+                )
+                gen_kf = cov_contract.known_future_mask[:, genuine_indices]  # [B, n_gen]
+                use_lead = gen_kf[:, None, :] & (
+                    torch.rand((batch_size, num_targets, num_genuine), generator=rng, device=device)
+                    < self.lead_prob
+                )  # [B, C_tgt, n_gen]
+            else:
+                edge_leads = torch.zeros(
+                    (batch_size, num_targets, num_genuine), dtype=torch.int64, device=device
+                )
+                use_lead = torch.zeros(
+                    (batch_size, num_targets, num_genuine), dtype=torch.bool, device=device
+                )
+
+            closure_alpha = sample_uniform_range(
+                self.closure_alpha_range, (batch_size, num_targets, num_genuine), rng=rng, device=device
+            )
+            rebound_rho = sample_uniform_range(
+                self.rebound_rho_range, (batch_size, num_targets, num_genuine), rng=rng, device=device
+            )
+            rebound_frac = sample_uniform_range(
+                self.rebound_frac_range, (batch_size, num_targets, num_genuine), rng=rng, device=device
+            )
+            partner_indices: dict[int, int] = {}
+            for g_pos, drv_idx in enumerate(genuine_indices):
+                partner_indices[drv_idx] = (
+                    genuine_indices[(g_pos + 1) % num_genuine] if num_genuine >= 2 else drv_idx
+                )
+        else:
+            edge_mask = torch.zeros((batch_size, num_targets, 0), dtype=torch.bool, device=device)
+            mode_ids = torch.zeros((batch_size, num_targets, 0), dtype=torch.int64, device=device)
+            edge_weights = torch.zeros((batch_size, num_targets, 0), dtype=torch.float32, device=device)
+            edge_lags = torch.zeros((batch_size, num_targets, 0), dtype=torch.int64, device=device)
+            edge_leads = torch.zeros((batch_size, num_targets, 0), dtype=torch.int64, device=device)
+            use_lead = torch.zeros((batch_size, num_targets, 0), dtype=torch.bool, device=device)
+            closure_alpha = torch.zeros((batch_size, num_targets, 0), dtype=torch.float32, device=device)
+            rebound_rho = torch.zeros((batch_size, num_targets, 0), dtype=torch.float32, device=device)
+            rebound_frac = torch.zeros((batch_size, num_targets, 0), dtype=torch.float32, device=device)
+            partner_indices = {}
+
+        # Consequence parameters sampled unconditionally when missing from link_state.
+        if conseq_indices and conseq_base is not None and (conseq_lags is None or conseq_weights is None):
+            n_conseq = len(conseq_indices)
+            conseq_lags = torch.randint(
+                1,
+                max(2, conseq_max_lag + 1),
+                (batch_size, n_conseq, num_targets),
+                generator=rng,
+                device=device,
+                dtype=torch.int64,
+            )
+            c_mag = sample_uniform_range(
+                (0.5, 1.0), (batch_size, n_conseq, num_targets), rng=rng, device=device
+            )
+            c_sign = torch.where(
+                torch.rand((batch_size, n_conseq, num_targets), generator=rng, device=device) < 0.5,
+                -torch.ones((1,), device=device),
+                torch.ones((1,), device=device),
+            )
+            conseq_weights = (c_sign * c_mag) / math.sqrt(float(num_targets))
+
+        # Step 0: Freeze factual prefix-H statistics (ZERO whole-window stats, ZERO drift under do()).
+        drv_thresh, drv_std = _compute_prefix_driver_stats(
+            cov_fact, is_binary=cov_contract.is_binary, history_len=self.history_len
+        )
+        prefix_tgt = base_targets[:, :, : self.history_len]  # [B, C_tgt, H]
+        tgt_cap_base = torch.median(prefix_tgt, dim=-1).values  # [B, C_tgt]
+        tgt_std = prefix_tgt.std(dim=-1, unbiased=False)  # [B, C_tgt]
+        tgt_safe_std = torch.where(tgt_std > 1e-4, tgt_std, torch.ones_like(tgt_std))  # [B, C_tgt]
+
+        # Partition interventions matching this node.
+        tgt_specs, cov_specs = _partition_interventions_for_effects(
+            state.interventions,
+            num_targets=num_targets,
+            num_covariates=num_cov,
+            node_name=self.node_name,
+        )
+        needs_perm = any(spec.mode == "permute_batch" for spec in (*tgt_specs, *cov_specs))
+        batch_perm: torch.Tensor | None = None
+        if needs_perm:
+            perm_rng = torch.Generator(device=device).manual_seed(
+                rng_derive_seed(int(rng.initial_seed()), 777123)
+            )
+            batch_perm = torch.randperm(batch_size, generator=perm_rng, device=device)  # [B]
+
+        intermediate_set = {int(spec["dst"]) for spec in indirect_specs}
+        conseq_set = set(conseq_indices)
+
+        # Step 1: Apply interventions to exogenous covariate channels.
+        cov_work = cov_fact.clone()
+        for spec in cov_specs:
+            if spec.target_channel not in intermediate_set and spec.target_channel not in conseq_set:
+                cov_work = apply_channel_intervention(
+                    cov_work,
+                    spec,
+                    channel_mask=cov_contract.channel_mask,
+                    batch_perm=batch_perm,
+                )
+
+        # Step 2: Recompute intermediate genuine_driver channels from indirect_cause, then apply do(intermediate).
+        if indirect_specs and cov_specs:
+            for dst_idx in sorted(intermediate_set):
+                recomputed = intermediate_base[dst_idx].clone()
+                for ind_spec in indirect_specs:
+                    if int(ind_spec["dst"]) == dst_idx:
+                        src_idx = int(ind_spec["src"])
+                        shifted = _causal_shift_1d_batch(
+                            cov_work[:, src_idx : src_idx + 1, :],
+                            ind_spec["lags"][:, None],
+                            indirect_max_lag,
+                        ).squeeze(1)
+                        recomputed = recomputed + ind_spec["weights"][:, None] * shifted
+                cov_work[:, dst_idx, :] = recomputed
+            for spec in cov_specs:
+                if spec.target_channel in intermediate_set:
+                    cov_work = apply_channel_intervention(
+                        cov_work,
+                        spec,
+                        channel_mask=cov_contract.channel_mask,
+                        batch_perm=batch_perm,
+                    )
+
+        # Step 3: Compute targets from cov_work using FROZEN factual stats, then apply do(target).
+        targets_out, affected_tgt = _evaluate_covariate_targets(
+            base_targets=base_targets,
+            confound_term=confound_term,
+            drivers=cov_work,
+            is_binary=cov_contract.is_binary,
+            known_future=cov_contract.known_future_mask,
+            future_cutoff=cov_contract.future_cutoff,
+            drv_thresh=drv_thresh,
+            drv_std=drv_std,
+            tgt_cap_base=tgt_cap_base,
+            tgt_safe_std=tgt_safe_std,
+            genuine_indices=genuine_indices,
+            edge_mask=edge_mask,
+            mode_ids=mode_ids,
+            modes=self.modes,
+            edge_weights=edge_weights,
+            edge_lags=edge_lags,
+            max_lag=self.max_lag,
+            edge_leads=edge_leads,
+            use_lead=use_lead,
+            closure_alpha=closure_alpha,
+            rebound_rho=rebound_rho,
+            rebound_frac=rebound_frac,
+            partner_indices=partner_indices,
+        )
+        for spec in tgt_specs:
+            targets_out = apply_channel_intervention(
+                targets_out,
+                spec,
+                channel_mask=tgt_contract.channel_mask,
+                batch_perm=batch_perm,
+            )
+
+        # Step 4: Recompute consequence channels strictly causally from updated targets_out, then do(consequence).
+        if conseq_indices and conseq_base is not None and conseq_lags is not None and conseq_weights is not None:
+            shifted_tgt = _shift_causal_per_pair(targets_out, conseq_lags, conseq_max_lag)  # [B, n_c, C_tgt, T]
+            conseq_resp = (conseq_weights[:, :, :, None] * shifted_tgt).sum(dim=2)  # [B, n_c, T]
+            cov_work[:, conseq_indices, :] = conseq_base + conseq_resp
+            for spec in cov_specs:
+                if spec.target_channel in conseq_set:
+                    cov_work = apply_channel_intervention(
+                        cov_work,
+                        spec,
+                        channel_mask=cov_contract.channel_mask,
+                        batch_perm=batch_perm,
+                    )
+
+        # Combine [targets, covariates] tensor and ChannelContract.
+        out_x = torch.cat([targets_out, cov_work], dim=1)  # [B, C_tgt + C_cov, H + L]
+        out_channel_mask = torch.cat([tgt_contract.channel_mask, cov_contract.channel_mask], dim=1)
+        out_target_mask = torch.cat(
+            [
+                tgt_contract.target_mask,
+                torch.zeros((batch_size, num_cov), dtype=torch.bool, device=device),
+            ],
+            dim=1,
+        )
+        out_known_future = torch.cat(
+            [
+                torch.zeros((batch_size, num_targets), dtype=torch.bool, device=device),
+                cov_contract.known_future_mask,
+            ],
+            dim=1,
+        )
+        out_is_binary = torch.cat(
+            [
+                tgt_contract.is_binary & ~affected_tgt,
+                cov_contract.is_binary,
+            ],
+            dim=1,
+        )
+        out_obs_mask = torch.cat([tgt_contract.obs_mask, cov_contract.obs_mask], dim=1)
+        shared_origin = cov_contract.origin
+        tgt_cutoff = torch.minimum(tgt_contract.future_cutoff, shared_origin[:, None])
+        out_cutoff = torch.cat([tgt_cutoff, cov_contract.future_cutoff], dim=1)
+
+        out_contract = ChannelContract._construct_unchecked(
+            channel_mask=out_channel_mask,
+            target_mask=out_target_mask,
+            known_future_mask=out_known_future,
+            is_binary=out_is_binary,
+            obs_mask=out_obs_mask,
+            origin=shared_origin,
+            future_cutoff=out_cutoff,
+        )
+
+        # Log uncoupled calendar channels explicitly as independent_decoy in process meta.
+        coupled_cov_mask = torch.zeros((batch_size, num_cov), dtype=torch.bool, device=device)
+        if num_genuine > 0:
+            coupled_cov_mask[:, genuine_indices] = edge_mask.any(dim=1)
+        uncoupled_calendar: list[int] = []
+        if "calendar" in drv_fam_names and drv_fam_ids is not None:
+            cal_idx = drv_fam_names.index("calendar")
+            for c_idx in range(num_cov):
+                is_cal = drv_fam_ids[:, c_idx] == cal_idx
+                if bool((is_cal & ~coupled_cov_mask[:, c_idx]).any().item()):
+                    uncoupled_calendar.append(c_idx)
+
+        roles_meta = dict(state.meta.get("covariate_roles", {}))
+        if not roles_meta:
+            role_names = [
+                "independent_decoy" if c in uncoupled_calendar else "genuine_driver"
+                for c in range(num_cov)
+            ]
+            roles_meta = {
+                "role_names": role_names,
+                "role_vocab": list(SUPPORTED_COVARIATE_ROLES),
+                "driver_family_names": drv_fam_names,
+                "driver_family_ids": drv_fam_ids,
+            }
+        else:
+            existing_uncoupled = set(roles_meta.get("uncoupled_calendar_channels", []))
+            uncoupled_calendar = sorted(existing_uncoupled | set(uncoupled_calendar))
+        roles_meta["uncoupled_calendar_channels"] = uncoupled_calendar
+        roles_meta["num_targets"] = num_targets
+        roles_meta["num_covariates"] = num_cov
+        roles_meta["history_len"] = self.history_len
+        state.meta["covariate_roles"] = roles_meta
+
+        state.meta["covariate_effects"] = {
+            "modes": list(self.modes),
+            "mode_ids": mode_ids,
+            "edge_mask": edge_mask,
+            "edge_lags": edge_lags,
+            "edge_leads": edge_leads,
+            "use_lead": use_lead,
+            "genuine_indices": genuine_indices,
+            "partner_indices": partner_indices,
+        }
+        state.data[self.out_key] = out_x
+        state.data[self.contract_out_key] = out_contract
+        state.data["_covariate_exact_mask"] = torch.cat(
+            [
+                torch.zeros((batch_size, num_targets), dtype=torch.bool, device=device),
+                exact_mask,
+            ],
+            dim=1,
+        )
+        return state
+
+
+class CovariateForecastNode(ProcessNode):
+    """Add issued-vs-true forecast error to continuous ``known_future`` covariates post-origin.
+
+    Targets already reacted to the true latent covariates; this node replaces
+    only ``t >= contract.origin`` values of eligible continuous
+    ``known_future_mask=True`` covariates with::
+
+        issued[t] = gain * true[t] + offset + e[t]
+
+    where ``e[t]`` is a lead-growing AR(1) error generated via
+    ``blelloch_affine_scan`` starting at ``e[origin - 1] = 0``. Pre-origin
+    history (``t < origin``), target channels, declared ``is_binary=True``
+    channels, and optional exact families (``schedule``, ``price``, ``setpoint``)
+    remain bit-identically untouched.
+    """
+
+    def __init__(
+        self,
+        *,
+        ar_phi_range: tuple[float, float] = (0.5, 0.9),
+        sigma_base_range: tuple[float, float] = (0.05, 0.35),
+        growth_exp_range: tuple[float, float] = (0.3, 0.7),
+        gain_range: tuple[float, float] = (0.9, 1.1),
+        offset_range: tuple[float, float] = (-0.15, 0.15),
+        keep_exact_families: Sequence[str] = EXACT_FORECAST_FAMILIES,
+        in_key: str = "latent",
+        contract_key: str = "channel_contract",
+        out_key: str = "latent",
+        node_name: str = "CovariateForecastNode",
+    ) -> None:
+        super().__init__()
+        phi_lo, phi_hi = validate_range(ar_phi_range, name="ar_phi_range", positive=False)
+        if not (-1.0 < phi_lo <= phi_hi < 1.0):
+            raise ValueError(f"ar_phi_range must lie strictly inside (-1, 1), got {ar_phi_range!r}.")
+        self.ar_phi_range = (phi_lo, phi_hi)
+        self.sigma_base_range = validate_range(
+            sigma_base_range, name="sigma_base_range", positive=False
+        )
+        if self.sigma_base_range[0] < 0.0:
+            raise ValueError("sigma_base_range must be non-negative.")
+        self.growth_exp_range = validate_range(
+            growth_exp_range, name="growth_exp_range", positive=False
+        )
+        if self.growth_exp_range[0] < 0.0:
+            raise ValueError("growth_exp_range must be non-negative.")
+        self.gain_range = validate_range(gain_range, name="gain_range", positive=True)
+        self.offset_range = validate_range(offset_range, name="offset_range", positive=False)
+        self.keep_exact_families = tuple(keep_exact_families)
+        for name in self.keep_exact_families:
+            if name not in SUPPORTED_DRIVER_FAMILIES:
+                raise ValueError(
+                    f"Unsupported keep_exact_families entry '{name}'; "
+                    f"allowed={SUPPORTED_DRIVER_FAMILIES}."
+                )
+        self.in_key = in_key
+        self.contract_key = contract_key
+        self.out_key = out_key
+        self.node_name = node_name
+
+    @_fp32_no_autocast
+    def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+        """Apply post-origin forecast error strictly to eligible continuous future-known covariates."""
+        self._record_seed(state, rng)
+        if self.in_key not in state.data or self.contract_key not in state.data:
+            raise ValueError(
+                f"{self.node_name} requires '{self.in_key}' and '{self.contract_key}' in state.data."
+            )
+        signal = state.data[self.in_key]  # [B, C, T]
+        contract = state.data[self.contract_key]
+        if not isinstance(contract, ChannelContract):
+            raise TypeError(
+                f"{self.node_name} expects '{self.contract_key}' to be a ChannelContract."
+            )
+        contract.validate_for_signal(signal, name=self.node_name)
+
+        batch_size, channels, seq_len = signal.shape
+        device = signal.device
+
+        # Determine exact-family exemption mask (e.g. schedule, price, setpoint).
+        exempt = torch.zeros((batch_size, channels), dtype=torch.bool, device=device)
+        if self.keep_exact_families:
+            raw_exact = state.data.get("_covariate_exact_mask")
+            if isinstance(raw_exact, torch.Tensor) and raw_exact.shape == (batch_size, channels):
+                # Recompute from driver_family_ids if available so custom keep_exact_families work.
+                roles_meta = state.meta.get("covariate_roles", {})
+                fam_names = roles_meta.get("driver_family_names", [])
+                fam_ids = roles_meta.get("driver_family_ids")
+                if fam_names and isinstance(fam_ids, torch.Tensor):
+                    num_cov = int(fam_ids.shape[1])
+                    cov_exempt = torch.zeros((batch_size, num_cov), dtype=torch.bool, device=device)
+                    for name in self.keep_exact_families:
+                        if name in fam_names:
+                            cov_exempt = cov_exempt | (fam_ids == fam_names.index(name))
+                    if num_cov <= channels:
+                        exempt[:, channels - num_cov :] = cov_exempt
+                else:
+                    exempt = raw_exact
+
+        eligible = (
+            contract.channel_mask
+            & contract.known_future_mask
+            & ~contract.target_mask
+            & ~contract.is_binary
+            & ~exempt
+        )  # [B, C]
+
+        origin = contract.origin  # [B]
+        time_idx = torch.arange(seq_len, device=device, dtype=torch.int64)[None, None, :]  # [1, 1, T]
+        is_future = time_idx >= origin[:, None, None]  # [B, 1, T]
+
+        ar_phi = sample_uniform_range(self.ar_phi_range, (batch_size, channels, 1), rng=rng, device=device)
+        sigma_base = sample_uniform_range(
+            self.sigma_base_range, (batch_size, channels, 1), rng=rng, device=device
+        )
+        growth_exp = sample_uniform_range(
+            self.growth_exp_range, (batch_size, channels, 1), rng=rng, device=device
+        )
+        gain = sample_uniform_range(self.gain_range, (batch_size, channels, 1), rng=rng, device=device)
+        offset = sample_uniform_range(self.offset_range, (batch_size, channels, 1), rng=rng, device=device)
+
+        lead_step = (time_idx - origin[:, None, None] + 1).clamp(min=0).to(dtype=torch.float32)  # [B, 1, T]
+        horizon = (seq_len - origin[:, None, None]).clamp(min=1).to(dtype=torch.float32)  # [B, 1, 1]
+        sigma_t = sigma_base * (lead_step / horizon).clamp(min=1e-6).pow(growth_exp)  # [B, C, T]
+        eps = torch.randn((batch_size, channels, seq_len), generator=rng, device=device)  # [B, C, T]
+
+        a_coeff = torch.where(is_future, ar_phi.expand(batch_size, channels, seq_len), torch.zeros_like(eps))
+        b_force = torch.where(is_future, sigma_t * eps, torch.zeros_like(eps))
+        ar_err = blelloch_affine_scan(a_coeff, b_force)  # [B, C, T]
+
+        issued = gain * signal + offset + ar_err  # [B, C, T]
+        update_mask = eligible[:, :, None] & is_future  # [B, C, T]
+        out_x = torch.where(update_mask, issued, signal)  # [B, C, T]
+
+        state.data[self.out_key] = out_x
+        state.data[self.contract_key] = contract
+        state.meta["covariate_forecast"] = {
+            "eligible_mask": eligible,
+            "ar_phi": ar_phi.squeeze(-1),
+            "sigma_base": sigma_base.squeeze(-1),
+            "growth_exp": growth_exp.squeeze(-1),
+            "gain": gain.squeeze(-1),
+            "offset": offset.squeeze(-1),
+            "keep_exact_families": list(self.keep_exact_families),
+        }
+        return state
+
+
+def build_tier1_covariate_pipeline(
+    *,
+    seq_len: int = 256,
+    history_len: int = 128,
+    num_targets: int = 2,
+    roles: Sequence[str] | None = None,
+    num_covariates: int = 5,
+    driver_families: Sequence[str] = SUPPORTED_DRIVER_FAMILIES,
+    effect_modes: Sequence[str] = SUPPORTED_EFFECT_MODES,
+    origin_frac_range: tuple[float, float] = (0.35, 0.75),
+    enable_lead: bool = True,
+    with_coupling: bool = True,
+    p_future_cut: float = 0.0,
+) -> Any:
+    """Build a complete Phase 2 Tier-1 covariate + causal intervention ``SynthPipeline``.
+
+    Wires: ``build_tier1_root_mixture`` -> optional Tier-1 target coupling ->
+    ``LinkedDriversNode`` (shared ``origin``) -> ``CovariateEffectsNode`` ->
+    ``HistoryCropNode`` -> ``CovariateForecastNode`` -> ``DenseLatentView``.
+    """
+    from ..core.pipeline import SynthPipeline
+    from ..views.dense import DenseLatentView
+    from .coupling import (
+        CausalLaggedSCMNode,
+        CointegrationCouplingNode,
+        FunctionalCouplingNode,
+        HistoryCropNode,
+        IdentityCouplingNode,
+        LinearFactorCouplingNode,
+        RegimeCouplingNode,
+    )
+    from .graph import PackedMixtureNode, ProcessGraph
+    from .stochastic import build_tier1_root_mixture
+
+    if p_future_cut < 0.0 or p_future_cut > 1.0:
+        raise ValueError(f"p_future_cut must lie in [0, 1], got {p_future_cut}.")
+
+    ops: list[Any] = [
+        build_tier1_root_mixture(
+            seq_len=seq_len,
+            history_len=history_len,
+            channels=num_targets,
+        )
+    ]
+    if with_coupling and num_targets > 1:
+        ops.append(
+            PackedMixtureNode(
+                families={
+                    "identity": IdentityCouplingNode(),
+                    "linear": LinearFactorCouplingNode(mode="power_law"),
+                    "functional": FunctionalCouplingNode(),
+                    "scm": CausalLaggedSCMNode(
+                        history_len=history_len, num_hops=2, min_lag=1, max_lag=8
+                    ),
+                    "coint": CointegrationCouplingNode(),
+                    "regime": RegimeCouplingNode(lag=2),
+                },
+                output_keys={"latent", "channel_contract"},
+                family_key="coupling_family_id",
+                history_len=history_len,
+            )
+        )
+    ops.extend(
+        [
+            LinkedDriversNode(
+                seq_len=seq_len,
+                history_len=history_len,
+                roles=roles,
+                num_covariates=num_covariates,
+                families=driver_families,
+                origin_frac_range=origin_frac_range,
+            ),
+            CovariateEffectsNode(
+                history_len=history_len,
+                modes=effect_modes,
+                enable_lead=enable_lead,
+            ),
+            HistoryCropNode(history_len=history_len),
+            CovariateForecastNode(),
+        ]
+    )
+    process = ProcessGraph(
+        name="Tier1CovariateProcess",
+        outputs={"latent", "channel_contract"},
+        base_meta={
+            "seq_len": seq_len,
+            "history_len": history_len,
+            "num_targets": num_targets,
+            "num_covariates": len(roles) if roles is not None else num_covariates,
+        },
+        graph=ops,
+    )
+    views: dict[str, Any] = {"clean": DenseLatentView()}
+    return SynthPipeline(process=process, views=views)
+

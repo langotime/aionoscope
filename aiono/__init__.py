@@ -54,7 +54,11 @@ from .processes.covariates import (
     SUPPORTED_COVARIATE_ROLES,
     SUPPORTED_DRIVER_FAMILIES,
     CovariateDriversNode,
+    CovariateEffectsNode,
+    CovariateForecastNode,
     LinkedDriversNode,
+    SUPPORTED_EFFECT_MODES,
+    build_tier1_covariate_pipeline,
 )
 from .processes.curriculum import CurriculumProcess
 from .processes.constant import ConstantLatentNode, ConstantProcess
@@ -166,6 +170,8 @@ __all__ = [
     "CorrelatedDropoutView",
     "CounterResetNode",
     "CovariateDriversNode",
+    "CovariateEffectsNode",
+    "CovariateForecastNode",
     "CurriculumProcess",
     "CurriculumSchedule",
     "DampedSineWaveView",
@@ -238,6 +244,7 @@ __all__ = [
     "SampleLabelsNode",
     "SUPPORTED_COVARIATE_ROLES",
     "SUPPORTED_DRIVER_FAMILIES",
+    "SUPPORTED_EFFECT_MODES",
     "SUPPORTED_INTERVENTION_MODES",
     "SetLabelsNode",
     "SigmoidTrendView",
@@ -272,6 +279,7 @@ __all__ = [
     "View",
     "ViewChain",
     "apply_channel_intervention",
+    "build_tier1_covariate_pipeline",
     "build_tier1_root_mixture",
     "make_ptbxl_kernel_bank",
     "make_pqrst_kernel_bank",

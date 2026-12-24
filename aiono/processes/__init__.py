@@ -45,7 +45,11 @@ from .covariates import (
     SUPPORTED_COVARIATE_ROLES,
     SUPPORTED_DRIVER_FAMILIES,
     CovariateDriversNode,
+    CovariateEffectsNode,
+    CovariateForecastNode,
     LinkedDriversNode,
+    SUPPORTED_EFFECT_MODES,
+    build_tier1_covariate_pipeline,
 )
 from .ecg import ECGProcess, ECGRhythmParams, ECGMorphologyParams
 from .gp import SpectralGPNode
@@ -78,6 +82,8 @@ __all__ = [
     "CointegrationCouplingNode",
     "CounterResetNode",
     "CovariateDriversNode",
+    "CovariateEffectsNode",
+    "CovariateForecastNode",
     "ECGProcess",
     "ECGRhythmParams",
     "ECGMorphologyParams",
@@ -113,6 +119,7 @@ __all__ = [
     "RegimeOUNode",
     "SUPPORTED_COVARIATE_ROLES",
     "SUPPORTED_DRIVER_FAMILIES",
+    "SUPPORTED_EFFECT_MODES",
     "SampleMultiLabelNode",
     "SampleLabelNode",
     "SampleLabelsNode",
@@ -130,5 +137,6 @@ __all__ = [
     "TimeShiftNode",
     "TrendSeasonAnomalyProcess",
     "UnionEventsNode",
+    "build_tier1_covariate_pipeline",
     "build_tier1_root_mixture",
 ]
