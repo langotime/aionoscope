@@ -2272,6 +2272,8 @@ def build_tier1_covariate_pipeline(
     ``HistoryCropNode`` -> ``CovariateForecastNode`` -> ``DenseLatentView``.
     """
     from ..core.pipeline import SynthPipeline
+    from ..views.artifacts import FutureCutoffView
+    from ..views.base import ViewChain
     from ..views.dense import DenseLatentView
     from .coupling import (
         CausalLaggedSCMNode,
@@ -2344,5 +2346,10 @@ def build_tier1_covariate_pipeline(
         graph=ops,
     )
     views: dict[str, Any] = {"clean": DenseLatentView()}
+    if p_future_cut > 0.0:
+        views["cutoff"] = ViewChain(
+            DenseLatentView(),
+            FutureCutoffView(p_future_cut=p_future_cut),
+        )
     return SynthPipeline(process=process, views=views)
 

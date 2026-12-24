@@ -1,3 +1,8 @@
+from .core.controls import (
+    SUPPORTED_SHUFFLE_CONTROL_MODES,
+    ShuffleControlMode,
+    shuffle_covariates_matched,
+)
 from .core.curriculum import CurriculumSchedule, curriculum_sample_stage_id, curriculum_stage_histogram
 from .core.events import EventBatch, EventSchema
 from .core.pipeline import SynthPipeline
@@ -112,6 +117,7 @@ from .processes.trend_season import TrendSeasonAnomalyProcess
 from .views.artifacts import (
     CorrelatedDropoutView,
     DiscretizationView,
+    FutureCutoffView,
     PersistentSampleHoldView,
 )
 from .views.dense import DenseLatentView
@@ -193,6 +199,7 @@ __all__ = [
     "EventTrainNode",
     "FFTArmaNode",
     "FunctionalCouplingNode",
+    "FutureCutoffView",
     "GarchNode",
     "GaussianNoiseView",
     "GateEventsByEnabledNode",
@@ -246,7 +253,9 @@ __all__ = [
     "SUPPORTED_DRIVER_FAMILIES",
     "SUPPORTED_EFFECT_MODES",
     "SUPPORTED_INTERVENTION_MODES",
+    "SUPPORTED_SHUFFLE_CONTROL_MODES",
     "SetLabelsNode",
+    "ShuffleControlMode",
     "SigmoidTrendView",
     "SineWaveView",
     "SpectralGPNode",
@@ -288,4 +297,5 @@ __all__ = [
     "pqrst_kernel_size",
     "ptbxl_kernel_size",
     "resolve_aiono_basic_components_periodic_contract",
+    "shuffle_covariates_matched",
 ]

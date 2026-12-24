@@ -1,3 +1,8 @@
+from .controls import (
+    SUPPORTED_SHUFFLE_CONTROL_MODES,
+    ShuffleControlMode,
+    shuffle_covariates_matched,
+)
 from .curriculum import CurriculumSchedule, curriculum_sample_stage_id, curriculum_stage_histogram
 from .pipeline import SynthPipeline
 from .rng import rng_derive_seed, rng_make_generator, rng_split, rng_split_from_seed
@@ -25,6 +30,8 @@ __all__ = [
     "ModelInput",
     "Observation",
     "SUPPORTED_INTERVENTION_MODES",
+    "SUPPORTED_SHUFFLE_CONTROL_MODES",
+    "ShuffleControlMode",
     "SynthPipeline",
     "apply_channel_intervention",
     "curriculum_sample_stage_id",
@@ -34,5 +41,6 @@ __all__ = [
     "rng_make_generator",
     "rng_split",
     "rng_split_from_seed",
+    "shuffle_covariates_matched",
     "validate_interventions",
 ]

@@ -1,6 +1,7 @@
 from .artifacts import (
     CorrelatedDropoutView,
     DiscretizationView,
+    FutureCutoffView,
     PersistentSampleHoldView,
 )
 from .base import View, ViewChain
@@ -50,6 +51,7 @@ __all__ = [
     "EventImpulseView",
     "EventRenderView",
     "EventStreamView",
+    "FutureCutoffView",
     "GaussianNoiseView",
     "KernelConvView",
     "LaplaceNoiseView",
