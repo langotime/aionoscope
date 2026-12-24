@@ -1,0 +1,145 @@
+from __future__ import annotations
+
+import pytest
+import torch
+
+from aiono import (
+    ChannelContract,
+    CorrelatedDropoutView,
+    DiscretizationView,
+    ModelInput,
+    Observation,
+    PersistentSampleHoldView,
+)
+from tests.test_causality_harness import assert_causal_operator
+
+
+def _naive_forward_fill(signal: torch.Tensor, sample_mask: torch.Tensor) -> torch.Tensor:
+    batch_size, channels, seq_len = signal.shape
+    out = torch.zeros_like(signal)
+    for b_idx in range(batch_size):
+        for c_idx in range(channels):
+            has_val = False
+            last_val = 0.0
+            for t_idx in range(seq_len):
+                if bool(sample_mask[b_idx, c_idx, t_idx]):
+                    last_val = float(signal[b_idx, c_idx, t_idx].item())
+                    has_val = True
+                if has_val:
+                    out[b_idx, c_idx, t_idx] = last_val
+    return out
+
+
+def test_correlated_dropout_updates_obs_mask_and_model_input_masks_nan() -> None:
+    device = torch.device("cpu")
+    sig = torch.randn((8, 6, 64), generator=torch.Generator().manual_seed(0))
+    contract = ChannelContract.default_univariate(8, 6, 64, device)
+    obs = Observation(x=sig, y={"label": torch.zeros(8)}, meta={"process": {"process": "D"}}, contract=contract)
+
+    view = CorrelatedDropoutView(
+        point_dropout_prob=0.1,
+        block_prob=1.0,
+        block_length=5,
+        outage_prob=1.0,
+        outage_length=8,
+        outage_channel_frac=0.8,
+        fill_mode="nan",
+    )
+    out = view(obs, rng=torch.Generator().manual_seed(42))
+    assert out.contract is not None
+    missing = ~out.contract.obs_mask
+    assert int(missing.sum().item()) > 0
+    assert torch.isnan(out.x[missing]).all()
+    assert torch.isfinite(out.x[out.contract.obs_mask]).all()
+
+    mi = ModelInput.from_observation(out)
+    assert torch.isfinite(mi.x).all()
+    assert torch.all(mi.x[missing] == 0.0)
+
+    # Causality check with zero-fill mode.
+    z_view = CorrelatedDropoutView(point_dropout_prob=0.2, outage_prob=0.5, outage_length=6, fill_mode="zero")
+    assert_causal_operator(
+        lambda t, rng: z_view(Observation(x=t, y={}, meta={"process": {"process": "D"}}, contract=contract), rng=rng).x,
+        sig,
+        origins=[16, 32, 48],
+        seed=9,
+    )
+
+
+def test_persistent_sample_hold_matches_naive_forward_fill_loop() -> None:
+    device = torch.device("cpu")
+    sig = torch.arange(0, 4 * 3 * 32, dtype=torch.float32).view(4, 3, 32)
+    # Create multi-step missing runs including leading missing at t=0..2.
+    obs_mask = torch.ones((4, 3, 32), dtype=torch.bool)
+    obs_mask[:, 0, 0:3] = False
+    obs_mask[:, 0, 5:12] = False
+    obs_mask[:, 1, 1:9] = False
+    obs_mask[:, 2, 10:25] = False
+    contract = ChannelContract.default_univariate(4, 3, 32, device).replace(obs_mask=obs_mask)
+    obs = Observation(x=sig.clone(), y={}, meta={"process": {"process": "D"}}, contract=contract)
+
+    view = PersistentSampleHoldView(hold_prob=0.0, mark_held_observed=True, fill_leading_nan=False)
+    out = view(obs, rng=torch.Generator().manual_seed(0))
+    expected = _naive_forward_fill(sig, obs_mask)
+    torch.testing.assert_close(out.x, expected, rtol=0.0, atol=0.0)
+    assert out.contract is not None
+    # Leading missing stays unobserved; subsequent held samples become observed.
+    assert not out.contract.obs_mask[0, 0, 0]
+    assert not out.contract.obs_mask[0, 0, 2]
+    assert out.contract.obs_mask[0, 0, 6]
+    assert out.x[0, 0, 10].item() == out.x[0, 0, 4].item()
+
+
+def test_persistent_sample_hold_mixed_rate_and_causality() -> None:
+    device = torch.device("cpu")
+    sig = torch.randn((4, 4, 64), generator=torch.Generator().manual_seed(3))
+    contract = ChannelContract.default_univariate(4, 4, 64, device)
+    view = PersistentSampleHoldView(hold_prob=0.3, channel_strides=[1, 2, 4, 8])
+    assert_causal_operator(
+        lambda t, rng: view(Observation(x=t, y={}, meta={"process": {"process": "D"}}, contract=contract), rng=rng).x,
+        sig,
+        origins=[16, 32, 48],
+        seed=15,
+    )
+
+
+def test_discretization_never_flips_is_binary_and_stays_causal() -> None:
+    device = torch.device("cpu")
+    sig = torch.randn((6, 3, 64), generator=torch.Generator().manual_seed(4))
+    is_bin = torch.tensor([[False, True, False]] * 6, dtype=torch.bool)
+    contract = ChannelContract.default_univariate(6, 3, 64, device).replace(
+        is_binary=is_bin,
+        origin=torch.full((6,), 32, dtype=torch.int64),
+    )
+    obs = Observation(x=sig, y={}, meta={"process": {"process": "D"}}, contract=contract)
+
+    for mode in ("uniform", "fixed_quantile", "causal_quantile", "power_law"):
+        # Even num_levels=2 must NEVER flip False -> True in contract.is_binary!
+        view = DiscretizationView(
+            num_levels=2,
+            mode=mode,
+            staircase_stride=2,
+            freeze_prob=0.5,
+            freeze_length=4,
+            duty_period=8,
+            duty_cycle=0.5,
+        )
+        out = view(obs, rng=torch.Generator().manual_seed(21))
+        assert out.contract is not None
+        assert torch.equal(out.contract.is_binary, is_bin)
+        assert_causal_operator(
+            lambda t, rng, v=view: v(
+                Observation(x=t, y={}, meta={"process": {"process": "D"}}, contract=contract), rng=rng
+            ).x,
+            sig,
+            origins=[32, 48],
+            seed=21,
+        )
+
+
+def test_discretization_causal_quantile_requires_contract() -> None:
+    sig = torch.randn((2, 2, 32))
+    obs = Observation(x=sig, y={}, meta={"process": {"process": "D"}}, contract=None)
+    view = DiscretizationView(mode="causal_quantile", num_levels=8)
+    with pytest.raises(ValueError, match="requires a ChannelContract"):
+        view(obs, rng=torch.Generator().manual_seed(0))

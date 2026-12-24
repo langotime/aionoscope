@@ -1098,9 +1098,11 @@ class StepChangepointNode(ProcessNode):
             * self.level_std
         )  # [B, C, Kcp + 1]
 
+        t_exp = t_norm.expand(batch_size, self.channels, self.total_len).contiguous()  # [B, C, H + L]
+
         if "step" in self.modes:
             idx = self.modes.index("step")
-            seg_idx = torch.searchsorted(cps, t_norm.expand(batch_size, self.channels, self.total_len))  # [B, C, H + L]
+            seg_idx = torch.searchsorted(cps, t_exp)  # [B, C, H + L]
             draw = torch.gather(levels, dim=-1, index=seg_idx)  # [B, C, H + L]
             signal = torch.where((mode_ids == idx)[:, :, None], draw, signal)
 
@@ -1118,7 +1120,6 @@ class StepChangepointNode(ProcessNode):
                 torch.randn((*shape_bc, self.max_changepoints + 2), generator=rng, device=device)
                 * self.level_std
             )  # [B, C, Kcp + 2]
-            t_exp = t_norm.expand(batch_size, self.channels, self.total_len)  # [B, C, H + L]
             right_idx = torch.searchsorted(knots, t_exp, right=True).clamp(
                 min=1, max=self.max_changepoints + 1
             )  # [B, C, H + L]

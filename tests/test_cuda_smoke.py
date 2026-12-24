@@ -4,19 +4,29 @@ import pytest
 import torch
 
 from aiono import (
+    CausalLaggedSCMNode,
     ChannelContract,
+    CointegrationCouplingNode,
+    CorrelatedDropoutView,
     DenseLatentView,
+    DiscretizationView,
     ECGLeadsView,
+    FunctionalCouplingNode,
+    HistoryCropNode,
+    LinearFactorCouplingNode,
     MissingnessView,
     ModelInput,
     NormalizeView,
     Observation,
     PackedMixtureNode,
+    PersistentSampleHoldView,
     ProcessGraph,
     ProcessOp,
     ProcessState,
+    RegimeCouplingNode,
     SynthPipeline,
     ViewChain,
+    build_tier1_root_mixture,
 )
 from aiono.core.rng import rng_is_initial_state
 from tests.test_causality_harness import assert_causal_operator
@@ -135,3 +145,183 @@ def test_cuda_phase0_contracts_packed_mixture_rng_and_causality() -> None:
         origins=16,
         seed=5,
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device not available")
+def test_cuda_phase1_tier1_roots_couplings_and_artifacts() -> None:
+    device = torch.device("cuda:0")
+    history_len = 32
+    seq_len = 128
+    channels = 4
+    batch_size = 32
+
+    root_mix = build_tier1_root_mixture(
+        seq_len=seq_len,
+        history_len=history_len,
+        channels=channels,
+    )
+    coupling_mix = PackedMixtureNode(
+        families={
+            "linear": LinearFactorCouplingNode(mode="power_law"),
+            "func": FunctionalCouplingNode(),
+            "scm": CausalLaggedSCMNode(history_len=history_len, num_hops=2, min_lag=1, max_lag=8),
+            "coint": CointegrationCouplingNode(),
+            "regime": RegimeCouplingNode(lag=2),
+        },
+        output_keys={"latent", "channel_contract"},
+        family_key="coupling_family_id",
+        history_len=history_len,
+    )
+    process = ProcessGraph(
+        name="CudaPhase1Tier1",
+        outputs={"latent", "channel_contract"},
+        graph=[root_mix, coupling_mix, HistoryCropNode(history_len=history_len)],
+    )
+    pipeline = SynthPipeline(
+        process=process,
+        views={
+            "artifacts": ViewChain(
+                DenseLatentView(),
+                CorrelatedDropoutView(
+                    point_dropout_prob=0.05,
+                    block_prob=0.3,
+                    block_length=6,
+                    outage_prob=0.3,
+                    outage_length=8,
+                    fill_mode="nan",
+                ),
+                PersistentSampleHoldView(hold_prob=0.25, min_stride=1, max_stride=4),
+                DiscretizationView(num_levels=16, mode="uniform", staircase_stride=2),
+            )
+        },
+    ).to(device)
+
+    obs_a = pipeline(batch_size=batch_size, device=device, batch_seed=2026)["artifacts"]
+    obs_b = pipeline(batch_size=batch_size, device=device, batch_seed=2026)["artifacts"]
+    assert obs_a.x.shape == (batch_size, channels, seq_len)
+    assert obs_a.x.device == device
+    torch.testing.assert_close(obs_a.x, obs_b.x, rtol=0.0, atol=0.0, equal_nan=True)
+    assert obs_a.contract is not None
+    assert not obs_a.contract.is_binary.any()
+    mi = ModelInput.from_observation(obs_a)
+    assert torch.isfinite(mi.x).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device not available")
+def test_cuda_phase1_every_operator_parity_and_determinism() -> None:
+    from aiono import (
+        AdditiveETSNode,
+        AnalyticMorphPulseNode,
+        CounterResetNode,
+        FFTArmaNode,
+        GarchNode,
+        HeavyTailNode,
+        IdentityCouplingNode,
+        JumpDiffusionNode,
+        NonSinusoidalWaveNode,
+        RegimeOUNode,
+        SpectralGPNode,
+        SpikeEventNode,
+        StepChangepointNode,
+        StochasticVolNode,
+        TSINode,
+    )
+    from aiono.processes._scan import blelloch_affine_scan, parallel_markov_chain
+
+    device = torch.device("cuda:0")
+    history_len = 32
+    seq_len = 128
+    total_len = history_len + seq_len
+    channels = 4
+    batch_size = 16
+
+    # 1. Blelloch scan exactness on CUDA (fp32 & fp64, oscillatory + zero resets)
+    gen = torch.Generator(device=device).manual_seed(11)
+    a = -0.95 + 1.90 * torch.rand((4, 3, 257), generator=gen, device=device, dtype=torch.float64)
+    b = torch.randn((4, 3, 257), generator=gen, device=device, dtype=torch.float64)
+    y0 = torch.randn((4, 3), generator=gen, device=device, dtype=torch.float64)
+    out64 = blelloch_affine_scan(a, b, y0, use_float64=True)
+    ref_acc = y0.clone()
+    ref_steps = []
+    for idx in range(257):
+        ref_acc = a[..., idx] * ref_acc + b[..., idx]
+        ref_steps.append(ref_acc)
+    ref64 = torch.stack(ref_steps, dim=-1)
+    assert float((out64 - ref64).abs().max().item()) < 1e-11
+    out32 = blelloch_affine_scan(a.float(), b.float(), y0.float())
+    assert float((out32 - ref64.float()).abs().max().item()) < 1e-5
+
+    # 2. Parallel Markov chain determinism on CUDA
+    trans = torch.tensor([[0.9, 0.1], [0.05, 0.95]], device=device).expand(batch_size, 2, 2).contiguous()
+    init = torch.zeros((batch_size,), dtype=torch.int64, device=device)
+    mc1 = parallel_markov_chain(trans, init, total_len, rng=torch.Generator(device=device).manual_seed(9))
+    mc2 = parallel_markov_chain(trans, init, total_len, rng=torch.Generator(device=device).manual_seed(9))
+    torch.testing.assert_close(mc1, mc2, rtol=0, atol=0)
+
+    # 3. Every individual Tier-1 root on CUDA: finite, exact shape, deterministic
+    roots = [
+        SpectralGPNode(seq_len=seq_len, history_len=history_len, channels=channels),
+        FFTArmaNode(seq_len=seq_len, history_len=history_len, channels=channels, diff_prob=0.2),
+        TSINode(seq_len=seq_len, history_len=history_len, channels=channels),
+        RegimeOUNode(seq_len=seq_len, history_len=history_len, channels=channels),
+        GarchNode(seq_len=seq_len, history_len=history_len, channels=channels),
+        StochasticVolNode(seq_len=seq_len, history_len=history_len, channels=channels),
+        AdditiveETSNode(seq_len=seq_len, history_len=history_len, channels=channels),
+        JumpDiffusionNode(seq_len=seq_len, history_len=history_len, channels=channels),
+        HeavyTailNode(seq_len=seq_len, history_len=history_len, channels=channels),
+        StepChangepointNode(seq_len=seq_len, history_len=history_len, channels=channels),
+        SpikeEventNode(seq_len=seq_len, history_len=history_len, channels=channels),
+        NonSinusoidalWaveNode(seq_len=seq_len, history_len=history_len, channels=channels),
+        CounterResetNode(seq_len=seq_len, history_len=history_len, channels=channels),
+        AnalyticMorphPulseNode(seq_len=seq_len, history_len=history_len, channels=channels),
+    ]
+    for node in roots:
+        st_a = ProcessState(batch_size=batch_size, device=device, data={}, y={}, meta={})
+        st_b = ProcessState(batch_size=batch_size, device=device, data={}, y={}, meta={})
+        lat_a = node(st_a, rng=torch.Generator(device=device).manual_seed(2026)).data["latent"]
+        lat_b = node(st_b, rng=torch.Generator(device=device).manual_seed(2026)).data["latent"]
+        assert lat_a.shape == (batch_size, channels, total_len)
+        assert torch.isfinite(lat_a).all(), f"CUDA non-finite output in {node.__class__.__name__}"
+        torch.testing.assert_close(lat_a, lat_b, rtol=0.0, atol=0.0)
+
+    # 4. Every individual Tier-1 coupling on CUDA: finite + causal
+    sig = torch.randn((batch_size, channels, total_len), device=device, generator=torch.Generator(device=device).manual_seed(3))
+    contract = ChannelContract.default_univariate(batch_size, channels, total_len, device).replace(
+        origin=torch.full((batch_size,), history_len + seq_len // 2, dtype=torch.int64, device=device)
+    )
+    couplings = [
+        IdentityCouplingNode(),
+        LinearFactorCouplingNode(mode="dominant"),
+        LinearFactorCouplingNode(mode="uniform"),
+        LinearFactorCouplingNode(mode="power_law"),
+        LinearFactorCouplingNode(mode="dipole"),
+        FunctionalCouplingNode(),
+        CausalLaggedSCMNode(history_len=history_len, num_hops=3, min_lag=1, max_lag=8),
+        CointegrationCouplingNode(),
+        RegimeCouplingNode(lag=2),
+    ]
+    for op in couplings:
+        assert_causal_operator(
+            lambda t, rng, n=op: n(
+                ProcessState(
+                    batch_size=t.shape[0],
+                    device=t.device,
+                    data={"latent": t, "channel_contract": contract},
+                    y={},
+                    meta={},
+                ),
+                rng=rng,
+            ).data["latent"],
+            sig,
+            origins=[history_len, history_len + seq_len // 2],
+            seed=7,
+        )
+
+    # 5. DiscretizationView modes on CUDA never flip is_binary
+    obs = Observation(x=sig[:, :, history_len:], y={}, meta={"process": {"process": "D"}}, contract=ChannelContract.default_univariate(batch_size, channels, seq_len, device))
+    for mode in ("uniform", "fixed_quantile", "causal_quantile", "power_law"):
+        out = DiscretizationView(num_levels=2, mode=mode)(obs, rng=torch.Generator(device=device).manual_seed(5))
+        assert out.contract is not None and not out.contract.is_binary.any()
+        assert torch.isfinite(out.x).all()
+
+
