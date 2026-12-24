@@ -456,6 +456,9 @@ def run_benchmark(
                     if use_cuda
                     else 0.0
                 )
+                if loader_iter is not None:
+                    del loader_iter
+                    loader_iter = None
                 tw = torch.tensor(wall_ms_list, dtype=torch.float64)
                 ts = torch.tensor(stall_ms_list, dtype=torch.float64)
                 th = torch.tensor(h2d_ms_list, dtype=torch.float64)

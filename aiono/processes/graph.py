@@ -436,7 +436,8 @@ def _slice_value(value: Any, indices: torch.Tensor, batch_size: int) -> Any:
     if isinstance(value, EventBatch):
         return _slice_event_batch(value, indices)
     if isinstance(value, torch.Tensor) and value.ndim >= 1 and value.shape[0] == batch_size:
-        return value[indices]
+        idx = indices if value.device == indices.device else indices.to(device=value.device)
+        return value[idx]
     if isinstance(value, dict):
         return {k: _slice_value(v, indices, batch_size) for k, v in value.items()}
     if isinstance(value, list):

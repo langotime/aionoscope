@@ -496,5 +496,37 @@ def test_cuda_phase3_hybrid_shards_and_oracle_hygiene(tmp_path) -> None:
         seen_rows.update(cpu_batch["offline"].row_ids.tolist())
     assert len(seen_rows) == 32
 
+    # Regression: standalone offline_only ShardPoolProcessNode feeding a downstream
+    # GPU PackedMixtureNode must slice CPU __samples__ provenance tensors cleanly.
+    off_ds = HybridShardPrefetchDataset(
+        banks={"offline": ode_dir},
+        node_total_lens={"offline": 160},
+        staging_dir=stage_dir,
+        batch_size=16,
+        master_seed=888,
+        max_batches=1,
+    )
+    off_gpu = next(iter(off_ds)).to(device, non_blocking=False)
+    off_pipe = build_hybrid_multivariate_pipeline(
+        seq_len=128,
+        history_len=32,
+        channels=4,
+        offline_node_path="offline",
+        offline_expected_manifest_sha256=m_ode.manifest_sha256,
+        online_weight=0.0,
+        offline_weight=1.0,
+        with_coupling=True,
+        with_covariates=True,
+        p_future_cut=0.5,
+    ).to(device)
+    off_obs = off_pipe(
+        batch_size=16,
+        device=device,
+        batch_seed=6000,
+        preloaded_shards=off_gpu,
+    )["cutoff"]
+    assert off_obs.x.device == device
+    assert torch.isfinite(off_obs.x).all()
+
 
 
