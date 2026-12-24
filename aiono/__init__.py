@@ -46,6 +46,16 @@ from .processes.coupling import (
     LinearFactorCouplingNode,
     RegimeCouplingNode,
 )
+from .processes.covariates import (
+    BINARY_DRIVER_FAMILIES,
+    CONTINUOUS_DRIVER_FAMILIES,
+    COVARIATE_ROLE_TO_ID,
+    EXACT_FORECAST_FAMILIES,
+    SUPPORTED_COVARIATE_ROLES,
+    SUPPORTED_DRIVER_FAMILIES,
+    CovariateDriversNode,
+    LinkedDriversNode,
+)
 from .processes.curriculum import CurriculumProcess
 from .processes.constant import ConstantLatentNode, ConstantProcess
 from .processes.ecg import ECGProcess, ECGRhythmParams, ECGMorphologyParams
@@ -137,8 +147,11 @@ from .processes.base import Process
 __all__ = [
     "AdditiveETSNode",
     "AnalyticMorphPulseNode",
+    "BINARY_DRIVER_FAMILIES",
     "BaselineWanderView",
     "BernoulliSampler",
+    "CONTINUOUS_DRIVER_FAMILIES",
+    "COVARIATE_ROLE_TO_ID",
     "CategoricalSampler",
     "CausalLaggedSCMNode",
     "ChannelContract",
@@ -152,11 +165,13 @@ __all__ = [
     "ConstantSampler",
     "CorrelatedDropoutView",
     "CounterResetNode",
+    "CovariateDriversNode",
     "CurriculumProcess",
     "CurriculumSchedule",
     "DampedSineWaveView",
     "DenseLatentView",
     "DiscretizationView",
+    "EXACT_FORECAST_FAMILIES",
     "ECGProcess",
     "ECGRhythmParams",
     "ECGMorphologyParams",
@@ -187,6 +202,7 @@ __all__ = [
     "LaplaceNoiseView",
     "LinearFactorCouplingNode",
     "LinearTrendView",
+    "LinkedDriversNode",
     "LogUniformSampler",
     "LogTrendView",
     "LatentState",
@@ -220,6 +236,8 @@ __all__ = [
     "SampleMultiLabelNode",
     "SampleLabelNode",
     "SampleLabelsNode",
+    "SUPPORTED_COVARIATE_ROLES",
+    "SUPPORTED_DRIVER_FAMILIES",
     "SUPPORTED_INTERVENTION_MODES",
     "SetLabelsNode",
     "SigmoidTrendView",
