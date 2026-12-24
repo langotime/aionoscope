@@ -941,10 +941,10 @@ class Switch(ProcessOp):
         merged_data = dict(state.data)
         sample_marker = f"{SAMPLES_PREFIX}/"
         for key in new_keys:
-            if sample_marker in key:
-                # Provenance keys can carry non-tensor strings/dicts (merged via shard_provenance).
-                continue
             merged_val = base_state.data[key]
+            if sample_marker in key and not isinstance(merged_val, (torch.Tensor, EventBatch, ChannelContract)):
+                # Non-tensor shard provenance strings/dicts are merged via shard_provenance.
+                continue
             for case_id, candidate in candidates.items():
                 mask = masks[case_id]
                 candidate_val = candidate.data[key]
