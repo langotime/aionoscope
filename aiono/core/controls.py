@@ -29,19 +29,21 @@ def _validate_rng_device(rng: torch.Generator, device: torch.device) -> None:
         )
 
 
-def _random_derangement_indices(
-    size: int,
-    *,
-    rng: torch.Generator,
-    device: torch.device,
-) -> torch.Tensor:
-    """Return a fixed-point-free random permutation (single cycle) for ``size >= 2``."""
-    order = torch.randperm(size, generator=rng, device=device)  # [S]
-    shift = int(torch.randint(1, size, (1,), generator=rng, device=device).item())
-    src_pos = order.roll(shifts=-shift)  # [S]
-    perm = torch.empty(size, dtype=torch.int64, device=device)  # [S]
-    perm[order] = src_pos
-    return perm
+def _derangement_perm_cpu(
+    row_list: list[int],
+    key_row: list[float],
+    shift_u: float,
+) -> list[tuple[int, int]]:
+    """Build a fixed-point-free single-cycle derangement mapping ``(dst, src)`` on host."""
+    size = len(row_list)
+    order_local = sorted(range(size), key=key_row.__getitem__)
+    shift = 1 + min(size - 2, int(shift_u * float(size - 1)))
+    pairs: list[tuple[int, int]] = []
+    for pos in range(size):
+        dst = row_list[order_local[pos]]
+        src = row_list[order_local[(pos + shift) % size]]
+        pairs.append((dst, src))
+    return pairs
 
 
 def shuffle_covariates_matched(
@@ -91,58 +93,63 @@ def shuffle_covariates_matched(
     device = signal.device
     _validate_rng_device(rng, device)
 
-    batch_size, channels, _ = signal.shape
+    batch_size, channels, seq_len = signal.shape
     if batch_size < 2:
         raise ValueError(
             f"shuffle_covariates_matched requires batch_size >= 2, got {batch_size}."
         )
 
-    out_x = signal.clone()  # [B, C, L]
-    out_channel_mask = contract.channel_mask.clone()  # [B, C]
-    out_target_mask = contract.target_mask.clone()  # [B, C]
-    out_known_future = contract.known_future_mask.clone()  # [B, C]
-    out_is_binary = contract.is_binary.clone()  # [B, C]
-    out_obs_mask = contract.obs_mask.clone()  # [B, C, L]
-    out_origin = contract.origin.clone()  # [B]
-    out_cutoff = contract.future_cutoff.clone()  # [B, C]
-
     origins_cpu = contract.origin.detach().cpu().tolist()
+    out_origin = contract.origin.clone()  # [B]
 
     if mode == "per_channel_independent":
         origin_strata: dict[int, list[int]] = defaultdict(list)
         for row_idx, orig_val in enumerate(origins_cpu):
             origin_strata[int(orig_val)].append(row_idx)
 
-        displaced_rows = 0
-        singleton_strata = 0
-        for row_list in origin_strata.values():
-            if len(row_list) < 2:
-                singleton_strata += 1
-                continue
-            idx_t = torch.tensor(row_list, device=device, dtype=torch.int64)  # [S]
-            for ch_idx in range(channels):
-                perm_local = _random_derangement_indices(len(row_list), rng=rng, device=device)  # [S]
-                src_idx = idx_t.index_select(0, perm_local)  # [S]
-                out_x[idx_t, ch_idx, :] = signal[src_idx, ch_idx, :]
-                out_obs_mask[idx_t, ch_idx, :] = contract.obs_mask[src_idx, ch_idx, :]
-                out_channel_mask[idx_t, ch_idx] = contract.channel_mask[src_idx, ch_idx]
-                out_target_mask[idx_t, ch_idx] = contract.target_mask[src_idx, ch_idx]
-                out_known_future[idx_t, ch_idx] = contract.known_future_mask[src_idx, ch_idx]
-                out_is_binary[idx_t, ch_idx] = contract.is_binary[src_idx, ch_idx]
-                out_cutoff[idx_t, ch_idx] = contract.future_cutoff[src_idx, ch_idx]
-            displaced_rows += len(row_list)
-
-        if displaced_rows == 0:
+        multi_strata = [rows for rows in origin_strata.values() if len(rows) >= 2]
+        if not multi_strata:
             raise ValueError(
                 "shuffle_covariates_matched(mode='per_channel_independent') found no "
                 "origin-matched strata with at least 2 rows."
             )
+        singleton_strata = len(origin_strata) - len(multi_strata)
+        displaced_rows = sum(len(rows) for rows in multi_strata)
         shuffled_fraction = displaced_rows / float(batch_size)
         if shuffled_fraction < float(min_shuffled_fraction):
             raise ValueError(
                 f"shuffle_covariates_matched shuffled_fraction={shuffled_fraction:.3f} "
                 f"< min_shuffled_fraction={min_shuffled_fraction:.3f}."
             )
+
+        # Single batched GPU RNG draw + single host-to-device permutation upload (no per-stratum syncs).
+        keys_cpu = torch.rand((channels, batch_size), generator=rng, device=device).detach().cpu().tolist()
+        shifts_cpu = (
+            torch.rand((channels, len(multi_strata)), generator=rng, device=device)
+            .detach()
+            .cpu()
+            .tolist()
+        )
+        src_table: list[list[int]] = [list(range(batch_size)) for _ in range(channels)]
+        for ch_idx in range(channels):
+            ch_keys = keys_cpu[ch_idx]
+            ch_src = src_table[ch_idx]
+            for s_idx, row_list in enumerate(multi_strata):
+                key_row = [ch_keys[r] for r in row_list]
+                for dst, src in _derangement_perm_cpu(row_list, key_row, shifts_cpu[ch_idx][s_idx]):
+                    ch_src[dst] = src
+
+        src_idx_t = torch.tensor(src_table, dtype=torch.int64, device=device)  # [C, B]
+        gather_bc = src_idx_t.transpose(0, 1)  # [B, C]
+        gather_bcl = gather_bc[:, :, None].expand(batch_size, channels, seq_len)  # [B, C, L]
+        out_x = torch.gather(signal, dim=0, index=gather_bcl)  # [B, C, L]
+        out_obs_mask = torch.gather(contract.obs_mask, dim=0, index=gather_bcl)  # [B, C, L]
+        out_channel_mask = torch.gather(contract.channel_mask, dim=0, index=gather_bc)  # [B, C]
+        out_target_mask = torch.gather(contract.target_mask, dim=0, index=gather_bc)  # [B, C]
+        out_known_future = torch.gather(contract.known_future_mask, dim=0, index=gather_bc)  # [B, C]
+        out_is_binary = torch.gather(contract.is_binary, dim=0, index=gather_bc)  # [B, C]
+        out_cutoff = torch.gather(contract.future_cutoff, dim=0, index=gather_bc)  # [B, C]
+
         control_meta = {
             "mode": mode,
             "num_shuffled_rows": displaced_rows,
@@ -176,7 +183,7 @@ def shuffle_covariates_matched(
             )
             strata[sig].append(row_idx)
 
-        displaced_rows = 0
+        eligible_strata: list[tuple[list[int], list[int]]] = []
         num_singleton_strata = 0
         for row_list in strata.values():
             if len(row_list) < 2:
@@ -188,24 +195,10 @@ def shuffle_covariates_matched(
                 for c_idx in range(channels)
                 if ch_cpu[ref][c_idx] and not tgt_cpu[ref][c_idx]
             ]
-            if not cov_channels:
-                continue
-            idx_t = torch.tensor(row_list, device=device, dtype=torch.int64)  # [S]
-            perm_local = _random_derangement_indices(len(row_list), rng=rng, device=device)  # [S]
-            src_idx = idx_t.index_select(0, perm_local)  # [S]
-            cov_idx_t = torch.tensor(cov_channels, device=device, dtype=torch.int64)  # [C_cov]
+            if cov_channels:
+                eligible_strata.append((row_list, cov_channels))
 
-            out_x[idx_t[:, None], cov_idx_t[None, :], :] = signal[
-                src_idx[:, None], cov_idx_t[None, :], :
-            ]
-            out_obs_mask[idx_t[:, None], cov_idx_t[None, :], :] = contract.obs_mask[
-                src_idx[:, None], cov_idx_t[None, :], :
-            ]
-            out_cutoff[idx_t[:, None], cov_idx_t[None, :]] = contract.future_cutoff[
-                src_idx[:, None], cov_idx_t[None, :]
-            ]
-            displaced_rows += len(row_list)
-
+        displaced_rows = sum(len(rows) for rows, _ in eligible_strata)
         if displaced_rows == 0:
             raise ValueError(
                 "shuffle_covariates_matched(mode='covariates_only_stratified') found no "
@@ -217,6 +210,33 @@ def shuffle_covariates_matched(
                 f"shuffle_covariates_matched shuffled_fraction={shuffled_fraction:.3f} "
                 f"< min_shuffled_fraction={min_shuffled_fraction:.3f}."
             )
+
+        keys_cpu = torch.rand((batch_size,), generator=rng, device=device).detach().cpu().tolist()
+        shifts_cpu = (
+            torch.rand((len(eligible_strata),), generator=rng, device=device)
+            .detach()
+            .cpu()
+            .tolist()
+        )
+        src_table = [list(range(batch_size)) for _ in range(channels)]
+        for s_idx, (row_list, cov_channels) in enumerate(eligible_strata):
+            key_row = [keys_cpu[r] for r in row_list]
+            pairs = _derangement_perm_cpu(row_list, key_row, shifts_cpu[s_idx])
+            for c_idx in cov_channels:
+                ch_src = src_table[c_idx]
+                for dst, src in pairs:
+                    ch_src[dst] = src
+
+        src_idx_t = torch.tensor(src_table, dtype=torch.int64, device=device)  # [C, B]
+        gather_bc = src_idx_t.transpose(0, 1)  # [B, C]
+        gather_bcl = gather_bc[:, :, None].expand(batch_size, channels, seq_len)  # [B, C, L]
+        out_x = torch.gather(signal, dim=0, index=gather_bcl)  # [B, C, L]
+        out_obs_mask = torch.gather(contract.obs_mask, dim=0, index=gather_bcl)  # [B, C, L]
+        out_cutoff = torch.gather(contract.future_cutoff, dim=0, index=gather_bc)  # [B, C]
+        out_channel_mask = contract.channel_mask.clone()
+        out_target_mask = contract.target_mask.clone()
+        out_known_future = contract.known_future_mask.clone()
+        out_is_binary = contract.is_binary.clone()
 
         control_meta = {
             "mode": mode,
