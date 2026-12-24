@@ -2,6 +2,7 @@
 name = "aiono"
 version = "0.1.0"
 description = "PyTorch-native synthetic time series dataset generator."
+license = { file = "LICENSE" }
 requires-python = ">=3.10"
 dependencies = [
     "matplotlib>=3.8",
