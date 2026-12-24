@@ -100,6 +100,7 @@ Recommended reading order:
 *   `examples/06_basic_components.py`: canonical `aiono_basic_components/v1` benchmark-aligned per-sample component gating (`enabled` masks) with `EnableComponentsNode(num_enabled=2)`.
 *   `examples/09_ptbxl_rhythm_12.py`, `examples/10_ptbxl_form_19.py`, `examples/11_ptbxl_diagnostic_44.py`: PTB-XL rhythm/form/diagnostic slices over the same `y["scp"]` tensor.
 *   `examples/12_multivariate_contract.py`: v2 multivariate `PackedMixtureNode` + `DenseLatentView` + `ChannelContract` + `ModelInput` + multi-worker `SynthBatchIterableDataset`.
+*   `examples/13_tier1_gpu_multivariate.py`: Phase 1 Tier-1 online GPU root mixture + causal couplings + `HistoryCropNode` + artifact views.
 
 ### Component selection examples (06–08)
 
@@ -429,6 +430,17 @@ Phase 0 introduces multivariate availability contracts, active-row mixture packi
 *   **Multi-worker `SynthBatchIterableDataset`**: Accepts `epoch`, `rank`, `world_size`, and `start_batch_idx`. Seeds each batch strictly from `(seed, epoch, global_batch_id)` via `rng_derive_seed` and `SynthPipeline(..., batch_seed=...)`, partitioning `local_batch_idx` across DataLoader workers so `max_batches` is an absolute per-rank end index and worker counts (`0`, `2`, `4`) produce identical batch sets. Keep `world_size` fixed when resuming with `start_batch_idx` and update `dataset.epoch` explicitly before re-iterating for a new epoch. Batch provenance is recorded at `obs.meta["process"]["provenance"]`, and `SynthPipeline` records `obs.meta["process"]["pipeline_seed_mode"]` (`"v1_rng_split"` vs `"counter"`).
 
 See `examples/12_multivariate_contract.py` (multi-worker `num_workers=2` with replay check) and matching notebook `examples/12_multivariate_contract.ipynb` (`num_workers=0` for Jupyter portability with replay check) for an end-to-end walkthrough.
+
+## Tier-1 Online GPU Core (v2 Phase 1)
+
+Phase 1 adds pure-PyTorch GPU generators emitting `[B, C, H + L]` signals (`H = history_len`), strictly causal multivariate coupling nodes, single-shot post-coupling cropping via `HistoryCropNode`, and observation artifact views that preserve Phase 0 `ChannelContract` rules:
+
+*   **Parallel scans (`aiono.processes._scan`)**: `blelloch_affine_scan(a, b, y0=None, use_float64=False)` solves arbitrary time-varying affine recurrences `y_t = a_t y_{t-1} + b_t` (including negative, zero, and regime-switching `a_t`) in `ceil(log2(T))` vectorized steps with `autocast` disabled; `parallel_markov_chain` samples finite-state Markov chains in `ceil(log2(T))` associative steps.
+*   **Root generators (`aiono.processes.gp`, `aiono.processes.stochastic`)**: Use `build_tier1_root_mixture(seq_len=L, history_len=H, channels=C)` to pack all 14 root families inside `PackedMixtureNode` so inactive rows do zero work. Scaling is analytical (Parseval / theoretical variance / template-only norm) with zero whole-window standardization.
+*   **Couplings & cropping (`aiono.processes.coupling`)**: Compose `IdentityCouplingNode`, `LinearFactorCouplingNode` (`dominant`, `uniform`, `power_law`, `dipole`), `FunctionalCouplingNode`, `CausalLaggedSCMNode` (prefix-`H` gating threshold and variance stabilization; `causal_dag` stored strictly in `meta["process"]`), `CointegrationCouplingNode`, or `RegimeCouplingNode` inside a second `PackedMixtureNode`, then crop once with `HistoryCropNode(history_len=H)`.
+*   **Artifact views (`aiono.views.artifacts`)**: `CorrelatedDropoutView` (point, block, and correlated multi-channel outages updating `obs_mask`, defaulting to `fill_mode="nan"`), `PersistentSampleHoldView` (`cummax + gather` multi-step/mixed-rate hold, leaving v1 `MissingnessView` untouched), and `DiscretizationView` (`uniform`, `fixed_quantile`, `causal_quantile`, `power_law` plus causal staircases/freezes/duty cycles; never flips `contract.is_binary` to `True`).
+
+Benchmark with `uv run python -m scripts.bench_phase1_tier1 --device cuda --batch-size 256 --channels 1 4 12 --lengths 512 2048 --history-len 64`. See `examples/13_tier1_gpu_multivariate.py` and matching notebook `examples/13_tier1_gpu_multivariate.ipynb` for a runnable end-to-end pipeline.
 
 ## PTB-XL SCP Labels (ECGProcess)
 
