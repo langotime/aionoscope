@@ -27,10 +27,36 @@ from .benchmarks import (
 from .core.types import ChannelContract, LatentState, ModelInput, Observation
 from .kernels.pqrst import make_pqrst_kernel_bank, pqrst_kernel_size
 from .kernels.ptbxl import make_ptbxl_kernel_bank, ptbxl_kernel_size
+from .processes.coupling import (
+    CausalLaggedSCMNode,
+    CointegrationCouplingNode,
+    FunctionalCouplingNode,
+    HistoryCropNode,
+    IdentityCouplingNode,
+    LinearFactorCouplingNode,
+    RegimeCouplingNode,
+)
 from .processes.curriculum import CurriculumProcess
 from .processes.constant import ConstantLatentNode, ConstantProcess
 from .processes.ecg import ECGProcess, ECGRhythmParams, ECGMorphologyParams
+from .processes.gp import SpectralGPNode
 from .processes.pulse_train import PulseTrainProcess
+from .processes.stochastic import (
+    AdditiveETSNode,
+    AnalyticMorphPulseNode,
+    CounterResetNode,
+    FFTArmaNode,
+    GarchNode,
+    HeavyTailNode,
+    JumpDiffusionNode,
+    NonSinusoidalWaveNode,
+    RegimeOUNode,
+    SpikeEventNode,
+    StepChangepointNode,
+    StochasticVolNode,
+    TSINode,
+    build_tier1_root_mixture,
+)
 from .processes.graph import (
     PackedMixtureNode,
     Parallel,
@@ -59,6 +85,11 @@ from .processes.nodes import (
     UnionEventsNode,
 )
 from .processes.trend_season import TrendSeasonAnomalyProcess
+from .views.artifacts import (
+    CorrelatedDropoutView,
+    DiscretizationView,
+    PersistentSampleHoldView,
+)
 from .views.dense import DenseLatentView
 from .views.ecg_leads import ECGLeadsView
 from .views.events import EventImpulseView, EventStreamView, KernelConvView
@@ -94,21 +125,28 @@ from .views.base import View, ViewChain
 from .processes.base import Process
 
 __all__ = [
+    "AdditiveETSNode",
+    "AnalyticMorphPulseNode",
     "BaselineWanderView",
     "BernoulliSampler",
     "CategoricalSampler",
+    "CausalLaggedSCMNode",
     "ChannelContract",
     "ChirpView",
     "ChoiceSampler",
     "ClippingView",
+    "CointegrationCouplingNode",
     "ColoredNoiseView",
     "ConstantLatentNode",
     "ConstantProcess",
     "ConstantSampler",
+    "CorrelatedDropoutView",
+    "CounterResetNode",
     "CurriculumProcess",
     "CurriculumSchedule",
     "DampedSineWaveView",
     "DenseLatentView",
+    "DiscretizationView",
     "ECGProcess",
     "ECGRhythmParams",
     "ECGMorphologyParams",
@@ -122,11 +160,19 @@ __all__ = [
     "EventSchema",
     "EventStreamView",
     "EventTrainNode",
+    "FFTArmaNode",
+    "FunctionalCouplingNode",
+    "GarchNode",
     "GaussianNoiseView",
     "GateEventsByEnabledNode",
     "GateEventsNode",
+    "HeavyTailNode",
+    "HistoryCropNode",
+    "IdentityCouplingNode",
+    "JumpDiffusionNode",
     "KernelConvView",
     "LaplaceNoiseView",
+    "LinearFactorCouplingNode",
     "LinearTrendView",
     "LogUniformSampler",
     "LogTrendView",
@@ -134,11 +180,13 @@ __all__ = [
     "MissingnessView",
     "MapTypeNode",
     "ModelInput",
+    "NonSinusoidalWaveNode",
     "NormalSampler",
     "PackedMixtureNode",
     "Parallel",
     "NormalizeView",
     "Observation",
+    "PersistentSampleHoldView",
     "PiecewiseLinearTrendView",
     "Process",
     "ProcessChain",
@@ -149,6 +197,8 @@ __all__ = [
     "QuadraticTrendView",
     "RandIntSampler",
     "RandomWalkNoiseView",
+    "RegimeCouplingNode",
+    "RegimeOUNode",
     "ResolvedPeriodicSignalConfig",
     "ResolvedAionoBasicComponentsPeriodicContract",
     "SawtoothWaveView",
@@ -160,13 +210,18 @@ __all__ = [
     "SetLabelsNode",
     "SigmoidTrendView",
     "SineWaveView",
+    "SpectralGPNode",
+    "SpikeEventNode",
     "SquareWaveView",
     "Scope",
     "Seq",
     "SamplingAggregationView",
     "SingleEventNode",
+    "StepChangepointNode",
+    "StochasticVolNode",
     "SynthPipeline",
     "Switch",
+    "TSINode",
     "TimeJitterNode",
     "TimeShiftNode",
     "AIONO_BASIC_COMPONENTS_BASELINE_SAMPLING_FREQUENCY_HZ",
@@ -184,6 +239,7 @@ __all__ = [
     "WeightedPermutationSampler",
     "View",
     "ViewChain",
+    "build_tier1_root_mixture",
     "make_ptbxl_kernel_bank",
     "make_pqrst_kernel_bank",
     "curriculum_sample_stage_id",
