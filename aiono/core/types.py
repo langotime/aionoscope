@@ -45,12 +45,14 @@ def _validate_non_bool_int(value: Any, *, name: str, minimum: int = 0) -> int:
     return value
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class InterventionSpec:
     """Serializable structural ``do(channel)`` intervention specification.
 
     Forbids arbitrary Python callables so every intervention can be logged in
-    process metadata and replayed deterministically.
+    process metadata and replayed deterministically. Note: ``t_start`` and
+    ``t_end`` are indexed in the time coordinates of the receiving node (for
+    ``CovariateEffectsNode``, pre-crop ``[0, H + L)`` coordinates).
     """
 
     target_channel: int
@@ -60,6 +62,44 @@ class InterventionSpec:
     t_start: int | None = None
     t_end: int | None = None
     node_name: str | None = None
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not InterventionSpec:
+            return NotImplemented
+        same_scalars = (
+            self.target_channel == other.target_channel
+            and self.mode == other.mode
+            and self.value == other.value
+            and self.t_start == other.t_start
+            and self.t_end == other.t_end
+            and self.node_name == other.node_name
+        )
+        if not same_scalars:
+            return False
+        if self.replacement is None and other.replacement is None:
+            return True
+        if self.replacement is None or other.replacement is None:
+            return False
+        return (
+            self.replacement.shape == other.replacement.shape
+            and self.replacement.dtype == other.replacement.dtype
+            and self.replacement.device == other.replacement.device
+            and bool(torch.equal(self.replacement, other.replacement))
+        )
+
+    def to(self, device: torch.device | str) -> InterventionSpec:
+        """Return a copy with ``replacement`` (if any) moved to ``device``."""
+        if self.replacement is None:
+            return self
+        return InterventionSpec(
+            target_channel=self.target_channel,
+            mode=self.mode,
+            value=self.value,
+            replacement=self.replacement.to(device=device),
+            t_start=self.t_start,
+            t_end=self.t_end,
+            node_name=self.node_name,
+        )
 
     def __post_init__(self) -> None:
         """Validate target index, intervention mode, numeric bounds, and replacement shape."""
@@ -94,6 +134,10 @@ class InterventionSpec:
                     "InterventionSpec.replacement must be floating-point or bool, "
                     f"got {self.replacement.dtype}."
                 )
+            if self.replacement.is_floating_point() and not bool(
+                torch.isfinite(self.replacement).all().item()
+            ):
+                raise ValueError("InterventionSpec.replacement values must all be finite.")
         elif self.replacement is not None:
             raise ValueError(
                 f"InterventionSpec.replacement is only valid for mode='replace_tensor', "
@@ -141,7 +185,12 @@ class InterventionSpec:
         }
 
     @classmethod
-    def from_dict(cls, payload: dict[str, Any]) -> InterventionSpec:
+    def from_dict(
+        cls,
+        payload: dict[str, Any],
+        *,
+        device: torch.device | str | None = None,
+    ) -> InterventionSpec:
         """Reconstruct a validated ``InterventionSpec`` from ``to_dict()`` output."""
         if not isinstance(payload, dict):
             raise TypeError(
@@ -162,7 +211,11 @@ class InterventionSpec:
             dtype_name = rep_raw["dtype"]
             if dtype_name not in _TORCH_DTYPE_BY_NAME:
                 raise ValueError(f"Unsupported replacement dtype {dtype_name!r}.")
-            replacement = torch.tensor(rep_raw["data"], dtype=_TORCH_DTYPE_BY_NAME[dtype_name])
+            replacement = torch.tensor(
+                rep_raw["data"],
+                dtype=_TORCH_DTYPE_BY_NAME[dtype_name],
+                device=device,
+            )
             if "shape" in rep_raw and list(replacement.shape) != list(rep_raw["shape"]):
                 raise ValueError(
                     f"Deserialized replacement shape {list(replacement.shape)} "

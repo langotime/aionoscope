@@ -140,7 +140,7 @@ def _check_label_snapshots_unmutated(
 
 
 def _clone_data_value(value: Any) -> Any:
-    """Clone mutable data leaves (Tensor, ChannelContract, EventBatch) for branch isolation."""
+    """Clone mutable data leaves (Tensor, ChannelContract, EventBatch, nested dicts) for branch isolation."""
     if isinstance(value, torch.Tensor):
         return value.detach().clone() if value.requires_grad else value.clone()
     if isinstance(value, ChannelContract):
@@ -162,6 +162,10 @@ def _clone_data_value(value: Any) -> Any:
             schema=value.schema,
             meta=_clone_meta_value(value.meta),
         )
+    if isinstance(value, dict):
+        return {k: _clone_data_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clone_data_value(v) for v in value]
     return value
 
 
@@ -185,6 +189,14 @@ def _data_values_equal(first: Any, second: Any) -> bool:
             and _tensors_equal_nan(first.type_ids, second.type_ids)
             and _tensors_equal_nan(first.params, second.params)
             and _tensors_equal_nan(first.mask, second.mask)
+        )
+    if isinstance(first, dict) and isinstance(second, dict):
+        return set(first.keys()) == set(second.keys()) and all(
+            _data_values_equal(first[k], second[k]) for k in first
+        )
+    if isinstance(first, list) and isinstance(second, list):
+        return len(first) == len(second) and all(
+            _data_values_equal(a, b) for a, b in zip(first, second, strict=True)
         )
     return first is second
 
@@ -296,21 +308,27 @@ def _slice_interventions(
     row_indices: torch.Tensor,
     batch_size: int,
 ) -> InterventionSet | None:
-    """Slice batch-leading ``replace_tensor`` interventions for a packed sub-batch."""
+    """Slice batch-leading ``replace_tensor`` interventions for a packed sub-batch.
+
+    ``permute_batch`` specs are forwarded untouched so upstream packed roots
+    that do not consume interventions do not crash; nodes executing inside a
+    packed sub-batch inspect ``meta['_in_packed_subbatch']`` and fail fast if
+    they attempt to apply ``permute_batch``.
+    """
     if interventions is None:
         return None
     sliced: list[InterventionSpec] = []
     for spec in interventions:
-        if spec.mode == "permute_batch":
-            raise ValueError(
-                "InterventionSpec(mode='permute_batch') cannot be sliced across "
-                "PackedMixtureNode sub-batches."
-            )
         if spec.mode == "replace_tensor" and spec.replacement is not None and spec.replacement.ndim == 2:
             if spec.replacement.shape[0] != batch_size:
                 raise ValueError(
                     f"InterventionSpec.replacement batch dim {spec.replacement.shape[0]} "
                     f"does not match state batch_size={batch_size}."
+                )
+            if _resolve_device(spec.replacement.device) != _resolve_device(row_indices.device):
+                raise ValueError(
+                    f"InterventionSpec.replacement device {spec.replacement.device} "
+                    f"does not match state device {row_indices.device}."
                 )
             sliced.append(
                 InterventionSpec(
@@ -329,13 +347,17 @@ def _slice_interventions(
 
 
 def _slice_value(value: Any, indices: torch.Tensor, batch_size: int) -> Any:
-    """Slice batch-leading tensors, ChannelContract, or EventBatch along dim 0."""
+    """Slice batch-leading tensors, ChannelContract, EventBatch, or nested covariate dicts along dim 0."""
     if isinstance(value, ChannelContract):
         return value.slice_batch(indices)
     if isinstance(value, EventBatch):
         return _slice_event_batch(value, indices)
     if isinstance(value, torch.Tensor) and value.ndim >= 1 and value.shape[0] == batch_size:
         return value[indices]
+    if isinstance(value, dict):
+        return {k: _slice_value(v, indices, batch_size) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_slice_value(v, indices, batch_size) for v in value]
     return value
 
 
@@ -816,6 +838,11 @@ class Switch(ProcessOp):
             for pm_key in sorted(propagated_pm_keys):
                 if pm_key not in target_pm:
                     target_pm.append(pm_key)
+        for branch in all_branches:
+            for mn in branch.meta.get("_matched_intervention_nodes", []):
+                target_mn = merged_meta.setdefault("_matched_intervention_nodes", [])
+                if mn not in target_mn:
+                    target_mn.append(mn)
 
         merged_data = dict(state.data)
         for key in new_keys:
@@ -976,6 +1003,10 @@ class Parallel(ProcessOp):
                     target_pm = merged_meta.setdefault("packed_mixture_keys", [])
                     if qualified_pm not in target_pm:
                         target_pm.append(qualified_pm)
+            for mn in candidate.meta.get("_matched_intervention_nodes", []):
+                target_mn = merged_meta.setdefault("_matched_intervention_nodes", [])
+                if mn not in target_mn:
+                    target_mn.append(mn)
             trace_entries.extend(_new_trace_entries(state.meta, candidate.meta))
 
         return ProcessState(
@@ -1058,6 +1089,10 @@ class Scope(ProcessOp):
                 target_pm = merged_meta.setdefault("packed_mixture_keys", [])
                 if qualified_pm not in target_pm:
                     target_pm.append(qualified_pm)
+        for mn in candidate.meta.get("_matched_intervention_nodes", []):
+            target_mn = merged_meta.setdefault("_matched_intervention_nodes", [])
+            if mn not in target_mn:
+                target_mn.append(mn)
         return ProcessState(
             batch_size=state.batch_size,
             device=state.device,
@@ -1260,6 +1295,7 @@ class PackedMixtureNode(ProcessOp):
                 batch_size,
             )
             sub_meta.setdefault("packed_mixture_keys", []).append(self.family_key)
+            sub_meta["_in_packed_subbatch"] = True
             sub_state = ProcessState(
                 batch_size=active_count,
                 device=device,
@@ -1366,9 +1402,23 @@ class PackedMixtureNode(ProcessOp):
 
             trace_entries.extend(_new_trace_entries(state.meta, candidate.meta))
             provenance_payload: dict[str, Any] = {}
-            for prov_key in ("causal_dag", "cointegration", "regime_coupling", "tier1_params"):
+            for prov_key in (
+                "causal_dag",
+                "cointegration",
+                "regime_coupling",
+                "tier1_params",
+                "covariate_drivers",
+                "covariate_roles",
+                "covariate_effects",
+                "covariate_forecast",
+            ):
                 if prov_key in candidate.meta and prov_key not in state.meta:
                     provenance_payload[prov_key] = _clone_meta_value(candidate.meta[prov_key])
+            # Propagate matched node_name tracking for intervention routing checks.
+            for matched_name in candidate.meta.get("_matched_intervention_nodes", []):
+                target_nodes = merged_meta.setdefault("_matched_intervention_nodes", [])
+                if matched_name not in target_nodes:
+                    target_nodes.append(matched_name)
             if provenance_payload:
                 family_meta[family_name] = {
                     "row_indices": row_indices,
@@ -1477,6 +1527,16 @@ class ProcessGraph(Process):
             interventions=validated_interventions,
         )
         state = self.graph(state, rng=generator)
+
+        matched_nodes = set(state.meta.pop("_matched_intervention_nodes", []))
+        state.meta.pop("_in_packed_subbatch", None)
+        if validated_interventions:
+            for spec in validated_interventions:
+                if spec.node_name is not None and spec.node_name not in matched_nodes:
+                    raise ValueError(
+                        f"InterventionSpec.node_name {spec.node_name!r} did not match any "
+                        f"executed intervention-aware node (matched={sorted(matched_nodes)})."
+                    )
 
         data = state.data
         if "latent" in self.outputs and "latent" not in data:

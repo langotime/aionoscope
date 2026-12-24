@@ -240,6 +240,41 @@ def run_benchmark(
                 ),
             )
 
+            # 3b. Worst-case dense 32-edge CovariateEffectsNode when C=12 (4 targets x 8 genuine drivers)
+            if total_c == 12:
+                dense_roles = tuple("genuine_driver" for _ in range(num_cov))
+                dense_link = LinkedDriversNode(
+                    seq_len=seq_len,
+                    history_len=history_len,
+                    roles=dense_roles,
+                    families=SUPPORTED_DRIVER_FAMILIES,
+                ).to(device)
+                dense_state = dense_link(
+                    ProcessState(
+                        batch_size=batch_size,
+                        device=device,
+                        data={"latent": base_tgt, "channel_contract": tgt_c},
+                        y={},
+                        meta={},
+                    ),
+                    rng=torch.Generator(device=device).manual_seed(42),
+                )
+                dense_eff = CovariateEffectsNode(history_len=history_len, edge_prob=1.0).to(device)
+                _record(
+                    "effect",
+                    "CovariateEffectsNode(32-edge)",
+                    lambda n=dense_eff, s=dense_state: n(
+                        ProcessState(
+                            batch_size=batch_size,
+                            device=device,
+                            data=dict(s.data),
+                            y=dict(s.y),
+                            meta=dict(s.meta),
+                        ),
+                        rng=torch.Generator(device=device).manual_seed(7),
+                    ),
+                )
+
             # 4. CovariateForecastNode
             eff_out = eff_node(
                 ProcessState(

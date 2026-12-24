@@ -196,7 +196,6 @@ def test_do_independent_decoy_is_bit_identical_on_targets_all_modes(mode: str) -
     other_ch = [c for c in range(fact.x.shape[1]) if c != decoy_ch]
     max_other_diff = float((cf.x[:, other_ch, :] - fact.x[:, other_ch, :]).abs().max().item())
     assert max_other_diff == 0.0, f"Expected exact 0.0 diff on non-descendants under mode={mode}."
-    assert cf.meta["process"]["pipeline_seed"] if "pipeline_seed" in cf.meta["process"] else True
     assert cf.meta["pipeline_seed"] == fact.meta["pipeline_seed"]
     assert cf.meta["process"]["interventions"][0]["mode"] == mode
     assert "interventions" not in fact.meta["process"]
@@ -378,13 +377,50 @@ def test_interventions_propagate_through_graph_operators_and_curriculum() -> Non
     assert out_mix.latent is not None
     torch.testing.assert_close(out_mix.latent[:, 1, :], rep, rtol=0.0, atol=0.0)
 
-    # permute_batch is explicitly rejected inside PackedMixtureNode.
+    # permute_batch is explicitly rejected when a packed leaf attempts to apply it.
+    class _StrictLeaf(ProcessOp):
+        def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+            x = torch.randn((state.batch_size, 2, 16), generator=rng, device=state.device)
+            if state.interventions:
+                for spec in state.interventions:
+                    if spec.mode == "permute_batch" and state.meta.get("_in_packed_subbatch"):
+                        raise ValueError("permute_batch forbidden inside PackedMixtureNode sub-batch.")
+                    x = apply_channel_intervention(x, spec)
+            state.data["latent"] = x
+            return state
+
+    strict_mix = ProcessGraph(
+        name="StrictMixInt",
+        outputs={"latent"},
+        graph=[PackedMixtureNode(families={"a": _StrictLeaf(), "b": _StrictLeaf()}, output_keys={"latent"})],
+    )
     with pytest.raises(ValueError, match="permute_batch"):
-        proc_mix(
+        strict_mix(
             8,
             torch.device("cpu"),
             rng=torch.Generator().manual_seed(5),
             interventions=(InterventionSpec(target_channel=1, mode="permute_batch"),),
+        )
+
+    # permute_batch SUCCEEDS on build_tier1_covariate_pipeline when targeting downstream CovariateEffectsNode!
+    cov_pipe = build_tier1_covariate_pipeline(seq_len=64, history_len=32, num_targets=2, num_covariates=5)
+    cov_fact = cov_pipe(batch_size=8, device=torch.device("cpu"), batch_seed=19)["clean"]
+    cov_perm = cov_pipe(
+        batch_size=8,
+        device=torch.device("cpu"),
+        batch_seed=19,
+        interventions=(InterventionSpec(target_channel=6, mode="permute_batch"),),
+    )["clean"]
+    assert float((cov_perm.x[:, :2, :] - cov_fact.x[:, :2, :]).abs().max().item()) == 0.0
+    assert float((cov_perm.x[:, 6, :] - cov_fact.x[:, 6, :]).abs().max().item()) > 0.0
+
+    # Typo in node_name fails fast instead of silently returning factual output.
+    with pytest.raises(ValueError, match="did not match"):
+        cov_pipe(
+            batch_size=8,
+            device=torch.device("cpu"),
+            batch_seed=19,
+            interventions=(InterventionSpec(target_channel=6, mode="zero", node_name="typo_node"),),
         )
 
     # Switch / Parallel / Scope propagate interventions cleanly.
@@ -488,3 +524,78 @@ def test_tier1_covariate_pipeline_end_to_end_interventions() -> None:
     )["clean"]
     assert float((cf_decoy.x[:, :2, :] - fact.x[:, :2, :]).abs().max().item()) == 0.0
     assert float((cf_decoy.x[:, 6, :] - fact.x[:, 6, :]).abs().max().item()) > 0.0
+
+
+def test_review_regressions_binary_invalidation_scm_guard_packed_link_and_equality() -> None:
+    # 1. InterventionSpec equality safe for replace_tensor, rejects NaN, supports .to(device).
+    rep = torch.zeros((2, 4), dtype=torch.float32)
+    s_a = InterventionSpec(target_channel=0, mode="replace_tensor", replacement=rep.clone())
+    s_b = InterventionSpec(target_channel=0, mode="replace_tensor", replacement=rep.clone())
+    assert s_a == s_b
+    assert s_a.to("cpu") == s_b
+    with pytest.raises(ValueError, match="finite"):
+        InterventionSpec(target_channel=0, mode="replace_tensor", replacement=torch.tensor([0.0, float("nan")]))
+
+    # 2. Non-binary intervention clears is_binary on transformed channel.
+    pipe_bin = _make_fixed_pipeline(
+        seq_len=64,
+        history_len=32,
+        num_targets=1,
+        roles=("genuine_driver", "independent_decoy"),
+        channel_families=("promo", "promo"),
+    )
+    cf_nonbin = pipe_bin(
+        batch_size=8,
+        device=torch.device("cpu"),
+        batch_seed=17,
+        interventions=(InterventionSpec(target_channel=1, mode="constant", value=9.0),),
+    )["clean"]
+    assert cf_nonbin.contract is not None
+    assert not bool(cf_nonbin.contract.is_binary[:, 1].any().item())
+    assert bool(cf_nonbin.contract.is_binary[:, 2].all().item())
+
+    # 3. do(target) fails fast downstream of CausalLaggedSCMNode.
+    pipe_scm = build_tier1_covariate_pipeline(seq_len=64, history_len=32, num_targets=2, num_covariates=5, with_coupling=True)
+    with pytest.raises(ValueError, match="CausalLaggedSCMNode"):
+        # Use a batch_seed where at least one row selects scm coupling family.
+        for seed in range(1, 30):
+            pipe_scm(
+                batch_size=16,
+                device=torch.device("cpu"),
+                batch_seed=seed,
+                interventions=(InterventionSpec(target_channel=0, mode="shift", value=5.0),),
+            )
+
+    # 4. CovariateEffectsNode inside PackedMixtureNode slices nested _covariate_link_state cleanly.
+    class _UnitTarget(ProcessOp):
+        def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+            x = torch.randn((state.batch_size, 2, 96), generator=rng, device=state.device)
+            state.data["latent"] = x
+            state.data["channel_contract"] = ChannelContract.default_univariate(
+                state.batch_size, 2, 96, state.device
+            )
+            return state
+
+    packed_cov = ProcessGraph(
+        name="PackedCovEffects",
+        outputs={"latent", "channel_contract"},
+        graph=[
+            _UnitTarget(),
+            LinkedDriversNode(seq_len=64, history_len=32, roles=SUPPORTED_COVARIATE_ROLES),
+            PackedMixtureNode(
+                families={
+                    "add": CovariateEffectsNode(history_len=32, modes=("additive_shift",)),
+                    "reb": CovariateEffectsNode(history_len=32, modes=("rebound",)),
+                },
+                output_keys={"latent", "channel_contract"},
+                family_key="eff_fam",
+                history_len=32,
+            ),
+        ],
+    )
+    ls = packed_cov(16, torch.device("cpu"), rng=torch.Generator().manual_seed(13))
+    assert ls.latent is not None and ls.latent.shape == (16, 7, 96)
+    assert torch.isfinite(ls.latent).all()
+    assert "covariate_effects" in next(
+        iter(ls.meta["packed_mixtures"]["eff_fam"]["family_meta"].values())
+    )

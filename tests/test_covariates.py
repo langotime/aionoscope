@@ -353,7 +353,7 @@ def test_future_cutoff_view_and_model_input_masking() -> None:
 def test_shuffle_covariates_matched_both_modes_and_fail_fast() -> None:
     pipe = build_tier1_covariate_pipeline(
         seq_len=32,
-        history_len=16,
+        history_len=32,
         num_targets=2,
         num_covariates=5,
         origin_frac_range=(0.5, 0.5),
@@ -449,7 +449,7 @@ def test_causality_suffix_perturbations_phase2_operators() -> None:
         known_future_mask=torch.tensor([[False, False, True, True]]).expand(batch_size, 4).contiguous(),
         origin=origin,
     )
-    fcast = CovariateForecastNode()
+    fcast = CovariateForecastNode(keep_exact_families=())
     assert_causal_operator(
         lambda sig, rng: fcast(
             ProcessState(
@@ -494,3 +494,225 @@ def test_tier1_covariate_pipeline_replay_and_cutoff() -> None:
     )
     mi = ModelInput.from_observation(b1["cutoff"])
     assert torch.isfinite(mi.x).all()
+
+
+def test_review_regressions_flat_prefix_indirect_causality_decoy_matching_and_derangement() -> None:
+    # 1. Flat-prefix continuous drivers (step/setpoint/price/gauss) stay bounded (no 1e-4 blowup).
+    for fam in ("step", "setpoint", "price", "gauss"):
+        pipe = ProcessGraph(
+            name=f"FlatPrefix_{fam}",
+            outputs={"latent", "channel_contract"},
+            graph=[
+                _StaticTargets(num_targets=1, total_len=64 + 512),
+                CovariateDriversNode(
+                    seq_len=512,
+                    history_len=64,
+                    num_covariates=1,
+                    families=(fam,),
+                    channel_families=(fam,),
+                ),
+                CovariateEffectsNode(history_len=64, modes=("additive_shift", "rebound")),
+                HistoryCropNode(history_len=64),
+            ],
+        )
+        ls = pipe(64, torch.device("cpu"), rng=torch.Generator().manual_seed(11))
+        assert ls.latent is not None
+        max_abs = float(ls.latent[:, 0, :].abs().max().item())
+        assert max_abs < 50.0, f"Expected bounded magnitude for {fam}, got max_abs={max_abs:.2f}."
+
+    # 2. Past-only indirect_cause NEVER leaks future values through intermediate lead!
+    def _run_linked(sig: torch.Tensor, rng: torch.Generator) -> torch.Tensor:
+        # Perturb ONLY indirect_cause (ch 3) at t >= origin=64
+        batch_size = sig.shape[0]
+        origin = torch.full((batch_size,), 64, dtype=torch.int64)
+        tgt = torch.zeros((batch_size, 1, 96))
+        tgt_c = ChannelContract.default_univariate(batch_size, 1, 96, "cpu").replace(
+            origin=origin, future_cutoff=origin[:, None]
+        )
+        st = ProcessState(
+            batch_size=batch_size,
+            device=torch.device("cpu"),
+            data={"latent": tgt, "channel_contract": tgt_c},
+            y={},
+            meta={},
+        )
+        LinkedDriversNode(
+            seq_len=64,
+            history_len=32,
+            roles=("genuine_driver", "indirect_cause"),
+            families=("gauss",),
+            channel_families=("gauss", "gauss"),
+            known_future_override=(True, False),  # intermediate requests True, parent is False!
+            indirect_lag_range=(1, 1),
+            origin_frac_range=(0.5, 0.5),
+        )(st, rng=rng)
+        # Inject suffix-perturbed indirect_cause while verifying availability constraint propagated.
+        assert not bool(st.data["covariate_contract"].known_future_mask[:, 0].any().item())
+        cov = st.data["covariates"].clone()
+        cov[:, 1, :] = sig[:, 0, :]
+        st.data["covariates"] = cov
+        CovariateEffectsNode(
+            history_len=32, modes=("additive_shift",), enable_lead=True, lead_prob=1.0, max_lead=6
+        )(st, rng=rng)
+        return st.data["latent"][:, 0, :]
+
+    probe = torch.randn((4, 1, 96), generator=torch.Generator().manual_seed(5))
+    assert_causal_operator(_run_linked, probe, origins=64, seed=42)
+
+    # 3. Default 5-role genuine_driver and independent_decoy have matched std (no indirect variance leak).
+    st_match = ProcessState(
+        batch_size=256,
+        device=torch.device("cpu"),
+        data={"latent": torch.randn(256, 2, 96)},
+        y={},
+        meta={},
+    )
+    LinkedDriversNode(
+        seq_len=64,
+        history_len=32,
+        roles=SUPPORTED_COVARIATE_ROLES,
+        families=("price", "step", "gauss"),
+        channel_families=("price", "step", "step", "gauss", "price"),
+    )(st_match, rng=torch.Generator().manual_seed(3))
+    drv = st_match.data["covariates"]
+    gen_std = float(drv[:, 0, :].std().item())
+    dec_std = float(drv[:, 4, :].std().item())
+    assert abs(gen_std - dec_std) / max(gen_std, 1e-6) < 0.15
+
+    # 4. rare_precedent places historical events inside visible [H, origin) window (post-crop).
+    st_rare_vis = ProcessState(
+        batch_size=64,
+        device=torch.device("cpu"),
+        data={"latent": torch.randn(64, 1, 192)},
+        y={},
+        meta={},
+    )
+    LinkedDriversNode(
+        seq_len=128,
+        history_len=64,
+        roles=("genuine_driver", "independent_decoy"),
+        families=("rare_precedent",),
+        channel_families=("rare_precedent", "rare_precedent"),
+        rare_count_range=(1, 1),
+        rare_width_range=(2, 2),
+        rare_post_prob=0.0,
+        origin_frac_range=(0.5, 0.5),
+    )(st_rare_vis, rng=torch.Generator().manual_seed(9))
+    vis_hist = st_rare_vis.data["covariates"][:, 0, 64:128]
+    assert bool((vis_hist.sum(dim=-1) > 0).all().item())
+
+    # 5. Standalone CovariateDriversNode -> CovariateForecastNode preserves exact price/schedule/setpoint!
+    st_alone = ProcessGraph(
+        name="AloneForecast",
+        outputs={"latent"},
+        graph=[
+            CovariateDriversNode(
+                seq_len=64,
+                history_len=32,
+                num_covariates=3,
+                families=("gauss", "price", "setpoint"),
+                channel_families=("gauss", "price", "setpoint"),
+                known_future_mask=(True, True, True),
+                origin_frac_range=(0.5, 0.5),
+            ),
+            CovariateForecastNode(
+                in_key="covariates",
+                contract_key="covariate_contract",
+                out_key="latent",
+                sigma_base_range=(0.5, 0.5),
+            ),
+        ],
+    )
+    st_alone_ref = ProcessGraph(
+        name="AloneRef",
+        outputs={"latent"},
+        graph=[
+            CovariateDriversNode(
+                seq_len=64,
+                history_len=32,
+                num_covariates=3,
+                families=("gauss", "price", "setpoint"),
+                channel_families=("gauss", "price", "setpoint"),
+                known_future_mask=(True, True, True),
+                origin_frac_range=(0.5, 0.5),
+            ),
+            CovariateForecastNode(
+                in_key="covariates",
+                contract_key="covariate_contract",
+                out_key="latent",
+                sigma_base_range=(0.0, 0.0),
+                gain_range=(1.0, 1.0),
+                offset_range=(0.0, 0.0),
+            ),
+        ],
+    )
+    a_noisy = st_alone(8, torch.device("cpu"), rng=torch.Generator().manual_seed(22))
+    a_ref = st_alone_ref(8, torch.device("cpu"), rng=torch.Generator().manual_seed(22))
+    assert a_noisy.latent is not None and a_ref.latent is not None
+    torch.testing.assert_close(a_noisy.latent[:, [1, 2], :], a_ref.latent[:, [1, 2], :], rtol=0.0, atol=0.0)
+    assert float((a_noisy.latent[:, 0, 64:] - a_ref.latent[:, 0, 64:]).abs().max().item()) > 0.1
+
+    # 6. covariates_only_stratified uses derangements (100% of eligible rows truly displaced).
+    pipe_der = build_tier1_covariate_pipeline(
+        seq_len=32, history_len=32, num_targets=1, roles=("genuine_driver", "independent_decoy"),
+        driver_families=("gauss",), origin_frac_range=(0.5, 0.5),
+    )
+    obs_der = pipe_der(batch_size=4, device=torch.device("cpu"), batch_seed=0)["clean"]
+    # Force identical contract masks across all 4 rows for one stratum of size 4.
+    assert obs_der.contract is not None
+    c_same = obs_der.contract.replace(
+        known_future_mask=torch.zeros_like(obs_der.contract.known_future_mask),
+        is_binary=torch.zeros_like(obs_der.contract.is_binary),
+        future_cutoff=obs_der.contract.origin[:, None].expand_as(obs_der.contract.future_cutoff),
+    )
+    obs_same = obs_der.with_updates(contract=c_same)
+    shuf_der = shuffle_covariates_matched(
+        obs_same, rng=torch.Generator().manual_seed(0), mode="covariates_only_stratified"
+    )
+    assert shuf_der.meta["control"]["num_shuffled_rows"] == 4
+    assert shuf_der.meta["control"]["shuffled_fraction"] == 1.0
+    for b in range(4):
+        assert float((shuf_der.x[b, 1:, :] - obs_same.x[b, 1:, :]).abs().max().item()) > 0.0
+
+    # 7. per_channel_independent preserves origin alignment on variable-origin batches.
+    obs_var = obs_der.with_updates(
+        contract=c_same.replace(
+            origin=torch.tensor([10, 10, 22, 22], dtype=torch.int64),
+            future_cutoff=torch.tensor([10, 10, 22, 22], dtype=torch.int64)[:, None].expand(4, 3),
+        )
+    )
+    shuf_ind_var = shuffle_covariates_matched(
+        obs_var, rng=torch.Generator().manual_seed(3), mode="per_channel_independent"
+    )
+    assert shuf_ind_var.contract is not None
+    assert bool((shuf_ind_var.contract.future_cutoff == shuf_ind_var.contract.origin[:, None]).all().item())
+
+    # 8. Invalid lead positions produce zero jump (neutral value) on constant price=1.0.
+    batch_size, total_len = 2, 64
+    origin = torch.full((batch_size,), 32, dtype=torch.int64)
+    st_lead = ProcessState(
+        batch_size=batch_size,
+        device=torch.device("cpu"),
+        data={
+            "latent": torch.zeros((batch_size, 1, total_len)),
+            "channel_contract": ChannelContract.default_univariate(batch_size, 1, total_len, "cpu").replace(
+                origin=origin, future_cutoff=origin[:, None]
+            ),
+            "covariates": torch.ones((batch_size, 1, total_len)),
+            "covariate_contract": ChannelContract(
+                channel_mask=torch.ones((batch_size, 1), dtype=torch.bool),
+                target_mask=torch.zeros((batch_size, 1), dtype=torch.bool),
+                known_future_mask=torch.ones((batch_size, 1), dtype=torch.bool),
+                is_binary=torch.zeros((batch_size, 1), dtype=torch.bool),
+                obs_mask=torch.ones((batch_size, 1, total_len), dtype=torch.bool),
+                origin=origin,
+                future_cutoff=torch.full((batch_size, 1), total_len, dtype=torch.int64),
+            ),
+        },
+        y={},
+        meta={},
+    )
+    CovariateEffectsNode(
+        history_len=32, modes=("additive_shift",), enable_lead=True, lead_prob=1.0, max_lead=1
+    )(st_lead, rng=torch.Generator().manual_seed(1))
+    assert float(st_lead.data["latent"][0, 0, -1].item()) == 0.0
