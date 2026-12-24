@@ -3,7 +3,12 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from ..core.rng import rng_make_generator, rng_split
+from ..core.rng import (
+    rng_is_initial_state,
+    rng_make_generator,
+    rng_split,
+    rng_split_from_seed,
+)
 from ..core.types import Observation
 from ..processes.base import Process
 from ..views.base import View, ViewChain
@@ -53,26 +58,66 @@ class SynthPipeline(nn.Module):
         batch_size: int,
         device: torch.device,
         rng: torch.Generator | None = None,
+        *,
+        batch_seed: int | None = None,
     ) -> dict[str, Observation]:
         """Generate a batch of synthetic observations.
 
         Args:
             batch_size: The number of samples to generate.
             device: The torch device to use for generation.
-            rng: An optional `torch.Generator` for reproducibility. If `None`, a
-                new generator is created with a time-based seed.
+            rng: An optional `torch.Generator` for reproducibility. A freshly
+                seeded generator preserves the exact v1 `rng_split` sequence;
+                reusing an already-advanced generator draws a fresh replayable
+                `pipeline_seed` via `rng_split_from_seed`.
+            batch_seed: Optional explicit non-negative integer seed enabling
+                sync-free counter-based `rng_split_from_seed` execution. Cannot
+                be combined with `rng`.
 
         Returns:
             A dictionary where keys are view names and values are `Observation`
             objects. Each observation contains the synthesized signal `x` of
             shape `[B, C, L]`, along with labels and metadata.
         """
-        generator, seed, _ = rng_make_generator(rng=rng, device=device)
-        child_generators = rng_split(
-            rng=generator,
-            num_children=1 + len(self.views),
-            device=device,
-        )
+        if rng is not None and batch_seed is not None:
+            raise ValueError("Provide either rng or batch_seed to SynthPipeline.forward, not both.")
+
+        num_children = 1 + len(self.views)
+        if batch_seed is not None:
+            if isinstance(batch_seed, bool) or not isinstance(batch_seed, int):
+                raise TypeError(f"batch_seed must be an int, got {type(batch_seed).__name__}.")
+            if batch_seed < 0:
+                raise ValueError(f"batch_seed must be non-negative, got {batch_seed}.")
+            seed = batch_seed
+            child_generators = rng_split_from_seed(
+                seed=seed,
+                num_children=num_children,
+                device=device,
+            )
+        else:
+            generator, seed, created = rng_make_generator(rng=rng, device=device)
+            if not created and not rng_is_initial_state(generator):
+                seed = int(
+                    torch.randint(
+                        low=0,
+                        high=2**63 - 1,
+                        size=(1,),
+                        generator=generator,
+                        device=device,
+                        dtype=torch.int64,
+                    ).item()
+                )
+                child_generators = rng_split_from_seed(
+                    seed=seed,
+                    num_children=num_children,
+                    device=device,
+                )
+            else:
+                child_generators = rng_split(
+                    rng=generator,
+                    num_children=num_children,
+                    device=device,
+                )
 
         process_rng = child_generators[0]
         view_rngs = child_generators[1:]
