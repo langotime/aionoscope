@@ -101,6 +101,7 @@ Recommended reading order:
 *   `examples/09_ptbxl_rhythm_12.py`, `examples/10_ptbxl_form_19.py`, `examples/11_ptbxl_diagnostic_44.py`: PTB-XL rhythm/form/diagnostic slices over the same `y["scp"]` tensor.
 *   `examples/12_multivariate_contract.py`: v2 multivariate `PackedMixtureNode` + `DenseLatentView` + `ChannelContract` + `ModelInput` + multi-worker `SynthBatchIterableDataset`.
 *   `examples/13_tier1_gpu_multivariate.py`: Phase 1 Tier-1 online GPU root mixture + causal couplings + `HistoryCropNode` + artifact views.
+*   `examples/14_covariates_and_interventions.py`: Phase 2 covariates, 5 hidden causal roles, `CovariateForecastNode`, `FutureCutoffView`, structural `do(channel)` interventions, and matched shuffle null controls.
 
 ### Component selection examples (06–08)
 
@@ -441,6 +442,37 @@ Phase 1 adds pure-PyTorch GPU generators emitting `[B, C, H + L]` signals (`H = 
 *   **Artifact views (`aiono.views.artifacts`)**: `CorrelatedDropoutView` (point, block, and correlated multi-channel outages updating `obs_mask`, defaulting to `fill_mode="nan"`), `PersistentSampleHoldView` (`cummax + gather` multi-step/mixed-rate hold, defaulting to `mark_held_observed=False` so upstream dropout masks stay visible; leaving v1 `MissingnessView` untouched), and `DiscretizationView` (`uniform`, `fixed_quantile`, strictly causal expanding `cummin`/`cummax` `causal_quantile`, `power_law` plus causal staircases/freezes/duty cycles; skips value quantization on declared `is_binary` channels and never flips `is_binary` to `True`).
 
 Benchmark with `uv run python -m scripts.bench_phase1_tier1 --device cuda --batch-size 256 --channels 1 4 12 --lengths 512 2048 --history-len 64`. See `examples/13_tier1_gpu_multivariate.py` and matching notebook `examples/13_tier1_gpu_multivariate.ipynb` for a runnable end-to-end pipeline.
+
+## Covariates, Causal Roles & Structural Interventions (v2 Phase 2)
+
+Phase 2 adds pure-PyTorch GPU covariate drivers, 5 hidden causal roles, unified causal covariate effects, post-origin issued-vs-true forecast error (`ForecastSpec` configuration contract implemented by `CovariateForecastNode`), `FutureCutoffView`, serializable structural `do(channel)` interventions, and matched derangement null controls while preserving strict model-visible availability vs. hidden causal role separation:
+
+*   **Structural interventions (`aiono.core.types`)**: Pass `interventions=(InterventionSpec(...),)` (modes: `zero`, `constant`, `scale`, `shift`, `replace_tensor` requiring finite values, `permute_batch`; JSON-serializable via `to_dict()` / `from_dict(..., device=...)`; `.to(device)` supported; no arbitrary Python callables) to `SynthPipeline`, `ProcessGraph` (failing fast on unmatched `node_name`), or `CurriculumProcess`. `t_start`/`t_end` are in the receiving node's coordinates (`[0, H + L)` inside `CovariateEffectsNode`). `PackedMixtureNode` slices 2-D `replace_tensor` specs and nested `_covariate_link_state` dicts across active rows, forwards `permute_batch` only to downstream non-packed nodes, and rejects `permute_batch` inside packed sub-batches. Specs are logged with `include_replacement=False` under `meta["process"]["interventions"]` and never enter `ModelInput`.
+*   **Driver families & causal roles (`aiono.processes.covariates`)**:
+    *   `CovariateDriversNode`: 9 vectorized GPU driver families (`step`, `gauss`, `piecewise`, `promo`, `price`, `schedule`, `setpoint`, `rare_precedent` with matched prevalence placed in visible `[H, origin)` when space permits, and recoverable `calendar` Fourier harmonics enforcing `period <= L / 2` with unit-amplitude Nyquist `period == 2`), explicit `is_binary` tags (`promo`, `schedule`, `rare_precedent`), analytical family scales, and authoritative process-owned `origin: int64[B]`.
+    *   `LinkedDriversNode`: generates matched-marginal covariates across `genuine_driver`, `confounded_proxy`, `consequence` (**hard ban:** `known_future_mask=False`), `indirect_cause` (variance-preserving mix propagating parent `known_future`/`future_cutoff` bounds and clearing `exact_mask`), and `independent_decoy` (matched family, availability, rare-event frequency, and variance-preserving pseudo-indirect mix when forced onto an intermediate). Per-row `uncoupled_calendar_mask` logs uncoupled `calendar` channels explicitly as `independent_decoy`. Default role ordering is fixed for controlled diagnostics; permute covariate indices explicitly during pretraining if position invariance is required.
+*   **Effects & ForecastSpec**: `CovariateEffectsNode` is fully vectorized over `[B, C_tgt, G, T]`, unifying `additive_shift`, `multiplicative_closure`, `capacity_clip`, area-normalized `rebound` (via batched `blelloch_affine_scan`), and `pairwise_gate`, masking padded channels, using mechanism-neutral zeros for invalid anticipation/lag bounds, restricting `lead` anticipation strictly to `known_future_mask=True` within `future_cutoff`, validating `history_len` against the maximum summed causal lag path, and using analytical family scales (or safe prefix-`H` fallback `std > 0.1` else `1.0`). Non-`{0, 1}` interventions and confounders clear `is_binary`; `do(target)` fails fast downstream of `CausalLaggedSCMNode` (pass `with_coupling=False` for direct `do(target)` experiments). Non-descendants remain bit-identical (`0.0` diff under `do(independent_decoy)`). `CovariateForecastNode` adds lead-growing AR(1) error + `gain`/`offset` post-origin strictly on continuous `known_future` covariates (resolving exact `schedule`/`price`/`setpoint` exemptions across combined, standalone, and packed paths, and failing fast if requested without driver-family metadata).
+*   **FutureCutoffView & null controls**: `FutureCutoffView(p_future_cut=...)` (`aiono.views.artifacts`) truncates `contract.future_cutoff` and clears `contract.obs_mask` past the cutoff without altering `Observation.x`, ensuring `ModelInput.from_observation` zero-masks post-cutoff positions. `shuffle_covariates_matched(obs, rng=..., mode=..., min_shuffled_fraction=0.0)` (`aiono.core.controls`) uses batched fixed-point-free single-cycle derangements (zero per-stratum GPU syncs) for both `per_channel_independent` (origin-stratified so cutoffs/errors never cross `origin`) and `covariates_only_stratified` (within matched `(origin, channel_signature)` strata while preserving targets and `origin`; note variable random origins require larger batches or discrete/shared origins to avoid singleton strata).
+*   **Convenience builder & example**: Use `build_tier1_covariate_pipeline(...)` or see `examples/14_covariates_and_interventions.py` and matching notebook `examples/14_covariates_and_interventions.ipynb`.
+
+### H100 80GB Benchmark (`B=256`, `H=64`, PyTorch `2.9.1+cu128`, Nebius `aijob-e00de0vgafbwqdjqg0`)
+
+Measured after the 3-seat review vectorization & batched derangement pass via `uv run python -m scripts.bench_phase2_covariates --device cuda --batch-size 256 --channels 4 12 --lengths 512 2048 --history-len 64 --warmup 5 --iters 20` on non-spot `NVIDIA H100 80GB HBM3` (`194/194` CUDA pytest passing):
+
+| Operator | C=4 (1+3), L=512 | C=4 (1+3), L=2048 | C=12 (4+8), L=512 | C=12 (4+8), L=2048 |
+| --- | ---: | ---: | ---: | ---: |
+| `CovariateDriversNode` | 2.880 ms (24.2 MiB) | 2.942 ms (96.2 MiB) | 2.905 ms (96.5 MiB) | 3.507 ms (298.5 MiB) |
+| `LinkedDriversNode` | 3.920 ms (24.9 MiB) | 3.917 ms (98.6 MiB) | 5.432 ms (99.3 MiB) | 6.222 ms (308.9 MiB) |
+| `CovariateEffectsNode(factual)` | 3.287 ms (27.9 MiB) | 3.219 ms (111.1 MiB) | 3.277 ms (203.9 MiB) | 3.672 ms (686.1 MiB) |
+| `CovariateEffectsNode(do_driver)` | 3.317 ms (28.5 MiB) | 3.351 ms (111.1 MiB) | 3.429 ms (203.4 MiB) | 3.794 ms (686.1 MiB) |
+| `CovariateEffectsNode(32-edge)` | — | — | 3.169 ms (632.6 MiB) | 8.107 ms (2257.0 MiB) |
+| `CovariateForecastNode` | 0.860 ms (25.8 MiB) | 0.961 ms (102.3 MiB) | 0.892 ms (93.7 MiB) | 1.350 ms (357.9 MiB) |
+| `FutureCutoffView(p=0.5)` | 0.387 ms (10.3 MiB) | 0.359 ms (39.3 MiB) | 0.400 ms (40.0 MiB) | 0.413 ms (173.5 MiB) |
+| `FullPhase2Pipeline+ModelInput` | 28.208 ms (36.8 MiB) | 29.226 ms (136.3 MiB) | 44.709 ms (236.5 MiB) | 47.949 ms (775.6 MiB) |
+| `FullPhase2Pipeline+do(driver)` | 27.895 ms (38.1 MiB) | 29.315 ms (136.3 MiB) | 45.015 ms (236.5 MiB) | 47.383 ms (775.8 MiB) |
+| `shuffle_covariates_matched(indep)` | 0.674 ms (11.3 MiB) | 0.526 ms (43.4 MiB) | 1.326 ms (74.7 MiB) | 0.927 ms (185.5 MiB) |
+
+Speedups vs. initial `b42d3b0` H100 run (`aijob-e00edx487r3f7ccrgg`): `CovariateEffectsNode` at `C=12 (4+8)` improved **4.2×** (`13.737 → 3.277 ms` at `L=512`, `14.516 → 3.672 ms` at `L=2048`), `FullPhase2Pipeline+ModelInput` at `C=12` dropped **`54.89 → 44.71 ms`** (`L=512`) and **`57.58 → 47.95 ms`** (`L=2048`), and batched derangements kept `shuffle_covariates_matched(indep)` at **`0.53–1.33 ms`** (vs. `148.65 ms` pre-batching in `aijob-e00bys451f26rsjk7y`).
 
 ## PTB-XL SCP Labels (ECGProcess)
 

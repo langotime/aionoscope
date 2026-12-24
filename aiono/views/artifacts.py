@@ -688,3 +688,114 @@ class DiscretizationView(View):
         if contract_dropped:
             meta["contract_dropped"] = True
         return input_state.with_updates(x=out_x, meta=meta, contract=out_contract)
+
+
+class FutureCutoffView(View):
+    """Randomly truncate ``known_future`` covariate availability past ``origin``.
+
+    With per-channel probability ``p_future_cut``, selects a cutoff
+    ``c in [origin + min_future_len, existing_cutoff]`` (strictly truncating
+    whenever ``existing_cutoff > origin + min_future_len``), updates
+    ``contract.future_cutoff``, and clears ``contract.obs_mask`` for
+    ``t >= c`` on truncated ``known_future`` channels. Leaves ``Observation.x``
+    unchanged so ``ModelInput.from_observation`` masks unavailable positions
+    while retaining ground truth on the ``Observation``.
+    """
+
+    def __init__(
+        self,
+        *,
+        p_future_cut: SamplerLike[float] = 0.0,
+        min_future_len: int = 0,
+    ) -> None:
+        super().__init__()
+        self.p_future_cut_sampler = sampler_from_value(p_future_cut, name="p_future_cut")
+        _validate_prob_sampler(self.p_future_cut_sampler, name="p_future_cut")
+        if isinstance(min_future_len, bool) or not isinstance(min_future_len, int):
+            raise TypeError(
+                f"min_future_len must be an int, got {type(min_future_len).__name__}."
+            )
+        if min_future_len < 0:
+            raise ValueError(f"min_future_len must be non-negative, got {min_future_len}.")
+        self.min_future_len = min_future_len
+
+    def forward(
+        self,
+        input_state: LatentState | Observation,
+        *,
+        rng: torch.Generator | None = None,
+    ) -> Observation:
+        """Update ``contract.future_cutoff`` and ``contract.obs_mask`` for future-known channels."""
+        if isinstance(input_state, LatentState):
+            raise TypeError("FutureCutoffView expects an Observation, got LatentState.")
+        process_meta = utils_extract_process_meta(input_state.meta)
+        _check_input_firewall(input_state.meta, name="FutureCutoffView")
+        signal = input_state.x  # [B, C, L]
+        if signal.ndim != 3:
+            raise ValueError(
+                f"FutureCutoffView expects x with shape [B, C, L], got {tuple(signal.shape)}."
+            )
+        contract = input_state.contract
+        if contract is None:
+            raise ValueError("FutureCutoffView requires an Observation with a ChannelContract.")
+        contract.validate_for_signal(signal, name="FutureCutoffView")
+
+        batch_size, channels, seq_len = signal.shape
+        device = signal.device
+        generator, seed, _ = rng_make_generator(rng=rng, device=device)
+
+        cut_p = sampler_sample(
+            sampler=self.p_future_cut_sampler,
+            shape=(batch_size,),
+            rng=generator,
+            device=device,
+            dtype=torch.float32,
+            name="p_future_cut",
+        )  # [B]
+        if not isinstance(self.p_future_cut_sampler, ConstantSampler) and torch.any(
+            (cut_p < 0.0) | (cut_p > 1.0)
+        ):
+            raise ValueError("p_future_cut must lie in [0, 1].")
+
+        eligible = contract.channel_mask & contract.known_future_mask  # [B, C]
+        draw = torch.rand((batch_size, channels), generator=generator, device=device)  # [B, C]
+        do_cut = eligible & (draw < cut_p[:, None])  # [B, C]
+
+        existing = contract.future_cutoff  # [B, C]
+        low = torch.minimum(
+            contract.origin[:, None] + self.min_future_len,
+            existing,
+        ).clamp(min=0)  # [B, C]
+        span = (existing - low).clamp(min=0)  # [B, C]
+        u_cut = torch.rand((batch_size, channels), generator=generator, device=device)  # [B, C]
+        # Sample in [low, existing - 1] whenever span > 0 so cutting genuinely truncates.
+        sampled_offset = torch.floor(u_cut * span.to(dtype=torch.float32)).to(dtype=torch.int64)
+        sampled_cutoff = torch.where(
+            span > 0,
+            torch.minimum(low + sampled_offset, existing - 1),
+            existing,
+        )  # [B, C]
+        new_cutoff = torch.where(do_cut, sampled_cutoff, existing)  # [B, C]
+
+        time_idx = torch.arange(seq_len, device=device, dtype=torch.int64)[None, None, :]  # [1, 1, L]
+        post_cut = eligible[:, :, None] & (time_idx >= new_cutoff[:, :, None])  # [B, C, L]
+        new_obs_mask = contract.obs_mask & ~post_cut  # [B, C, L]
+
+        out_contract = contract.replace(
+            obs_mask=new_obs_mask,
+            future_cutoff=new_cutoff,
+        )
+        meta = {
+            "view": "FutureCutoffView",
+            "seed": seed,
+            "min_future_len": self.min_future_len,
+            "samples": {
+                "p_future_cut": cut_p,
+                "future_cutoff": new_cutoff,
+            },
+            "spec": {
+                "p_future_cut": self.p_future_cut_sampler.spec(),
+            },
+            "process": process_meta,
+        }
+        return input_state.with_updates(meta=meta, contract=out_contract)

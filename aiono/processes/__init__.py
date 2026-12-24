@@ -37,6 +37,20 @@ from .coupling import (
     LinearFactorCouplingNode,
     RegimeCouplingNode,
 )
+from .covariates import (
+    BINARY_DRIVER_FAMILIES,
+    CONTINUOUS_DRIVER_FAMILIES,
+    COVARIATE_ROLE_TO_ID,
+    EXACT_FORECAST_FAMILIES,
+    SUPPORTED_COVARIATE_ROLES,
+    SUPPORTED_DRIVER_FAMILIES,
+    CovariateDriversNode,
+    CovariateEffectsNode,
+    CovariateForecastNode,
+    LinkedDriversNode,
+    SUPPORTED_EFFECT_MODES,
+    build_tier1_covariate_pipeline,
+)
 from .ecg import ECGProcess, ECGRhythmParams, ECGMorphologyParams
 from .gp import SpectralGPNode
 from .pulse_train import PulseTrainProcess
@@ -61,9 +75,15 @@ from .trend_season import TrendSeasonAnomalyProcess
 __all__ = [
     "AdditiveETSNode",
     "AnalyticMorphPulseNode",
+    "BINARY_DRIVER_FAMILIES",
+    "CONTINUOUS_DRIVER_FAMILIES",
+    "COVARIATE_ROLE_TO_ID",
     "CausalLaggedSCMNode",
     "CointegrationCouplingNode",
     "CounterResetNode",
+    "CovariateDriversNode",
+    "CovariateEffectsNode",
+    "CovariateForecastNode",
     "ECGProcess",
     "ECGRhythmParams",
     "ECGMorphologyParams",
@@ -72,6 +92,7 @@ __all__ = [
     "CurriculumProcess",
     "DedupeEventsNode",
     "EnableComponentsNode",
+    "EXACT_FORECAST_FAMILIES",
     "EventTrainNode",
     "FFTArmaNode",
     "FunctionalCouplingNode",
@@ -83,6 +104,7 @@ __all__ = [
     "IdentityCouplingNode",
     "JumpDiffusionNode",
     "LinearFactorCouplingNode",
+    "LinkedDriversNode",
     "MapTypeNode",
     "NonSinusoidalWaveNode",
     "PackedMixtureNode",
@@ -95,6 +117,9 @@ __all__ = [
     "PulseTrainProcess",
     "RegimeCouplingNode",
     "RegimeOUNode",
+    "SUPPORTED_COVARIATE_ROLES",
+    "SUPPORTED_DRIVER_FAMILIES",
+    "SUPPORTED_EFFECT_MODES",
     "SampleMultiLabelNode",
     "SampleLabelNode",
     "SampleLabelsNode",
@@ -112,5 +137,6 @@ __all__ = [
     "TimeShiftNode",
     "TrendSeasonAnomalyProcess",
     "UnionEventsNode",
+    "build_tier1_covariate_pipeline",
     "build_tier1_root_mixture",
 ]

@@ -1,3 +1,8 @@
+from .core.controls import (
+    SUPPORTED_SHUFFLE_CONTROL_MODES,
+    ShuffleControlMode,
+    shuffle_covariates_matched,
+)
 from .core.curriculum import CurriculumSchedule, curriculum_sample_stage_id, curriculum_stage_histogram
 from .core.events import EventBatch, EventSchema
 from .core.pipeline import SynthPipeline
@@ -24,7 +29,17 @@ from .benchmarks import (
     UniformRange,
     resolve_aiono_basic_components_periodic_contract,
 )
-from .core.types import ChannelContract, LatentState, ModelInput, Observation
+from .core.types import (
+    ChannelContract,
+    InterventionMode,
+    InterventionSet,
+    InterventionSpec,
+    LatentState,
+    ModelInput,
+    Observation,
+    SUPPORTED_INTERVENTION_MODES,
+    apply_channel_intervention,
+)
 from .kernels.pqrst import make_pqrst_kernel_bank, pqrst_kernel_size
 from .kernels.ptbxl import make_ptbxl_kernel_bank, ptbxl_kernel_size
 from .processes.coupling import (
@@ -35,6 +50,20 @@ from .processes.coupling import (
     IdentityCouplingNode,
     LinearFactorCouplingNode,
     RegimeCouplingNode,
+)
+from .processes.covariates import (
+    BINARY_DRIVER_FAMILIES,
+    CONTINUOUS_DRIVER_FAMILIES,
+    COVARIATE_ROLE_TO_ID,
+    EXACT_FORECAST_FAMILIES,
+    SUPPORTED_COVARIATE_ROLES,
+    SUPPORTED_DRIVER_FAMILIES,
+    CovariateDriversNode,
+    CovariateEffectsNode,
+    CovariateForecastNode,
+    LinkedDriversNode,
+    SUPPORTED_EFFECT_MODES,
+    build_tier1_covariate_pipeline,
 )
 from .processes.curriculum import CurriculumProcess
 from .processes.constant import ConstantLatentNode, ConstantProcess
@@ -88,6 +117,7 @@ from .processes.trend_season import TrendSeasonAnomalyProcess
 from .views.artifacts import (
     CorrelatedDropoutView,
     DiscretizationView,
+    FutureCutoffView,
     PersistentSampleHoldView,
 )
 from .views.dense import DenseLatentView
@@ -127,8 +157,11 @@ from .processes.base import Process
 __all__ = [
     "AdditiveETSNode",
     "AnalyticMorphPulseNode",
+    "BINARY_DRIVER_FAMILIES",
     "BaselineWanderView",
     "BernoulliSampler",
+    "CONTINUOUS_DRIVER_FAMILIES",
+    "COVARIATE_ROLE_TO_ID",
     "CategoricalSampler",
     "CausalLaggedSCMNode",
     "ChannelContract",
@@ -142,11 +175,15 @@ __all__ = [
     "ConstantSampler",
     "CorrelatedDropoutView",
     "CounterResetNode",
+    "CovariateDriversNode",
+    "CovariateEffectsNode",
+    "CovariateForecastNode",
     "CurriculumProcess",
     "CurriculumSchedule",
     "DampedSineWaveView",
     "DenseLatentView",
     "DiscretizationView",
+    "EXACT_FORECAST_FAMILIES",
     "ECGProcess",
     "ECGRhythmParams",
     "ECGMorphologyParams",
@@ -162,6 +199,7 @@ __all__ = [
     "EventTrainNode",
     "FFTArmaNode",
     "FunctionalCouplingNode",
+    "FutureCutoffView",
     "GarchNode",
     "GaussianNoiseView",
     "GateEventsByEnabledNode",
@@ -169,11 +207,15 @@ __all__ = [
     "HeavyTailNode",
     "HistoryCropNode",
     "IdentityCouplingNode",
+    "InterventionMode",
+    "InterventionSet",
+    "InterventionSpec",
     "JumpDiffusionNode",
     "KernelConvView",
     "LaplaceNoiseView",
     "LinearFactorCouplingNode",
     "LinearTrendView",
+    "LinkedDriversNode",
     "LogUniformSampler",
     "LogTrendView",
     "LatentState",
@@ -207,7 +249,13 @@ __all__ = [
     "SampleMultiLabelNode",
     "SampleLabelNode",
     "SampleLabelsNode",
+    "SUPPORTED_COVARIATE_ROLES",
+    "SUPPORTED_DRIVER_FAMILIES",
+    "SUPPORTED_EFFECT_MODES",
+    "SUPPORTED_INTERVENTION_MODES",
+    "SUPPORTED_SHUFFLE_CONTROL_MODES",
     "SetLabelsNode",
+    "ShuffleControlMode",
     "SigmoidTrendView",
     "SineWaveView",
     "SpectralGPNode",
@@ -239,6 +287,8 @@ __all__ = [
     "WeightedPermutationSampler",
     "View",
     "ViewChain",
+    "apply_channel_intervention",
+    "build_tier1_covariate_pipeline",
     "build_tier1_root_mixture",
     "make_ptbxl_kernel_bank",
     "make_pqrst_kernel_bank",
@@ -247,4 +297,5 @@ __all__ = [
     "pqrst_kernel_size",
     "ptbxl_kernel_size",
     "resolve_aiono_basic_components_periodic_contract",
+    "shuffle_covariates_matched",
 ]

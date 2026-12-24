@@ -9,7 +9,7 @@ from ..core.rng import (
     rng_split,
     rng_split_from_seed,
 )
-from ..core.types import Observation
+from ..core.types import InterventionSet, Observation, validate_interventions
 from ..processes.base import Process
 from ..views.base import View, ViewChain
 
@@ -60,6 +60,7 @@ class SynthPipeline(nn.Module):
         rng: torch.Generator | None = None,
         *,
         batch_seed: int | None = None,
+        interventions: InterventionSet | None = None,
     ) -> dict[str, Observation]:
         """Generate a batch of synthetic observations.
 
@@ -73,6 +74,9 @@ class SynthPipeline(nn.Module):
             batch_seed: Optional explicit non-negative integer seed enabling
                 sync-free counter-based `rng_split_from_seed` execution. Cannot
                 be combined with `rng`.
+            interventions: Optional tuple of serializable ``InterventionSpec``
+                objects forwarded to the process for structural ``do(channel)``
+                counterfactual generation.
 
         Returns:
             A dictionary where keys are view names and values are `Observation`
@@ -81,6 +85,7 @@ class SynthPipeline(nn.Module):
         """
         if rng is not None and batch_seed is not None:
             raise ValueError("Provide either rng or batch_seed to SynthPipeline.forward, not both.")
+        validated_interventions = validate_interventions(interventions)
 
         num_children = 1 + len(self.views)
         if batch_seed is not None:
@@ -125,7 +130,15 @@ class SynthPipeline(nn.Module):
         process_rng = child_generators[0]
         view_rngs = child_generators[1:]
 
-        latent = self.process(batch_size, device, rng=process_rng)
+        if validated_interventions is not None:
+            latent = self.process(
+                batch_size,
+                device,
+                rng=process_rng,
+                interventions=validated_interventions,
+            )
+        else:
+            latent = self.process(batch_size, device, rng=process_rng)
 
         batch: dict[str, Observation] = {}
         for (name, view), view_rng in zip(self.views.items(), view_rngs, strict=True):

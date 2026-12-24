@@ -7,18 +7,21 @@ Version 2.0 (see LICENSE).
 
 Third-Party Notices
 -------------------
-No third-party source code is vendored verbatim in v0.1, Phase 0, or Phase 1.
+No third-party source code is vendored verbatim in v0.1, Phase 0, Phase 1, or
+Phase 2.
 
-Phase 1 (Tier-1 Online GPU Core) consists of clean-room PyTorch implementations
-informed by algorithms and designs from the following permissively licensed
-projects (strictly excluding NX-AI/tirex, continuousintelligence/ci, and
-CauKerV2):
+Phase 1 (Tier-1 Online GPU Core) and Phase 2 (Covariates, Causal Roles &
+Interventions) consist of clean-room PyTorch implementations informed by
+algorithms and designs from the following permissively licensed projects
+(strictly excluding NX-AI/tirex, continuousintelligence/ci, and CauKerV2):
 
 - Abel-ai-lab/Simons (pinned commit 6e90b7ed)
   URL: https://github.com/Abel-ai-lab/Simons
   License: Apache-2.0
   Design reference: Spectral GP (batched 7-smooth FFT) and causal FFT ARMA/TSI
-  formulations in aiono/processes/gp.py and aiono/processes/stochastic.py.
+  formulations in aiono/processes/gp.py and aiono/processes/stochastic.py;
+  recoverable Fourier calendar harmonic structure (enforcing period <= L / 2)
+  inspired by calendar.py in aiono/processes/covariates.py.
   (Chunked exp/log OU scans are replaced with clean-room parallel affine scans
   in aiono/processes/_scan.py.)
 
@@ -32,8 +35,11 @@ CauKerV2):
 - Nixtla/synforecast (pinned commit 8e13c9b7)
   URL: https://github.com/Nixtla/synforecast
   License: Apache-2.0
-  Tracked as a permitted Apache-2.0 donor reference for upcoming Phase 2/3
-  offline multivariate/count generators (no code ported in Phase 1).
+  Design reference: Matched covariate driver roles (genuine_driver,
+  confounded_proxy, consequence, indirect_cause, independent_decoy) inspired by
+  synforecast/groups/ in aiono/processes/covariates.py. No code is vendored
+  verbatim; tracked also as a permitted donor reference for upcoming Phase 3
+  offline multivariate/count generators.
 
 - automl/TempoPFN & birla-ai-labs/mix-dont-pick
   URLs: https://github.com/automl/TempoPFN, https://github.com/birla-ai-labs/mix-dont-pick

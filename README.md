@@ -50,7 +50,8 @@ The library is built around a unidirectional flow:
 *   **Multi-event rendering**: `EventRenderView` materializes simple event types by summing over events, so mixtures like “spike + gaussian bump + trend” remain straightforward and reproducible.
 *   **Multivariate v2 contracts (Phase 0)**: `ChannelContract`, `ModelInput`, `DenseLatentView`, `PackedMixtureNode`, and multi-worker deterministic `SynthBatchIterableDataset` (a v2 counter-seeded stream-order change relative to v0.1) enable variable-channel, covariate-aware generators while keeping single-call `aiono_basic_components/v1` generation strictly frozen (protected by golden CPU regression tests).
 *   **Tier-1 Online GPU Core (Phase 1)**: Pure-PyTorch `H + L` root mixture (`build_tier1_root_mixture` — 14 families spanning spectral GP / Davies-Harte fGn/fBm, FFT ARMA/SARIMA, TSI, regime-switching OU, GARCH/GJR-GARCH, SV/EGARCH, ETS, Merton/Kou jumps, heavy tails, changepoints, spikes, non-sinusoidal waves, counter resets, and multiphasic pulses), causal multivariate couplings (`LinearFactorCouplingNode`, `FunctionalCouplingNode`, `CausalLaggedSCMNode`, `CointegrationCouplingNode`, `RegimeCouplingNode`, `HistoryCropNode`), and observation artifact views (`CorrelatedDropoutView`, `PersistentSampleHoldView`, `DiscretizationView`).
-*   **Licensing**: Licensed under Apache-2.0 (`LICENSE`) with a root `NOTICE` file recording Phase 1 clean-room design references.
+*   **Covariates, Causal Roles & Structural Interventions (Phase 2)**: 9 GPU covariate driver families (`CovariateDriversNode`, incl. recoverable `calendar` with `period <= L / 2` and matched `rare_precedent` sparsity), 5 hidden causal roles (`LinkedDriversNode`: `genuine_driver`, `confounded_proxy`, `consequence`, `indirect_cause`, `independent_decoy` kept strictly out of `ModelInput`), unified causal effects (`CovariateEffectsNode`), post-origin `ForecastSpec` error (`CovariateForecastNode`), `FutureCutoffView` (`p_future_cut`), serializable structural `do(channel)` interventions (`InterventionSpec`), and matched permutation null controls (`shuffle_covariates_matched`).
+*   **Licensing**: Licensed under Apache-2.0 (`LICENSE`) with a root `NOTICE` file recording Phase 1 and Phase 2 clean-room design references.
 *   **Modular**: Components are composable `nn.Module`s.
 
 ## Why These Features Exist
@@ -89,6 +90,7 @@ For imbalanced **k-hot mixtures** (`num_enabled > 1`), see `examples/08_imbalanc
 *   `examples/09_ptbxl_rhythm_12.py`, `examples/10_ptbxl_form_19.py`, `examples/11_ptbxl_diagnostic_44.py`: PTB-XL rhythm/form/diagnostic slices over the same `y["scp"]` tensor.
 *   `examples/12_multivariate_contract.py`: v2 multivariate `PackedMixtureNode` + `DenseLatentView` + `ChannelContract` + `ModelInput` + multi-worker `SynthBatchIterableDataset`.
 *   `examples/13_tier1_gpu_multivariate.py`: Phase 1 Tier-1 online GPU root mixture + causal couplings + `HistoryCropNode` + artifact views.
+*   `examples/14_covariates_and_interventions.py`: Phase 2 covariates, 5 hidden causal roles, `CovariateForecastNode`, `FutureCutoffView`, structural `do(channel)` interventions, and matched shuffle null controls.
 
 ## Installation
 
