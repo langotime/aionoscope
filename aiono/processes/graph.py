@@ -9,7 +9,13 @@ from torch import nn
 
 from ..core.events import EventBatch, events_select
 from ..core.rng import rng_derive_seed, rng_make_generator, rng_split
-from ..core.types import ChannelContract, LatentState
+from ..core.types import (
+    ChannelContract,
+    InterventionSet,
+    InterventionSpec,
+    LatentState,
+    validate_interventions,
+)
 from ..core.utils import SAMPLES_PREFIX
 from .base import Process
 
@@ -23,6 +29,7 @@ class ProcessState:
     data: dict[str, Any]
     y: dict[str, torch.Tensor]
     meta: dict[str, Any]
+    interventions: InterventionSet | None = None
 
 
 class ProcessOp(nn.Module):
@@ -223,6 +230,7 @@ def _clone_state(
         data=cloned_data,
         y=cloned_y,
         meta=_clone_meta_value(state.meta),
+        interventions=state.interventions,
     )
     return branch_state, branch_data_before, branch_y_snapshot
 
@@ -281,6 +289,43 @@ def _slice_event_batch(events: EventBatch, indices: torch.Tensor) -> EventBatch:
         schema=events.schema,
         meta=_clone_meta_value(events.meta),
     )
+
+
+def _slice_interventions(
+    interventions: InterventionSet | None,
+    row_indices: torch.Tensor,
+    batch_size: int,
+) -> InterventionSet | None:
+    """Slice batch-leading ``replace_tensor`` interventions for a packed sub-batch."""
+    if interventions is None:
+        return None
+    sliced: list[InterventionSpec] = []
+    for spec in interventions:
+        if spec.mode == "permute_batch":
+            raise ValueError(
+                "InterventionSpec(mode='permute_batch') cannot be sliced across "
+                "PackedMixtureNode sub-batches."
+            )
+        if spec.mode == "replace_tensor" and spec.replacement is not None and spec.replacement.ndim == 2:
+            if spec.replacement.shape[0] != batch_size:
+                raise ValueError(
+                    f"InterventionSpec.replacement batch dim {spec.replacement.shape[0]} "
+                    f"does not match state batch_size={batch_size}."
+                )
+            sliced.append(
+                InterventionSpec(
+                    target_channel=spec.target_channel,
+                    mode=spec.mode,
+                    value=spec.value,
+                    replacement=spec.replacement[row_indices],
+                    t_start=spec.t_start,
+                    t_end=spec.t_end,
+                    node_name=spec.node_name,
+                )
+            )
+        else:
+            sliced.append(spec)
+    return tuple(sliced)
 
 
 def _slice_value(value: Any, indices: torch.Tensor, batch_size: int) -> Any:
@@ -840,6 +885,7 @@ class Switch(ProcessOp):
             data=merged_data,
             y=merged_y,
             meta=merged_meta,
+            interventions=state.interventions,
         )
 
 
@@ -938,6 +984,7 @@ class Parallel(ProcessOp):
             data=merged_data,
             y=merged_y,
             meta=merged_meta,
+            interventions=state.interventions,
         )
 
 
@@ -1017,6 +1064,7 @@ class Scope(ProcessOp):
             data=merged_data,
             y=merged_y,
             meta=merged_meta,
+            interventions=state.interventions,
         )
 
 
@@ -1218,6 +1266,7 @@ class PackedMixtureNode(ProcessOp):
                 data=sub_data_cloned,
                 y=sub_y_cloned,
                 meta=sub_meta,
+                interventions=_slice_interventions(state.interventions, row_indices, batch_size),
             )
 
             candidate = self.families[family_name](sub_state, rng=family_rng)
@@ -1368,6 +1417,7 @@ class PackedMixtureNode(ProcessOp):
             data=merged_data,
             y=merged_y,
             meta=merged_meta,
+            interventions=state.interventions,
         )
 
 
@@ -1403,14 +1453,20 @@ class ProcessGraph(Process):
         device: torch.device,
         *,
         rng: torch.Generator | None = None,
+        interventions: InterventionSet | None = None,
     ) -> LatentState:
         """Run the graph and return a LatentState."""
         if batch_size <= 0:
             raise ValueError(f"batch_size must be positive, got {batch_size}.")
+        validated_interventions = validate_interventions(interventions)
 
         generator, seed, _ = rng_make_generator(rng=rng, device=device)
-        meta = {"process": self.name, "seed": seed, "trace_seeds": []}
+        meta: dict[str, Any] = {"process": self.name, "seed": seed, "trace_seeds": []}
         meta.update(self.base_meta)
+        if validated_interventions:
+            meta["interventions"] = [
+                spec.to_dict(include_replacement=False) for spec in validated_interventions
+            ]
 
         state = ProcessState(
             batch_size=batch_size,
@@ -1418,6 +1474,7 @@ class ProcessGraph(Process):
             data={},
             y={},
             meta=meta,
+            interventions=validated_interventions,
         )
         state = self.graph(state, rng=generator)
 

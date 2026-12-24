@@ -1,13 +1,331 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+import math
+from typing import Any, Literal
 
 import torch
 
 from .events import EventBatch
 
 _UNSET: Any = object()
+
+InterventionMode = Literal[
+    "zero",
+    "constant",
+    "scale",
+    "shift",
+    "replace_tensor",
+    "permute_batch",
+]
+SUPPORTED_INTERVENTION_MODES: tuple[str, ...] = (
+    "zero",
+    "constant",
+    "scale",
+    "shift",
+    "replace_tensor",
+    "permute_batch",
+)
+_TORCH_DTYPE_BY_NAME: dict[str, torch.dtype] = {
+    "torch.float16": torch.float16,
+    "torch.bfloat16": torch.bfloat16,
+    "torch.float32": torch.float32,
+    "torch.float64": torch.float64,
+    "torch.int32": torch.int32,
+    "torch.int64": torch.int64,
+    "torch.bool": torch.bool,
+}
+
+
+def _validate_non_bool_int(value: Any, *, name: str, minimum: int = 0) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an int, got {type(value).__name__}.")
+    if value < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {value}.")
+    return value
+
+
+@dataclass(frozen=True)
+class InterventionSpec:
+    """Serializable structural ``do(channel)`` intervention specification.
+
+    Forbids arbitrary Python callables so every intervention can be logged in
+    process metadata and replayed deterministically.
+    """
+
+    target_channel: int
+    mode: InterventionMode
+    value: float = 0.0
+    replacement: torch.Tensor | None = None
+    t_start: int | None = None
+    t_end: int | None = None
+    node_name: str | None = None
+
+    def __post_init__(self) -> None:
+        """Validate target index, intervention mode, numeric bounds, and replacement shape."""
+        _validate_non_bool_int(
+            self.target_channel, name="InterventionSpec.target_channel", minimum=0
+        )
+        if self.mode not in SUPPORTED_INTERVENTION_MODES:
+            raise ValueError(
+                f"Unsupported InterventionSpec.mode {self.mode!r}; "
+                f"allowed={SUPPORTED_INTERVENTION_MODES}."
+            )
+        if isinstance(self.value, bool) or not isinstance(self.value, (int, float)):
+            raise TypeError(
+                f"InterventionSpec.value must be a finite number, got {type(self.value).__name__}."
+            )
+        if not math.isfinite(float(self.value)):
+            raise ValueError(f"InterventionSpec.value must be finite, got {self.value!r}.")
+        object.__setattr__(self, "value", float(self.value))
+
+        if self.mode == "replace_tensor":
+            if not isinstance(self.replacement, torch.Tensor):
+                raise TypeError(
+                    "InterventionSpec(mode='replace_tensor') requires a torch.Tensor replacement."
+                )
+            if self.replacement.ndim not in (1, 2):
+                raise ValueError(
+                    "InterventionSpec.replacement must have shape [T] or [B, T], "
+                    f"got {tuple(self.replacement.shape)}."
+                )
+            if not (self.replacement.is_floating_point() or self.replacement.dtype == torch.bool):
+                raise ValueError(
+                    "InterventionSpec.replacement must be floating-point or bool, "
+                    f"got {self.replacement.dtype}."
+                )
+        elif self.replacement is not None:
+            raise ValueError(
+                f"InterventionSpec.replacement is only valid for mode='replace_tensor', "
+                f"got mode={self.mode!r}."
+            )
+
+        if self.t_start is not None:
+            _validate_non_bool_int(self.t_start, name="InterventionSpec.t_start", minimum=0)
+        if self.t_end is not None:
+            _validate_non_bool_int(self.t_end, name="InterventionSpec.t_end", minimum=0)
+        if self.t_start is not None and self.t_end is not None and self.t_end < self.t_start:
+            raise ValueError(
+                f"InterventionSpec.t_end ({self.t_end}) must be >= t_start ({self.t_start})."
+            )
+        if self.node_name is not None and (
+            not isinstance(self.node_name, str) or not self.node_name
+        ):
+            raise ValueError(
+                f"InterventionSpec.node_name must be a non-empty string or None, got {self.node_name!r}."
+            )
+
+    def to_dict(self, *, include_replacement: bool = True) -> dict[str, Any]:
+        """Serialize this spec to a JSON-compatible dictionary."""
+        rep_payload: dict[str, Any] | None = None
+        if self.replacement is not None:
+            if include_replacement:
+                rep_payload = {
+                    "dtype": str(self.replacement.dtype),
+                    "shape": list(self.replacement.shape),
+                    "data": self.replacement.detach().cpu().tolist(),
+                }
+            else:
+                rep_payload = {
+                    "dtype": str(self.replacement.dtype),
+                    "shape": list(self.replacement.shape),
+                }
+        return {
+            "target_channel": self.target_channel,
+            "mode": self.mode,
+            "value": self.value,
+            "replacement": rep_payload,
+            "t_start": self.t_start,
+            "t_end": self.t_end,
+            "node_name": self.node_name,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> InterventionSpec:
+        """Reconstruct a validated ``InterventionSpec`` from ``to_dict()`` output."""
+        if not isinstance(payload, dict):
+            raise TypeError(
+                f"InterventionSpec.from_dict expects a dict, got {type(payload).__name__}."
+            )
+        required = {"target_channel", "mode"}
+        missing = required - set(payload.keys())
+        if missing:
+            raise ValueError(f"InterventionSpec payload missing required keys: {sorted(missing)}.")
+        rep_raw = payload.get("replacement")
+        replacement: torch.Tensor | None = None
+        if rep_raw is not None:
+            if not isinstance(rep_raw, dict) or "data" not in rep_raw or "dtype" not in rep_raw:
+                raise ValueError(
+                    "InterventionSpec 'replacement' payload must include 'dtype' and 'data' "
+                    "for lossless deserialization."
+                )
+            dtype_name = rep_raw["dtype"]
+            if dtype_name not in _TORCH_DTYPE_BY_NAME:
+                raise ValueError(f"Unsupported replacement dtype {dtype_name!r}.")
+            replacement = torch.tensor(rep_raw["data"], dtype=_TORCH_DTYPE_BY_NAME[dtype_name])
+            if "shape" in rep_raw and list(replacement.shape) != list(rep_raw["shape"]):
+                raise ValueError(
+                    f"Deserialized replacement shape {list(replacement.shape)} "
+                    f"does not match recorded shape {rep_raw['shape']}."
+                )
+        return cls(
+            target_channel=payload["target_channel"],
+            mode=payload["mode"],
+            value=payload.get("value", 0.0),
+            replacement=replacement,
+            t_start=payload.get("t_start"),
+            t_end=payload.get("t_end"),
+            node_name=payload.get("node_name"),
+        )
+
+
+InterventionSet = tuple[InterventionSpec, ...]
+
+
+def validate_interventions(interventions: InterventionSet | None) -> InterventionSet | None:
+    """Validate an optional tuple of ``InterventionSpec`` objects."""
+    if interventions is None:
+        return None
+    if not isinstance(interventions, tuple):
+        raise TypeError(
+            "interventions must be a tuple[InterventionSpec, ...] or None, "
+            f"got {type(interventions).__name__}."
+        )
+    for idx, item in enumerate(interventions):
+        if not isinstance(item, InterventionSpec):
+            raise TypeError(
+                f"interventions[{idx}] must be an InterventionSpec, got {type(item).__name__}."
+            )
+    return interventions
+
+
+def intervention_active_mask(
+    batch_size: int,
+    seq_len: int,
+    spec: InterventionSpec,
+    *,
+    device: torch.device,
+    channel_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Return ``bool[B, T]`` marking rows and timestamps targeted by ``spec``."""
+    start = 0 if spec.t_start is None else spec.t_start
+    end = seq_len if spec.t_end is None else spec.t_end
+    if start > seq_len or end > seq_len:
+        raise ValueError(
+            f"InterventionSpec window [{start}, {end}) exceeds sequence length {seq_len}."
+        )
+    time_idx = torch.arange(seq_len, device=device, dtype=torch.int64)[None, :]  # [1, T]
+    time_active = (time_idx >= start) & (time_idx < end)  # [1, T]
+    if channel_mask is not None:
+        if channel_mask.shape[0] != batch_size:
+            raise ValueError(
+                f"channel_mask batch size {channel_mask.shape[0]} does not match {batch_size}."
+            )
+        if spec.target_channel >= channel_mask.shape[1]:
+            raise ValueError(
+                f"InterventionSpec.target_channel {spec.target_channel} out of range "
+                f"for C={channel_mask.shape[1]}."
+            )
+        ch_valid = channel_mask[:, spec.target_channel : spec.target_channel + 1]  # [B, 1]
+    else:
+        ch_valid = torch.ones((batch_size, 1), dtype=torch.bool, device=device)  # [B, 1]
+    return ch_valid & time_active  # [B, T]
+
+
+def apply_channel_intervention(
+    tensor: torch.Tensor,
+    spec: InterventionSpec,
+    *,
+    channel_mask: torch.Tensor | None = None,
+    batch_perm: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Return a copy of ``tensor [B, C, T]`` with ``spec`` applied out-of-place."""
+    if not isinstance(tensor, torch.Tensor) or tensor.ndim != 3:
+        raise ValueError(
+            "apply_channel_intervention expects a 3-D Tensor [B, C, T], "
+            f"got {type(tensor).__name__} with shape {getattr(tensor, 'shape', None)}."
+        )
+    batch_size, channels, seq_len = tensor.shape
+    ch = spec.target_channel
+    if ch >= channels:
+        raise ValueError(
+            f"InterventionSpec.target_channel {ch} out of range for tensor with C={channels}."
+        )
+    if channel_mask is not None:
+        if channel_mask.ndim != 2 or channel_mask.shape != (batch_size, channels):
+            raise ValueError(
+                f"channel_mask must have shape {(batch_size, channels)}, "
+                f"got {tuple(channel_mask.shape)}."
+            )
+        if channel_mask.dtype != torch.bool:
+            raise ValueError(
+                f"channel_mask must have dtype torch.bool, got {channel_mask.dtype}."
+            )
+        if channel_mask.device != tensor.device:
+            raise ValueError(
+                f"channel_mask device {channel_mask.device} does not match "
+                f"tensor device {tensor.device}."
+            )
+
+    active = intervention_active_mask(
+        batch_size,
+        seq_len,
+        spec,
+        device=tensor.device,
+        channel_mask=channel_mask,
+    )  # [B, T]
+    orig = tensor[:, ch, :]  # [B, T]
+
+    if spec.mode == "zero":
+        candidate = torch.zeros_like(orig)
+    elif spec.mode == "constant":
+        candidate = torch.full_like(orig, spec.value)
+    elif spec.mode == "scale":
+        candidate = orig * spec.value
+    elif spec.mode == "shift":
+        candidate = orig + spec.value
+    elif spec.mode == "replace_tensor":
+        assert spec.replacement is not None
+        rep = spec.replacement
+        if rep.device != tensor.device:
+            raise ValueError(
+                f"InterventionSpec.replacement device {rep.device} does not match "
+                f"tensor device {tensor.device}."
+            )
+        if rep.ndim == 1:
+            if rep.shape[0] != seq_len:
+                raise ValueError(
+                    f"1-D replacement length {rep.shape[0]} must match T={seq_len}."
+                )
+            candidate = rep.to(dtype=orig.dtype)[None, :].expand(batch_size, seq_len)  # [B, T]
+        else:
+            if rep.shape != (batch_size, seq_len):
+                raise ValueError(
+                    f"2-D replacement shape {tuple(rep.shape)} must match {(batch_size, seq_len)}."
+                )
+            candidate = rep.to(dtype=orig.dtype)  # [B, T]
+    else:
+        # mode == "permute_batch"
+        if batch_perm is None:
+            raise ValueError(
+                "InterventionSpec(mode='permute_batch') requires explicit batch_perm [B]."
+            )
+        if batch_perm.shape != (batch_size,) or batch_perm.dtype != torch.int64:
+            raise ValueError(
+                f"batch_perm must be int64 tensor of shape {(batch_size,)}, "
+                f"got dtype={batch_perm.dtype}, shape={tuple(batch_perm.shape)}."
+            )
+        if batch_perm.device != tensor.device:
+            raise ValueError(
+                f"batch_perm device {batch_perm.device} does not match "
+                f"tensor device {tensor.device}."
+            )
+        candidate = orig.index_select(0, batch_perm)  # [B, T]
+
+    updated = torch.where(active, candidate, orig)  # [B, T]
+    out = tensor.clone()  # [B, C, T]
+    out[:, ch, :] = updated
+    return out
 
 
 @dataclass(frozen=True)

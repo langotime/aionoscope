@@ -8,7 +8,7 @@ from torch import nn
 
 from ..core.curriculum import CurriculumSchedule, curriculum_sample_stage_id
 from ..core.rng import rng_make_generator, rng_split
-from ..core.types import LatentState
+from ..core.types import InterventionSet, LatentState, validate_interventions
 from .base import Process
 
 
@@ -98,17 +98,27 @@ class CurriculumProcess(Process):
         device: torch.device,
         *,
         rng: torch.Generator | None = None,
+        interventions: InterventionSet | None = None,
     ) -> LatentState:
         """Generate a batch from one of the stage processes."""
         if batch_size <= 0:
             raise ValueError(f"batch_size must be positive, got {batch_size}.")
+        validated_interventions = validate_interventions(interventions)
 
         generator, seed, _ = rng_make_generator(rng=rng, device=device)
         stage_rng, process_rng = rng_split(rng=generator, num_children=2, device=device)
 
         choice = self._choose_stage(rng=stage_rng, device=device)
         stage = self.stages[choice.stage_id]
-        stage_state = stage(batch_size, device, rng=process_rng)
+        if validated_interventions is not None:
+            stage_state = stage(
+                batch_size,
+                device,
+                rng=process_rng,
+                interventions=validated_interventions,
+            )
+        else:
+            stage_state = stage(batch_size, device, rng=process_rng)
         if not isinstance(stage_state, LatentState):
             raise TypeError(
                 "CurriculumProcess stage must return LatentState. "
@@ -149,6 +159,10 @@ class CurriculumProcess(Process):
                 "breakpoints": self.schedule.breakpoints,
             },
         }
+        if validated_interventions:
+            meta["interventions"] = [
+                spec.to_dict(include_replacement=False) for spec in validated_interventions
+            ]
 
         return LatentState(
             centers=stage_state.centers,

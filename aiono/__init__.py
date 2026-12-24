@@ -24,7 +24,17 @@ from .benchmarks import (
     UniformRange,
     resolve_aiono_basic_components_periodic_contract,
 )
-from .core.types import ChannelContract, LatentState, ModelInput, Observation
+from .core.types import (
+    ChannelContract,
+    InterventionMode,
+    InterventionSet,
+    InterventionSpec,
+    LatentState,
+    ModelInput,
+    Observation,
+    SUPPORTED_INTERVENTION_MODES,
+    apply_channel_intervention,
+)
 from .kernels.pqrst import make_pqrst_kernel_bank, pqrst_kernel_size
 from .kernels.ptbxl import make_ptbxl_kernel_bank, ptbxl_kernel_size
 from .processes.coupling import (
@@ -169,6 +179,9 @@ __all__ = [
     "HeavyTailNode",
     "HistoryCropNode",
     "IdentityCouplingNode",
+    "InterventionMode",
+    "InterventionSet",
+    "InterventionSpec",
     "JumpDiffusionNode",
     "KernelConvView",
     "LaplaceNoiseView",
@@ -207,6 +220,7 @@ __all__ = [
     "SampleMultiLabelNode",
     "SampleLabelNode",
     "SampleLabelsNode",
+    "SUPPORTED_INTERVENTION_MODES",
     "SetLabelsNode",
     "SigmoidTrendView",
     "SineWaveView",
@@ -239,6 +253,7 @@ __all__ = [
     "WeightedPermutationSampler",
     "View",
     "ViewChain",
+    "apply_channel_intervention",
     "build_tier1_root_mixture",
     "make_ptbxl_kernel_bank",
     "make_pqrst_kernel_bank",
