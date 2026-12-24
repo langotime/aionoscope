@@ -32,6 +32,7 @@ from ..core.types import (
     InterventionSpec,
     apply_channel_intervention,
 )
+from ..core.utils import utils_invalidate_oracle_meta
 from ._scan import _fp32_no_autocast, blelloch_affine_scan
 from ._tier1_common import (
     sample_log_uniform_range,
@@ -2384,6 +2385,7 @@ class CovariateEffectsNode(ProcessNode):
             ],
             dim=1,
         )
+        utils_invalidate_oracle_meta(state.meta, reason=self.node_name)
         return state
 
 
@@ -2593,6 +2595,7 @@ class CovariateForecastNode(ProcessNode):
             "offset": offset.squeeze(-1),
             "keep_exact_families": list(self.keep_exact_families),
         }
+        utils_invalidate_oracle_meta(state.meta, reason=self.node_name)
         return state
 
 

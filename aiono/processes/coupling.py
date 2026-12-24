@@ -22,6 +22,7 @@ import torch
 import torch.nn.functional as F
 
 from ..core.types import ChannelContract
+from ..core.utils import utils_invalidate_oracle_meta
 from ._scan import _autocast_device_type, _fp32_no_autocast, blelloch_affine_scan, parallel_markov_chain
 from ._tier1_common import (
     record_tier1_meta,
@@ -491,6 +492,7 @@ class FunctionalCouplingNode(ProcessNode):
             node_key=self.node_name,
             payload={"modes": list(self.modes), "mode_ids": mode_ids},
         )
+        utils_invalidate_oracle_meta(state.meta, reason=self.node_name)
         return state
 
 
@@ -768,6 +770,7 @@ class CausalLaggedSCMNode(ProcessNode):
             "history_len": self.history_len,
             "num_hops": self.num_hops,
         }
+        utils_invalidate_oracle_meta(state.meta, reason=self.node_name)
         return state
 
 
@@ -1007,6 +1010,7 @@ class RegimeCouplingNode(ProcessNode):
             "stay_prob_1": stay1,
             "lag": self.lag,
         }
+        utils_invalidate_oracle_meta(state.meta, reason=self.node_name)
         return state
 
 

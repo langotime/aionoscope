@@ -70,6 +70,11 @@ from .processes.constant import ConstantLatentNode, ConstantProcess
 from .processes.ecg import ECGProcess, ECGRhythmParams, ECGMorphologyParams
 from .processes.gp import SpectralGPNode
 from .processes.pulse_train import PulseTrainProcess
+from .processes.shard_pool import (
+    ShardPoolProcessNode,
+    apply_prefix_h_normalization,
+    build_hybrid_multivariate_pipeline,
+)
 from .processes.stochastic import (
     AdditiveETSNode,
     AnalyticMorphPulseNode,
@@ -255,6 +260,7 @@ __all__ = [
     "SUPPORTED_INTERVENTION_MODES",
     "SUPPORTED_SHUFFLE_CONTROL_MODES",
     "SetLabelsNode",
+    "ShardPoolProcessNode",
     "ShuffleControlMode",
     "SigmoidTrendView",
     "SineWaveView",
@@ -288,6 +294,8 @@ __all__ = [
     "View",
     "ViewChain",
     "apply_channel_intervention",
+    "apply_prefix_h_normalization",
+    "build_hybrid_multivariate_pipeline",
     "build_tier1_covariate_pipeline",
     "build_tier1_root_mixture",
     "make_ptbxl_kernel_bank",

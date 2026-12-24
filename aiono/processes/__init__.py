@@ -54,6 +54,11 @@ from .covariates import (
 from .ecg import ECGProcess, ECGRhythmParams, ECGMorphologyParams
 from .gp import SpectralGPNode
 from .pulse_train import PulseTrainProcess
+from .shard_pool import (
+    ShardPoolProcessNode,
+    apply_prefix_h_normalization,
+    build_hybrid_multivariate_pipeline,
+)
 from .stochastic import (
     AdditiveETSNode,
     AnalyticMorphPulseNode,
@@ -126,6 +131,7 @@ __all__ = [
     "Scope",
     "Seq",
     "SetLabelsNode",
+    "ShardPoolProcessNode",
     "SingleEventNode",
     "SpectralGPNode",
     "SpikeEventNode",
@@ -137,6 +143,8 @@ __all__ = [
     "TimeShiftNode",
     "TrendSeasonAnomalyProcess",
     "UnionEventsNode",
+    "apply_prefix_h_normalization",
+    "build_hybrid_multivariate_pipeline",
     "build_tier1_covariate_pipeline",
     "build_tier1_root_mixture",
 ]
