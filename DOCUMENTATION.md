@@ -99,6 +99,7 @@ Recommended reading order:
 *   `examples/05_param_samplers.py`: how sampler objects control distributions and how sampler specs appear in `meta`.
 *   `examples/06_basic_components.py`: canonical `aiono_basic_components/v1` benchmark-aligned per-sample component gating (`enabled` masks) with `EnableComponentsNode(num_enabled=2)`.
 *   `examples/09_ptbxl_rhythm_12.py`, `examples/10_ptbxl_form_19.py`, `examples/11_ptbxl_diagnostic_44.py`: PTB-XL rhythm/form/diagnostic slices over the same `y["scp"]` tensor.
+*   `examples/12_multivariate_contract.py`: v2 multivariate `PackedMixtureNode` + `DenseLatentView` + `ChannelContract` + `ModelInput` + multi-worker `SynthBatchIterableDataset`.
 
 ### Component selection examples (06–08)
 
@@ -416,6 +417,18 @@ resampled_signal = batch["normalized_and_resampled"].x # Shape: [4, 8, 256]
 labels = batch["clean"].y
 print(labels)
 ```
+
+## Multivariate Contracts and Multi-Worker Replay (v2 Phase 0)
+
+Phase 0 introduces multivariate availability contracts, active-row mixture packing, and deterministic multi-worker batch replay without altering frozen `aiono_basic_components/v1` outputs:
+
+*   **`ChannelContract`**: Attach an immutable `ChannelContract` via `state.data["channel_contract"]` (with `"channel_contract"` in `ProcessGraph.outputs`) containing `channel_mask`, `target_mask`, `known_future_mask`, `is_binary`, `obs_mask` (`True` = observed, `~obs_mask` = missing/NaN), `origin`, and `future_cutoff`.
+*   **`ModelInput`**: Pass observations to models via `ModelInput.from_observation(obs)`, exposing only `x` and `contract` so `y` and `meta` cannot leak.
+*   **`DenseLatentView`**: Use `DenseLatentView` at the head of a `ViewChain` to pass multivariate `[B, C, L]` latents straight through without summing channels. Views update `contract` explicitly (`MissingnessView` updates `obs_mask`, noise views clear `is_binary` when applied, `NormalizeView` skips padded/binary/missing/constant channels, `ECGLeadsView` remaps `K -> C` and supports `causal_only=True`, `SamplingAggregationView` rescales `obs_mask`/`origin`/`future_cutoff`, and `EventStreamView`/`EventImpulseView` clear `contract=None`).
+*   **`PackedMixtureNode`**: Runs each mixture family only on its `b_k > 0` active rows (supporting sampled or pre-planned `state.data[family_key]`), validates `H + L` when `history_len > 0`, isolates per-family RNGs and metadata, and scatters tensors, `ChannelContract`, and `EventBatch` back to `[B, ...]`.
+*   **Multi-worker `SynthBatchIterableDataset`**: Accepts `epoch`, `rank`, `world_size`, and `start_batch_idx`. Seeds each batch strictly from `(seed, epoch, global_batch_id)` via `rng_derive_seed` and `SynthPipeline(..., batch_seed=...)`, partitioning `local_batch_idx` across DataLoader workers so `max_batches` is per-rank and worker counts (`0`, `2`, `4`) produce identical batch sets. Batch provenance is recorded at `obs.meta["process"]["provenance"]`.
+
+See `examples/12_multivariate_contract.py` (and matching notebook `examples/12_multivariate_contract.ipynb`) for an end-to-end runnable walkthrough.
 
 ## PTB-XL SCP Labels (ECGProcess)
 
