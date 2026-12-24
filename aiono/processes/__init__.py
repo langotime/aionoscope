@@ -55,6 +55,7 @@ from .ecg import ECGProcess, ECGRhythmParams, ECGMorphologyParams
 from .gp import SpectralGPNode
 from .pulse_train import PulseTrainProcess
 from .shard_pool import (
+    BalancedHybridRouter,
     ShardPoolProcessNode,
     apply_prefix_h_normalization,
     build_hybrid_multivariate_pipeline,
@@ -81,6 +82,7 @@ __all__ = [
     "AdditiveETSNode",
     "AnalyticMorphPulseNode",
     "BINARY_DRIVER_FAMILIES",
+    "BalancedHybridRouter",
     "CONTINUOUS_DRIVER_FAMILIES",
     "COVARIATE_ROLE_TO_ID",
     "CausalLaggedSCMNode",

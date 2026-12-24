@@ -2,7 +2,7 @@
 
 Clean-room vectorized ``float64`` RK4 implementations inspired by
 ``Abel-ai-lab/Simons/mech.py`` (``6e90b7ed``, Apache-2.0) and
-``williamgilpin/dysts`` (MIT). Zero extra dependencies beyond PyTorch.
+``GilpinLab/dysts`` (Apache-2.0). Zero extra dependencies beyond PyTorch.
 
 Split isolation invariant:
     Default equation-family pools for ``train``, ``val``, and ``test`` are
@@ -18,7 +18,7 @@ from typing import Any
 
 import torch
 
-from .manifest import SUPPORTED_SPLITS, ShardManifest, write_shard_bank
+from .manifest import SUPPORTED_SPLITS, ShardManifest, _stable_str_seed_id, write_shard_bank
 
 DEFAULT_TRAIN_ODE_FAMILIES: tuple[str, ...] = (
     "lorenz",
@@ -242,15 +242,17 @@ def _simulate_ode_family(
         records: list[torch.Tensor] = []
         head = 0
         for step_idx in range(steps):
+            # Linearly interpolate delayed state across RK4 stages (t - tau, t - tau + 0.5*dt, t - tau + dt).
             x_tau = ring[:, head]
-            # 4-stage RK4 with delayed term held at step lag (standard fixed-lag DDE integration).
+            x_tau_next = ring[:, (head + 1) % (tau + 1)]
+            x_tau_mid = 0.5 * (x_tau + x_tau_next)
             k1 = beta * x_tau / (1.0 + x_tau.clamp(min=0.0).pow(exp_n)) - gamma * x
             x2 = (x + 0.5 * dt * k1).clamp(min=0.0)
-            k2 = beta * x_tau / (1.0 + x_tau.clamp(min=0.0).pow(exp_n)) - gamma * x2
+            k2 = beta * x_tau_mid / (1.0 + x_tau_mid.clamp(min=0.0).pow(exp_n)) - gamma * x2
             x3 = (x + 0.5 * dt * k2).clamp(min=0.0)
-            k3 = beta * x_tau / (1.0 + x_tau.clamp(min=0.0).pow(exp_n)) - gamma * x3
+            k3 = beta * x_tau_mid / (1.0 + x_tau_mid.clamp(min=0.0).pow(exp_n)) - gamma * x3
             x4 = (x + dt * k3).clamp(min=0.0)
-            k4 = beta * x_tau / (1.0 + x_tau.clamp(min=0.0).pow(exp_n)) - gamma * x4
+            k4 = beta * x_tau_next / (1.0 + x_tau_next.clamp(min=0.0).pow(exp_n)) - gamma * x4
             x = (x + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)).clamp(min=0.0, max=20.0)
             ring[:, head] = x
             head = (head + 1) % (tau + 1)
@@ -299,6 +301,7 @@ def build_chaotic_ode_bank(
     burn_in: int = 200,
     families: Sequence[str] | None = None,
     forbidden_families: Sequence[str] = (),
+    allow_split_family_overlap: bool = False,
     master_seed: int = 42,
     shard_size: int = 256,
     device: str | torch.device = "cpu",
@@ -332,8 +335,27 @@ def build_chaotic_ode_bank(
             f"ODE split isolation violation: families {overlap} overlap forbidden_families."
         )
 
+    other_split_defaults: set[str] = set()
+    for other_split, other_fams in SPLIT_DEFAULT_ODE_FAMILIES.items():
+        if other_split != split:
+            other_split_defaults.update(other_fams)
+    default_overlap = sorted(set(fam_tuple) & other_split_defaults)
+    if default_overlap and not allow_split_family_overlap:
+        raise ValueError(
+            f"ODE split isolation violation: families {default_overlap} belong to another "
+            f"split's default pool (split={split!r}). Pass allow_split_family_overlap=True "
+            "explicitly to override."
+        )
+    disjoint_from_defaults = not bool(default_overlap)
+
+    from ..core.rng import rng_derive_seed
+
+    split_seed = rng_derive_seed(
+        master_seed,
+        _stable_str_seed_id("aiono.offline.ode_bank", split),
+    )
     target_device = torch.device(device)
-    gen = torch.Generator(device=target_device).manual_seed(master_seed)
+    gen = torch.Generator(device=target_device).manual_seed(split_seed)
     all_traj: list[torch.Tensor] = []
     all_fam_ids: list[torch.Tensor] = []
 
@@ -385,9 +407,10 @@ def build_chaotic_ode_bank(
 
     extra: dict[str, Any] = {
         "builder": "ode",
+        "split_seed": split_seed,
         "burn_in": burn_in,
         "max_abs_bound": max_abs_bound,
-        "disjoint_equation_families": True,
+        "disjoint_equation_families": disjoint_from_defaults,
     }
     return write_shard_bank(
         output_dir,

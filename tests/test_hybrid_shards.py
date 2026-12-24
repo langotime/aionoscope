@@ -119,9 +119,31 @@ def test_planner_zero_duplicates_ddp_disjoint_and_reuse_accounting(tmp_path: Pat
     p1 = planner_r0.plan_batch(epoch=3, global_batch_id=5)
     p2 = planner_replay.plan_batch(epoch=3, global_batch_id=5)
     assert p1.plan_digest == p2.plan_digest
+    assert p1.rank == 1  # global_batch_id=5, world_size=4 -> rank 1
+    assert p1.cross_rank_collisions is None  # unverified single-rank call
     torch.testing.assert_close(p1.row_ids, p2.row_ids, rtol=0, atol=0)
     torch.testing.assert_close(p1.crop_offsets, p2.crop_offsets, rtol=0, atol=0)
     assert p1.manifest_sha256 == sha
+
+    # Non-divisible N=10, B=4, world_size=2 exact unique/reuse accounting.
+    nd_dir = tmp_path / "nd_bank"
+    _make_bank(nd_dir, num_traj=10, channels=2, total_len=32, seed=99)
+    nd_manifest = load_and_verify_manifest(nd_dir)
+    nd_planner = HybridBatchPlanner(
+        manifest=nd_manifest,
+        node_path="off",
+        batch_size=4,
+        total_len=32,
+        master_seed=5,
+        world_size=2,
+        rank=0,
+    )
+    s0 = nd_planner.plan_global_step(epoch=0, local_batch_idx=0)
+    s1 = nd_planner.plan_global_step(epoch=0, local_batch_idx=1)
+    assert [p.rank for p in s0] == [0, 1]
+    actual_seen = set(s0[0].row_ids.tolist() + s0[1].row_ids.tolist() + s1[0].row_ids.tolist() + s1[1].row_ids.tolist())
+    assert s1[0].unique_trajectories_seen == len(actual_seen)
+    assert s1[0].reuse_count == 16 - len(actual_seen)
 
 
 def test_prefetch_dataset_worker_invariance_spawn(tmp_path: Path) -> None:
@@ -242,61 +264,59 @@ def test_shard_pool_validation_prefix_h_scaling_and_packed_mixture(tmp_path: Pat
     with pytest.raises(ValueError, match="manifest_sha256 mismatch"):
         wrong_pin_pipe(batch_size=16, device=torch.device("cpu"), preloaded_shards=batch)
 
-    # Pre-sliced 50/50 hybrid batch (only 8 offline rows loaded for B=16).
+    # Pre-sliced 50/50 hybrid batch via public build_hybrid_multivariate_pipeline (balanced_offline_count=8).
     half_ds = HybridShardPrefetchDataset(
         banks={"offline": bank_dir},
         node_total_lens={"offline": 80},
-        batch_size=8,
+        batch_size=16,
+        node_batch_sizes={"offline": 8},
         master_seed=11,
         max_batches=1,
     )
     half_batch = next(iter(half_ds))
-    from aiono.processes.graph import ProcessOp, ProcessState
-
-    class _InjectBalanced(ProcessOp):
-        def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
-            # 8 online (id=0), 8 offline (id=1).
-            ids = torch.cat([torch.zeros(8, dtype=torch.int64), torch.ones(8, dtype=torch.int64)])
-            state.data["hybrid_source_id"] = ids
-            return state
-
-    balanced_pipe = SynthPipeline(
-        process=ProcessGraph(
-            name="HalfOffline",
-            outputs={"latent", "channel_contract"},
-            graph=[
-                _InjectBalanced(),
-                PackedMixtureNode(
-                    families={
-                        "online": ShardPoolProcessNode(
-                            node_path="offline",
-                            channels=4,
-                            seq_len=64,
-                            history_len=16,
-                            fallback_bank_dir=bank_dir,
-                        ),
-                        "offline": ShardPoolProcessNode(
-                            node_path="offline",
-                            channels=4,
-                            seq_len=64,
-                            history_len=16,
-                        ),
-                    },
-                    weights=[0.5, 0.5],
-                    output_keys={"latent", "channel_contract"},
-                    family_key="hybrid_source_id",
-                    history_len=16,
-                ),
-                HistoryCropNode(history_len=16),
-            ],
-        ),
-        views={"clean": DenseLatentView()},
+    balanced_pipe = build_hybrid_multivariate_pipeline(
+        seq_len=64,
+        history_len=16,
+        channels=4,
+        offline_node_path="offline",
+        offline_expected_manifest_sha256=sha,
+        online_weight=0.5,
+        offline_weight=0.5,
+        balanced_offline_count=8,
+        with_coupling=True,
     )
     half_obs = balanced_pipe(
         batch_size=16, device=torch.device("cpu"), batch_seed=77, preloaded_shards=half_batch
     )["clean"]
     assert half_obs.x.shape == (16, 4, 64)
     assert torch.isfinite(half_obs.x).all()
+
+    # M2: Provenance shape mismatch fails fast even if plan_digest matches the truncated vectors.
+    from aiono.datasets.hybrid import compute_plan_digest
+
+    trunc_rows = shard.row_ids[:8]
+    trunc_offs = shard.crop_offsets[:8]
+    trunc_digest = compute_plan_digest(
+        manifest_sha256=shard.manifest_sha256,
+        node_path=shard.node_path,
+        row_ids=trunc_rows,
+        crop_offsets=trunc_offs,
+    )
+    bad_len_shard = type(shard)(
+        **{
+            **shard.__dict__,
+            "row_ids": trunc_rows,
+            "crop_offsets": trunc_offs,
+            "plan_digest": trunc_digest,
+        }
+    )
+    with pytest.raises(ValueError, match="matching data batch_size"):
+        pipe(
+            batch_size=16,
+            device=torch.device("cpu"),
+            batch_seed=123,
+            preloaded_shards={"offline": bad_len_shard},
+        )
 
 
 def test_oracle_valid_propagation_and_invalidation(tmp_path: Path) -> None:
@@ -383,3 +403,177 @@ def test_oracle_valid_propagation_and_invalidation(tmp_path: Path) -> None:
     assert {"CovariateEffectsNode", "CovariateForecastNode", "FutureCutoffView"}.issubset(
         invalidators
     )
+
+    # 4. LinearFactorCouplingNode, CointegrationCouplingNode, and normalize_prefix_h invalidate oracle_valid!
+    from aiono import (
+        CointegrationCouplingNode,
+        CurriculumProcess,
+        CurriculumSchedule,
+        LinearFactorCouplingNode,
+        Parallel,
+        Scope,
+        Switch,
+        apply_prefix_h_normalization,
+    )
+    from aiono.processes.graph import ProcessOp, ProcessState
+
+    for node_cls in (LinearFactorCouplingNode, CointegrationCouplingNode):
+        p = SynthPipeline(
+            process=ProcessGraph(
+                name="OracleCoupling",
+                outputs={"latent", "channel_contract"},
+                graph=[
+                    ShardPoolProcessNode(
+                        node_path="oracle_pool",
+                        channels=2,
+                        seq_len=64,
+                        history_len=32,
+                        normalize_prefix_h=False,
+                    ),
+                    node_cls(),
+                    HistoryCropNode(history_len=32),
+                ],
+            ),
+            views={"clean": DenseLatentView()},
+        )
+        o_res = p(batch_size=8, device=torch.device("cpu"), preloaded_shards=batch)["clean"]
+        assert o_res.meta["process"]["oracle_valid"] is False
+
+    norm_p = SynthPipeline(
+        process=ProcessGraph(
+            name="OracleNorm",
+            outputs={"latent", "channel_contract"},
+            graph=[
+                ShardPoolProcessNode(
+                    node_path="oracle_pool",
+                    channels=2,
+                    seq_len=64,
+                    history_len=32,
+                    normalize_prefix_h=True,
+                ),
+                HistoryCropNode(history_len=32),
+            ],
+        ),
+        views={"clean": DenseLatentView()},
+    )
+    assert norm_p(batch_size=8, device=torch.device("cpu"), preloaded_shards=batch)["clean"].meta["process"]["oracle_valid"] is False
+
+    # 5. Parallel branch order invariance: invalid branch followed by valid branch MUST stay False!
+    for branch_order in (("invalid", "valid"), ("valid", "invalid")):
+        branch_map = {
+            "invalid": [
+                ShardPoolProcessNode(node_path="oracle_pool", channels=2, seq_len=64, history_len=32, normalize_prefix_h=False),
+                FunctionalCouplingNode(),
+            ],
+            "valid": [
+                ShardPoolProcessNode(node_path="oracle_pool", channels=2, seq_len=64, history_len=32, normalize_prefix_h=False),
+            ],
+        }
+        ordered = {k: branch_map[k] for k in branch_order}
+        par_graph = ProcessGraph(
+            name="ParOracle",
+            outputs={"latent"},
+            graph=[
+                Parallel(branches=ordered),
+                type("_Pick", (ProcessOp,), {"forward": lambda self, st, rng: (st.data.__setitem__("latent", st.data[f"{branch_order[0]}.latent"]) or st)})(),
+            ],
+        )
+        ls = par_graph(batch_size=8, device=torch.device("cpu"), preloaded_shards=batch)
+        assert ls.meta["oracle_valid"] is False
+
+    # 6. Switch with shard-consuming branches does not crash on string/dict SAMPLES_PREFIX keys.
+    class _SetRoute(ProcessOp):
+        def forward(self, st: ProcessState, *, rng: torch.Generator) -> ProcessState:
+            st.y["route"] = torch.tensor([0, 0, 0, 0, 1, 1, 1, 1], dtype=torch.int64)
+            return st
+
+    sw_graph = ProcessGraph(
+        name="SwitchShard",
+        outputs={"latent", "channel_contract"},
+        graph=[
+            _SetRoute(),
+            Switch(
+                label_key="route",
+                cases={
+                    0: [ShardPoolProcessNode(node_path="oracle_pool", channels=2, seq_len=64, history_len=32, normalize_prefix_h=False)],
+                    1: [ShardPoolProcessNode(node_path="oracle_pool", channels=2, seq_len=64, history_len=32, normalize_prefix_h=False), FunctionalCouplingNode()],
+                },
+            ),
+            HistoryCropNode(history_len=32),
+        ],
+    )
+    sw_ls = sw_graph(batch_size=8, device=torch.device("cpu"), preloaded_shards=batch)
+    assert sw_ls.latent is not None and sw_ls.latent.shape == (8, 2, 64)
+    assert sw_ls.meta["oracle_valid"] is False
+
+    # 7. Scope wrapping a consuming PackedMixtureNode propagates _consumed_preloaded_shards cleanly!
+    class _SetHalf(ProcessOp):
+        def forward(self, st: ProcessState, *, rng: torch.Generator) -> ProcessState:
+            st.data["src_id"] = torch.tensor([0, 0, 0, 0, 1, 1, 1, 1], dtype=torch.int64)
+            return st
+
+    half_o_ds = HybridShardPrefetchDataset(
+        banks={"oracle_pool": bank_dir},
+        node_total_lens={"oracle_pool": 96},
+        batch_size=8,
+        node_batch_sizes={"oracle_pool": 4},
+        master_seed=1,
+        max_batches=1,
+    )
+    half_o_batch = next(iter(half_o_ds))
+    from aiono import RegimeOUNode
+
+    scope_graph = ProcessGraph(
+        name="ScopeConsumed",
+        outputs={"latent"},
+        graph=[
+            _SetHalf(),
+            Scope(
+                prefix="mix",
+                op=PackedMixtureNode(
+                    families={
+                        "online": RegimeOUNode(seq_len=64, history_len=32, channels=2),
+                        "oracle_pool": ShardPoolProcessNode(node_path="oracle_pool", channels=2, seq_len=64, history_len=32, normalize_prefix_h=False),
+                    },
+                    output_keys={"latent", "channel_contract"},
+                    family_key="src_id",
+                    history_len=32,
+                ),
+            ),
+            type("_Alias", (ProcessOp,), {"forward": lambda self, st, rng: (st.data.__setitem__("latent", st.data["mix.latent"]) or st)})(),
+            PackedMixtureNode(
+                families={"id": LinearFactorCouplingNode()},
+                output_keys={"latent"},
+                family_key="post_id",
+                history_len=32,
+            ),
+        ],
+    )
+    sc_ls = scope_graph(batch_size=8, device=torch.device("cpu"), preloaded_shards=half_o_batch)
+    assert sc_ls.latent is not None and sc_ls.latent.shape == (8, 2, 96)
+
+    # 8. CurriculumProcess propagates oracle metadata so FutureCutoffView invalidates it.
+    curr_stage = ProcessGraph(
+        name="OracleStage",
+        outputs={"latent", "channel_contract"},
+        graph=[
+            ShardPoolProcessNode(node_path="oracle_pool", channels=2, seq_len=64, history_len=32, normalize_prefix_h=False),
+            HistoryCropNode(history_len=32),
+        ],
+    )
+    curr = CurriculumProcess(
+        stages={"s0": curr_stage},
+        schedule=CurriculumSchedule(stage_names=["s0"], breakpoints=[(0, [1.0])]),
+        stage_label_key="stage",
+        initial_step=0,
+    )
+    curr_pipe = SynthPipeline(process=curr, views={"cut": ViewChain(DenseLatentView(), FutureCutoffView(p_future_cut=0.5))})
+    curr_obs = curr_pipe(batch_size=8, device=torch.device("cpu"), preloaded_shards=batch)["cut"]
+    assert curr_obs.meta["process"]["oracle_valid"] is False
+
+    # 9. Small-amplitude sir_epidemic-scale signal is normalized while constant stays untouched.
+    small = torch.linspace(-0.05, 0.05, 96)[None, None, :].repeat(2, 2, 1)
+    small[:, 1, :] = 0.25  # constant channel
+    normed = apply_prefix_h_normalization(small, history_len=32)
+    assert float(normed[0, 0, :32].std(unbiased=False).item()) == pytest.approx(1.0, abs=1e-4)
+    assert float(normed[0, 1, :].abs().max().item()) == pytest.approx(0.0, abs=1e-6)

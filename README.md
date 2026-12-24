@@ -100,7 +100,7 @@ For imbalanced **k-hot mixtures** (`num_enabled > 1`), see `examples/08_imbalanc
 uv sync
 ```
 
-Core dependencies remain lightweight (`torch`, `matplotlib`, `pytest`). For optional `.npy` offline shard tooling install `uv sync --extra offline`; third-party offline builders (`synforecast`, `dysts`, `s2generator`, `aionoscope-fsm`) are lazy-imported with actionable install hints when invoked.
+Core dependencies remain lightweight (`torch`, `matplotlib`, `pytest`). For optional `.npy` offline shard tooling install `uv sync --extra offline`. Optional external adapters in `aiono/offline/adapters.py` (`SynForecastRustBuilder`, `SymbolicASTBuilder`, `DystsBuilder`, `FSMBankBuilder`) are lazy-imported and require caller-supplied shim modules wrapping each external package (raising actionable `ImportError` hints when absent).
 
 ## Validation
 

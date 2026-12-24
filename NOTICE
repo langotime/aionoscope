@@ -27,12 +27,13 @@ excluding NX-AI/tirex, continuousintelligence/ci, and CauKerV2):
   (Chunked exp/log OU scans are replaced with clean-room parallel affine scans
   in aiono/processes/_scan.py.)
 
-- williamgilpin/dysts
-  URL: https://github.com/williamgilpin/dysts
-  License: MIT
+- GilpinLab/dysts (unpinned reference)
+  URL: https://github.com/GilpinLab/dysts
+  License: Apache-2.0 (LICENSE.md)
   Design reference: Chaotic ODE family formulations in
-  aiono/offline/ode_bank.py and optional lazy-imported DystsBuilder adapter in
-  aiono/offline/adapters.py (equation-family disjoint split export).
+  aiono/offline/ode_bank.py and optional caller-supplied shim adapter
+  DystsBuilder in aiono/offline/adapters.py (requires wrapper shim exposing
+  make_trajectory_batch).
 
 - wwhenxuan/S2Generator (pinned commit e3fc1397)
   URL: https://github.com/wwhenxuan/S2Generator
@@ -40,9 +41,9 @@ excluding NX-AI/tirex, continuousintelligence/ci, and CauKerV2):
   Design reference: Lagged causal DAG coupling structure in
   aiono/processes/coupling.py (CausalLaggedSCMNode replaces whole-series
   extremum thresholds with prefix-H quantiles and strictly causal integer lags),
-  and optional lazy-imported SymbolicASTBuilder adapter in
+  and optional caller-supplied shim adapter SymbolicASTBuilder in
   aiono/offline/adapters.py (canonical AST deduplication, strictly saw_text=False
-  for TS pretraining shards).
+  for TS pretraining shards, eval_manifest_path refused on split='train').
 
 - Nixtla/synforecast (pinned commit 8e13c9b7)
   URL: https://github.com/Nixtla/synforecast
@@ -50,8 +51,9 @@ excluding NX-AI/tirex, continuousintelligence/ci, and CauKerV2):
   Design reference: Matched covariate driver roles (genuine_driver,
   confounded_proxy, consequence, indirect_cause, independent_decoy) inspired by
   synforecast/groups/ in aiono/processes/covariates.py, and optional
-  lazy-imported SynForecastRustBuilder adapter in aiono/offline/adapters.py
-  (Hawkes, INAR, Multiplicative ETS, and VARX with VARXTruth oracle metadata).
+  caller-supplied shim adapter SynForecastRustBuilder in
+  aiono/offline/adapters.py (requires non-empty VARXTruth payload when
+  family='varx').
 
 - automl/TempoPFN & birla-ai-labs/mix-dont-pick
   URLs: https://github.com/automl/TempoPFN, https://github.com/birla-ai-labs/mix-dont-pick

@@ -165,6 +165,15 @@ class CurriculumProcess(Process):
             meta["interventions"] = [
                 spec.to_dict(include_replacement=False) for spec in validated_interventions
             ]
+        stage_meta = stage_state.meta
+        if stage_meta.get("has_oracle") is True:
+            meta["has_oracle"] = True
+        if "oracle_valid" in stage_meta:
+            meta["oracle_valid"] = stage_meta["oracle_valid"]
+        if "oracle_invalidated_by" in stage_meta:
+            meta["oracle_invalidated_by"] = list(stage_meta["oracle_invalidated_by"])
+        if "shard_provenance" in stage_meta:
+            meta["shard_provenance"] = dict(stage_meta["shard_provenance"])
 
         return LatentState(
             centers=stage_state.centers,

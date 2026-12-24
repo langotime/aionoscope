@@ -377,6 +377,7 @@ class LinearFactorCouplingNode(ProcessNode):
             node_key=self.node_name,
             payload={"mode": self.mode, "singular_values": singular_vals},
         )
+        utils_invalidate_oracle_meta(state.meta, reason=self.node_name)
         return state
 
 
@@ -892,6 +893,7 @@ class CointegrationCouplingNode(ProcessNode):
             "spread_ratio": spread_ratio.squeeze(-1).squeeze(-1),
             "spread_phi": phi.squeeze(-1).squeeze(-1),
         }
+        utils_invalidate_oracle_meta(state.meta, reason=self.node_name)
         return state
 
 

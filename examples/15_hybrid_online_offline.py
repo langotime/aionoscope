@@ -89,13 +89,14 @@ def main() -> None:
         )
         print(f"gp_is_exact_bank={gp_manifest.extra_dict()['is_exact_bank']}")
 
-        # 3. 3-Stage Decoupled Hybrid Pipeline:
-        #    Stage 1 (HybridBatchPlanner) -> Stage 2 (spawned CPU prefetch) -> Stage 3 (GPU mixing).
+        # 3. 3-Stage Hybrid Pipeline (num_workers=0 here for script/notebook portability;
+        #    use num_workers=2 with spawn + pin_memory=True during GPU training).
         ds = HybridShardPrefetchDataset(
             banks={"offline": ode_dir},
             node_total_lens={"offline": total_len},
             staging_dir=stage_dir,
             batch_size=batch_size,
+            node_batch_sizes={"offline": batch_size // 2},
             master_seed=2026,
             max_batches=2,
         )
@@ -109,6 +110,7 @@ def main() -> None:
             offline_expected_manifest_sha256=ode_manifest.manifest_sha256,
             online_weight=0.5,
             offline_weight=0.5,
+            balanced_offline_count=batch_size // 2,
             with_coupling=True,
             with_covariates=True,
             p_future_cut=0.5,
@@ -128,15 +130,15 @@ def main() -> None:
             print(
                 f"batch={cpu_batch.global_batch_id} shape={tuple(obs.x.shape)} "
                 f"within_dups={stats['within_batch_duplicates']} "
-                f"cross_coll={stats['cross_rank_collisions']} "
                 f"unique_seen={stats['unique_trajectories_seen']}"
             )
 
         # 4. Oracle hygiene: nonlinear coupling invalidates oracle_valid automatically.
         oracle_dir = root / "oracle_bank"
+        oracle_gen = torch.Generator(device="cpu").manual_seed(5)
         write_shard_bank(
             oracle_dir,
-            data=torch.randn((16, 2, total_len), dtype=torch.float32),
+            data=torch.randn((16, 2, total_len), generator=oracle_gen, dtype=torch.float32),
             generator_name="demo_varx",
             master_seed=5,
             split="train",

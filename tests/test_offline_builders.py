@@ -119,6 +119,20 @@ def test_manifest_roundtrip_tamper_and_allowlists(tmp_path: Path) -> None:
             split="train",
         )
 
+    # C2: Passing a cached train manifest against a swapped val bank or nonexistent dir fails!
+    with pytest.raises(FileNotFoundError):
+        ShardBankReader(
+            tmp_path / "nonexistent_dir",
+            manifest=loaded,
+            verify_files=True,
+        )
+    with pytest.raises(ValueError, match="manifest_sha256 mismatch"):
+        ShardBankReader(
+            val_dir,
+            manifest=loaded,
+            verify_files=False,
+        )
+
 
 def test_nvme_staging_idempotency_and_recovery(tmp_path: Path) -> None:
     data = torch.randn((8, 2, 32), dtype=torch.float32)
@@ -143,6 +157,21 @@ def test_nvme_staging_idempotency_and_recovery(tmp_path: Path) -> None:
     shard_file.write_bytes(bytes(raw))
     stage_shard_bank_to_local(src, dst, verify_sha256=True)
     load_and_verify_manifest(dst, verify_files=True)
+
+    # H1: Refuse overlapping src/dst and non-empty unmanaged directories.
+    with pytest.raises(ValueError, match="overlapping"):
+        stage_shard_bank_to_local(src, src / "nested_dst", verify_sha256=False)
+    unmanaged = tmp_path / "unmanaged_dir"
+    unmanaged.mkdir()
+    (unmanaged / "important.txt").write_text("keep", encoding="utf-8")
+    with pytest.raises(ValueError, match="unmanaged"):
+        stage_shard_bank_to_local(src, unmanaged, verify_sha256=False)
+    assert (unmanaged / "important.txt").read_text(encoding="utf-8") == "keep"
+
+    # C2: digest_addressed=True isolates distinct banks under the same parent.
+    digest_parent = tmp_path / "digest_stage"
+    staged_a = stage_shard_bank_to_local(src, digest_parent, digest_addressed=True)
+    assert staged_a.name == manifest.manifest_sha256
 
 
 def test_builtin_ode_bank_disjoint_splits_and_finite(tmp_path: Path) -> None:
@@ -189,7 +218,7 @@ def test_builtin_ode_bank_disjoint_splits_and_finite(tmp_path: Path) -> None:
     assert not (set(m_val.equation_families) & set(m_test.equation_families))
     assert m_train.saw_text is False and m_train.has_oracle is False
 
-    # Explicit forbidden_families check must fail fast.
+    # Explicit cross-split family override is refused unless explicitly allowed (and flagged honestly).
     with pytest.raises(ValueError, match="split isolation"):
         build_chaotic_ode_bank(
             tmp_path / "ode_bad",
@@ -200,6 +229,26 @@ def test_builtin_ode_bank_disjoint_splits_and_finite(tmp_path: Path) -> None:
             families=("lorenz", "rossler"),
             forbidden_families=("rossler",),
         )
+    with pytest.raises(ValueError, match="another split's default pool"):
+        build_chaotic_ode_bank(
+            tmp_path / "ode_overlap_refused",
+            split="test",
+            num_trajectories=4,
+            channels=2,
+            total_len=32,
+            families=("lorenz",),
+        )
+    m_ov = build_chaotic_ode_bank(
+        tmp_path / "ode_overlap_allowed",
+        split="test",
+        num_trajectories=4,
+        channels=2,
+        total_len=32,
+        min_history_len=8,
+        families=("lorenz",),
+        allow_split_family_overlap=True,
+    )
+    assert m_ov.extra_dict()["disjoint_equation_families"] is False
 
     with ShardBankReader(tmp_path / "ode_train") as reader:
         out = reader.read_batch(
@@ -233,7 +282,7 @@ def test_builtin_exact_gp_bank_spectral_clip_logging_and_cholesky(tmp_path: Path
         assert clip_mass is not None and clip_mass.shape == (16,)
         assert float(clip_mass.max().item()) <= 1e-10
 
-    # Verify clipped Wood-Chan (cholesky_fallback=False) logs non-zero mass explicitly.
+    # Verify clipped Wood-Chan (cholesky_fallback=False) flags is_exact_bank=False even with huge clip_tol.
     m_noclip = build_exact_gp_bank(
         tmp_path / "gp_periodic_noclip",
         split="train",
@@ -244,7 +293,7 @@ def test_builtin_exact_gp_bank_spectral_clip_logging_and_cholesky(tmp_path: Path
         kernels=("periodic",),
         max_terms=1,
         cholesky_fallback=False,
-        clip_tol=1e-10,
+        clip_tol=1.0,
         master_seed=22,
     )
     with ShardBankReader(tmp_path / "gp_periodic_noclip") as reader:
@@ -254,10 +303,45 @@ def test_builtin_exact_gp_bank_spectral_clip_logging_and_cholesky(tmp_path: Path
         assert m_noclip.extra_dict()["max_clipped_spectral_mass"] == pytest.approx(
             float(clip_mass.max().item())
         )
+        if float(clip_mass.max().item()) > 0.0:
+            assert m_noclip.extra_dict()["is_exact_bank"] is False
+
+    # C3: Identical master_seed produces strictly distinct GP trajectories across splits!
+    m_gp_tr = build_exact_gp_bank(
+        tmp_path / "gp_tr_iso", split="train", num_trajectories=4, channels=2, total_len=32, min_history_len=8, master_seed=42
+    )
+    m_gp_va = build_exact_gp_bank(
+        tmp_path / "gp_va_iso", split="val", num_trajectories=4, channels=2, total_len=32, min_history_len=8, master_seed=42
+    )
+    with ShardBankReader(tmp_path / "gp_tr_iso") as r_tr, ShardBankReader(tmp_path / "gp_va_iso", allowed_splits=("val",)) as r_va:
+        x_tr = r_tr.read_batch(shard_ids=[0]*4, local_row_ids=[0,1,2,3], crop_offsets=[0]*4, crop_len=32)
+        x_va = r_va.read_batch(shard_ids=[0]*4, local_row_ids=[0,1,2,3], crop_offsets=[0]*4, crop_len=32)
+        assert not torch.equal(x_tr, x_va)
+    assert m_gp_tr.manifest_sha256 != m_gp_va.manifest_sha256
+
+    # C1: Direct Wood-Chan empirical covariance check (MUST match _eval_cov_matrix, NOT m_len * cov!).
+    from aiono.offline.gp_bank import _cholesky_sample, _eval_cov_matrix, _wood_chan_sample
+
+    for t_len in (16, 64):
+        t_idx = torch.arange(t_len, dtype=torch.float64)
+        terms = [("rbf", 4.0, 12.0, 1.0, 1.0)]
+        cov = _eval_cov_matrix(terms, "sum", t_idx, noise_var=1e-3)
+        wc_samples, wc_clip, _, used_chol, _ = _wood_chan_sample(
+            terms,
+            "sum",
+            t_len,
+            4096,
+            noise_var=1e-3,
+            clip_tol=1e-10,
+            cholesky_fallback=True,
+            rng=torch.Generator().manual_seed(77),
+            device=torch.device("cpu"),
+        )
+        assert used_chol is False and wc_clip == 0.0
+        wc_emp = (wc_samples.T @ wc_samples) / 4096.0
+        assert float((wc_emp - cov).abs().max().item()) < 0.09
 
     # Direct Cholesky covariance accuracy check on RBF kernel.
-    from aiono.offline.gp_bank import _cholesky_sample, _eval_cov_matrix
-
     t_idx = torch.arange(16, dtype=torch.float64)
     cov = _eval_cov_matrix([("rbf", 4.0, 12.0, 1.0, 1.0)], "sum", t_idx, noise_var=1e-3)
     samples, jitter = _cholesky_sample(cov, 4096, rng=torch.Generator().manual_seed(99))
@@ -277,7 +361,17 @@ def test_optional_adapters_import_errors_and_mocks(tmp_path: Path) -> None:
         with pytest.raises(ImportError, match="Install with:"):
             builder.build_bank(tmp_path / "unused", num_trajectories=2, channels=2, total_len=16, **kwargs)
 
-    # Mock SynForecast VARX verifies has_oracle=True and oracle_meta persistence.
+    # Mock SynForecast VARX refuses missing/empty oracle_meta and accepts valid VARXTruth.
+    mock_sf_empty = types.SimpleNamespace(
+        generate_family=lambda **kw: torch.randn(
+            (kw["num_trajectories"], kw["channels"], kw["total_len"])
+        )
+    )
+    with pytest.raises(ValueError, match="VARXTruth"):
+        SynForecastRustBuilder(module=mock_sf_empty).build_bank(
+            tmp_path / "sf_empty", family="varx", num_trajectories=4, channels=2, total_len=16
+        )
+
     mock_sf = types.SimpleNamespace(
         generate_family=lambda **kw: (
             torch.randn((kw["num_trajectories"], kw["channels"], kw["total_len"])),
@@ -293,17 +387,20 @@ def test_optional_adapters_import_errors_and_mocks(tmp_path: Path) -> None:
         ometa = reader.read_oracle_meta()
         assert ometa is not None and ometa["oracle_type"] == "VARXTruth"
 
-    # Canonical AST deduplication check.
+    # Canonical AST deduplication check (associativity, commutativity, numeric normalization).
     assert canonicalize_expression("x + y") == canonicalize_expression("y + x")
+    assert canonicalize_expression("x + y + z") == canonicalize_expression("z + y + x")
     assert canonicalize_expression("sin(a * b)") == canonicalize_expression("sin( b*a )")
+    assert canonicalize_expression("x * x + 1") == canonicalize_expression("1.0 + x**2")
+    assert canonicalize_expression("a - b") == canonicalize_expression("a + (-1.0) * b")
 
-    # Mock SymbolicASTBuilder verifies deduplication, saw_text=False, and disjoint eval manifest.
+    # Mock SymbolicASTBuilder verifies deduplication, saw_text=False, train eval ban, and disjoint val eval manifest.
     call_idx = [0]
 
     def _fake_sym(num_samples: int, channels: int, total_len: int, seed: int):
         exprs = [
-            "x + y",
-            "y + x",  # canonical duplicate!
+            "x + y + z",
+            "z + y + x",  # associative+commutative duplicate!
             "sin(x) + 1",
             "cos(x) * 2",
             "x * x + y",
@@ -317,18 +414,30 @@ def test_optional_adapters_import_errors_and_mocks(tmp_path: Path) -> None:
 
     mock_sym = types.SimpleNamespace(generate_symbolic_series=_fake_sym)
     sym_dir = tmp_path / "sym_pretrain"
-    # Eval manifest inside bank directory must be refused!
-    with pytest.raises(ValueError, match="OUTSIDE"):
+    # Eval manifest forbidden on split='train' and inside bank directory!
+    with pytest.raises(ValueError, match="forbidden for split='train'"):
         SymbolicASTBuilder(module=mock_sym).build_bank(
             sym_dir,
+            split="train",
             num_trajectories=4,
             channels=1,
             total_len=32,
-            eval_manifest_path=sym_dir / "leak.json",
+            eval_manifest_path=tmp_path / "leak.json",
+        )
+    sym_val_dir = tmp_path / "sym_val"
+    with pytest.raises(ValueError, match="OUTSIDE"):
+        SymbolicASTBuilder(module=mock_sym).build_bank(
+            sym_val_dir,
+            split="val",
+            num_trajectories=4,
+            channels=1,
+            total_len=32,
+            eval_manifest_path=sym_val_dir / "leak.json",
         )
     eval_path = tmp_path / "prh_eval_manifest.json"
     m_sym = SymbolicASTBuilder(module=mock_sym).build_bank(
-        sym_dir,
+        sym_val_dir,
+        split="val",
         num_trajectories=4,
         channels=1,
         total_len=32,

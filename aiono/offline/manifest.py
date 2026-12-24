@@ -11,10 +11,12 @@ on load.
 from __future__ import annotations
 
 import bisect
+import fcntl
 import hashlib
 import json
 import os
 import shutil
+import struct
 import tempfile
 import uuid
 from collections.abc import Mapping, Sequence
@@ -76,6 +78,16 @@ def _validate_non_bool_int(value: Any, *, field_name: str, minimum: int = 0) -> 
     if value < minimum:
         raise ValueError(f"{field_name} must be >= {minimum}, got {value}.")
     return value
+
+
+def _stable_str_seed_id(*parts: str) -> int:
+    """Hash one or more strings into a deterministic positive 63-bit integer."""
+    hasher = hashlib.blake2b(digest_size=8)
+    for text in parts:
+        raw = text.encode("utf-8")
+        hasher.update(struct.pack("<Q", len(raw)))
+        hasher.update(raw)
+    return int.from_bytes(hasher.digest(), "little") & ((1 << 63) - 1)
 
 
 def compute_file_sha256(path: str | Path) -> str:
@@ -454,146 +466,161 @@ def write_shard_bank(
         clip_mass = clipped_spectral_mass.detach().to(device="cpu", dtype=torch.float64).contiguous()
 
     target_dir = Path(bank_dir).resolve()
-    if target_dir.exists() and not overwrite:
-        raise FileExistsError(
-            f"Shard bank directory already exists: {target_dir}. Pass overwrite=True to replace."
-        )
     target_dir.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = target_dir.parent / f".{target_dir.name}.lock"
 
     cpu_data = data.detach().to(device="cpu").contiguous()
-    tmp_dir = Path(
-        tempfile.mkdtemp(prefix=f".{target_dir.name}.tmp-", dir=str(target_dir.parent))
-    )
+    tmp_dir: Path | None = None
     backup_dir: Path | None = None
     try:
-        shards_dir = tmp_dir / "shards"
-        shards_dir.mkdir(parents=True, exist_ok=True)
-        shard_entries: list[ShardFileEntry] = []
-        for shard_idx, start in enumerate(range(0, num_traj, shard_size)):
-            end = min(num_traj, start + shard_size)
-            chunk = cpu_data[start:end].contiguous()  # [rows, C, T]
-            rel_path = f"shards/shard_{shard_idx:05d}.{file_format}"
-            full_path = tmp_dir / rel_path
-            if file_format == "bin":
-                _write_raw_bin(full_path, chunk)
-            else:
-                assert np is not None
-                np.save(full_path, chunk.numpy(), allow_pickle=False)
-            size_bytes = full_path.stat().st_size
-            digest = compute_file_sha256(full_path)
-            shard_entries.append(
-                ShardFileEntry(
-                    path=rel_path,
-                    num_rows=end - start,
-                    sha256=digest,
-                    bytes=size_bytes,
+        with lock_path.open("a+b") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            if target_dir.exists() and not overwrite:
+                raise FileExistsError(
+                    f"Shard bank directory already exists: {target_dir}. "
+                    "Pass overwrite=True to replace."
                 )
+            if target_dir.exists() and any(target_dir.iterdir()) and not (target_dir / MANIFEST_FILENAME).is_file():
+                raise ValueError(
+                    f"Refusing to overwrite non-empty unmanaged directory without "
+                    f"{MANIFEST_FILENAME}: {target_dir}."
+                )
+            tmp_dir = Path(
+                tempfile.mkdtemp(prefix=f".{target_dir.name}.tmp-", dir=str(target_dir.parent))
             )
+            shards_dir = tmp_dir / "shards"
+            shards_dir.mkdir(parents=True, exist_ok=True)
+            shard_entries: list[ShardFileEntry] = []
+            for shard_idx, start in enumerate(range(0, num_traj, shard_size)):
+                end = min(num_traj, start + shard_size)
+                chunk = cpu_data[start:end].contiguous()  # [rows, C, T]
+                rel_path = f"shards/shard_{shard_idx:05d}.{file_format}"
+                full_path = tmp_dir / rel_path
+                if file_format == "bin":
+                    _write_raw_bin(full_path, chunk)
+                else:
+                    assert np is not None
+                    np.save(full_path, chunk.numpy(), allow_pickle=False)
+                size_bytes = full_path.stat().st_size
+                digest = compute_file_sha256(full_path)
+                shard_entries.append(
+                    ShardFileEntry(
+                        path=rel_path,
+                        num_rows=end - start,
+                        sha256=digest,
+                        bytes=size_bytes,
+                    )
+                )
 
-        companion_entries: list[ShardFileEntry] = []
-        companion_dtypes: dict[str, str] = {}
-        meta_dir = tmp_dir / "meta"
-        meta_dir.mkdir(parents=True, exist_ok=True)
+            companion_entries: list[ShardFileEntry] = []
+            companion_dtypes: dict[str, str] = {}
+            meta_dir = tmp_dir / "meta"
+            meta_dir.mkdir(parents=True, exist_ok=True)
 
-        parent_rel = "meta/parent_trajectory_ids.bin"
-        _write_raw_bin(tmp_dir / parent_rel, parent_ids)
-        companion_entries.append(
-            ShardFileEntry(
-                path=parent_rel,
-                num_rows=num_traj,
-                sha256=compute_file_sha256(tmp_dir / parent_rel),
-                bytes=(tmp_dir / parent_rel).stat().st_size,
-            )
-        )
-        companion_dtypes["parent_trajectory_ids"] = "int64"
-
-        if eq_ids is not None:
-            eq_rel = "meta/equation_family_ids.bin"
-            _write_raw_bin(tmp_dir / eq_rel, eq_ids)
+            parent_rel = "meta/parent_trajectory_ids.bin"
+            _write_raw_bin(tmp_dir / parent_rel, parent_ids)
             companion_entries.append(
                 ShardFileEntry(
-                    path=eq_rel,
+                    path=parent_rel,
                     num_rows=num_traj,
-                    sha256=compute_file_sha256(tmp_dir / eq_rel),
-                    bytes=(tmp_dir / eq_rel).stat().st_size,
+                    sha256=compute_file_sha256(tmp_dir / parent_rel),
+                    bytes=(tmp_dir / parent_rel).stat().st_size,
                 )
             )
-            companion_dtypes["equation_family_ids"] = "int64"
+            companion_dtypes["parent_trajectory_ids"] = "int64"
 
-        if clip_mass is not None:
-            clip_rel = "meta/clipped_spectral_mass.bin"
-            _write_raw_bin(tmp_dir / clip_rel, clip_mass)
-            companion_entries.append(
-                ShardFileEntry(
-                    path=clip_rel,
-                    num_rows=num_traj,
-                    sha256=compute_file_sha256(tmp_dir / clip_rel),
-                    bytes=(tmp_dir / clip_rel).stat().st_size,
+            if eq_ids is not None:
+                eq_rel = "meta/equation_family_ids.bin"
+                _write_raw_bin(tmp_dir / eq_rel, eq_ids)
+                companion_entries.append(
+                    ShardFileEntry(
+                        path=eq_rel,
+                        num_rows=num_traj,
+                        sha256=compute_file_sha256(tmp_dir / eq_rel),
+                        bytes=(tmp_dir / eq_rel).stat().st_size,
+                    )
                 )
-            )
-            companion_dtypes["clipped_spectral_mass"] = "float64"
+                companion_dtypes["equation_family_ids"] = "int64"
 
-        if oracle_payload is not None:
-            oracle_rel = "meta/oracle_meta.json"
-            oracle_path = tmp_dir / oracle_rel
-            oracle_path.write_text(
-                json.dumps(dict(oracle_payload), sort_keys=True, indent=2) + "\n",
+            if clip_mass is not None:
+                clip_rel = "meta/clipped_spectral_mass.bin"
+                _write_raw_bin(tmp_dir / clip_rel, clip_mass)
+                companion_entries.append(
+                    ShardFileEntry(
+                        path=clip_rel,
+                        num_rows=num_traj,
+                        sha256=compute_file_sha256(tmp_dir / clip_rel),
+                        bytes=(tmp_dir / clip_rel).stat().st_size,
+                    )
+                )
+                companion_dtypes["clipped_spectral_mass"] = "float64"
+
+            if oracle_payload is not None:
+                oracle_rel = "meta/oracle_meta.json"
+                oracle_path = tmp_dir / oracle_rel
+                oracle_path.write_text(
+                    json.dumps(dict(oracle_payload), sort_keys=True, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+                companion_entries.append(
+                    ShardFileEntry(
+                        path=oracle_rel,
+                        num_rows=num_traj,
+                        sha256=compute_file_sha256(oracle_path),
+                        bytes=oracle_path.stat().st_size,
+                    )
+                )
+                companion_dtypes["oracle_meta"] = "json"
+
+            unsigned_payload: dict[str, Any] = {
+                "schema_version": MANIFEST_SCHEMA_VERSION,
+                "generator_name": generator_name,
+                "generator_version": generator_version,
+                "commit_sha": commit_sha,
+                "master_seed": master_seed,
+                "split": split,
+                "benchmark_tag": benchmark_tag,
+                "saw_text": bool(saw_text),
+                "dtype": "float32",
+                "file_format": file_format,
+                "channels": channels,
+                "total_len": total_len,
+                "min_history_len": min_history_len,
+                "num_trajectories": num_traj,
+                "equation_families": [str(f) for f in equation_families],
+                "has_oracle": bool(has_oracle),
+                "shards": [entry.to_dict() for entry in shard_entries],
+                "companion_files": [entry.to_dict() for entry in companion_entries],
+                "companion_dtypes": companion_dtypes,
+                "extra": dict(extra or {}),
+            }
+            manifest_sha = compute_manifest_sha256(unsigned_payload)
+            signed_payload = {**unsigned_payload, "manifest_sha256": manifest_sha}
+            manifest = ShardManifest.from_payload(signed_payload)
+
+            (tmp_dir / MANIFEST_FILENAME).write_text(
+                json.dumps(signed_payload, sort_keys=True, indent=2) + "\n",
                 encoding="utf-8",
             )
-            companion_entries.append(
-                ShardFileEntry(
-                    path=oracle_rel,
-                    num_rows=num_traj,
-                    sha256=compute_file_sha256(oracle_path),
-                    bytes=oracle_path.stat().st_size,
-                )
-            )
-            companion_dtypes["oracle_meta"] = "json"
 
-        unsigned_payload: dict[str, Any] = {
-            "schema_version": MANIFEST_SCHEMA_VERSION,
-            "generator_name": generator_name,
-            "generator_version": generator_version,
-            "commit_sha": commit_sha,
-            "master_seed": master_seed,
-            "split": split,
-            "benchmark_tag": benchmark_tag,
-            "saw_text": bool(saw_text),
-            "dtype": "float32",
-            "file_format": file_format,
-            "channels": channels,
-            "total_len": total_len,
-            "min_history_len": min_history_len,
-            "num_trajectories": num_traj,
-            "equation_families": [str(f) for f in equation_families],
-            "has_oracle": bool(has_oracle),
-            "shards": [entry.to_dict() for entry in shard_entries],
-            "companion_files": [entry.to_dict() for entry in companion_entries],
-            "companion_dtypes": companion_dtypes,
-            "extra": dict(extra or {}),
-        }
-        manifest_sha = compute_manifest_sha256(unsigned_payload)
-        signed_payload = {**unsigned_payload, "manifest_sha256": manifest_sha}
-        manifest = ShardManifest.from_payload(signed_payload)
-
-        (tmp_dir / MANIFEST_FILENAME).write_text(
-            json.dumps(signed_payload, sort_keys=True, indent=2) + "\n",
-            encoding="utf-8",
-        )
-
-        if target_dir.exists():
-            backup_dir = target_dir.parent / f".{target_dir.name}.bak-{uuid.uuid4().hex[:8]}"
-            os.rename(target_dir, backup_dir)
-        os.rename(tmp_dir, target_dir)
-        if backup_dir is not None and backup_dir.exists():
-            shutil.rmtree(backup_dir)
-        return manifest
+            if target_dir.exists():
+                backup_dir = target_dir.parent / f".{target_dir.name}.bak-{uuid.uuid4().hex}"
+                os.rename(target_dir, backup_dir)
+            os.rename(tmp_dir, target_dir)
+            tmp_dir = None
+            if backup_dir is not None and backup_dir.exists():
+                shutil.rmtree(backup_dir)
+                backup_dir = None
+            return manifest
     except Exception:
         if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
             os.rename(backup_dir, target_dir)
-        if tmp_dir.exists():
-            shutil.rmtree(tmp_dir, ignore_errors=True)
         raise
+    finally:
+        if tmp_dir is not None and tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        if backup_dir is not None and backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
 
 
 def load_and_verify_manifest(
@@ -724,27 +751,24 @@ class ShardBankReader:
                 expected_manifest_sha256=expected_manifest_sha256,
             )
         else:
-            if manifest.split not in allowed_splits:
-                raise ValueError(
-                    f"Shard bank split={manifest.split!r} refused by allowed_splits={allowed_splits}."
-                )
-            if forbid_benchmark and manifest.benchmark_tag is not None:
-                raise ValueError(
-                    f"Shard bank benchmark_tag={manifest.benchmark_tag!r} refused "
-                    "(forbid_benchmark=True)."
-                )
-            if not allow_saw_text and manifest.saw_text:
-                raise ValueError("Shard bank saw_text=True refused (allow_saw_text=False).")
+            pin_sha = manifest.manifest_sha256
             if expected_manifest_sha256 is not None:
                 expected = _validate_sha256_hex(
                     expected_manifest_sha256, field_name="expected_manifest_sha256"
                 )
-                if manifest.manifest_sha256 != expected:
+                if pin_sha != expected:
                     raise ValueError(
-                        f"manifest_sha256 mismatch: expected={expected}, "
-                        f"got={manifest.manifest_sha256}."
+                        f"manifest_sha256 mismatch: expected={expected}, got={pin_sha}."
                     )
-            self.manifest = manifest
+            # Always verify on-disk manifest matches supplied manifest (and honor verify_files).
+            self.manifest = load_and_verify_manifest(
+                self.bank_dir,
+                verify_files=verify_files,
+                allowed_splits=allowed_splits,
+                allow_saw_text=allow_saw_text,
+                forbid_benchmark=forbid_benchmark,
+                expected_manifest_sha256=pin_sha,
+            )
 
         self._shard_paths = [
             _resolve_contained_path(self.bank_dir, entry.path, field_name="shard.path")
@@ -774,6 +798,12 @@ class ShardBankReader:
 
     def __exit__(self, *args: object) -> None:
         self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def locate_row(self, global_row_id: int) -> tuple[int, int]:
         """Map a global trajectory ID in ``[0, N)`` to ``(shard_id, local_row_id)``."""

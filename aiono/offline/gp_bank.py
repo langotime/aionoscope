@@ -16,7 +16,7 @@ from typing import Any
 
 import torch
 
-from .manifest import SUPPORTED_SPLITS, ShardManifest, write_shard_bank
+from .manifest import SUPPORTED_SPLITS, ShardManifest, _stable_str_seed_id, write_shard_bank
 
 SUPPORTED_EXACT_GP_KERNELS: tuple[str, ...] = (
     "rbf",
@@ -122,17 +122,18 @@ def _wood_chan_sample(
     cholesky_fallback: bool,
     rng: torch.Generator,
     device: torch.device,
-) -> tuple[torch.Tensor, float, bool]:
+) -> tuple[torch.Tensor, float, float, bool, float]:
     """Sample stationary GP via float64 Wood-Chan embedding or exact Cholesky fallback.
 
-    Returns ``(samples [C, T], clipped_spectral_mass, used_cholesky_fallback)``.
+    Returns:
+        ``(samples [C, T], applied_clipped_mass, pre_fallback_neg_mass, used_cholesky, used_jitter)``.
     """
     is_stationary = all(name in _STATIONARY_KERNELS for name, *_ in terms)
     t_idx = torch.arange(total_len, dtype=torch.float64, device=device)
     if not is_stationary:
         cov = _eval_cov_matrix(terms, combine_mode, t_idx, noise_var=noise_var)
-        samples, _ = _cholesky_sample(cov, channels, rng=rng)
-        return samples, 0.0, True
+        samples, used_jitter = _cholesky_sample(cov, channels, rng=rng)
+        return samples, 0.0, 0.0, True, used_jitter
 
     # Pad to power-of-2 circulant >= 2 * total_len for high PSD probability.
     pad_len = 1 << (total_len - 1).bit_length()
@@ -169,10 +170,11 @@ def _wood_chan_sample(
 
     if clipped_frac > clip_tol and cholesky_fallback:
         cov = _eval_cov_matrix(terms, combine_mode, t_idx, noise_var=noise_var)
-        samples, _ = _cholesky_sample(cov, channels, rng=rng)
-        return samples, 0.0, True
+        samples, used_jitter = _cholesky_sample(cov, channels, rng=rng)
+        return samples, 0.0, clipped_frac, True, used_jitter
 
-    # Wood-Chan draw in float64 (explicitly logs clipped_frac if clipped > 0).
+    # Wood-Chan draw in float64: rfft(first_row) is unnormalized (sum eig = M * r(0)),
+    # and irfft(..., norm="ortho") already contributes 1/sqrt(M), so scale = sqrt(eig_pos).
     eig_pos = eigvals.clamp(min=0.0)
     num_freq = int(eig_pos.shape[0])
     re = torch.randn((channels, num_freq), generator=rng, device=device, dtype=torch.float64)
@@ -186,10 +188,9 @@ def _wood_chan_sample(
         re_s[:, -1] = re[:, -1]
         im_s[:, -1] = 0.0
     z_freq = torch.complex(re_s, im_s)
-    # Match covariance r_acc[0] == E[X_0^2] using ortho FFT scaling sqrt(m_len * eig).
-    scale = torch.sqrt(float(m_len) * eig_pos)[None, :]
+    scale = torch.sqrt(eig_pos)[None, :]  # [1, pad_len + 1]
     full = torch.fft.irfft(z_freq * scale, n=m_len, norm="ortho")  # [C, m_len]
-    return full[:, :total_len].contiguous(), clipped_frac, False
+    return full[:, :total_len].contiguous(), clipped_frac, clipped_frac, False, 0.0
 
 
 def build_exact_gp_bank(
@@ -235,15 +236,27 @@ def build_exact_gp_bank(
         )
 
     target_device = torch.device(device)
-    gen = torch.Generator(device=target_device).manual_seed(master_seed)
-    cpu_gen = torch.Generator(device="cpu").manual_seed(master_seed + 17)
+    from ..core.rng import rng_derive_seed
+
+    split_seed = rng_derive_seed(
+        master_seed,
+        _stable_str_seed_id("aiono.offline.gp_bank", split),
+    )
+    meta_seed = rng_derive_seed(
+        master_seed,
+        _stable_str_seed_id("aiono.offline.gp_bank.params", split),
+    )
+    gen = torch.Generator(device=target_device).manual_seed(split_seed)
+    cpu_gen = torch.Generator(device="cpu").manual_seed(meta_seed)
 
     out_data = torch.empty((num_trajectories, channels, total_len), dtype=torch.float32)  # [N, C, T]
     clipped_masses = torch.zeros((num_trajectories,), dtype=torch.float64)  # [N]
+    pre_fallback_masses = torch.zeros((num_trajectories,), dtype=torch.float64)  # [N]
     eq_ids = torch.zeros((num_trajectories,), dtype=torch.int64)  # [N]
     parent_ids = torch.arange(num_trajectories, dtype=torch.int64)  # [N]
     num_cholesky = 0
     num_clipped = 0
+    max_jitter = 0.0
 
     ls_lo, ls_hi = math.log(lengthscale_range[0]), math.log(lengthscale_range[1])
     per_lo, per_hi = math.log(period_range[0]), math.log(period_range[1])
@@ -268,11 +281,11 @@ def build_exact_gp_bank(
                 ls = 0.5 + 1.5 * float(torch.rand((), generator=cpu_gen).item())
             period = math.exp(per_lo + (per_hi - per_lo) * float(torch.rand((), generator=cpu_gen).item()))
             rq_alpha = math.exp(math.log(0.5) + (math.log(4.0) - math.log(0.5)) * float(torch.rand((), generator=cpu_gen).item()))
-            weight = 1.0 / math.sqrt(float(n_terms)) if combine_mode == "sum" else 1.0
+            weight = 1.0 / float(n_terms) if combine_mode == "sum" else 1.0
             terms.append((k_name, ls, period, rq_alpha, weight))
 
         noise_var = math.exp(nv_lo + (nv_hi - nv_lo) * float(torch.rand((), generator=cpu_gen).item()))
-        sample, clip_frac, used_chol = _wood_chan_sample(
+        sample, clip_frac, pre_clip_frac, used_chol, used_jitter = _wood_chan_sample(
             terms,
             combine_mode,
             total_len,
@@ -285,21 +298,27 @@ def build_exact_gp_bank(
         )
         out_data[idx] = sample.to(device="cpu", dtype=torch.float32)
         clipped_masses[idx] = clip_frac
+        pre_fallback_masses[idx] = pre_clip_frac
         eq_ids[idx] = primary_fam_idx
         if used_chol:
             num_cholesky += 1
-        if clip_frac > clip_tol:
+            max_jitter = max(max_jitter, used_jitter)
+        if not used_chol and clip_frac > 0.0:
             num_clipped += 1
 
+    max_applied = float(clipped_masses.max().item())
     extra: dict[str, Any] = {
         "builder": "exact_gp",
+        "split_seed": split_seed,
         "clip_tol": clip_tol,
         "cholesky_fallback": cholesky_fallback,
         "num_cholesky_fallback": num_cholesky,
         "num_clipped": num_clipped,
-        "max_clipped_spectral_mass": float(clipped_masses.max().item()),
+        "max_jitter": max_jitter,
+        "max_pre_fallback_clipped_mass": float(pre_fallback_masses.max().item()),
+        "max_clipped_spectral_mass": max_applied,
         "mean_clipped_spectral_mass": float(clipped_masses.mean().item()),
-        "is_exact_bank": num_clipped == 0,
+        "is_exact_bank": (num_clipped == 0 and max_jitter == 0.0 and max_applied == 0.0),
     }
     return write_shard_bank(
         output_dir,

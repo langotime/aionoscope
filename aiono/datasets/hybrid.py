@@ -101,15 +101,17 @@ class HybridBatchPlan:
     unique_trajectories_seen: int
     reuse_count: int
     within_batch_duplicates: int
-    cross_rank_collisions: int
+    cross_rank_collisions: int | None
+    effective_cycle_capacity: int
 
-    def reuse_stats(self) -> dict[str, int]:
+    def reuse_stats(self) -> dict[str, int | None]:
         """Return compact reuse and collision counters for logging/metadata."""
         return {
             "epoch": self.epoch,
             "global_batch_id": self.global_batch_id,
             "rank": self.rank,
             "world_size": self.world_size,
+            "effective_cycle_capacity": self.effective_cycle_capacity,
             "unique_trajectories_seen": self.unique_trajectories_seen,
             "reuse_count": self.reuse_count,
             "within_batch_duplicates": self.within_batch_duplicates,
@@ -177,6 +179,7 @@ class HybridBatchPlanner:
             )
         self.global_batches_per_cycle = manifest.num_trajectories // self.global_batch_size
         self.rank_batches_per_cycle = self.global_batches_per_cycle * self.world_size
+        self.effective_cycle_capacity = self.global_batches_per_cycle * self.global_batch_size
 
         prefix = [0]
         for entry in manifest.shards:
@@ -252,15 +255,35 @@ class HybridBatchPlanner:
 
         step_idx = global_batch_id // self.world_size
         total_drawn_epoch = (step_idx + 1) * self.global_batch_size
-        unique_seen = min(self.manifest.num_trajectories, total_drawn_epoch)
-        reuse_count = max(0, total_drawn_epoch - self.manifest.num_trajectories)
+        plan_rank = global_batch_id % self.world_size
+        if cycle == 0:
+            unique_seen = total_drawn_epoch
+            reuse_count = 0
+        elif self.manifest.num_trajectories % self.global_batch_size == 0:
+            unique_seen = min(self.manifest.num_trajectories, total_drawn_epoch)
+            reuse_count = max(0, total_drawn_epoch - self.manifest.num_trajectories)
+        else:
+            # Exact unique/reuse accounting across dropped-tail cycles (call-order independent).
+            seen_mask = torch.zeros((self.manifest.num_trajectories,), dtype=torch.bool)
+            for c_idx in range(cycle + 1):
+                c_perm = self._cycle_permutation(epoch, c_idx)
+                if c_idx < cycle:
+                    c_end = self.effective_cycle_capacity
+                else:
+                    c_step = step_idx % self.global_batches_per_cycle
+                    c_end = (c_step + 1) * self.global_batch_size
+                seen_mask[c_perm[:c_end]] = True
+            unique_seen = int(seen_mask.sum().item())
+            reuse_count = total_drawn_epoch - unique_seen
+
+        cross_rank_collisions: int | None = 0 if self.world_size == 1 else None
 
         return HybridBatchPlan(
             node_path=self.node_path,
             manifest_sha256=self.manifest.manifest_sha256,
             epoch=epoch,
             global_batch_id=global_batch_id,
-            rank=self.rank,
+            rank=plan_rank,
             world_size=self.world_size,
             shard_ids=shard_ids,
             local_row_ids=local_row_ids,
@@ -270,7 +293,8 @@ class HybridBatchPlanner:
             unique_trajectories_seen=unique_seen,
             reuse_count=reuse_count,
             within_batch_duplicates=within_dups,
-            cross_rank_collisions=0,
+            cross_rank_collisions=cross_rank_collisions,
+            effective_cycle_capacity=self.effective_cycle_capacity,
         )
 
     def plan_global_step(self, *, epoch: int, local_batch_idx: int) -> list[HybridBatchPlan]:
@@ -292,7 +316,12 @@ class HybridBatchPlanner:
                 f"HybridBatchPlanner detected {collisions} cross-rank collisions "
                 f"at epoch={epoch}, local_batch_idx={local_batch_idx}."
             )
-        return plans
+        return [
+            HybridBatchPlan(
+                **{**plan.__dict__, "cross_rank_collisions": 0}
+            )
+            for plan in plans
+        ]
 
 
 @dataclass(frozen=True)
@@ -317,7 +346,8 @@ class PrefetchedShardTensor:
     local_row_ids: torch.Tensor  # cpu int64[B]
     crop_offsets: torch.Tensor  # cpu int64[B]
     has_oracle: bool
-    reuse_stats: dict[str, int]
+    reuse_stats: dict[str, int | None]
+    min_history_len: int = 0
     parent_trajectory_ids: torch.Tensor | None = None  # cpu int64[B]
     equation_family_ids: torch.Tensor | None = None  # cpu int64[B]
     is_sliced: bool = False
@@ -328,7 +358,42 @@ class PrefetchedShardTensor:
         return int(self.data.shape[0])
 
     def verify_plan_digest(self) -> None:
-        """Verify Blake2b ``plan_digest`` matches CPU provenance tensors."""
+        """Verify CPU provenance tensor shapes, bounds, and Blake2b ``plan_digest``."""
+        expected_b = self.batch_size
+        for name, tensor in (
+            ("shard_ids", self.shard_ids),
+            ("row_ids", self.row_ids),
+            ("local_row_ids", self.local_row_ids),
+            ("crop_offsets", self.crop_offsets),
+        ):
+            if not isinstance(tensor, torch.Tensor) or tensor.device.type != "cpu":
+                raise ValueError(
+                    f"PrefetchedShardTensor.{name} must be a CPU Tensor for node_path={self.node_path!r}."
+                )
+            if tensor.dtype != torch.int64 or tensor.shape != (expected_b,):
+                raise ValueError(
+                    f"PrefetchedShardTensor.{name} must be int64[{(expected_b,)}] "
+                    f"matching data batch_size={expected_b}, got dtype={tensor.dtype}, "
+                    f"shape={tuple(tensor.shape)}."
+                )
+            if expected_b > 0 and bool((tensor < 0).any().item()):
+                raise ValueError(
+                    f"PrefetchedShardTensor.{name} contains negative indices."
+                )
+        for name, opt_tensor in (
+            ("parent_trajectory_ids", self.parent_trajectory_ids),
+            ("equation_family_ids", self.equation_family_ids),
+        ):
+            if opt_tensor is not None:
+                if (
+                    not isinstance(opt_tensor, torch.Tensor)
+                    or opt_tensor.device.type != "cpu"
+                    or opt_tensor.dtype != torch.int64
+                    or opt_tensor.shape != (expected_b,)
+                ):
+                    raise ValueError(
+                        f"PrefetchedShardTensor.{name} must be CPU int64[{(expected_b,)}]."
+                    )
         computed = compute_plan_digest(
             manifest_sha256=self.manifest_sha256,
             node_path=self.node_path,
@@ -359,6 +424,7 @@ class PrefetchedShardTensor:
                 crop_offsets=self.crop_offsets,
                 has_oracle=self.has_oracle,
                 reuse_stats=dict(self.reuse_stats),
+                min_history_len=self.min_history_len,
                 parent_trajectory_ids=self.parent_trajectory_ids,
                 equation_family_ids=self.equation_family_ids,
                 is_sliced=self.is_sliced,
@@ -389,6 +455,7 @@ class PrefetchedShardTensor:
             crop_offsets=self.crop_offsets,
             has_oracle=self.has_oracle,
             reuse_stats=dict(self.reuse_stats),
+            min_history_len=self.min_history_len,
             parent_trajectory_ids=self.parent_trajectory_ids,
             equation_family_ids=self.equation_family_ids,
             is_sliced=self.is_sliced,
@@ -426,6 +493,7 @@ class PrefetchedShardTensor:
             crop_offsets=sub_offs,
             has_oracle=self.has_oracle,
             reuse_stats=dict(self.reuse_stats),
+            min_history_len=self.min_history_len,
             parent_trajectory_ids=(
                 self.parent_trajectory_ids[cpu_idx]
                 if self.parent_trajectory_ids is not None
@@ -451,7 +519,7 @@ class PrefetchedShardBatch:
     rank: int
     world_size: int
     batch_size: int
-    reuse_stats: dict[str, dict[str, int]]
+    reuse_stats: dict[str, dict[str, int | None]]
 
     def __getitem__(self, key: str) -> PrefetchedShardTensor:
         return self.shards[key]
@@ -544,6 +612,11 @@ class HybridShardPrefetchDataset(IterableDataset[PrefetchedShardBatch]):
                 f"world_size={self.world_size}."
             )
         self.start_batch_idx = _require_int(start_batch_idx, name="start_batch_idx", minimum=0)
+        if self.max_batches is not None and self.start_batch_idx >= self.max_batches:
+            raise ValueError(
+                f"start_batch_idx ({self.start_batch_idx}) must be < max_batches "
+                f"({self.max_batches}) because max_batches is an exclusive per-rank end index."
+            )
         self.allowed_splits = tuple(allowed_splits)
         self.allow_saw_text = bool(allow_saw_text)
         self.forbid_benchmark = bool(forbid_benchmark)
@@ -576,7 +649,7 @@ class HybridShardPrefetchDataset(IterableDataset[PrefetchedShardBatch]):
             if staging_dir is not None:
                 dst_path = Path(staging_dir).resolve() / node_path
                 local_path = stage_shard_bank_to_local(
-                    src_path, dst_path, verify_sha256=verify_sha256
+                    src_path, dst_path, verify_sha256=verify_sha256, digest_addressed=True
                 )
                 # Manifest & files verified on stage; enforce allowlists without re-hashing twice.
                 manifest = load_and_verify_manifest(
@@ -686,6 +759,7 @@ class HybridShardPrefetchDataset(IterableDataset[PrefetchedShardBatch]):
                         crop_offsets=plan.crop_offsets,
                         has_oracle=manifest.has_oracle,
                         reuse_stats=stats,
+                        min_history_len=manifest.min_history_len,
                         parent_trajectory_ids=(
                             parent_tbl[plan.row_ids] if parent_tbl is not None else None
                         ),

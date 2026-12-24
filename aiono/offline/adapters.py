@@ -1,19 +1,27 @@
-"""Optional lazy-imported adapters for third-party Tier-2 offline builders.
+"""Optional protocol-based adapters for external Tier-2 offline builders.
 
 None of these optional packages are core dependencies of ``aiono``. Every
 adapter lazy-imports its backend only when invoked and raises an actionable
-``ImportError`` with exact install instructions if absent.
+``ImportError`` when absent.
 
-Pinned donor attributions (strictly excluding NX-AI/tirex and continuousintelligence/ci):
+Important contract note:
+    Each adapter expects a caller-supplied/shim module exposing the documented
+    batch helper protocol (``generate_family``, ``generate_symbolic_series``,
+    ``make_trajectory_batch``, or ``generate_metric_bank``) rather than
+    assuming undocumented upstream package entrypoints. Pass ``module=...`` to
+    inject a shim wrapping your pinned checkout.
+
+Reference projects (strictly excluding NX-AI/tirex and continuousintelligence/ci):
     - ``Nixtla/synforecast`` (``8e13c9b7``, Apache-2.0)
     - ``wwhenxuan/S2Generator`` (``e3fc1397``, MIT)
-    - ``williamgilpin/dysts`` (MIT)
+    - ``GilpinLab/dysts`` (Apache-2.0; unpinned)
     - ``langotime/aionoscope-fsm`` (Langotime internal)
 """
 
 from __future__ import annotations
 
 import ast
+import hashlib
 import importlib
 import json
 import re
@@ -23,7 +31,8 @@ from typing import Any
 
 import torch
 
-from .manifest import SUPPORTED_SPLITS, ShardManifest, write_shard_bank
+from ..core.rng import rng_derive_seed
+from .manifest import SUPPORTED_SPLITS, ShardManifest, _stable_str_seed_id, write_shard_bank
 
 
 def _require_optional(package_name: str, install_hint: str) -> Any:
@@ -36,19 +45,57 @@ def _require_optional(package_name: str, install_hint: str) -> Any:
         ) from exc
 
 
+def _flatten_assoc(node: ast.AST, op_type: type[ast.operator]) -> list[ast.AST]:
+    if isinstance(node, ast.BinOp) and isinstance(node.op, op_type):
+        return _flatten_assoc(node.left, op_type) + _flatten_assoc(node.right, op_type)
+    return [node]
+
+
+def _rebuild_assoc(terms: list[ast.AST], op_type: type[ast.operator]) -> ast.AST:
+    sorted_terms = sorted(terms, key=lambda n: ast.dump(n, include_attributes=False))
+    acc = sorted_terms[0]
+    for item in sorted_terms[1:]:
+        acc = ast.BinOp(left=acc, op=op_type(), right=item)
+    return acc
+
+
 def _normalize_ast_node(node: ast.AST) -> ast.AST:
-    """Canonicalize simple algebraic ASTs for duplicate expression detection."""
+    """Canonicalize algebraic ASTs (assoc+comm ``+``/``*``, ``a-b``, ``x*x``, numeric literals)."""
     if isinstance(node, ast.Expression):
         return ast.Expression(body=_normalize_ast_node(node.body))
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return ast.Constant(value=float(node.value))
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.UAdd):
+        return _normalize_ast_node(node.operand)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        inner = _normalize_ast_node(node.operand)
+        if isinstance(inner, ast.Constant) and isinstance(inner.value, (int, float)) and not isinstance(inner.value, bool):
+            return ast.Constant(value=-float(inner.value))
+        return ast.UnaryOp(op=ast.USub(), operand=inner)
     if isinstance(node, ast.BinOp):
         left = _normalize_ast_node(node.left)
         right = _normalize_ast_node(node.right)
-        if isinstance(node.op, (ast.Add, ast.Mult)):
-            pair = sorted(
-                [(ast.dump(left), left), (ast.dump(right), right)],
-                key=lambda item: item[0],
+        if isinstance(node.op, ast.Sub):
+            neg_right = ast.BinOp(
+                left=ast.Constant(value=-1.0), op=ast.Mult(), right=right
             )
-            left, right = pair[0][1], pair[1][1]
+            return _normalize_ast_node(ast.BinOp(left=left, op=ast.Add(), right=neg_right))
+        if isinstance(node.op, ast.Add):
+            flat: list[ast.AST] = []
+            for part in _flatten_assoc(left, ast.Add) + _flatten_assoc(right, ast.Add):
+                flat.append(_normalize_ast_node(part))
+            return _rebuild_assoc(flat, ast.Add)
+        if isinstance(node.op, ast.Mult):
+            flat_m: list[ast.AST] = []
+            for part in _flatten_assoc(left, ast.Mult) + _flatten_assoc(right, ast.Mult):
+                flat_m.append(_normalize_ast_node(part))
+            if len(flat_m) == 2 and ast.dump(flat_m[0]) == ast.dump(flat_m[1]):
+                return ast.BinOp(
+                    left=flat_m[0],
+                    op=ast.Pow(),
+                    right=ast.Constant(value=2.0),
+                )
+            return _rebuild_assoc(flat_m, ast.Mult)
         return ast.BinOp(left=left, op=node.op, right=right)
     if isinstance(node, ast.UnaryOp):
         return ast.UnaryOp(op=node.op, operand=_normalize_ast_node(node.operand))
@@ -76,12 +123,26 @@ def canonicalize_expression(expr: str) -> str:
         return re.sub(r"\s+", "", cleaned)
 
 
-class SynForecastRustBuilder:
-    """Optional adapter for ``Nixtla/synforecast`` (``8e13c9b7``, Apache-2.0).
+def _expression_hash(canonical_key: str) -> str:
+    return hashlib.sha256(canonical_key.encode("utf-8")).hexdigest()
 
-    Supports Hawkes (exponential & power-law), INAR, Multiplicative ETS, and
-    dense multi-lag ``VARX`` (setting ``has_oracle=True`` with ``VARXTruth``
-    metadata stored in companion ``meta/oracle_meta.json``).
+
+def _validate_tensor_shape(
+    data: torch.Tensor, *, num_trajectories: int, channels: int, total_len: int, context: str
+) -> torch.Tensor:
+    expected = (num_trajectories, channels, total_len)
+    if tuple(data.shape) != expected:
+        raise ValueError(f"{context} returned shape {tuple(data.shape)}, expected {expected}.")
+    return data
+
+
+class SynForecastRustBuilder:
+    """Optional shim adapter for ``Nixtla/synforecast`` (``8e13c9b7``, Apache-2.0).
+
+    Expects an injected/installed shim exposing
+    ``generate_family(family, num_trajectories, channels, total_len, seed)``.
+    For ``family="varx"``, requires non-empty ``VARXTruth`` metadata from the
+    backend before setting ``has_oracle=True``.
     """
 
     SUPPORTED_FAMILIES: tuple[str, ...] = (
@@ -100,7 +161,8 @@ class SynForecastRustBuilder:
             return self._module
         return _require_optional(
             "synforecast",
-            "uv pip install 'git+https://github.com/Nixtla/synforecast.git@8e13c9b7'",
+            "install Nixtla/synforecast@8e13c9b7 and wrap it with a shim exposing "
+            "'generate_family(family, num_trajectories, channels, total_len, seed)'",
         )
 
     def build_bank(
@@ -118,7 +180,7 @@ class SynForecastRustBuilder:
         commit_sha: str = "8e13c9b7",
         overwrite: bool = False,
     ) -> ShardManifest:
-        """Invoke ``synforecast`` lazily and persist a verified shard bank."""
+        """Invoke the ``synforecast`` shim and persist a verified shard bank."""
         if family not in self.SUPPORTED_FAMILIES:
             raise ValueError(
                 f"Unsupported synforecast family {family!r}; allowed={self.SUPPORTED_FAMILIES}."
@@ -128,26 +190,42 @@ class SynForecastRustBuilder:
         mod = self._get_module()
         if not hasattr(mod, "generate_family"):
             raise AttributeError(
-                "Installed 'synforecast' module does not expose 'generate_family'."
+                "Supplied 'synforecast' backend does not expose shim method 'generate_family'."
             )
+        split_seed = rng_derive_seed(
+            master_seed, _stable_str_seed_id("synforecast", family, split)
+        )
         result = mod.generate_family(
             family=family,
             num_trajectories=num_trajectories,
             channels=channels,
             total_len=total_len,
-            seed=master_seed,
+            seed=split_seed,
         )
         if isinstance(result, tuple) and len(result) == 2:
             raw_data, oracle_meta = result
         else:
             raw_data, oracle_meta = result, None
-        data = torch.as_tensor(raw_data, dtype=torch.float32)  # [N, C, T]
-        has_oracle = family == "varx" or oracle_meta is not None
+        data = _validate_tensor_shape(
+            torch.as_tensor(raw_data, dtype=torch.float32),
+            num_trajectories=num_trajectories,
+            channels=channels,
+            total_len=total_len,
+            context="SynForecastRustBuilder",
+        )
+        if family == "varx":
+            if not isinstance(oracle_meta, Mapping) or not oracle_meta:
+                raise ValueError(
+                    "SynForecastRustBuilder(family='varx') requires a non-empty oracle_meta "
+                    "mapping carrying VARXTruth parameters."
+                )
+        has_oracle = isinstance(oracle_meta, Mapping) and bool(oracle_meta)
         oracle_payload: dict[str, Any] | None = None
         if has_oracle:
+            assert isinstance(oracle_meta, Mapping)
             oracle_payload = {
                 "oracle_type": "VARXTruth" if family == "varx" else f"{family}_truth",
-                "payload": dict(oracle_meta) if isinstance(oracle_meta, Mapping) else {},
+                "payload": dict(oracle_meta),
             }
         return write_shard_bank(
             output_dir,
@@ -159,25 +237,27 @@ class SynForecastRustBuilder:
             split=split,
             min_history_len=min_history_len,
             equation_families=(family,),
-            equation_family_ids=torch.zeros((int(data.shape[0]),), dtype=torch.int64),
+            equation_family_ids=torch.zeros((num_trajectories,), dtype=torch.int64),
             oracle_payload=oracle_payload,
             benchmark_tag=None,
             saw_text=False,
             has_oracle=has_oracle,
             shard_size=shard_size,
-            extra={"builder": "synforecast", "family": family},
+            extra={"builder": "synforecast", "family": family, "split_seed": split_seed},
             overwrite=overwrite,
         )
 
 
 class SymbolicASTBuilder:
-    """Optional adapter for ``wwhenxuan/S2Generator/symbol/`` (``e3fc1397``, MIT).
+    """Optional shim adapter for ``wwhenxuan/S2Generator/symbol/`` (``e3fc1397``, MIT).
 
-    Enforces canonical-expression deduplication and strictly writes TS
-    pretraining shard banks with ``saw_text=False`` (zero expression strings
-    embedded in pretraining shards). Paired expression manifests are emitted
-    only when ``eval_manifest_path`` is explicitly specified for disjoint PRH
-    evaluation.
+    Expects an injected/installed shim exposing
+    ``generate_symbolic_series(num_samples, channels, total_len, seed)``
+    returning ``list[(Tensor[C, T], expr_str)]``. Enforces canonical AST
+    deduplication (with optional ``forbidden_canonical_hashes`` for cross-split
+    exclusion) and strictly writes TS pretraining shard banks with
+    ``saw_text=False``. ``eval_manifest_path`` is refused for ``split="train"``
+    and must live outside the bank directory.
     """
 
     def __init__(self, *, module: Any | None = None) -> None:
@@ -188,7 +268,8 @@ class SymbolicASTBuilder:
             return self._module
         return _require_optional(
             "s2generator",
-            "uv pip install 'git+https://github.com/wwhenxuan/S2Generator.git@e3fc1397'",
+            "install wwhenxuan/S2Generator@e3fc1397 and wrap it with a shim exposing "
+            "'generate_symbolic_series(num_samples, channels, total_len, seed)'",
         )
 
     def build_bank(
@@ -202,6 +283,7 @@ class SymbolicASTBuilder:
         min_history_len: int = 64,
         master_seed: int = 42,
         shard_size: int = 256,
+        forbidden_canonical_hashes: set[str] | frozenset[str] = frozenset(),
         eval_manifest_path: str | Path | None = None,
         commit_sha: str = "e3fc1397",
         overwrite: bool = False,
@@ -209,10 +291,16 @@ class SymbolicASTBuilder:
         """Generate deduplicated symbolic AST trajectories with ``saw_text=False``."""
         if split not in SUPPORTED_SPLITS:
             raise ValueError(f"Unsupported split {split!r}; allowed={SUPPORTED_SPLITS}.")
+        if eval_manifest_path is not None and split == "train":
+            raise ValueError(
+                "eval_manifest_path is forbidden for split='train' so paired expressions "
+                "cannot leak from the pretraining bank."
+            )
         mod = self._get_module()
         if not hasattr(mod, "generate_symbolic_series"):
             raise AttributeError(
-                "Installed 's2generator' module does not expose 'generate_symbolic_series'."
+                "Supplied 's2generator' backend does not expose shim method "
+                "'generate_symbolic_series'."
             )
 
         out_root = Path(output_dir).resolve()
@@ -228,7 +316,11 @@ class SymbolicASTBuilder:
                 if "must live OUTSIDE" in str(exc):
                     raise
 
-        seen_canonical: set[str] = set()
+        split_seed = rng_derive_seed(
+            master_seed, _stable_str_seed_id("s2generator.symbolic_ast", split)
+        )
+        seen_hashes: set[str] = set(forbidden_canonical_hashes)
+        bank_hashes: list[str] = []
         kept_series: list[torch.Tensor] = []
         kept_expressions: list[str] = []
         dup_dropped = 0
@@ -240,22 +332,23 @@ class SymbolicASTBuilder:
                 num_samples=max(16, (num_trajectories - len(kept_series)) * 2),
                 channels=channels,
                 total_len=total_len,
-                seed=master_seed + attempts - 1,
+                seed=rng_derive_seed(split_seed, attempts),
             )
             for series, expr in batch:
-                canon = canonicalize_expression(str(expr))
-                if canon in seen_canonical:
+                canon_hash = _expression_hash(canonicalize_expression(str(expr)))
+                if canon_hash in seen_hashes:
                     dup_dropped += 1
                     continue
                 t_ser = torch.as_tensor(series, dtype=torch.float32)
-                if t_ser.ndim == 2:
-                    if not bool(torch.isfinite(t_ser).all().item()):
-                        continue
-                else:
+                if t_ser.shape != (channels, total_len):
                     raise ValueError(
-                        f"Symbolic series must have shape [C, T], got {tuple(t_ser.shape)}."
+                        f"Symbolic series must have shape {(channels, total_len)}, "
+                        f"got {tuple(t_ser.shape)}."
                     )
-                seen_canonical.add(canon)
+                if not bool(torch.isfinite(t_ser).all().item()):
+                    continue
+                seen_hashes.add(canon_hash)
+                bank_hashes.append(canon_hash)
                 kept_series.append(t_ser)
                 kept_expressions.append(str(expr))
                 if len(kept_series) >= num_trajectories:
@@ -280,13 +373,18 @@ class SymbolicASTBuilder:
             equation_families=("symbolic_ast",),
             equation_family_ids=torch.zeros((num_trajectories,), dtype=torch.int64),
             benchmark_tag=None,
-            saw_text=False,  # Strict TS pretraining isolation: zero text strings stored in shards.
+            saw_text=False,
             has_oracle=False,
             shard_size=shard_size,
             extra={
                 "builder": "symbolic_ast",
-                "unique_canonical_expressions": len(seen_canonical),
+                "split_seed": split_seed,
+                "unique_canonical_expressions": len(bank_hashes),
                 "duplicates_dropped": dup_dropped,
+                "canonical_hashes_sha256": hashlib.sha256(
+                    ",".join(sorted(bank_hashes)).encode("utf-8")
+                ).hexdigest(),
+                "cross_split_checked": bool(forbidden_canonical_hashes),
             },
             overwrite=overwrite,
         )
@@ -297,6 +395,7 @@ class SymbolicASTBuilder:
                 "bank_manifest_sha256": manifest.manifest_sha256,
                 "split": split,
                 "saw_text": True,
+                "cross_split_checked": bool(forbidden_canonical_hashes),
                 "expressions": kept_expressions,
             }
             eval_path.write_text(json.dumps(eval_payload, indent=2) + "\n", encoding="utf-8")
@@ -304,7 +403,11 @@ class SymbolicASTBuilder:
 
 
 class DystsBuilder:
-    """Optional adapter for ``williamgilpin/dysts`` (MIT) with equation-family disjoint splits."""
+    """Optional shim adapter for ``GilpinLab/dysts`` (Apache-2.0; unpinned).
+
+    Expects an injected/installed shim exposing ``flows`` and
+    ``make_trajectory_batch(families, num_trajectories, channels, total_len, seed)``.
+    """
 
     def __init__(self, *, module: Any | None = None) -> None:
         self._module = module
@@ -314,7 +417,8 @@ class DystsBuilder:
             return self._module
         return _require_optional(
             "dysts",
-            "uv pip install 'dysts>=0.9'",
+            "install GilpinLab/dysts (Apache-2.0) and wrap it with a shim exposing "
+            "'make_trajectory_batch(families, num_trajectories, channels, total_len, seed)'",
         )
 
     def build_bank(
@@ -330,10 +434,10 @@ class DystsBuilder:
         min_history_len: int = 64,
         master_seed: int = 42,
         shard_size: int = 256,
-        commit_sha: str = "external",
+        commit_sha: str = "unpinned",
         overwrite: bool = False,
     ) -> ShardManifest:
-        """Export disjoint ``dysts`` equation families into a verified shard bank."""
+        """Export ``dysts`` families via shim into a verified shard bank."""
         if split not in SUPPORTED_SPLITS:
             raise ValueError(f"Unsupported split {split!r}; allowed={SUPPORTED_SPLITS}.")
         fam_tuple = tuple(families)
@@ -346,20 +450,29 @@ class DystsBuilder:
             )
         mod = self._get_module()
         if not hasattr(mod, "flows"):
-            raise AttributeError("Installed 'dysts' module does not expose 'flows'.")
+            raise AttributeError("Supplied 'dysts' backend does not expose 'flows'.")
         sampler: Callable[..., Any] | None = getattr(mod, "make_trajectory_batch", None)
         if sampler is None:
             raise AttributeError(
-                "Installed 'dysts' module requires a 'make_trajectory_batch' adapter helper."
+                "Supplied 'dysts' backend does not expose shim method 'make_trajectory_batch'."
             )
+        split_seed = rng_derive_seed(
+            master_seed, _stable_str_seed_id("dysts", split)
+        )
         data_raw, fam_ids_raw = sampler(
             families=list(fam_tuple),
             num_trajectories=num_trajectories,
             channels=channels,
             total_len=total_len,
-            seed=master_seed,
+            seed=split_seed,
         )
-        data = torch.as_tensor(data_raw, dtype=torch.float32)  # [N, C, T]
+        data = _validate_tensor_shape(
+            torch.as_tensor(data_raw, dtype=torch.float32),
+            num_trajectories=num_trajectories,
+            channels=channels,
+            total_len=total_len,
+            context="DystsBuilder",
+        )
         eq_ids = torch.as_tensor(fam_ids_raw, dtype=torch.int64)  # [N]
         return write_shard_bank(
             output_dir,
@@ -376,13 +489,17 @@ class DystsBuilder:
             saw_text=False,
             has_oracle=False,
             shard_size=shard_size,
-            extra={"builder": "dysts", "disjoint_equation_families": True},
+            extra={
+                "builder": "dysts",
+                "split_seed": split_seed,
+                "disjoint_equation_families": bool(forbidden_families),
+            },
             overwrite=overwrite,
         )
 
 
 class FSMBankBuilder:
-    """Optional adapter bridging ``langotime/aionoscope-fsm`` event/metric banks."""
+    """Optional shim adapter bridging ``langotime/aionoscope-fsm`` event/metric banks."""
 
     def __init__(self, *, module: Any | None = None) -> None:
         self._module = module
@@ -392,7 +509,8 @@ class FSMBankBuilder:
             return self._module
         return _require_optional(
             "aionoscope_fsm",
-            "uv pip install 'git+https://github.com/langotime/aionoscope-fsm.git'",
+            "install langotime/aionoscope-fsm exposing "
+            "'generate_metric_bank(num_trajectories, channels, total_len, seed)'",
         )
 
     def build_bank(
@@ -406,24 +524,34 @@ class FSMBankBuilder:
         min_history_len: int = 64,
         master_seed: int = 42,
         shard_size: int = 256,
-        commit_sha: str = "external",
+        commit_sha: str = "unpinned",
         overwrite: bool = False,
     ) -> ShardManifest:
-        """Export an ``aionoscope_fsm`` metric/event bank into a verified shard bank."""
+        """Export an ``aionoscope_fsm`` metric/event bank via shim."""
         if split not in SUPPORTED_SPLITS:
             raise ValueError(f"Unsupported split {split!r}; allowed={SUPPORTED_SPLITS}.")
         mod = self._get_module()
         if not hasattr(mod, "generate_metric_bank"):
             raise AttributeError(
-                "Installed 'aionoscope_fsm' module does not expose 'generate_metric_bank'."
+                "Supplied 'aionoscope_fsm' backend does not expose shim method "
+                "'generate_metric_bank'."
             )
+        split_seed = rng_derive_seed(
+            master_seed, _stable_str_seed_id("aionoscope_fsm", split)
+        )
         raw_data = mod.generate_metric_bank(
             num_trajectories=num_trajectories,
             channels=channels,
             total_len=total_len,
-            seed=master_seed,
+            seed=split_seed,
         )
-        data = torch.as_tensor(raw_data, dtype=torch.float32)  # [N, C, T]
+        data = _validate_tensor_shape(
+            torch.as_tensor(raw_data, dtype=torch.float32),
+            num_trajectories=num_trajectories,
+            channels=channels,
+            total_len=total_len,
+            context="FSMBankBuilder",
+        )
         return write_shard_bank(
             output_dir,
             data=data,
@@ -434,11 +562,11 @@ class FSMBankBuilder:
             split=split,
             min_history_len=min_history_len,
             equation_families=("fsm_metrics",),
-            equation_family_ids=torch.zeros((int(data.shape[0]),), dtype=torch.int64),
+            equation_family_ids=torch.zeros((num_trajectories,), dtype=torch.int64),
             benchmark_tag=None,
             saw_text=False,
             has_oracle=False,
             shard_size=shard_size,
-            extra={"builder": "aionoscope_fsm"},
+            extra={"builder": "aionoscope_fsm", "split_seed": split_seed},
             overwrite=overwrite,
         )

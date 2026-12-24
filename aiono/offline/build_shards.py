@@ -45,6 +45,13 @@ def _parse_args() -> argparse.Namespace:
         help="Optional explicit family list for ode/gp/dysts.",
     )
     parser.add_argument(
+        "--forbidden-families",
+        type=str,
+        nargs="+",
+        default=(),
+        help="Excluded equation families for ode/dysts split isolation.",
+    )
+    parser.add_argument(
         "--eval-manifest-path",
         type=Path,
         default=None,
@@ -65,6 +72,7 @@ def main() -> None:
             total_len=args.total_len,
             min_history_len=args.history_len,
             families=args.families,
+            forbidden_families=args.forbidden_families,
             master_seed=args.seed,
             shard_size=args.shard_size,
             device=args.device,
@@ -116,6 +124,7 @@ def main() -> None:
         manifest = DystsBuilder().build_bank(
             args.output_dir,
             families=args.families,
+            forbidden_families=args.forbidden_families,
             split=args.split,
             num_trajectories=args.num_trajectories,
             channels=args.channels,

@@ -9,11 +9,11 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from ..core.types import ChannelContract
-from ..core.utils import SAMPLES_PREFIX
+from ..core.utils import SAMPLES_PREFIX, utils_invalidate_oracle_meta
 from ..offline.manifest import ShardBankReader
 from ._scan import _autocast_device_type, _fp32_no_autocast
 from ._tier1_common import emit_root_outputs, validate_tier1_dims
-from .graph import ProcessNode, ProcessState, _resolve_device
+from .graph import ProcessNode, ProcessOp, ProcessState, _resolve_device
 
 if TYPE_CHECKING:
     from ..datasets.hybrid import PrefetchedShardTensor
@@ -23,12 +23,14 @@ def apply_prefix_h_normalization(
     signal: torch.Tensor,
     *,
     history_len: int,
-    std_floor: float = 0.1,
+    std_floor: float = 1e-4,
 ) -> torch.Tensor:
     """Apply strictly causal prefix-``H`` mean/std normalization (zero future leakage).
 
-    Uses ``std > std_floor`` else ``1.0`` (matching Phase 2's safe fallback) so
-    near-constant channels never explode.
+    Uses a relative floor ``max(1e-6, std_floor * prefix.abs().amax())`` so
+    genuinely flat constant lines stay unscaled (avoiding division blowup) while
+    small-amplitude bounded physical dynamics (e.g. ``sir_epidemic``,
+    ``thermal_rc``) are properly normalized.
     """
     if history_len < 2:
         raise ValueError(
@@ -47,12 +49,53 @@ def apply_prefix_h_normalization(
         prefix = work[:, :, :history_len]  # [B, C, H]
         mean = prefix.mean(dim=-1, keepdim=True)  # [B, C, 1]
         std = prefix.std(dim=-1, unbiased=False, keepdim=True)  # [B, C, 1]
+        prefix_scale = prefix.abs().amax(dim=-1, keepdim=True)  # [B, C, 1]
+        floor = (std_floor * prefix_scale).clamp(min=1e-6)  # [B, C, 1]
         safe_std = torch.where(
-            std > std_floor,
+            std > floor,
             std,
             torch.ones_like(std),
         )  # [B, C, 1]
         return (work - mean) / safe_std  # [B, C, T]
+
+
+class BalancedHybridRouter(ProcessOp):
+    """Deterministically route exactly ``offline_count`` rows to family 1 and the rest to 0.
+
+    Enables zero-waste pre-sliced ``50/50`` hybrid batches where Stage-2 NVMe
+    prefetch reads strictly ``offline_count`` rows per batch without multinomial
+    size mismatches.
+    """
+
+    def __init__(self, *, offline_count: int, family_key: str = "hybrid_source_id") -> None:
+        super().__init__()
+        if isinstance(offline_count, bool) or not isinstance(offline_count, int) or offline_count < 0:
+            raise ValueError(
+                f"offline_count must be a non-negative int, got {offline_count!r}."
+            )
+        if not isinstance(family_key, str) or not family_key:
+            raise ValueError(f"family_key must be a non-empty string, got {family_key!r}.")
+        self.offline_count = offline_count
+        self.family_key = family_key
+
+    def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+        """Assign a deterministic shuffled permutation with exactly ``offline_count`` ones."""
+        self._record_seed(state, rng)
+        batch_size = state.batch_size
+        if self.offline_count > batch_size:
+            raise ValueError(
+                f"BalancedHybridRouter offline_count ({self.offline_count}) exceeds "
+                f"batch_size ({batch_size})."
+            )
+        base = torch.cat(
+            [
+                torch.zeros(batch_size - self.offline_count, dtype=torch.int64, device=state.device),
+                torch.ones(self.offline_count, dtype=torch.int64, device=state.device),
+            ]
+        )  # [B]
+        perm = torch.randperm(batch_size, generator=rng, device=state.device)
+        state.data[self.family_key] = base[perm]
+        return state
 
 
 class ShardPoolProcessNode(ProcessNode):
@@ -75,7 +118,7 @@ class ShardPoolProcessNode(ProcessNode):
         history_len: int = 0,
         expected_manifest_sha256: str | None = None,
         normalize_prefix_h: bool = True,
-        std_floor: float = 0.1,
+        std_floor: float = 1e-4,
         allowed_splits: tuple[str, ...] = ("train",),
         allow_saw_text: bool = False,
         forbid_benchmark: bool = True,
@@ -159,6 +202,7 @@ class ShardPoolProcessNode(ProcessNode):
                 crop_offsets=plan.crop_offsets,
                 has_oracle=reader.manifest.has_oracle,
                 reuse_stats=plan.reuse_stats(),
+                min_history_len=reader.manifest.min_history_len,
                 parent_trajectory_ids=(
                     parent_tbl[plan.row_ids] if parent_tbl is not None else None
                 ),
@@ -216,6 +260,11 @@ class ShardPoolProcessNode(ProcessNode):
         if not self.allow_saw_text and shard.saw_text:
             raise ValueError(
                 f"ShardPoolProcessNode({self.node_path!r}) refused saw_text=True bank."
+            )
+        if self.history_len < shard.min_history_len:
+            raise ValueError(
+                f"ShardPoolProcessNode({self.node_path!r}) history_len={self.history_len} "
+                f"is smaller than manifest min_history_len={shard.min_history_len}."
             )
         shard.verify_plan_digest()
 
@@ -288,6 +337,13 @@ class ShardPoolProcessNode(ProcessNode):
             state.meta["has_oracle"] = True
             if "oracle_valid" not in state.meta:
                 state.meta["oracle_valid"] = True
+            if self.normalize_prefix_h:
+                utils_invalidate_oracle_meta(
+                    state.meta, reason=f"ShardPoolProcessNode({self.node_path}):normalize_prefix_h"
+                )
+        consumed = state.meta.setdefault("_consumed_preloaded_shards", [])
+        if self.node_path not in consumed:
+            consumed.append(self.node_path)
         return state
 
 
@@ -301,6 +357,7 @@ def build_hybrid_multivariate_pipeline(
     offline_normalize_prefix_h: bool = True,
     online_weight: float = 0.5,
     offline_weight: float = 0.5,
+    balanced_offline_count: int | None = None,
     with_coupling: bool = True,
     with_covariates: bool = False,
     covariate_roles: Sequence[str] | None = None,
@@ -373,6 +430,13 @@ def build_hybrid_multivariate_pipeline(
             )
         )
     else:
+        if balanced_offline_count is not None:
+            ops.append(
+                BalancedHybridRouter(
+                    offline_count=balanced_offline_count,
+                    family_key=family_key,
+                )
+            )
         ops.append(
             PackedMixtureNode(
                 families={

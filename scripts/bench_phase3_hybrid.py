@@ -1,24 +1,22 @@
 """End-to-end Phase 3 hybrid benchmark: online_only vs offline_only vs hybrid_50_50.
 
-Stages a realistic ODE + Exact-GP Tier-2 shard bank onto local NVMe and
-benchmarks three matched regimes through identical downstream GPU coupling,
-covariates, ``HistoryCropNode``, ``CovariateForecastNode``, ``DenseLatentView``,
-``FutureCutoffView``, and ``ModelInput.from_observation``:
+Builds a combined 50% chaotic ODE + 50% exact GP Tier-2 shard bank (staged once
+into digest-addressed local NVMe inside ``HybridShardPrefetchDataset``) and
+benchmarks three matched regimes through the public
+``build_hybrid_multivariate_pipeline(..., balanced_offline_count=...)`` helper:
 
-  1. ``online_only``: 100% Tier-1 GPU roots (``build_tier1_root_mixture``).
+  1. ``online_only``: 100% Tier-1 GPU roots.
   2. ``offline_only``: 100% spawned NVMe pinned prefetch -> ``ShardPoolProcessNode``.
   3. ``hybrid_50_50``: 50% Tier-1 GPU + 50% spawned NVMe pinned prefetch mixed
-     ONLINE via ``PackedMixtureNode`` (reading strictly ``B // 2`` offline rows!).
-
-Reports end-to-end ``ms/batch`` (mean/p50/p95), loader stall ms, H2D transfer
-ms, GPU compute ms, peak/delta VRAM (MiB), duplicate/collision counters, and
-optional matched online-vs-offline ``RegimeOUNode`` fingerprint AUROC.
+     ONLINE via ``BalancedHybridRouter`` + ``PackedMixtureNode``.
 """
 
 from __future__ import annotations
 
 import argparse
+import gc
 import json
+import subprocess
 import tempfile
 import time
 from dataclasses import asdict, dataclass
@@ -28,36 +26,16 @@ from typing import Any
 import torch
 
 from aiono import (
-    CausalLaggedSCMNode,
-    CointegrationCouplingNode,
-    CovariateEffectsNode,
-    CovariateForecastNode,
-    DenseLatentView,
-    FunctionalCouplingNode,
-    FutureCutoffView,
-    HistoryCropNode,
     HybridShardPrefetchDataset,
-    IdentityCouplingNode,
-    LinearFactorCouplingNode,
-    LinkedDriversNode,
     ModelInput,
-    PackedMixtureNode,
-    ProcessGraph,
-    ProcessOp,
-    ProcessState,
-    RegimeCouplingNode,
     SUPPORTED_COVARIATE_ROLES,
-    ShardPoolProcessNode,
-    SynthPipeline,
-    ViewChain,
-    build_tier1_root_mixture,
+    build_hybrid_multivariate_pipeline,
     make_hybrid_dataloader,
 )
 from aiono.offline import (
     ShardBankReader,
     build_chaotic_ode_bank,
     build_exact_gp_bank,
-    stage_shard_bank_to_local,
     write_shard_bank,
 )
 
@@ -77,41 +55,31 @@ class HybridBenchRow:
     loader_stall_ms: float
     loader_stall_p95_ms: float
     h2d_transfer_ms: float
-    gpu_compute_ms: float
+    gpu_event_ms: float
+    gpu_wall_ms: float
     peak_vram_mib: float
     delta_vram_mib: float
     within_batch_duplicates: int
-    cross_rank_collisions: int
+    cross_rank_collisions: int | None
     unique_trajectories_seen: int
     reuse_count: int
     bank_size: int
+    gp_num_cholesky_fallback: int
+    gp_max_jitter: float
+    gp_max_pre_fallback_clipped_mass: float
     gp_max_clipped_spectral_mass: float
 
 
-class _BalancedHybridRouter(ProcessOp):
-    """Deterministically assign ``offline_count`` rows to family 1 and rest to family 0."""
-
-    def __init__(self, *, offline_count: int, family_key: str = "hybrid_source_id") -> None:
-        super().__init__()
-        self.offline_count = offline_count
-        self.family_key = family_key
-
-    def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
-        self._record_seed(state, rng)
-        batch_size = state.batch_size
-        if self.offline_count > batch_size:
-            raise ValueError(
-                f"offline_count ({self.offline_count}) exceeds batch_size ({batch_size})."
-            )
-        base = torch.cat(
-            [
-                torch.zeros(batch_size - self.offline_count, dtype=torch.int64, device=state.device),
-                torch.ones(self.offline_count, dtype=torch.int64, device=state.device),
-            ]
-        )  # [B]
-        perm = torch.randperm(batch_size, generator=rng, device=state.device)
-        state.data[self.family_key] = base[perm]
-        return state
+def _git_sha() -> str:
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        return out.strip()
+    except Exception:
+        return "unknown"
 
 
 def _build_regime_pipeline(
@@ -123,109 +91,60 @@ def _build_regime_pipeline(
     seq_len: int,
     history_len: int,
     manifest_sha256: str | None,
-) -> SynthPipeline:
+) -> Any:
     roles = tuple(
         SUPPORTED_COVARIATE_ROLES[i % len(SUPPORTED_COVARIATE_ROLES)]
         for i in range(num_covariates)
     )
-    ops: list[Any] = []
     if regime == "online_only":
-        ops.append(
-            build_tier1_root_mixture(
-                seq_len=seq_len,
-                history_len=history_len,
-                channels=channels,
-                family_key="online_root_family_id",
-            )
+        return build_hybrid_multivariate_pipeline(
+            seq_len=seq_len,
+            history_len=history_len,
+            channels=channels,
+            online_weight=1.0,
+            offline_weight=0.0,
+            with_coupling=True,
+            with_covariates=True,
+            covariate_roles=roles,
+            origin_frac_range=(0.5, 0.5),
+            p_future_cut=0.5,
         )
-    elif regime == "offline_only":
+    if regime == "offline_only":
         assert manifest_sha256 is not None
-        ops.append(
-            ShardPoolProcessNode(
-                node_path="offline",
-                channels=channels,
-                seq_len=seq_len,
-                history_len=history_len,
-                expected_manifest_sha256=manifest_sha256,
-                normalize_prefix_h=True,
-            )
+        return build_hybrid_multivariate_pipeline(
+            seq_len=seq_len,
+            history_len=history_len,
+            channels=channels,
+            offline_node_path="offline",
+            offline_expected_manifest_sha256=manifest_sha256,
+            offline_normalize_prefix_h=True,
+            online_weight=0.0,
+            offline_weight=1.0,
+            with_coupling=True,
+            with_covariates=True,
+            covariate_roles=roles,
+            origin_frac_range=(0.5, 0.5),
+            p_future_cut=0.5,
         )
-    elif regime == "hybrid_50_50":
+    if regime == "hybrid_50_50":
         assert manifest_sha256 is not None
-        offline_count = batch_size // 2
-        ops.append(
-            _BalancedHybridRouter(
-                offline_count=offline_count,
-                family_key="hybrid_source_id",
-            )
+        return build_hybrid_multivariate_pipeline(
+            seq_len=seq_len,
+            history_len=history_len,
+            channels=channels,
+            offline_node_path="offline",
+            offline_expected_manifest_sha256=manifest_sha256,
+            offline_normalize_prefix_h=True,
+            online_weight=0.5,
+            offline_weight=0.5,
+            balanced_offline_count=batch_size // 2,
+            with_coupling=True,
+            with_covariates=True,
+            covariate_roles=roles,
+            origin_frac_range=(0.5, 0.5),
+            p_future_cut=0.5,
         )
-        ops.append(
-            PackedMixtureNode(
-                families={
-                    "online": build_tier1_root_mixture(
-                        seq_len=seq_len,
-                        history_len=history_len,
-                        channels=channels,
-                        family_key="online_root_family_id",
-                    ),
-                    "offline": ShardPoolProcessNode(
-                        node_path="offline",
-                        channels=channels,
-                        seq_len=seq_len,
-                        history_len=history_len,
-                        expected_manifest_sha256=manifest_sha256,
-                        normalize_prefix_h=True,
-                    ),
-                },
-                weights=[0.5, 0.5],
-                output_keys={"latent", "channel_contract"},
-                family_key="hybrid_source_id",
-                history_len=history_len,
-            )
-        )
-    else:
-        raise ValueError(f"Unknown regime {regime!r}.")
-
-    if channels > 1:
-        ops.append(
-            PackedMixtureNode(
-                families={
-                    "identity": IdentityCouplingNode(),
-                    "linear": LinearFactorCouplingNode(mode="power_law"),
-                    "functional": FunctionalCouplingNode(),
-                    "scm": CausalLaggedSCMNode(
-                        history_len=history_len, num_hops=2, min_lag=1, max_lag=8
-                    ),
-                    "coint": CointegrationCouplingNode(),
-                    "regime": RegimeCouplingNode(lag=2),
-                },
-                output_keys={"latent", "channel_contract"},
-                family_key="coupling_family_id",
-                history_len=history_len,
-            )
-        )
-
-    ops.extend(
-        [
-            LinkedDriversNode(
-                seq_len=seq_len,
-                history_len=history_len,
-                roles=roles,
-                origin_frac_range=(0.5, 0.5),
-            ),
-            CovariateEffectsNode(history_len=history_len),
-            HistoryCropNode(history_len=history_len),
-            CovariateForecastNode(),
-        ]
-    )
-    return SynthPipeline(
-        process=ProcessGraph(
-            name=f"Phase3Bench_{regime}",
-            outputs={"latent", "channel_contract"},
-            graph=ops,
-        ),
-        views={"cutoff": ViewChain(DenseLatentView(), FutureCutoffView(p_future_cut=0.5))},
-    )
+    raise ValueError(f"Unknown regime {regime!r}.")
 
 
 def _prepare_combined_ode_gp_bank(
@@ -238,14 +157,13 @@ def _prepare_combined_ode_gp_bank(
     device: torch.device,
     seed: int,
     quick: bool,
-) -> tuple[Path, str, float]:
-    """Generate a combined 50% chaotic ODE + 50% exact GP bank and stage to local NVMe."""
+) -> tuple[Path, str, dict[str, Any]]:
+    """Generate a combined 50% chaotic ODE + 50% exact GP bank (staged once by dataset)."""
     n_ode = num_trajectories // 2
     n_gp = num_trajectories - n_ode
     ode_dir = work_dir / f"ode_c{channels}_t{total_len}"
     gp_dir = work_dir / f"gp_c{channels}_t{total_len}"
     src_dir = work_dir / f"combined_c{channels}_t{total_len}"
-    stage_dir = work_dir / "nvme_stage" / f"offline_c{channels}_t{total_len}"
 
     build_chaotic_ode_bank(
         ode_dir,
@@ -260,9 +178,6 @@ def _prepare_combined_ode_gp_bank(
         shard_size=max(64, n_ode // 2),
         overwrite=True,
     )
-    # Use Wood-Chan + Cholesky fallback for exact GP trajectories on CPU/GPU;
-    # keep fast stationary kernels on large L=2112 to keep bank build brisk.
-    gp_kernels = ("rbf", "matern15", "matern25", "rq", "periodic")
     gp_manifest = build_exact_gp_bank(
         gp_dir,
         split="train",
@@ -270,7 +185,7 @@ def _prepare_combined_ode_gp_bank(
         channels=channels,
         total_len=total_len,
         min_history_len=history_len,
-        kernels=gp_kernels,
+        kernels=("rbf", "matern15", "matern25", "rq", "periodic"),
         cholesky_fallback=True,
         device="cpu" if total_len > 1024 else device,
         master_seed=seed + 100,
@@ -306,11 +221,18 @@ def _prepare_combined_ode_gp_bank(
     combined_clip = torch.cat([torch.zeros((n_ode,), dtype=torch.float64), gp_clip], dim=0)
     combined_fams = (*ode_fams, *(f"gp_{k}" for k in gp_fams))
 
-    max_clip = float(gp_manifest.extra_dict()["max_clipped_spectral_mass"])
+    gp_extra = gp_manifest.extra_dict()
+    gp_stats = {
+        "num_cholesky_fallback": int(gp_extra["num_cholesky_fallback"]),
+        "max_jitter": float(gp_extra["max_jitter"]),
+        "max_pre_fallback_clipped_mass": float(gp_extra["max_pre_fallback_clipped_mass"]),
+        "max_clipped_spectral_mass": float(gp_extra["max_clipped_spectral_mass"]),
+    }
     manifest = write_shard_bank(
         src_dir,
         data=combined_x,
         generator_name="aiono.bench_phase3.ode_gp",
+        commit_sha=_git_sha(),
         master_seed=seed,
         split="train",
         min_history_len=history_len,
@@ -318,11 +240,10 @@ def _prepare_combined_ode_gp_bank(
         equation_family_ids=combined_eq,
         clipped_spectral_mass=combined_clip,
         shard_size=max(64, num_trajectories // 4),
-        extra={"gp_max_clipped_spectral_mass": max_clip},
+        extra=gp_stats,
         overwrite=True,
     )
-    stage_shard_bank_to_local(src_dir, stage_dir, verify_sha256=True)
-    return src_dir, manifest.manifest_sha256, max_clip
+    return src_dir, manifest.manifest_sha256, gp_stats
 
 
 def _sync(device: torch.device) -> None:
@@ -351,7 +272,7 @@ def run_benchmark(
         num_cov = 2 if channels <= 4 else 4
         for seq_len in lengths:
             total_len = history_len + seq_len
-            src_bank, manifest_sha, max_clip = _prepare_combined_ode_gp_bank(
+            src_bank, manifest_sha, gp_stats = _prepare_combined_ode_gp_bank(
                 staging_root,
                 num_trajectories=bank_size,
                 channels=channels,
@@ -363,6 +284,15 @@ def run_benchmark(
             )
 
             for regime in ("online_only", "offline_only", "hybrid_50_50"):
+                gc.collect()
+                if use_cuda:
+                    torch.cuda.empty_cache()
+                    _sync(device)
+                    base_mib = float(torch.cuda.memory_allocated(device)) / (1024.0 * 1024.0)
+                    torch.cuda.reset_peak_memory_stats(device)
+                else:
+                    base_mib = 0.0
+
                 pipe = _build_regime_pipeline(
                     regime=regime,
                     batch_size=batch_size,
@@ -380,7 +310,7 @@ def run_benchmark(
                     ds = HybridShardPrefetchDataset(
                         banks={"offline": src_bank},
                         node_total_lens={"offline": total_len},
-                        staging_dir=staging_root / "ds_stage" / f"{regime}_c{channels}_l{seq_len}",
+                        staging_dir=staging_root / "ds_stage",
                         batch_size=batch_size,
                         node_batch_sizes={"offline": node_bs},
                         master_seed=9001,
@@ -394,20 +324,13 @@ def run_benchmark(
                     )
                     loader_iter = iter(loader)
 
-                if use_cuda:
-                    torch.cuda.empty_cache()
-                    _sync(device)
-                    base_mib = float(torch.cuda.memory_allocated(device)) / (1024.0 * 1024.0)
-                    torch.cuda.reset_peak_memory_stats(device)
-                else:
-                    base_mib = 0.0
-
                 wall_ms_list: list[float] = []
                 stall_ms_list: list[float] = []
                 h2d_ms_list: list[float] = []
-                gpu_ms_list: list[float] = []
+                gpu_event_ms_list: list[float] = []
+                gpu_wall_ms_list: list[float] = []
                 max_within_dup = 0
-                max_cross_col = 0
+                last_cross_col: int | None = None
                 last_unique = 0
                 last_reuse = 0
 
@@ -422,10 +345,11 @@ def run_benchmark(
                         cpu_batch = next(loader_iter)
                         stall_ms = (time.perf_counter() - tl0) * 1000.0
                         st = cpu_batch.reuse_stats["offline"]
-                        max_within_dup = max(max_within_dup, st["within_batch_duplicates"])
-                        max_cross_col = max(max_cross_col, st["cross_rank_collisions"])
-                        last_unique = st["unique_trajectories_seen"]
-                        last_reuse = st["reuse_count"]
+                        max_within_dup = max(max_within_dup, int(st["within_batch_duplicates"] or 0))
+                        # Single-rank benchmark does not test multi-rank DDP collisions.
+                        last_cross_col = None if st["world_size"] == 1 else st["cross_rank_collisions"]
+                        last_unique = int(st["unique_trajectories_seen"] or 0)
+                        last_reuse = int(st["reuse_count"] or 0)
 
                         th0 = time.perf_counter()
                         gpu_batch = cpu_batch.to(device, non_blocking=use_cuda)
@@ -433,6 +357,10 @@ def run_benchmark(
                         h2d_ms = (time.perf_counter() - th0) * 1000.0
 
                     tg0 = time.perf_counter()
+                    if use_cuda:
+                        ev_start = torch.cuda.Event(enable_timing=True)
+                        ev_end = torch.cuda.Event(enable_timing=True)
+                        ev_start.record()
                     obs = pipe(
                         batch_size=batch_size,
                         device=device,
@@ -440,16 +368,23 @@ def run_benchmark(
                         preloaded_shards=gpu_batch,
                     )["cutoff"]
                     mi = ModelInput.from_observation(obs)
-                    _sync(device)
-                    gpu_ms = (time.perf_counter() - tg0) * 1000.0
+                    if use_cuda:
+                        ev_end.record()
+                        _sync(device)
+                        gpu_event_ms = float(ev_start.elapsed_time(ev_end))
+                    else:
+                        gpu_event_ms = (time.perf_counter() - tg0) * 1000.0
+                    gpu_wall_ms = (time.perf_counter() - tg0) * 1000.0
                     assert mi.x.shape[0] == batch_size
                     wall_ms = (time.perf_counter() - t0) * 1000.0
 
+                    del obs, mi, gpu_batch
                     if step >= warmup:
                         wall_ms_list.append(wall_ms)
                         stall_ms_list.append(stall_ms)
                         h2d_ms_list.append(h2d_ms)
-                        gpu_ms_list.append(gpu_ms)
+                        gpu_event_ms_list.append(gpu_event_ms)
+                        gpu_wall_ms_list.append(gpu_wall_ms)
 
                 peak_mib = (
                     float(torch.cuda.max_memory_allocated(device)) / (1024.0 * 1024.0)
@@ -458,11 +393,16 @@ def run_benchmark(
                 )
                 if loader_iter is not None:
                     del loader_iter
-                    loader_iter = None
+                del pipe
+                gc.collect()
+                if use_cuda:
+                    torch.cuda.empty_cache()
+
                 tw = torch.tensor(wall_ms_list, dtype=torch.float64)
                 ts = torch.tensor(stall_ms_list, dtype=torch.float64)
                 th = torch.tensor(h2d_ms_list, dtype=torch.float64)
-                tg = torch.tensor(gpu_ms_list, dtype=torch.float64)
+                te = torch.tensor(gpu_event_ms_list, dtype=torch.float64)
+                tg = torch.tensor(gpu_wall_ms_list, dtype=torch.float64)
 
                 rows.append(
                     HybridBenchRow(
@@ -479,35 +419,40 @@ def run_benchmark(
                         loader_stall_ms=float(ts.mean().item()),
                         loader_stall_p95_ms=float(torch.quantile(ts, 0.95).item()),
                         h2d_transfer_ms=float(th.mean().item()),
-                        gpu_compute_ms=float(tg.mean().item()),
+                        gpu_event_ms=float(te.mean().item()),
+                        gpu_wall_ms=float(tg.mean().item()),
                         peak_vram_mib=peak_mib,
                         delta_vram_mib=max(0.0, peak_mib - base_mib),
                         within_batch_duplicates=max_within_dup,
-                        cross_rank_collisions=max_cross_col,
+                        cross_rank_collisions=last_cross_col,
                         unique_trajectories_seen=last_unique,
                         reuse_count=last_reuse,
                         bank_size=0 if regime == "online_only" else bank_size,
-                        gp_max_clipped_spectral_mass=0.0 if regime == "online_only" else max_clip,
+                        gp_num_cholesky_fallback=0 if regime == "online_only" else gp_stats["num_cholesky_fallback"],
+                        gp_max_jitter=0.0 if regime == "online_only" else gp_stats["max_jitter"],
+                        gp_max_pre_fallback_clipped_mass=0.0 if regime == "online_only" else gp_stats["max_pre_fallback_clipped_mass"],
+                        gp_max_clipped_spectral_mass=0.0 if regime == "online_only" else gp_stats["max_clipped_spectral_mass"],
                     )
                 )
 
     return rows
 
 
-def render_markdown(rows: list[HybridBenchRow], *, device_name: str, torch_version: str) -> str:
+def render_markdown(rows: list[HybridBenchRow], *, device_name: str, torch_version: str, git_sha: str) -> str:
     lines = [
-        f"# Phase 3 Hybrid Online/Offline Benchmark ({device_name}, PyTorch {torch_version})",
+        f"# Phase 3 Hybrid Online/Offline Benchmark ({device_name}, PyTorch {torch_version}, commit `{git_sha}`)",
         "",
-        "| Regime | B | C (+cov) | L | H | workers | mean ms | p50 ms | p95 ms | stall ms | H2D ms | GPU ms | Peak MiB | Dups | Coll |",
-        "| --- | ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Regime | B | C (+cov) | L | H | workers | mean ms | p50 ms | p95 ms | stall ms | H2D ms | GPU ev ms | Peak MiB | Dups | Cross-rank |",
+        "| --- | ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
     ]
     for r in rows:
+        col_str = "N/A (1r)" if r.cross_rank_collisions is None else str(r.cross_rank_collisions)
         lines.append(
             f"| `{r.regime}` | {r.batch_size} | {r.channels} (+{r.num_covariates}) | "
             f"{r.seq_len} | {r.history_len} | {r.num_workers} | "
             f"{r.mean_ms:.3f} | {r.p50_ms:.3f} | {r.p95_ms:.3f} | "
-            f"{r.loader_stall_ms:.3f} | {r.h2d_transfer_ms:.3f} | {r.gpu_compute_ms:.3f} | "
-            f"{r.peak_vram_mib:.1f} | {r.within_batch_duplicates} | {r.cross_rank_collisions} |"
+            f"{r.loader_stall_ms:.3f} | {r.h2d_transfer_ms:.3f} | {r.gpu_event_ms:.3f} | "
+            f"{r.peak_vram_mib:.1f} | {r.within_batch_duplicates} | {col_str} |"
         )
     return "\n".join(lines) + "\n"
 
@@ -551,6 +496,7 @@ def main() -> None:
         bank_size = max(args.bank_size, batch_size * 2)
 
     device_name = torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu"
+    git_sha = _git_sha()
     if args.staging_dir is not None:
         args.staging_dir.mkdir(parents=True, exist_ok=True)
         rows = run_benchmark(
@@ -594,9 +540,10 @@ def main() -> None:
             seq_len=128 if args.quick else 256,
             history_len=32 if args.quick else 64,
             num_workers=0 if args.quick else num_workers,
+            num_splits=2 if args.quick else 5,
         )
 
-    md = render_markdown(rows, device_name=device_name, torch_version=torch.__version__)
+    md = render_markdown(rows, device_name=device_name, torch_version=torch.__version__, git_sha=git_sha)
     print(md)
     if fingerprint is not None:
         print("## Matched Online-vs-Offline Fingerprint Probe\n")
@@ -607,6 +554,7 @@ def main() -> None:
             "device_name": device_name,
             "torch_version": torch.__version__,
             "cuda_version": torch.version.cuda,
+            "git_sha": git_sha,
             "rows": [asdict(r) for r in rows],
             "fingerprint": fingerprint,
         }
