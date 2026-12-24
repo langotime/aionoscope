@@ -350,3 +350,68 @@ def test_cuda_phase1_every_operator_parity_and_determinism() -> None:
         assert torch.isfinite(ls.latent).all()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device not available")
+def test_cuda_phase2_covariates_interventions_and_controls() -> None:
+    from aiono import (
+        InterventionSpec,
+        build_tier1_covariate_pipeline,
+        shuffle_covariates_matched,
+    )
+
+    device = torch.device("cuda:0")
+    pipe = build_tier1_covariate_pipeline(
+        seq_len=128,
+        history_len=32,
+        num_targets=2,
+        num_covariates=5,
+        origin_frac_range=(0.5, 0.5),
+        p_future_cut=0.8,
+    ).to(device)
+
+    # 1. Deterministic replay on CUDA
+    fact_a = pipe(batch_size=16, device=device, batch_seed=4242)["cutoff"]
+    fact_b = pipe(batch_size=16, device=device, batch_seed=4242)["cutoff"]
+    torch.testing.assert_close(fact_a.x, fact_b.x, rtol=0.0, atol=0.0)
+    assert fact_a.x.device == device
+    assert fact_a.contract is not None
+
+    # 2. Exact do(independent_decoy) == 0.0 on targets; do(genuine_driver) > 0.0
+    cf_decoy = pipe(
+        batch_size=16,
+        device=device,
+        batch_seed=4242,
+        interventions=(InterventionSpec(target_channel=6, mode="constant", value=9.0),),
+    )["clean"]
+    fact_clean = pipe(batch_size=16, device=device, batch_seed=4242)["clean"]
+    assert float((cf_decoy.x[:, :2, :] - fact_clean.x[:, :2, :]).abs().max().item()) == 0.0
+    assert float((cf_decoy.x[:, 6, :] - fact_clean.x[:, 6, :]).abs().max().item()) > 0.0
+
+    cf_drv = pipe(
+        batch_size=16,
+        device=device,
+        batch_seed=4242,
+        interventions=(InterventionSpec(target_channel=2, mode="shift", value=7.0),),
+    )["clean"]
+    assert float((cf_drv.x[:, :2, :] - fact_clean.x[:, :2, :]).abs().max().item()) > 0.0
+
+    # 3. ModelInput firewall + FutureCutoffView + matched shuffle on CUDA
+    mi = ModelInput.from_observation(fact_a)
+    assert torch.isfinite(mi.x).all()
+    assert mi.x.device == device
+
+    s_ind = shuffle_covariates_matched(
+        fact_a, rng=torch.Generator(device=device).manual_seed(5), mode="per_channel_independent"
+    )
+    s_cov = shuffle_covariates_matched(
+        fact_a, rng=torch.Generator(device=device).manual_seed(6), mode="covariates_only_stratified"
+    )
+    torch.testing.assert_close(s_cov.x[:, :2, :], fact_a.x[:, :2, :], rtol=0.0, atol=0.0)
+    assert s_ind.x.device == device
+
+    # 4. Ambient bf16 autocast keeps Phase 2 outputs finite fp32
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        amp_obs = pipe(batch_size=16, device=torch.device("cuda"), batch_seed=5151)["clean"]
+    assert amp_obs.x.dtype == torch.float32
+    assert torch.isfinite(amp_obs.x).all()
+
+
