@@ -22,5 +22,6 @@ include = ["aiono*"]
 aiono = ["assets/**/*.csv"]
 
 [tool.pytest.ini_options]
+pythonpath = ["."]
 testpaths = ["tests"]
 addopts = "-q"
