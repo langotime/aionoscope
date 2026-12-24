@@ -81,6 +81,8 @@ def _time_fn(
     for _ in range(warmup):
         fn()
     if device.type == "cuda":
+        if device.index is None:
+            device = torch.device(f"cuda:{torch.cuda.current_device()}")
         torch.cuda.set_device(device)
         torch.cuda.synchronize(device)
         base_mib = float(torch.cuda.memory_allocated(device)) / (1024.0 * 1024.0)
@@ -414,6 +416,8 @@ def _parse_args() -> argparse.Namespace:
 def main() -> None:
     args = _parse_args()
     device = torch.device(args.device)
+    if device.type == "cuda" and device.index is None:
+        device = torch.device(f"cuda:{torch.cuda.current_device()}")
     if args.quick:
         batch_size = 4
         channels_list = [2]
