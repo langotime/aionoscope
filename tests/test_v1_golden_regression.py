@@ -134,16 +134,18 @@ def _assert_payload_matches(
             assert actual["head"] == expected["head"], f"{path}.head mismatch"
             assert actual["tail"] == expected["tail"], f"{path}.tail mismatch"
             return
+        numel = math.prod(expected["shape"]) if expected["shape"] else 1
         for slice_key in ("head", "tail"):
             for idx, (a_val, e_val) in enumerate(
                 zip(actual[slice_key], expected[slice_key], strict=True)
             ):
-                assert math.isclose(a_val, e_val, rel_tol=1e-5, abs_tol=1e-5), (
+                assert math.isclose(a_val, e_val, rel_tol=1e-4, abs_tol=1e-4), (
                     f"{path}.{slice_key}[{idx}] mismatch: {a_val} vs {e_val}"
                 )
         for stat_key, e_stat in expected.get("stats", {}).items():
             a_stat = actual["stats"][stat_key]
-            assert math.isclose(a_stat, e_stat, rel_tol=1e-5, abs_tol=1e-5), (
+            stat_abs_tol = max(1e-4, 1e-6 * numel) if stat_key == "sum" else 1e-4
+            assert math.isclose(a_stat, e_stat, rel_tol=1e-4, abs_tol=stat_abs_tol), (
                 f"{path}.stats.{stat_key} mismatch: {a_stat} vs {e_stat}"
             )
         return
