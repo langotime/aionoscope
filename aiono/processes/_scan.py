@@ -1,0 +1,198 @@
+"""Parallel associative scan primitives for Tier-1 GPU time-series generators.
+
+Design note:
+    Replaces chunked ``exp/log`` Ornstein-Uhlenbeck scans (e.g. Simons
+    ``6e90b7ed``, Apache-2.0) that overflow or produce ``NaN`` when the
+    recurrence multiplier ``a_t`` is zero or negative. This clean-room
+    implementation executes a Hillis-Steele inclusive parallel prefix scan in
+    ``ceil(log2(T))`` vectorized steps (11 steps for ``T = 2048``) with
+    ``torch.amp.autocast`` disabled and optional ``float64`` internal precision.
+"""
+
+from __future__ import annotations
+
+import math
+
+import torch
+
+
+def _autocast_device_type(device: torch.device) -> str:
+    if device.type in ("cuda", "cpu", "xpu"):
+        return device.type
+    return "cpu"
+
+
+def blelloch_affine_scan(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    y0: torch.Tensor | None = None,
+    *,
+    use_float64: bool = False,
+) -> torch.Tensor:
+    """Solve the time-varying first-order affine recurrence in parallel.
+
+    Computes ``y[..., t] = a[..., t] * y[..., t - 1] + b[..., t]`` for
+    ``t = 0, ..., T - 1`` with initial condition ``y[..., -1] = y0`` (default
+    zero). Works for arbitrary positive, negative, zero, and regime-switching
+    multipliers ``a`` without ``exp/log`` transformations.
+
+    Args:
+        a: Multiplicative recurrence coefficients ``[..., T]``.
+        b: Additive forcing terms ``[..., T]`` matching ``a``'s shape/device.
+        y0: Optional initial state ``[...]`` matching ``a.shape[:-1]``.
+        use_float64: When True, perform the associative scan internally in
+            ``float64`` before casting back to the promoted output dtype.
+
+    Returns:
+        Tensor ``y`` of shape ``[..., T]`` on ``a.device``.
+    """
+    if not isinstance(a, torch.Tensor) or not isinstance(b, torch.Tensor):
+        raise TypeError(
+            "blelloch_affine_scan expects torch.Tensor inputs for a and b, "
+            f"got {type(a).__name__} and {type(b).__name__}."
+        )
+    if a.ndim < 1:
+        raise ValueError(f"a must have at least 1 dimension [..., T], got {tuple(a.shape)}.")
+    if a.shape != b.shape:
+        raise ValueError(
+            f"a and b must have identical shapes, got {tuple(a.shape)} and {tuple(b.shape)}."
+        )
+    if a.device != b.device:
+        raise ValueError(f"a device {a.device} does not match b device {b.device}.")
+    if not a.is_floating_point() or not b.is_floating_point():
+        raise TypeError(
+            f"a and b must be floating-point tensors, got {a.dtype} and {b.dtype}."
+        )
+    if y0 is not None:
+        if not isinstance(y0, torch.Tensor):
+            raise TypeError(f"y0 must be a torch.Tensor or None, got {type(y0).__name__}.")
+        if y0.shape != a.shape[:-1]:
+            raise ValueError(
+                f"y0 must have shape {tuple(a.shape[:-1])} matching a.shape[:-1], "
+                f"got {tuple(y0.shape)}."
+            )
+        if y0.device != a.device:
+            raise ValueError(f"y0 device {y0.device} does not match a device {a.device}.")
+        if not y0.is_floating_point():
+            raise TypeError(f"y0 must be a floating-point tensor, got {y0.dtype}.")
+
+    out_dtype = torch.result_type(a, b)
+    if y0 is not None:
+        out_dtype = torch.promote_types(out_dtype, y0.dtype)
+    work_dtype = torch.float64 if use_float64 else torch.promote_types(torch.float32, out_dtype)
+
+    seq_len = int(a.shape[-1])
+    if seq_len == 0:
+        return torch.empty(a.shape, dtype=out_dtype, device=a.device)
+
+    with torch.amp.autocast(device_type=_autocast_device_type(a.device), enabled=False):
+        coeff_cur = a.to(dtype=work_dtype).contiguous().clone()  # [..., T]
+        bias_cur = b.to(dtype=work_dtype).contiguous().clone()  # [..., T]
+        if y0 is not None:
+            bias_cur[..., 0] = bias_cur[..., 0] + coeff_cur[..., 0] * y0.to(dtype=work_dtype)
+
+        if seq_len == 1:
+            return bias_cur.to(dtype=out_dtype)
+
+        num_steps = math.ceil(math.log2(seq_len))
+        coeff_next = torch.empty_like(coeff_cur)  # [..., T]
+        bias_next = torch.empty_like(bias_cur)  # [..., T]
+
+        for step in range(num_steps):
+            stride = 1 << step
+            coeff_next[..., :stride].copy_(coeff_cur[..., :stride])
+            bias_next[..., :stride].copy_(bias_cur[..., :stride])
+
+            prev_coeff = coeff_cur[..., :-stride]  # [..., T - stride]
+            prev_bias = bias_cur[..., :-stride]  # [..., T - stride]
+            curr_coeff = coeff_cur[..., stride:]  # [..., T - stride]
+            curr_bias = bias_cur[..., stride:]  # [..., T - stride]
+
+            torch.mul(curr_coeff, prev_coeff, out=coeff_next[..., stride:])
+            torch.addcmul(curr_bias, curr_coeff, prev_bias, out=bias_next[..., stride:])
+
+            coeff_cur, coeff_next = coeff_next, coeff_cur
+            bias_cur, bias_next = bias_next, bias_cur
+
+        return bias_cur.to(dtype=out_dtype)
+
+
+def parallel_markov_chain(
+    transition_probs: torch.Tensor,
+    init_state: torch.Tensor,
+    seq_len: int,
+    *,
+    rng: torch.Generator,
+) -> torch.Tensor:
+    """Sample a finite-state Markov chain in ``ceil(log2(T))`` parallel steps.
+
+    Uses associative composition of random transition maps
+    ``g_t: {0, ..., R-1} -> {0, ..., R-1}`` stored in ``int64`` so arbitrary
+    transition probabilities in ``[0, 1]`` run with zero Python loops over time
+    and fixed RNG consumption.
+
+    Args:
+        transition_probs: Per-batch transition matrix ``[..., R, R]`` where
+            ``transition_probs[..., i, j] = P(s_t = j | s_{t-1} = i)``.
+        init_state: Initial regime state indices ``[...]`` in ``[0, R - 1]``.
+        seq_len: Number of time steps ``T`` to emit.
+        rng: Explicit ``torch.Generator`` on ``transition_probs.device``.
+
+    Returns:
+        Integer state tensor ``[..., T]`` with dtype ``torch.int64``.
+    """
+    if transition_probs.ndim < 2 or transition_probs.shape[-1] != transition_probs.shape[-2]:
+        raise ValueError(
+            "transition_probs must have shape [..., R, R], "
+            f"got {tuple(transition_probs.shape)}."
+        )
+    if seq_len < 0:
+        raise ValueError(f"seq_len must be non-negative, got {seq_len}.")
+    leading_shape = transition_probs.shape[:-2]
+    num_states = int(transition_probs.shape[-1])
+    if num_states < 1:
+        raise ValueError("transition_probs must have at least 1 state.")
+    if init_state.shape != leading_shape:
+        raise ValueError(
+            f"init_state must have shape {tuple(leading_shape)}, got {tuple(init_state.shape)}."
+        )
+    device = transition_probs.device
+    if init_state.device != device:
+        raise ValueError(
+            f"init_state device {init_state.device} does not match transition_probs device {device}."
+        )
+    if seq_len == 0:
+        return torch.empty((*leading_shape, 0), dtype=torch.int64, device=device)
+
+    with torch.amp.autocast(device_type=_autocast_device_type(device), enabled=False):
+        cdf = torch.cumsum(transition_probs.to(dtype=torch.float32), dim=-1)  # [..., R, R]
+        # Force final CDF bin to 1.0 to absorb float32 rounding error.
+        cdf[..., -1] = 1.0
+        uniform = torch.rand(
+            (*leading_shape, seq_len, num_states),
+            generator=rng,
+            device=device,
+            dtype=torch.float32,
+        )  # [..., T, R]
+        # Step map: g_t(i) = count of CDF thresholds strictly below u_t.
+        cdf_expanded = cdf[..., None, :, :]  # [..., 1, R, R]
+        map_cur = (uniform[..., None] >= cdf_expanded).sum(dim=-1).clamp(max=num_states - 1)  # [..., T, R]
+        map_cur = map_cur.to(dtype=torch.uint8)
+
+        if seq_len > 1:
+            num_steps = math.ceil(math.log2(seq_len))
+            map_next = torch.empty_like(map_cur)  # [..., T, R]
+            for step in range(num_steps):
+                stride = 1 << step
+                map_next[..., :stride, :].copy_(map_cur[..., :stride, :])
+                prev_map = map_cur[..., :-stride, :].to(dtype=torch.int64)  # [..., T - stride, R]
+                curr_map = map_cur[..., stride:, :]  # [..., T - stride, R]
+                composed = torch.gather(curr_map, dim=-1, index=prev_map)  # [..., T - stride, R]
+                map_next[..., stride:, :].copy_(composed)
+                map_cur, map_next = map_next, map_cur
+
+        init_idx = init_state.to(dtype=torch.int64)[..., None, None].expand(
+            *leading_shape, seq_len, 1
+        )  # [..., T, 1]
+        states = torch.gather(map_cur, dim=-1, index=init_idx).squeeze(-1).to(dtype=torch.int64)  # [..., T]
+        return states
