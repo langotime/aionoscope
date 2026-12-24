@@ -156,5 +156,6 @@ class CurriculumProcess(Process):
             events=stage_state.events,
             y=y,
             meta=meta,
+            contract=stage_state.contract,
         )
 

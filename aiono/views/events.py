@@ -221,13 +221,10 @@ class KernelConvView(View):
             groups=1,
         )  # [B, K, L]
 
-        contract = input_state.contract
-        if contract is not None:
-            contract.validate_for_signal(observed, name="KernelConvView")
         meta = {
             "view": "KernelConvView",
             "padding": self.padding,
             "kernel_size": int(self.kernels.shape[2]),
             "process": process_meta,
         }
-        return input_state.with_updates(x=observed, meta=meta, contract=contract)
+        return input_state.with_updates(x=observed, meta=meta, contract=None)

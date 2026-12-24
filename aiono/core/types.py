@@ -219,12 +219,15 @@ class ChannelContract:
         device: torch.device | str,
     ) -> ChannelContract:
         """Build an all-observed, all-target contract with origin and cutoff at seq_len."""
-        if batch_size <= 0:
-            raise ValueError(f"batch_size must be positive, got {batch_size}.")
-        if channels <= 0:
-            raise ValueError(f"channels must be positive, got {channels}.")
-        if seq_len <= 0:
-            raise ValueError(f"seq_len must be positive, got {seq_len}.")
+        for name, value in (
+            ("batch_size", batch_size),
+            ("channels", channels),
+            ("seq_len", seq_len),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise TypeError(f"{name} must be an int, got {type(value).__name__}.")
+            if value <= 0:
+                raise ValueError(f"{name} must be positive, got {value}.")
         target_device = torch.device(device)
         return cls(
             channel_mask=torch.ones((batch_size, channels), dtype=torch.bool, device=target_device),
@@ -247,26 +250,97 @@ class ChannelContract:
 class ModelInput:
     """Strict allowlisted model-facing view of an Observation.
 
-    Only ``x`` and ``contract`` cross this boundary so hidden labels (``y``) and
-    process/causal provenance (``meta``) cannot leak into model inputs.
+    Only ``x``, ``contract``, and optional ``event_mask`` cross this boundary so
+    hidden labels (``y``) and process/causal provenance (``meta``) cannot leak
+    into model inputs. Unavailable positions (padded channels, ``~obs_mask``,
+    post-``origin`` targets/past-only covariates, post-``future_cutoff``
+    known-future covariates, and masked event rows) are zero-filled in ``x``;
+    retain ``Observation.x`` separately for supervision targets.
     """
 
-    x: torch.Tensor  # [B, C, L] or packed event tensor
+    x: torch.Tensor  # [B, C, L] or packed event tensor [B, E, 2+P]
     contract: ChannelContract | None
+    event_mask: torch.Tensor | None = None  # bool[B, E] for EventStreamView
 
     @classmethod
-    def from_observation(cls, observation: Observation) -> ModelInput:
-        """Construct a ModelInput from an Observation without exposing y or meta."""
+    def from_observation(
+        cls,
+        observation: Observation,
+        *,
+        mask_unavailable: bool = True,
+    ) -> ModelInput:
+        """Construct a sanitized ModelInput from an Observation without exposing y or meta."""
         if not isinstance(observation, Observation):
             raise TypeError(
                 f"ModelInput.from_observation expects Observation, got {type(observation).__name__}."
             )
-        if observation.contract is not None:
-            observation.contract.validate_for_signal(
+        if not isinstance(observation.x, torch.Tensor):
+            raise TypeError(
+                "ModelInput.from_observation requires observation.x to be a torch.Tensor, "
+                f"got {type(observation.x).__name__}."
+            )
+        if not isinstance(mask_unavailable, bool):
+            raise TypeError(
+                f"mask_unavailable must be a bool, got {type(mask_unavailable).__name__}."
+            )
+
+        raw_contract = observation.contract
+        if raw_contract is not None:
+            if type(raw_contract) is not ChannelContract:
+                raise TypeError(
+                    "ModelInput.from_observation requires an exact ChannelContract instance "
+                    f"(subclasses are rejected to preserve the allowlist), got {type(raw_contract).__name__}."
+                )
+            raw_contract.validate_for_signal(
                 observation.x,
                 name="ModelInput.from_observation",
             )
-        return cls(x=observation.x, contract=observation.contract)
+
+        event_mask: torch.Tensor | None = None
+        views = observation.meta.get("views") if isinstance(observation.meta, dict) else None
+        if isinstance(views, list) and views:
+            last_view = views[-1]
+            if isinstance(last_view, dict) and last_view.get("view") == "EventStreamView":
+                candidate_mask = last_view.get("mask")
+                if not isinstance(candidate_mask, torch.Tensor) or candidate_mask.dtype != torch.bool:
+                    raise ValueError(
+                        "EventStreamView observation metadata must provide bool Tensor 'mask'."
+                    )
+                if candidate_mask.ndim != 2 or candidate_mask.shape != observation.x.shape[:2]:
+                    raise ValueError(
+                        "EventStreamView mask shape must match x[:2]. "
+                        f"Got {tuple(candidate_mask.shape)} vs {tuple(observation.x.shape[:2])}."
+                    )
+                event_mask = candidate_mask
+
+        model_x = observation.x
+        if mask_unavailable:
+            if raw_contract is not None:
+                seq_len = model_x.shape[2]
+                time_idx = torch.arange(seq_len, device=model_x.device)[None, None, :]  # [1, 1, L]
+                origin_cutoff = torch.minimum(
+                    raw_contract.origin[:, None],
+                    raw_contract.future_cutoff,
+                )  # [B, C]
+                effective_cutoff = torch.where(
+                    raw_contract.known_future_mask,
+                    raw_contract.future_cutoff,
+                    origin_cutoff,
+                )  # [B, C]
+                available = (
+                    raw_contract.channel_mask[:, :, None]
+                    & raw_contract.obs_mask
+                    & (time_idx < effective_cutoff[:, :, None])
+                )  # [B, C, L]
+                model_x = torch.where(available, model_x, torch.zeros_like(model_x))  # [B, C, L]
+            elif event_mask is not None:
+                model_x = torch.where(
+                    event_mask[:, :, None],
+                    model_x,
+                    torch.zeros_like(model_x),
+                )  # [B, E, 2+P]
+
+        return cls(x=model_x, contract=raw_contract, event_mask=event_mask)
 
 
 @dataclass(frozen=True)

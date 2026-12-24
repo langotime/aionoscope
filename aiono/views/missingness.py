@@ -260,6 +260,9 @@ class MissingnessView(View):
             raise TypeError("MissingnessView expects an Observation, got LatentState.")
 
         process_meta = utils_extract_process_meta(input_state.meta)
+        input_contract = input_state.contract
+        if input_contract is not None:
+            input_contract.validate_for_signal(input_state.x, name="MissingnessView")
         generator, seed, _ = rng_make_generator(rng=rng, device=input_state.x.device)
         observed_signal = input_state.x  # [B, C, L]
         batch_size, channels, seq_len = observed_signal.shape
@@ -349,25 +352,46 @@ class MissingnessView(View):
             device=input_state.x.device,
         )
 
-        observed_signal = observed_signal * masks["dropout_mask"]  # [B, C, L]
-        observed_signal = observed_signal * masks["gap_mask"]  # [B, C, L]
-        previous = torch.cat(
-            [observed_signal[:, :, :1], observed_signal[:, :, :-1]],
-            dim=2,
-        )  # [B, C, L]
-        observed_signal = torch.where(
-            masks["hold_mask"],
-            previous,
-            observed_signal,
-        )  # [B, C, L]
-
-        output_contract = input_state.contract
-        if output_contract is not None:
-            output_contract.validate_for_signal(input_state.x, name="MissingnessView")
-            dropped_mask = ~(masks["dropout_mask"] & masks["gap_mask"])  # [B, C, L]
-            output_contract = output_contract.replace(
-                obs_mask=output_contract.obs_mask & ~dropped_mask
-            )
+        if input_contract is None:
+            observed_signal = observed_signal * masks["dropout_mask"]  # [B, C, L]
+            observed_signal = observed_signal * masks["gap_mask"]  # [B, C, L]
+            previous = torch.cat(
+                [observed_signal[:, :, :1], observed_signal[:, :, :-1]],
+                dim=2,
+            )  # [B, C, L]
+            observed_signal = torch.where(
+                masks["hold_mask"],
+                previous,
+                observed_signal,
+            )  # [B, C, L]
+            output_contract = None
+        else:
+            drop_keep = masks["dropout_mask"] & masks["gap_mask"]  # [B, C, L]
+            post_drop_obs = input_contract.obs_mask & drop_keep  # [B, C, L]
+            safe_signal = torch.where(
+                post_drop_obs,
+                observed_signal,
+                torch.zeros_like(observed_signal),
+            )  # [B, C, L]
+            previous = torch.cat(
+                [safe_signal[:, :, :1], safe_signal[:, :, :-1]],
+                dim=2,
+            )  # [B, C, L]
+            prev_obs = torch.cat(
+                [post_drop_obs[:, :, :1], post_drop_obs[:, :, :-1]],
+                dim=2,
+            )  # [B, C, L]
+            observed_signal = torch.where(
+                masks["hold_mask"],
+                previous,
+                safe_signal,
+            )  # [B, C, L]
+            new_obs_mask = torch.where(
+                masks["hold_mask"],
+                prev_obs,
+                post_drop_obs,
+            )  # [B, C, L]
+            output_contract = input_contract.replace(obs_mask=new_obs_mask)
 
         return input_state.with_updates(
             x=observed_signal,

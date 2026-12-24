@@ -9,7 +9,7 @@ from ..core.samplers import ConstantSampler, SamplerLike, sampler_from_value, sa
 from ..core.rng import rng_make_generator
 from ..core.types import LatentState, Observation
 from ._enabled import views_resolve_enabled_mask
-from ._signal import views_extract_contract, views_extract_signal
+from ._signal import views_extract_contract, views_extract_signal, views_invalidate_binary
 from .base import View
 
 
@@ -168,7 +168,10 @@ class SineWaveView(View):
             "spec": spec,
             "process": process_meta,
         }
-        return Observation(x=observed_signal, y=labels, meta=meta, contract=contract)
+        output_contract = views_invalidate_binary(
+            contract, enabled_mask if self.enabled_key is not None else True
+        )
+        return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
 class TriangleWaveView(View):
@@ -293,7 +296,10 @@ class TriangleWaveView(View):
             "spec": spec,
             "process": process_meta,
         }
-        return Observation(x=observed_signal, y=labels, meta=meta, contract=contract)
+        output_contract = views_invalidate_binary(
+            contract, enabled_mask if self.enabled_key is not None else True
+        )
+        return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
 class SawtoothWaveView(View):
@@ -418,7 +424,10 @@ class SawtoothWaveView(View):
             "spec": spec,
             "process": process_meta,
         }
-        return Observation(x=observed_signal, y=labels, meta=meta, contract=contract)
+        output_contract = views_invalidate_binary(
+            contract, enabled_mask if self.enabled_key is not None else True
+        )
+        return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
 class SquareWaveView(View):
@@ -558,7 +567,10 @@ class SquareWaveView(View):
             "spec": spec,
             "process": process_meta,
         }
-        return Observation(x=observed_signal, y=labels, meta=meta, contract=contract)
+        output_contract = views_invalidate_binary(
+            contract, enabled_mask if self.enabled_key is not None else True
+        )
+        return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
 class ChirpView(View):
@@ -701,7 +713,10 @@ class ChirpView(View):
             "spec": spec,
             "process": process_meta,
         }
-        return Observation(x=observed_signal, y=labels, meta=meta, contract=contract)
+        output_contract = views_invalidate_binary(
+            contract, enabled_mask if self.enabled_key is not None else True
+        )
+        return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
 class DampedSineWaveView(View):
@@ -842,5 +857,8 @@ class DampedSineWaveView(View):
             "spec": spec,
             "process": process_meta,
         }
-        return Observation(x=observed_signal, y=labels, meta=meta, contract=contract)
+        output_contract = views_invalidate_binary(
+            contract, enabled_mask if self.enabled_key is not None else True
+        )
+        return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 

@@ -89,6 +89,7 @@ class SynthPipeline(nn.Module):
             if batch_seed < 0:
                 raise ValueError(f"batch_seed must be non-negative, got {batch_seed}.")
             seed = batch_seed
+            seed_mode = "counter"
             child_generators = rng_split_from_seed(
                 seed=seed,
                 num_children=num_children,
@@ -107,12 +108,14 @@ class SynthPipeline(nn.Module):
                         dtype=torch.int64,
                     ).item()
                 )
+                seed_mode = "counter"
                 child_generators = rng_split_from_seed(
                     seed=seed,
                     num_children=num_children,
                     device=device,
                 )
             else:
+                seed_mode = "v1_rng_split"
                 child_generators = rng_split(
                     rng=generator,
                     num_children=num_children,
@@ -127,7 +130,11 @@ class SynthPipeline(nn.Module):
         batch: dict[str, Observation] = {}
         for (name, view), view_rng in zip(self.views.items(), view_rngs, strict=True):
             observation = view(latent, rng=view_rng)
-            meta = {**observation.meta, "pipeline_seed": seed}
+            meta = dict(observation.meta)
+            process_meta = meta.get("process")
+            if isinstance(process_meta, dict):
+                meta["process"] = {**process_meta, "pipeline_seed_mode": seed_mode}
+            meta["pipeline_seed"] = seed
             batch[name] = observation.with_updates(meta=meta)
 
         return batch

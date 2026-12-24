@@ -60,3 +60,21 @@ def views_extract_contract(
             )
     contract.validate_for_signal(signal, name=name)
     return contract
+
+
+def views_invalidate_binary(
+    contract: ChannelContract | None,
+    applied_mask: torch.Tensor | bool,
+) -> ChannelContract | None:
+    """Clear ``is_binary`` on channels affected by a potentially non-binary transform."""
+    if contract is None:
+        return None
+    if isinstance(applied_mask, bool):
+        if not applied_mask:
+            return contract
+        return contract.replace(is_binary=torch.zeros_like(contract.is_binary))
+    if applied_mask.ndim == 1:
+        channel_applied = applied_mask[:, None].expand_as(contract.is_binary)  # [B, C]
+    else:
+        channel_applied = applied_mask  # [B, C]
+    return contract.replace(is_binary=contract.is_binary & ~channel_applied)

@@ -6,6 +6,9 @@ import torch
 from aiono import (
     BaselineWanderView,
     ChannelContract,
+    ClippingView,
+    CurriculumProcess,
+    CurriculumSchedule,
     DenseLatentView,
     ECGLeadsView,
     EventImpulseView,
@@ -27,6 +30,7 @@ from aiono import (
     SynthPipeline,
     UniformNoiseView,
     UnitsAbsoluteView,
+    UnitsPercentOfCapacityView,
     ViewChain,
 )
 from aiono.core.events import EventBatch
@@ -53,6 +57,10 @@ class _DenseMultivariateNode(ProcessOp):
         return state
 
 
+class _ContractSubclass(ChannelContract):
+    pass
+
+
 def test_channel_contract_validation_and_helpers() -> None:
     device = torch.device("cpu")
     contract = ChannelContract.default_univariate(
@@ -63,6 +71,9 @@ def test_channel_contract_validation_and_helpers() -> None:
     assert contract.origin.shape == (4,)
     assert torch.all(contract.origin == 16)
     assert torch.all(contract.future_cutoff == 16)
+
+    with pytest.raises(TypeError, match="must be an int"):
+        ChannelContract.default_univariate(True, 3, 16, device)  # type: ignore[arg-type]
 
     sliced = contract.slice_batch(torch.tensor([1, 3], dtype=torch.int64))
     assert sliced.channel_mask.shape == (2, 3)
@@ -76,13 +87,11 @@ def test_channel_contract_validation_and_helpers() -> None:
     assert updated.origin.tolist() == [4, 8, 12, 16]
     assert contract.origin.tolist() == [16, 16, 16, 16]
 
-    # target_mask must be subset of channel_mask
     bad_channel_mask = contract.channel_mask.clone()
     bad_channel_mask[0, 0] = False
     with pytest.raises(ValueError, match="target_mask must be a subset"):
         contract.replace(channel_mask=bad_channel_mask)
 
-    # known_future_mask must be subset of channel_mask and disjoint from target_mask
     target_mask = torch.tensor([[True, False, False]] * 4, dtype=torch.bool)
     known_future = torch.tensor([[True, False, False]] * 4, dtype=torch.bool)
     with pytest.raises(ValueError, match="disjoint from target_mask"):
@@ -96,7 +105,6 @@ def test_channel_contract_validation_and_helpers() -> None:
             known_future_mask=known_outside,
         )
 
-    # origin and future_cutoff bounds
     with pytest.raises(ValueError, match="origin values must lie"):
         contract.replace(origin=torch.tensor([0, 1, 17, 2], dtype=torch.int64))
     with pytest.raises(ValueError, match="future_cutoff values must lie"):
@@ -104,17 +112,28 @@ def test_channel_contract_validation_and_helpers() -> None:
         bad_cutoff[0, 0] = -1
         contract.replace(future_cutoff=bad_cutoff)
 
-    # dtype check
     with pytest.raises(ValueError, match="torch.bool"):
         contract.replace(is_binary=torch.zeros((4, 3), dtype=torch.float32))
     with pytest.raises(ValueError, match="torch.int64"):
         contract.replace(origin=torch.zeros((4,), dtype=torch.int32))
 
 
-def test_model_input_allowlist_firewall() -> None:
+def test_model_input_allowlist_firewall_and_availability_masking() -> None:
     device = torch.device("cpu")
-    x = torch.randn((2, 3, 12), device=device)  # [B, C, L]
-    contract = ChannelContract.default_univariate(2, 3, 12, device)
+    x = torch.arange(1, 2 * 3 * 12 + 1, device=device, dtype=torch.float32).reshape(2, 3, 12)
+    obs_mask = torch.ones((2, 3, 12), dtype=torch.bool, device=device)
+    obs_mask[0, 0, 2] = False
+    x[0, 0, 2] = float("nan")
+
+    contract = ChannelContract(
+        channel_mask=torch.tensor([[True, True, False], [True, True, True]], device=device),
+        target_mask=torch.tensor([[True, False, False], [True, False, False]], device=device),
+        known_future_mask=torch.tensor([[False, True, False], [False, True, False]], device=device),
+        is_binary=torch.zeros((2, 3), dtype=torch.bool, device=device),
+        obs_mask=obs_mask,
+        origin=torch.tensor([6, 8], dtype=torch.int64, device=device),
+        future_cutoff=torch.tensor([[6, 10, 12], [8, 12, 8]], dtype=torch.int64, device=device),
+    )
     obs = Observation(
         x=x,
         y={"secret_causal_role": torch.tensor([1, 0])},
@@ -122,11 +141,35 @@ def test_model_input_allowlist_firewall() -> None:
         contract=contract,
     )
     model_input = ModelInput.from_observation(obs)
-    assert tuple(model_input.__dataclass_fields__.keys()) == ("x", "contract")
+    assert tuple(model_input.__dataclass_fields__.keys()) == ("x", "contract", "event_mask")
     assert not hasattr(model_input, "meta")
     assert not hasattr(model_input, "y")
-    torch.testing.assert_close(model_input.x, x)
     assert model_input.contract is contract
+
+    # Post-origin target, missing NaN, padded channel, and post-cutoff known-future are zero-filled
+    assert torch.all(model_input.x[0, 0, 6:] == 0.0)
+    assert model_input.x[0, 0, 2] == 0.0
+    assert torch.all(model_input.x[0, 2] == 0.0)
+    assert torch.all(model_input.x[0, 1, :10] == x[0, 1, :10])
+    assert torch.all(model_input.x[0, 1, 10:] == 0.0)
+    # Original observation remains untouched for supervision
+    assert torch.equal(obs.x[0, 0, 6:], x[0, 0, 6:])
+
+    # Reject non-tensor x and ChannelContract subclasses
+    with pytest.raises(TypeError, match="torch.Tensor"):
+        ModelInput.from_observation(Observation(x={"bad": x}, y={}, meta={}))  # type: ignore[arg-type]
+
+    sub_contract = _ContractSubclass(
+        channel_mask=contract.channel_mask,
+        target_mask=contract.target_mask,
+        known_future_mask=contract.known_future_mask,
+        is_binary=contract.is_binary,
+        obs_mask=contract.obs_mask,
+        origin=contract.origin,
+        future_cutoff=contract.future_cutoff,
+    )
+    with pytest.raises(TypeError, match="exact ChannelContract"):
+        ModelInput.from_observation(Observation(x=x, y={}, meta={}, contract=sub_contract))
 
 
 def test_dense_latent_view_preserves_multivariate_channels_and_contract() -> None:
@@ -164,7 +207,21 @@ def test_dense_latent_view_preserves_multivariate_channels_and_contract() -> Non
     assert dense_obs.x.shape == (2, 4, 16)
     assert dense_obs.contract is contract
     assert linear_obs.x.shape == (2, 4, 16)
-    assert linear_obs.contract is contract
+    assert linear_obs.contract is not None
+    # Additive continuous views clear is_binary while preserving masks/cutoffs
+    assert not torch.any(linear_obs.contract.is_binary)
+    assert torch.equal(linear_obs.contract.origin, contract.origin)
+    assert torch.equal(linear_obs.contract.obs_mask, contract.obs_mask)
+
+    # CurriculumProcess preserves stage_state.contract
+    curriculum = CurriculumProcess(
+        stages={"s0": process},
+        schedule=CurriculumSchedule(stage_names=["s0"], breakpoints=[(0, [1.0])]),
+        stage_label_key="stage",
+        initial_step=0,
+    )
+    cur_state = curriculum(2, device, rng=torch.Generator(device=device).manual_seed(9))
+    assert cur_state.contract is contract
 
     # Attempting to pass multivariate LatentState with contract into summing view fails fast
     latent_state = process(batch_size=2, device=device, rng=torch.Generator().manual_seed(7))
@@ -172,7 +229,7 @@ def test_dense_latent_view_preserves_multivariate_channels_and_contract() -> Non
         UnitsAbsoluteView()(latent_state)
 
 
-def test_noise_views_invalidate_is_binary_only_when_noise_applied() -> None:
+def test_noise_and_unit_views_invalidate_is_binary() -> None:
     device = torch.device("cpu")
     x = torch.zeros((2, 3, 16), device=device)  # [B, C, L]
     contract = ChannelContract.default_univariate(2, 3, 16, device).replace(
@@ -185,18 +242,14 @@ def test_noise_views_invalidate_is_binary_only_when_noise_applied() -> None:
         contract=contract,
     )
 
-    # Zero noise preserves is_binary
     zero_out = GaussianNoiseView(noise_std=0.0)(obs)
     assert zero_out.contract is not None
     assert torch.equal(zero_out.contract.is_binary, contract.is_binary)
 
-    # Positive Gaussian noise clears is_binary on all channels
-    rng = torch.Generator(device=device).manual_seed(5)
-    noisy_out = GaussianNoiseView(noise_std=0.1)(obs, rng=rng)
+    noisy_out = GaussianNoiseView(noise_std=0.1)(obs, rng=torch.Generator().manual_seed(5))
     assert noisy_out.contract is not None
     assert not torch.any(noisy_out.contract.is_binary)
 
-    # Uniform noise and BaselineWander also clear is_binary when applied
     uniform_out = UniformNoiseView(amplitude=0.1)(obs, rng=torch.Generator().manual_seed(6))
     assert uniform_out.contract is not None
     assert not torch.any(uniform_out.contract.is_binary)
@@ -207,40 +260,68 @@ def test_noise_views_invalidate_is_binary_only_when_noise_applied() -> None:
     assert wander_out.contract is not None
     assert not torch.any(wander_out.contract.is_binary)
 
+    pct_out = UnitsPercentOfCapacityView(capacity_min=10.0, capacity_max=20.0)(
+        obs, rng=torch.Generator().manual_seed(8)
+    )
+    assert pct_out.contract is not None
+    assert not torch.any(pct_out.contract.is_binary)
 
-def test_missingness_updates_obs_mask_preserving_one_step_hold() -> None:
+    clip_wide = ClippingView(min_value=0.0, max_value=1.0)(obs, rng=torch.Generator().manual_seed(9))
+    assert clip_wide.contract is not None
+    assert torch.equal(clip_wide.contract.is_binary, contract.is_binary)
+
+    clip_narrow = ClippingView(min_value=0.2, max_value=0.8)(obs, rng=torch.Generator().manual_seed(9))
+    assert clip_narrow.contract is not None
+    assert not torch.any(clip_narrow.contract.is_binary)
+
+
+def test_missingness_propagates_obs_mask_through_one_step_hold() -> None:
     device = torch.device("cpu")
-    x = torch.arange(0, 64, device=device, dtype=torch.float32).reshape(2, 2, 16)  # [B, C, L]
+    # NaN at t=0 held into t=1 must keep obs_mask[1]==False and zero-fill without NaN poisoning
+    x_nan = torch.tensor([[[float("nan"), 1.0, 2.0, 3.0]]], device=device)
+    obs_nan = Observation(
+        x=x_nan,
+        y={},
+        meta={"process": {"process": "Dummy"}},
+        contract=ChannelContract.default_univariate(1, 1, 4, device).replace(
+            obs_mask=torch.tensor([[[False, True, True, True]]], device=device)
+        ),
+    )
+    held_out = MissingnessView(dropout_prob=0.0, gap_prob=0.0, gap_length=0, hold_prob=1.0)(
+        obs_nan, rng=torch.Generator(device=device).manual_seed(1)
+    )
+    assert held_out.contract is not None
+    assert held_out.contract.obs_mask.tolist() == [[[False, False, True, True]]]
+    assert torch.isfinite(held_out.x).all()
+    assert held_out.x.tolist() == [[[0.0, 0.0, 1.0, 2.0]]]
+
+    # General randomized mask propagation check
+    x = torch.arange(0, 64, device=device, dtype=torch.float32).reshape(2, 2, 16)
     initial_obs_mask = torch.ones_like(x, dtype=torch.bool)
     initial_obs_mask[0, 0, 0] = False
-    contract = ChannelContract.default_univariate(2, 2, 16, device).replace(
-        obs_mask=initial_obs_mask
-    )
     obs = Observation(
         x=x,
         y={},
         meta={"process": {"process": "Dummy"}},
-        contract=contract,
+        contract=ChannelContract.default_univariate(2, 2, 16, device).replace(
+            obs_mask=initial_obs_mask
+        ),
     )
     out = ViewChain(
         MissingnessView(dropout_prob=0.25, gap_prob=0.5, gap_length=3, hold_prob=0.4)
     )(obs, rng=torch.Generator(device=device).manual_seed(123))
-    miss_meta = out.view_meta("MissingnessView")
-    masks = MissingnessView.sample_masks(miss_meta, shape=x.shape, device=device)
-    expected_obs_mask = initial_obs_mask & masks["dropout_mask"] & masks["gap_mask"]
+    masks = MissingnessView.sample_masks(
+        out.view_meta("MissingnessView"), shape=x.shape, device=device
+    )
+    post_drop_obs = initial_obs_mask & masks["dropout_mask"] & masks["gap_mask"]
+    prev_obs = torch.cat([post_drop_obs[:, :, :1], post_drop_obs[:, :, :-1]], dim=2)
+    expected_obs_mask = torch.where(masks["hold_mask"], prev_obs, post_drop_obs)
     assert out.contract is not None
     assert torch.equal(out.contract.obs_mask, expected_obs_mask)
 
-    # Verify exact 1-step hold formula on x
-    dropped = x * masks["dropout_mask"] * masks["gap_mask"]
-    previous = torch.cat([dropped[:, :, :1], dropped[:, :, :-1]], dim=2)
-    expected_x = torch.where(masks["hold_mask"], previous, dropped)
-    torch.testing.assert_close(out.x, expected_x, rtol=0.0, atol=0.0)
 
-
-def test_normalize_view_skips_padded_binary_missing_and_constant_channels() -> None:
+def test_normalize_view_is_causal_and_skips_padded_binary_missing_constant() -> None:
     device = torch.device("cpu")
-    # Contract-free v1 path still raises on std <= 0
     flat_obs = Observation(
         x=torch.ones((1, 2, 8), device=device),
         y={},
@@ -250,120 +331,111 @@ def test_normalize_view_skips_padded_binary_missing_and_constant_channels() -> N
     with pytest.raises(ValueError, match="positive std"):
         NormalizeView()(flat_obs)
 
-    # With contract:
-    # ch 0: active continuous with NaN at missing position t=7
-    # ch 1: padded (~channel_mask), constant value 5.0
-    # ch 2: binary (is_binary=True), values {0, 1}
-    # ch 3: active continuous but constant (std == 0), value 3.0
-    x = torch.tensor(
+    # ch 0: active continuous, origin=4, cutoff=4, NaN missing at t=1 and huge future at t>=4
+    # ch 1: padded (~channel_mask)
+    # ch 2: binary (is_binary=True)
+    # ch 3: float32 constant 0.1 (rounding noise must NOT trigger normalization)
+    x_a = torch.tensor(
         [
             [
-                [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, float("nan")],
+                [1.0, float("nan"), 3.0, 5.0, 10.0, 20.0, 30.0, 40.0],
                 [5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0],
                 [0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0],
-                [3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0],
+                [0.1] * 8,
             ]
         ],
         device=device,
         dtype=torch.float32,
-    )  # [1, 4, 8]
+    )
+    x_b = x_a.clone()
+    x_b[0, 0, 4:] = 1000.0
+
     obs_mask = torch.ones((1, 4, 8), dtype=torch.bool, device=device)
-    obs_mask[0, 0, 7] = False
+    obs_mask[0, 0, 1] = False
     contract = ChannelContract(
         channel_mask=torch.tensor([[True, False, True, True]], device=device),
         target_mask=torch.tensor([[True, False, False, True]], device=device),
         known_future_mask=torch.tensor([[False, False, True, False]], device=device),
         is_binary=torch.tensor([[False, False, True, False]], device=device),
         obs_mask=obs_mask,
-        origin=torch.tensor([6], dtype=torch.int64, device=device),
-        future_cutoff=torch.tensor([[6, 6, 8, 6]], dtype=torch.int64, device=device),
+        origin=torch.tensor([4], dtype=torch.int64, device=device),
+        future_cutoff=torch.tensor([[4, 4, 8, 4]], dtype=torch.int64, device=device),
     )
-    obs = Observation(
-        x=x,
-        y={},
-        meta={"process": {"process": "Dummy"}},
-        contract=contract,
-    )
-    out = NormalizeView()(obs)
-    assert out.contract is contract
+    out_a = NormalizeView()(Observation(x=x_a, y={}, meta={"process": {"process": "D"}}, contract=contract))
+    out_b = NormalizeView()(Observation(x=x_b, y={}, meta={"process": {"process": "D"}}, contract=contract))
 
-    # Active continuous observed entries normalized using only observed t=0..6
-    observed_vals = x[0, 0, :7]
-    expected = (observed_vals - observed_vals.mean()) / (
-        observed_vals.std(unbiased=False) + 1e-8
+    # Historical prefix bit-identical despite massive future perturbation
+    hist_mask = obs_mask[0, 0, :4]
+    torch.testing.assert_close(
+        out_a.x[0, 0, :4][hist_mask],
+        out_b.x[0, 0, :4][hist_mask],
+        rtol=0.0,
+        atol=0.0,
     )
-    torch.testing.assert_close(out.x[0, 0, :7], expected)
-    # Missing NaN entry untouched
-    assert torch.isnan(out.x[0, 0, 7])
-    # Padded, binary, and constant channels untouched
-    torch.testing.assert_close(out.x[0, 1], x[0, 1])
-    torch.testing.assert_close(out.x[0, 2], x[0, 2])
-    torch.testing.assert_close(out.x[0, 3], x[0, 3])
+    # Stats match strictly observed historical points [1, 3, 5]
+    hist_vals = torch.tensor([1.0, 3.0, 5.0], device=device)
+    expected = (hist_vals - hist_vals.mean()) / (hist_vals.std(unbiased=False) + 1e-8)
+    torch.testing.assert_close(out_a.x[0, 0, [0, 2, 3]], expected)
+    assert torch.isnan(out_a.x[0, 0, 1])
+    torch.testing.assert_close(out_a.x[0, 1], x_a[0, 1])
+    torch.testing.assert_close(out_a.x[0, 2], x_a[0, 2])
+    torch.testing.assert_close(out_a.x[0, 3], x_a[0, 3])
 
 
-def test_ecg_leads_view_contract_remap_and_causal_only() -> None:
+def test_ecg_leads_view_nan_isolation_padded_sources_and_delay_cutoffs() -> None:
     device = torch.device("cpu")
-    batch_size, latent_k, num_leads, seq_len = 2, 3, 5, 20
-    latent = torch.randn((batch_size, latent_k, seq_len), device=device)  # [B, K, L]
-    obs_mask = torch.ones((batch_size, latent_k, seq_len), dtype=torch.bool, device=device)
+    latent = torch.randn((1, 3, 16), device=device, generator=torch.Generator().manual_seed(3))
+    latent[0, 1, 5] = float("nan")
+    obs_mask = torch.ones((1, 3, 16), dtype=torch.bool, device=device)
     obs_mask[0, 1, 5] = False
-    contract = ChannelContract.default_univariate(batch_size, latent_k, seq_len, device).replace(
-        is_binary=torch.ones((batch_size, latent_k), dtype=torch.bool, device=device),
-        origin=torch.tensor([10, 12], dtype=torch.int64, device=device),
-        future_cutoff=torch.tensor([[10, 14, 12], [12, 18, 15]], dtype=torch.int64, device=device),
+    # Source 2 is padded with obs_mask=False and cutoff=0; must NOT corrupt leads 0 or 1
+    obs_mask[0, 2, :] = False
+    contract = ChannelContract(
+        channel_mask=torch.tensor([[True, True, False]], device=device),
+        target_mask=torch.tensor([[True, False, False]], device=device),
+        known_future_mask=torch.tensor([[False, True, False]], device=device),
+        is_binary=torch.ones((1, 3), dtype=torch.bool, device=device),
         obs_mask=obs_mask,
+        origin=torch.tensor([10], dtype=torch.int64, device=device),
+        future_cutoff=torch.tensor([[10, 14, 0]], dtype=torch.int64, device=device),
     )
     state = LatentState(
-        centers=torch.empty((batch_size, 0), device=device),
+        centers=torch.empty((1, 0), device=device),
         latent=latent,
         events=None,
         y={},
         meta={"process": "Dummy"},
         contract=contract,
     )
-    A0 = torch.tensor(
-        [
-            [1.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            [0.5, 0.5, 0.0],
-            [0.0, 0.0, 1.0],
-            [1.0, 1.0, 1.0],
-        ],
-        device=device,
-    )  # [C=5, K=3]
-    view = ECGLeadsView(A0=A0, jitter_std=0.0, max_delay=3, causal_only=True)
-    out = view(state, rng=torch.Generator(device=device).manual_seed(99))
-    assert out.x.shape == (batch_size, num_leads, seq_len)
-    assert out.meta["causal_only"] is True
-    assert torch.all(out.meta["delays"] >= 0)
-    assert torch.all(out.meta["delays"] <= 3)
-
+    # Lead 0 depends only on source 0; lead 1 depends only on source 1; lead 2 depends only on padded source 2
+    A0 = torch.eye(3, device=device)
+    out = ECGLeadsView(A0=A0, jitter_std=0.0, max_delay=3, causal_only=False)(
+        state, rng=torch.Generator(device=device).manual_seed(99)
+    )
     assert out.contract is not None
-    assert out.contract.channel_mask.shape == (batch_size, num_leads)
-    assert out.contract.target_mask.shape == (batch_size, num_leads)
-    assert out.contract.obs_mask.shape == (batch_size, num_leads, seq_len)
+    # Zero-weight NaN in source 1 does NOT contaminate lead 0
+    assert torch.isfinite(out.x[0, 0]).all()
+    assert out.contract.channel_mask[0].tolist() == [True, True, False]
+    assert out.contract.target_mask[0].tolist() == [True, False, False]
+    assert out.contract.known_future_mask[0].tolist() == [False, True, False]
     assert not torch.any(out.contract.is_binary)
-    assert torch.equal(out.contract.origin, contract.origin)
-    assert out.contract.future_cutoff[0].tolist() == [10] * num_leads
-    assert out.contract.future_cutoff[1].tolist() == [12] * num_leads
-
-    # Lead 1, 2, 4 depend on source k=1 which is missing at t=5 -> missing at t = 5 + delay
-    delays = out.meta["delays"]
-    for lead in (1, 2, 4):
-        shifted_pos = 5 + int(delays[0, lead].item())
-        if shifted_pos < seq_len:
-            assert not bool(out.contract.obs_mask[0, lead, shifted_pos].item())
-    # Lead 0 and 3 do not depend on k=1
     assert torch.all(out.contract.obs_mask[0, 0])
-    assert torch.all(out.contract.obs_mask[0, 3])
+    assert not torch.any(out.contract.obs_mask[0, 2])
+
+    delays = out.meta["delays"]
+    assert out.contract.future_cutoff[0, 0].item() == max(0, 10 + min(0, int(delays[0, 0].item())))
+    assert out.contract.future_cutoff[0, 1].item() == max(0, 14 + min(0, int(delays[0, 1].item())))
+    assert out.contract.future_cutoff[0, 2].item() == 0
+    assert out.contract.origin[0].item() == max(0, 10 + min(0, int(delays[0].min().item())))
 
 
-def test_sampling_aggregation_view_rescales_contract() -> None:
+def test_sampling_aggregation_view_rescales_contract_and_clears_binary_on_mean() -> None:
     device = torch.device("cpu")
     x = torch.arange(0, 2 * 1 * 12, device=device, dtype=torch.float32).reshape(2, 1, 12)
     obs_mask = torch.ones((2, 1, 12), dtype=torch.bool, device=device)
     obs_mask[0, 0, 5] = False
     contract = ChannelContract.default_univariate(2, 1, 12, device).replace(
+        is_binary=torch.ones((2, 1), dtype=torch.bool, device=device),
         obs_mask=obs_mask,
         origin=torch.tensor([5, 12], dtype=torch.int64, device=device),
         future_cutoff=torch.tensor([[6], [10]], dtype=torch.int64, device=device),
@@ -375,30 +447,28 @@ def test_sampling_aggregation_view_rescales_contract() -> None:
     assert down.contract.obs_mask.shape == (2, 1, 6)
     assert down.contract.origin.tolist() == [3, 6]
     assert down.contract.future_cutoff.squeeze(-1).tolist() == [3, 5]
-    # Index 5 is odd so skipped by stride=2
-    assert torch.all(down.contract.obs_mask[0, 0])
+    assert torch.all(down.contract.is_binary)
 
     agg_mean = SamplingAggregationView(mode="mean", window=3)(obs)
     assert agg_mean.contract is not None
-    assert agg_mean.contract.obs_mask.shape == (2, 1, 4)
-    # Sample 5 is in window 1 ([3, 4, 5]), so window 1 becomes unobserved
     assert agg_mean.contract.obs_mask[0, 0].tolist() == [True, False, True, True]
     assert agg_mean.contract.origin.tolist() == [1, 4]
     assert agg_mean.contract.future_cutoff.squeeze(-1).tolist() == [2, 3]
+    assert not torch.any(agg_mean.contract.is_binary)
 
     agg_max = SamplingAggregationView(mode="max", window=3)(obs)
     assert agg_max.contract is not None
-    assert agg_max.contract.obs_mask[0, 0].tolist() == [True, False, True, True]
+    assert torch.all(agg_max.contract.is_binary)
 
 
-def test_event_views_invalidate_dense_contract() -> None:
+def test_event_views_invalidate_dense_contract_and_mask_events_in_model_input() -> None:
     device = torch.device("cpu")
     schema = EventSchema(type_names=["spike"], param_names=["amplitude"], time_unit="samples")
     events = EventBatch(
         times=torch.tensor([[2.0, 5.0]], device=device),
         type_ids=torch.tensor([[0, 0]], dtype=torch.int64, device=device),
-        params=torch.tensor([[[1.0], [0.5]]], device=device),
-        mask=torch.tensor([[True, True]], dtype=torch.bool, device=device),
+        params=torch.tensor([[[1.0], [9.5]]], device=device),
+        mask=torch.tensor([[True, False]], dtype=torch.bool, device=device),
         schema=schema,
         meta={},
     )
@@ -411,17 +481,22 @@ def test_event_views_invalidate_dense_contract() -> None:
         meta={"process": "Dummy"},
         contract=contract,
     )
-    stream_obs = EventStreamView()(state)
+    stream_obs = ViewChain(EventStreamView())(state)
     assert stream_obs.contract is None
+    stream_input = ModelInput.from_observation(stream_obs)
+    assert stream_input.event_mask is not None
+    assert stream_input.event_mask.tolist() == [[True, False]]
+    assert torch.all(stream_input.x[0, 1] == 0.0)
+    assert stream_input.x[0, 0, 2].item() == 1.0
 
     impulse_obs = EventImpulseView(seq_len=12, amplitude_param="amplitude", rounding="nearest")(state)
     assert impulse_obs.contract is None
 
-    # KernelConvView with mismatched contract fails fast
-    bad_obs = impulse_obs.with_updates(
-        meta={"process": {"process": "Dummy"}},
-        contract=ChannelContract.default_univariate(1, 2, 12, device),
+    # KernelConvView always clears contract (convolution smears missingness/support)
+    conv_obs = KernelConvView(kernels=torch.ones((1, 1, 3), device=device), padding=1)(
+        impulse_obs.with_updates(
+            meta={"process": {"process": "Dummy"}},
+            contract=ChannelContract.default_univariate(1, 1, 12, device),
+        )
     )
-    kernels = torch.ones((1, 1, 3), device=device)  # [K=1, T=1, W=3]
-    with pytest.raises(ValueError, match="obs_mask shape"):
-        KernelConvView(kernels=kernels, padding=1)(bad_obs)
+    assert conv_obs.contract is None

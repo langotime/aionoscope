@@ -59,11 +59,11 @@ Stable rules:
 *   `origin`: `int64[B]` — single forecast/intervention origin in `[0, L]`, sampled in the `Process` and shared across views.
 *   `future_cutoff`: `int64[B, C]` — per-channel future availability cutoff in `[0, L]`.
 
-Helpers: `replace(...)`, `slice_batch(indices)`, `validate_for_signal(signal, name=...)`, and `default_univariate(B, C, L, device)`.
+Helpers: `replace(...)`, `slice_batch(indices)`, `validate_for_signal(signal, name=...)`, and `default_univariate(B, C, L, device)`. Note: `ChannelContract` immutability is shallow (the frozen dataclass prevents field reassignment, while underlying tensors remain mutable storage references); do not mutate contract tensors in place.
 
 ### `ModelInput`
 
-`ModelInput` is the strict allowlisted model-facing boundary with only two fields: `x` and `contract`. Construct it via `ModelInput.from_observation(obs)` so `y` and `meta` (hidden causal roles, DAG specs, PRH metadata, and provenance) cannot leak into model inputs.
+`ModelInput` is the strict allowlisted model-facing boundary with three fields: `x`, `contract`, and optional `event_mask` (for `EventStreamView`). Construct it via `ModelInput.from_observation(obs)` (which rejects non-tensor `x` and `ChannelContract` subclasses, excludes `y` and `meta`, and by default zero-fills unavailable positions: padded channels, `~obs_mask`, post-`origin` targets/past-only covariates, post-`future_cutoff` known-future covariates, and masked event rows). Retain `Observation.x` separately for supervision targets.
 
 ### `EventBatch`
 
@@ -91,21 +91,21 @@ Event types are not observation channels. Views decide how event types map to im
 *   `ProcessGraph` is the main latent execution model; allowed `outputs` are `{"latent", "events", "centers", "channel_contract"}`.
 *   `ProcessChain` is linear sugar over `ProcessGraph`.
 *   `Seq`, `Switch`, `Parallel`, `Scope`, and `PackedMixtureNode` are structural graph operators.
-    *   `Switch` and `Parallel` register branch ops in `nn.ModuleDict` (keeping `self.cases` and `self.branches` mappings), isolate branch-local `meta` containers, reject overwriting existing parent `y` keys, and merge newly added `y` keys cleanly (`Switch` per-sample by mask; `Parallel`/`Scope` namespaced by prefix).
-    *   `PackedMixtureNode` partitions rows by sampled or pre-planned `state.data[family_key]` (`int64[B]`) using `torch.bincount` + `torch.argsort`, executes each active family strictly on its `b_k > 0` rows with an independent counter-derived child RNG, validates `H + L` (`total_len > history_len` when `history_len > 0`), scatters dense tensors / `ChannelContract` / `EventBatch` back to `[B, ...]`, and records `family_counts` and `family_seeds` in `meta`.
+    *   `Switch` and `Parallel` register branch ops in `nn.ModuleDict` using prefixed internal keys (keeping `self.cases` and `self.branches` mappings), clone `y`/meta tensor leaves for branch isolation, reject overwriting/mutating existing parent `y` or colliding qualified keys, merge newly added `y` keys cleanly (`Switch` per-sample by mask, including `ChannelContract`; `Parallel`/`Scope` namespaced by prefix), and preserve newly added `label_names` / namespaced `enabled` metadata.
+    *   `PackedMixtureNode` partitions rows by sampled or pre-planned `state.data[family_key]` (`int64[B]`) using `torch.bincount` + `torch.argsort`, rejects reusing a `family_key` already written by an earlier `PackedMixtureNode`, slices `meta["enabled"]` masks along active rows, executes each active family strictly on its `b_k > 0` rows with an independent counter-derived child RNG, validates exact batch sizes on scatter, validates `channel_contract` against `latent`, checks `total_len > history_len` strictly on temporal outputs (`"latent"` / `"channel_contract"`), scatters dense tensors / `ChannelContract` / `EventBatch` back to `[B, ...]`, and records `family_counts` and `family_seeds` under `meta` (and `meta["packed_mixtures"][family_key]`).
 *   Graph nodes communicate through explicit `state.data` and `state.y` writes. There is no separate dependency DSL.
 
 ### Pre-Window History (`H + L`) and Causality
 
-*   Multivariate v2 root generators emit `H + L` samples (`H = history_len` covering burn-in, maximum summed DAG lags, and causal impulse support) and `PackedMixtureNode(..., history_len=H)` enforces `total_len > H` before coupling/cropping.
-*   Reusable causality checks live in `tests/test_causality_harness.py` (`assert_causal_operator` and `assert_no_periodic_boundary_leak`).
+*   Multivariate v2 root generators emit `H + L` samples (`H = history_len` covering burn-in, maximum summed DAG lags, and causal impulse support) and `PackedMixtureNode(..., history_len=H)` enforces `total_len > H` on `"latent"` and `"channel_contract"` before coupling/cropping.
+*   Reusable causality checks live in `tests/test_causality_harness.py` (`assert_causal_operator` with seeded non-constant future perturbations, origin sweeps, and NaN-aware equality; `assert_no_periodic_boundary_leak` with per-channel Pearson correlations and finiteness checks).
 
 RNG behavior is structural and deterministic:
 
 *   `rng_derive_seed(*parts)` derives positive 63-bit seeds via length-delimited Blake2b with zero device syncs.
-*   `rng_split` preserves the exact v1 `torch.randint` sequence (single batched `.tolist()` sync on CUDA); `rng_split_from_seed` provides the sync-free counter-seeded path for v2 multi-worker and `PackedMixtureNode` execution.
-*   `SynthPipeline.forward` accepts either `rng` (fresh generator preserves exact v1 `rng_split` sequence; reusing an already-advanced generator draws a fresh replayable `batch_seed` via `rng_split_from_seed`) or explicit `batch_seed` (sync-free counter-based split, directly replayable via `batch_seed=obs.meta["pipeline_seed"]`).
-*   `SynthBatchIterableDataset` derives each batch seed solely from `(seed, epoch, global_batch_id)` where `global_batch_id = rank + local_batch_idx * world_size`, partitions `local_batch_idx` across `get_worker_info()` so `max_batches` is per-rank and worker counts (`0`, `2`, `4`) yield identical batch sets, supports checkpoint resume via `start_batch_idx`, and records `(master_seed, epoch, global_batch_id, device_type, torch_version, batch_shape)` under `meta["process"]["provenance"]`.
+*   `rng_split` preserves the exact v1 `torch.randint` sequence (single batched `.tolist()` sync on CUDA). `rng_split_from_seed` avoids device draws and host syncs at the top-level split only; downstream `Seq`, `ViewChain`, `PackedMixtureNode` (`.item()`, `.tolist()`), and `ChannelContract.__post_init__` validation checks may still perform device syncs on CUDA.
+*   `SynthPipeline.forward` accepts either `rng` (fresh generator preserves exact v1 `rng_split` sequence, recorded as `meta["process"]["pipeline_seed_mode"] = "v1_rng_split"`; reusing an already-advanced generator draws a fresh seed via `rng_split_from_seed`, mode `"counter"`) or explicit `batch_seed` (mode `"counter"`, directly replayable via `batch_seed=obs.meta["pipeline_seed"]`).
+*   `SynthBatchIterableDataset` is an intentional v2 stream-order change relative to v0.1: it derives each batch seed solely from `(seed, epoch, global_batch_id)` where `global_batch_id = rank + local_batch_idx * world_size`, partitions `local_batch_idx` across `get_worker_info()` so `max_batches` is an absolute per-rank end index and worker counts (`0`, `2`, `4`) yield identical batch sets, supports checkpoint resume via `start_batch_idx` (for a fixed `world_size`), repeats the same epoch until `dataset.epoch` is updated, and records `(master_seed, epoch, global_batch_id, device_type, torch_version, batch_shape)` under `meta["process"]["provenance"]`. Single-call `SynthPipeline(..., rng=fresh_generator)` retains exact v1 bitwise parity (`tests/test_v1_golden_regression.py`).
 *   `ViewChain` splits RNGs per view and validates `output.contract` against `output.x` after every view.
 *   Process execution records `trace_seeds` in process metadata for reproducibility/debugging.
 
@@ -120,12 +120,12 @@ RNG behavior is structural and deterministic:
 
 *   `DenseLatentView`: preserves `LatentState.latent` `[B, C, L]` and `contract` verbatim.
 *   `GaussianNoiseView` (and the other continuous additive noise views in `aiono.views.noise`): preserve `contract` while clearing `is_binary` on channels where continuous noise is applied (`noise_std > 0` / positive scale).
-*   `MissingnessView`: leaves v1 `x` and non-cascading 1-step hold unchanged when `contract is None`; when `contract is not None`, sets `obs_mask = obs_mask & ~dropped_mask` (`dropout_mask & gap_mask`).
-*   `NormalizeView`: preserves exact v1 behavior (`ValueError` on `std <= 0`) when `contract is None`; when `contract is not None`, computes mean/std strictly over `obs_mask` on `channel_mask & ~is_binary` channels and leaves padded, binary, empty, and zero-std channels untouched (without NaN propagation).
-*   `ECGLeadsView`: supports `causal_only: bool = False` (default `False` preserves v1 bidirectional delays; `True` restricts delays to `[0, max_delay]`). When `contract` is present, remaps `K -> C`, clears source-specific `is_binary`, propagates `obs_mask` through nonzero mixing weights and delay gathers, and sets conservative lead-level `future_cutoff`.
-*   `SamplingAggregationView`: for `downsample`, slices `obs_mask[:, :, ::stride]` and rescales `origin`/`future_cutoff` via `ceil(t / stride)` clamped to `[0, L']`; for `mean`/`max`, aggregates `obs_mask` via `.all(dim=-1)` and rescales cutoffs via `t // window`.
-*   `EventStreamView` and `EventImpulseView`: explicitly emit `contract=None` (dense `[B, C, L]` masks do not apply to packed event tensors or event-type channels).
-*   `UnitsAbsoluteView`, `UnitsPercentOfCapacityView`, `ClippingView`, `KernelConvView`, `EventRenderView`, and additive trend/periodic views preserve and validate `contract` via `with_updates(...)` / `views_extract_contract(...)`.
+*   `MissingnessView`: leaves v1 `x` and non-cascading 1-step hold unchanged when `contract is None`; when `contract is not None`, zero-fills dropped/unobserved entries before holding and propagates `prev_obs` through `hold_mask` so held missing/dropped samples never remain marked observed.
+*   `NormalizeView`: preserves exact v1 behavior (`ValueError` on `std <= 0`) when `contract is None`; when `contract is not None`, computes mean/std strictly over observed historical entries `obs_mask & (t < min(origin, future_cutoff))` on `channel_mask & ~is_binary` channels, skips float32-constant channels using a relative `16 * eps * max_abs` threshold, and leaves padded, binary, empty, missing, and constant channels untouched.
+*   `ECGLeadsView`: supports `causal_only: bool = False` (default `False` preserves v1 bidirectional delays; `True` restricts delays to `[0, max_delay]`). When `contract` is present, excludes padded/unobserved sources from numerical `einsum`, remaps `channel_mask`/`target_mask`/`known_future_mask` from active contributing sources, clears `is_binary`, propagates `obs_mask` through delay gathers, and shifts `future_cutoff` and `origin` conservatively for any negative delays.
+*   `SamplingAggregationView`: for `downsample`, slices `obs_mask[:, :, ::stride]` and rescales `origin`/`future_cutoff` via `ceil(t / stride)` clamped to `[0, L']`; for `mean`/`max`, aggregates `obs_mask` via `.all(dim=-1)`, rescales cutoffs via `t // window`, and clears `is_binary` on `mean` when `window > 1`.
+*   `EventStreamView`, `EventImpulseView`, and `KernelConvView`: explicitly emit `contract=None` (dense `[B, C, L]` masks do not apply to packed event tensors, event-type channels, or symmetric cross-channel convolutions).
+*   `UnitsPercentOfCapacityView`, `ClippingView` (when `min_value > 0` or `max_value < 1`), `EventRenderView`, and additive trend/periodic views clear `is_binary` on affected rows via `views_invalidate_binary(...)`; `UnitsAbsoluteView` preserves `contract` verbatim.
 
 ### Event-first building blocks
 

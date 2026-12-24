@@ -211,8 +211,28 @@ def test_advancing_generator_records_distinct_replayable_pipeline_seeds() -> Non
         batch3.meta["pipeline_seed"],
     ]
     assert len(set(seeds)) == 3
+    assert batch1.meta["process"]["pipeline_seed_mode"] == "v1_rng_split"
+    assert batch2.meta["process"]["pipeline_seed_mode"] == "counter"
+    assert batch3.meta["process"]["pipeline_seed_mode"] == "counter"
 
+    replayed1 = pipeline(
+        2, device, rng=torch.Generator(device=device).manual_seed(seeds[0])
+    )["noisy"]
+    torch.testing.assert_close(replayed1.x, batch1.x, rtol=0, atol=0)
     replayed2 = pipeline(2, device, batch_seed=seeds[1])["noisy"]
     torch.testing.assert_close(replayed2.x, batch2.x, rtol=0, atol=0)
     replayed3 = pipeline(2, device, batch_seed=seeds[2])["noisy"]
     torch.testing.assert_close(replayed3.x, batch3.x, rtol=0, atol=0)
+
+
+def test_dataset_coerces_string_device() -> None:
+    pipeline = _make_pipeline()
+    dataset = SynthBatchIterableDataset(
+        pipeline=pipeline,
+        batch_size=2,
+        device="cpu",  # type: ignore[arg-type]
+        seed=1,
+        max_batches=1,
+    )
+    batch = next(iter(dataset))
+    assert batch["noisy"].meta["process"]["provenance"]["device_type"] == "cpu"

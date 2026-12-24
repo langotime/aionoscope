@@ -7,7 +7,7 @@ import torch
 
 from ..core.types import LatentState, Observation
 from ._enabled import views_resolve_enabled_mask
-from ._signal import views_extract_contract, views_extract_signal
+from ._signal import views_extract_contract, views_extract_signal, views_invalidate_binary
 from .base import View
 
 
@@ -395,4 +395,7 @@ class EventRenderView(View):
             "counts": counts,
             "process": process_meta,
         }
-        return Observation(x=observed_signal, y=labels, meta=meta, contract=contract)
+        output_contract = views_invalidate_binary(
+            contract, enabled_mask if self.enabled_key is not None else True
+        )
+        return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)

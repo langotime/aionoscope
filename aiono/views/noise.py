@@ -6,28 +6,14 @@ import torch
 
 from ..core.samplers import ConstantSampler, SamplerLike, sampler_from_value, sampler_sample
 from ..core.rng import rng_make_generator
-from ..core.types import ChannelContract, LatentState, Observation
+from ..core.types import LatentState, Observation
 from .base import View
 from ._enabled import views_resolve_enabled_mask
-from ._signal import views_extract_contract, views_extract_signal
+from ._signal import views_extract_contract, views_extract_signal, views_invalidate_binary as _invalidate_binary
 
 
 def _enabled_any(mask: torch.Tensor) -> bool:
     return bool(torch.any(mask).item())
-
-
-def _invalidate_binary(
-    contract: ChannelContract | None,
-    applied_mask: torch.Tensor,
-) -> ChannelContract | None:
-    """Clear is_binary for channels where continuous additive noise was applied."""
-    if contract is None:
-        return None
-    if applied_mask.ndim == 1:
-        channel_applied = applied_mask[:, None].expand_as(contract.is_binary)  # [B, C]
-    else:
-        channel_applied = applied_mask  # [B, C]
-    return contract.replace(is_binary=contract.is_binary & ~channel_applied)
 
 
 class GaussianNoiseView(View):

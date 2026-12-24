@@ -7,7 +7,7 @@ from ..core.rng import rng_make_generator
 from ..core.types import LatentState, Observation
 from ..core.utils import utils_extract_process_meta
 from .base import View
-from ._signal import views_extract_contract, views_extract_signal
+from ._signal import views_extract_contract, views_extract_signal, views_invalidate_binary
 
 
 class UnitsAbsoluteView(View):
@@ -148,6 +148,7 @@ class UnitsPercentOfCapacityView(View):
         )[:, None, None] * capacity  # [B, 1, 1]
 
         observed_signal = 100.0 * signal / capacity  # [B, C, L]
+        output_contract = views_invalidate_binary(contract, True)
 
         samples = {
             "capacity_min": capacity_min,
@@ -168,7 +169,7 @@ class UnitsPercentOfCapacityView(View):
             "spec": spec,
             "process": process_meta,
         }
-        return Observation(x=observed_signal, y=labels, meta=meta, contract=contract)
+        return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
 class ClippingView(View):
@@ -254,6 +255,9 @@ class ClippingView(View):
             min=min_value[:, None, None],
             max=max_value[:, None, None],
         )  # [B, C, L]
+        output_contract = views_invalidate_binary(
+            contract, (min_value > 0.0) | (max_value < 1.0)
+        )
         samples = {
             "min_value": min_value,
             "max_value": max_value,
@@ -271,7 +275,7 @@ class ClippingView(View):
             "spec": spec,
             "process": process_meta,
         }
-        return input_state.with_updates(x=observed_signal, meta=meta, contract=contract)
+        return input_state.with_updates(x=observed_signal, meta=meta, contract=output_contract)
 
 
 class NormalizeView(View):
@@ -315,24 +319,33 @@ class NormalizeView(View):
             observed_signal = (input_state.x - mean) / (std + 1e-8)  # [B, C, L]
         else:
             contract.validate_for_signal(input_state.x, name="NormalizeView")
+            seq_len = input_state.x.shape[2]
             obs_mask = contract.obs_mask  # [B, C, L]
+            time_idx = torch.arange(seq_len, device=input_state.x.device)[None, None, :]  # [1, 1, L]
+            hist_cutoff = torch.minimum(
+                contract.origin[:, None],
+                contract.future_cutoff,
+            )  # [B, C]
+            stats_mask = obs_mask & (time_idx < hist_cutoff[:, :, None])  # [B, C, L]
             safe_x = torch.where(
-                obs_mask,
+                stats_mask,
                 input_state.x,
                 torch.zeros_like(input_state.x),
             )  # [B, C, L]
-            count = obs_mask.sum(dim=-1, keepdim=True)  # [B, C, 1]
+            count = stats_mask.sum(dim=-1, keepdim=True)  # [B, C, 1]
             safe_count = count.clamp(min=1).to(dtype=safe_x.dtype)  # [B, C, 1]
             mean = safe_x.sum(dim=-1, keepdim=True) / safe_count  # [B, C, 1]
             diff = torch.where(
-                obs_mask,
+                stats_mask,
                 input_state.x - mean,
                 torch.zeros_like(input_state.x),
             )  # [B, C, L]
             var = diff.pow(2).sum(dim=-1, keepdim=True) / safe_count  # [B, C, 1]
             std = var.sqrt()  # [B, C, 1]
+            max_abs = safe_x.abs().amax(dim=-1, keepdim=True)  # [B, C, 1]
+            min_std = 16.0 * torch.finfo(safe_x.dtype).eps * max_abs  # [B, C, 1]
             active = (contract.channel_mask & ~contract.is_binary)[:, :, None]  # [B, C, 1]
-            normalize_mask = active & (count > 0) & (std > 0)  # [B, C, 1]
+            normalize_mask = active & (count > 0) & (std > min_std)  # [B, C, 1]
             safe_std = torch.where(normalize_mask, std, torch.ones_like(std))  # [B, C, 1]
             normalized = (input_state.x - mean) / (safe_std + 1e-8)  # [B, C, L]
             observed_signal = torch.where(

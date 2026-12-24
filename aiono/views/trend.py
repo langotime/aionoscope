@@ -6,7 +6,7 @@ from ..core.samplers import ConstantSampler, SamplerLike, sampler_from_value, sa
 from ..core.rng import rng_make_generator
 from ..core.types import LatentState, Observation
 from ._enabled import views_resolve_enabled_mask
-from ._signal import views_extract_contract, views_extract_signal
+from ._signal import views_extract_contract, views_extract_signal, views_invalidate_binary
 from .base import View
 
 
@@ -120,7 +120,10 @@ class LinearTrendView(View):
             "spec": spec,
             "process": process_meta,
         }
-        return Observation(x=observed_signal, y=labels, meta=meta, contract=contract)
+        output_contract = views_invalidate_binary(
+            contract, enabled_mask if self.enabled_key is not None else True
+        )
+        return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
 class QuadraticTrendView(View):
@@ -238,7 +241,10 @@ class QuadraticTrendView(View):
             "spec": spec,
             "process": process_meta,
         }
-        return Observation(x=observed_signal, y=labels, meta=meta, contract=contract)
+        output_contract = views_invalidate_binary(
+            contract, enabled_mask if self.enabled_key is not None else True
+        )
+        return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
 class LogTrendView(View):
@@ -347,7 +353,10 @@ class LogTrendView(View):
             "spec": spec,
             "process": process_meta,
         }
-        return Observation(x=observed_signal, y=labels, meta=meta, contract=contract)
+        output_contract = views_invalidate_binary(
+            contract, enabled_mask if self.enabled_key is not None else True
+        )
+        return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
 class ExponentialTrendView(View):
@@ -450,7 +459,10 @@ class ExponentialTrendView(View):
             "spec": spec,
             "process": process_meta,
         }
-        return Observation(x=observed_signal, y=labels, meta=meta, contract=contract)
+        output_contract = views_invalidate_binary(
+            contract, enabled_mask if self.enabled_key is not None else True
+        )
+        return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
 class SigmoidTrendView(View):
@@ -580,7 +592,10 @@ class SigmoidTrendView(View):
             "spec": spec,
             "process": process_meta,
         }
-        return Observation(x=observed_signal, y=labels, meta=meta, contract=contract)
+        output_contract = views_invalidate_binary(
+            contract, enabled_mask if self.enabled_key is not None else True
+        )
+        return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
 class PiecewiseLinearTrendView(View):
@@ -719,5 +734,8 @@ class PiecewiseLinearTrendView(View):
             "spec": spec,
             "process": process_meta,
         }
-        return Observation(x=observed_signal, y=labels, meta=meta, contract=contract)
+        output_contract = views_invalidate_binary(
+            contract, enabled_mask if self.enabled_key is not None else True
+        )
+        return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 

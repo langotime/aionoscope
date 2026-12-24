@@ -130,7 +130,13 @@ class SamplingAggregationView(View):
             # Floor division guarantees no aggregated bucket mixes samples >= cutoff into < cutoff.
             new_origin = input_contract.origin // self.window  # [B]
             new_future_cutoff = input_contract.future_cutoff // self.window  # [B, C]
+            new_is_binary = (
+                torch.zeros_like(input_contract.is_binary)
+                if self.mode == "mean" and self.window > 1
+                else input_contract.is_binary
+            )
             output_contract = input_contract.replace(
+                is_binary=new_is_binary,
                 obs_mask=new_obs_mask,
                 origin=new_origin,
                 future_cutoff=new_future_cutoff,

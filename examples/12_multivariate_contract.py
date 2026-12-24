@@ -110,6 +110,11 @@ def main() -> None:
         obs = batch["masked_norm"]
         model_input = ModelInput.from_observation(obs)
         assert model_input.contract is not None
+        # Verify unavailable target positions past origin are zero-filled in ModelInput.x
+        assert torch.all(model_input.x[:, 0, model_input.contract.origin[0] :] == 0.0)
+        # Verify exact single-batch replay via recorded batch_seed
+        replayed = pipeline(8, device, batch_seed=int(obs.meta["pipeline_seed"]))["masked_norm"]
+        torch.testing.assert_close(replayed.x, obs.x, rtol=0.0, atol=0.0)
         prov = obs.meta["process"]["provenance"]
         counts = obs.meta["process"]["family_counts"]
         obs_rate = float(model_input.contract.obs_mask.float().mean().item())

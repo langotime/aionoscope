@@ -57,7 +57,7 @@ class SynthBatchIterableDataset(IterableDataset[dict[str, Observation]]):
 
         self.pipeline = pipeline
         self.batch_size = batch_size
-        self.device = device
+        self.device = torch.device(device)
         self.seed = seed
         self.max_batches = max_batches
         self.epoch = epoch

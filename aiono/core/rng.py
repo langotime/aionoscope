@@ -83,8 +83,9 @@ def rng_split(
 
     Note: On CUDA, ``seeds.tolist()`` performs a single batched device-to-host
     sync per split call to preserve the exact v1 ``torch.randint`` sequence. For
-    sync-free v2 multi-worker and ``PackedMixtureNode`` execution, prefer
-    ``rng_split_from_seed``.
+    sync-free top-level seed splitting, prefer ``rng_split_from_seed`` (note that
+    downstream ``Seq``, ``ViewChain``, ``PackedMixtureNode``, and
+    ``ChannelContract`` validation may still perform device syncs).
     """
 
     if num_children <= 0:

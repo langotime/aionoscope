@@ -48,7 +48,7 @@ The library is built around a unidirectional flow:
 *   **Anti-Shortcut**: Nuisance factors (noise, amplitude) are handled by Views, while labels are derived from the Process, preventing trivial shortcuts.
 *   **Per-sample component mixing**: Processes can write `LatentState.meta["enabled"][key]` masks (`bool[B]`) and component Views can gate themselves with `enabled_key=...`, so a single static `ViewChain` can produce heterogeneous 1/2/3/... component mixtures without branching pipelines (including mixed component counts within one batch via `EnableComponentsNode(num_enabled=...)`).
 *   **Multi-event rendering**: `EventRenderView` materializes simple event types by summing over events, so mixtures like “spike + gaussian bump + trend” remain straightforward and reproducible.
-*   **Multivariate v2 contracts (Phase 0)**: `ChannelContract`, `ModelInput`, `DenseLatentView`, `PackedMixtureNode`, and multi-worker deterministic `SynthBatchIterableDataset` enable variable-channel, covariate-aware generators while keeping the legacy `aiono_basic_components/v1` benchmark contract strictly frozen (protected by golden CPU regression tests).
+*   **Multivariate v2 contracts (Phase 0)**: `ChannelContract`, `ModelInput`, `DenseLatentView`, `PackedMixtureNode`, and multi-worker deterministic `SynthBatchIterableDataset` (a v2 counter-seeded stream-order change relative to v0.1) enable variable-channel, covariate-aware generators while keeping single-call `aiono_basic_components/v1` generation strictly frozen (protected by golden CPU regression tests).
 *   **Licensing**: Licensed under Apache-2.0 (`LICENSE`) with a root `NOTICE` file prepared for Phase 1–3 third-party attributions.
 *   **Modular**: Components are composable `nn.Module`s.
 
