@@ -31,7 +31,17 @@ from .processes.curriculum import CurriculumProcess
 from .processes.constant import ConstantLatentNode, ConstantProcess
 from .processes.ecg import ECGProcess, ECGRhythmParams, ECGMorphologyParams
 from .processes.pulse_train import PulseTrainProcess
-from .processes.graph import ProcessChain, ProcessGraph, ProcessOp, ProcessState, Scope, Seq, Switch, Parallel
+from .processes.graph import (
+    PackedMixtureNode,
+    Parallel,
+    ProcessChain,
+    ProcessGraph,
+    ProcessOp,
+    ProcessState,
+    Scope,
+    Seq,
+    Switch,
+)
 from .processes.nodes import (
     DedupeEventsNode,
     EnableComponentsNode,
@@ -125,6 +135,7 @@ __all__ = [
     "MapTypeNode",
     "ModelInput",
     "NormalSampler",
+    "PackedMixtureNode",
     "Parallel",
     "NormalizeView",
     "Observation",
