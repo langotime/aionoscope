@@ -297,21 +297,47 @@ class ModelInput:
             )
 
         event_mask: torch.Tensor | None = None
-        views = observation.meta.get("views") if isinstance(observation.meta, dict) else None
-        if isinstance(views, list) and views:
-            last_view = views[-1]
-            if isinstance(last_view, dict) and last_view.get("view") == "EventStreamView":
-                candidate_mask = last_view.get("mask")
+        contract_dropped = False
+        meta = observation.meta if isinstance(observation.meta, dict) else {}
+        views = meta.get("views")
+        view_entries: list[dict[str, Any]] = []
+        if isinstance(views, list):
+            view_entries = [entry for entry in views if isinstance(entry, dict)]
+        elif meta.get("view") is not None:
+            view_entries = [meta]
+
+        for entry in view_entries:
+            if entry.get("contract_dropped") is True:
+                contract_dropped = True
+            if entry.get("view") == "EventStreamView":
+                candidate_mask = entry.get("mask")
                 if not isinstance(candidate_mask, torch.Tensor) or candidate_mask.dtype != torch.bool:
                     raise ValueError(
                         "EventStreamView observation metadata must provide bool Tensor 'mask'."
+                    )
+                if observation.x.ndim != 3:
+                    raise ValueError(
+                        "EventStreamView observation x must have shape [B, E, 2+P], "
+                        f"got {tuple(observation.x.shape)}."
                     )
                 if candidate_mask.ndim != 2 or candidate_mask.shape != observation.x.shape[:2]:
                     raise ValueError(
                         "EventStreamView mask shape must match x[:2]. "
                         f"Got {tuple(candidate_mask.shape)} vs {tuple(observation.x.shape[:2])}."
                     )
+                if candidate_mask.device != observation.x.device:
+                    raise ValueError(
+                        f"EventStreamView mask device {candidate_mask.device} does not match "
+                        f"x device {observation.x.device}."
+                    )
                 event_mask = candidate_mask
+
+        if mask_unavailable and raw_contract is None and contract_dropped:
+            raise ValueError(
+                "Cannot construct masked ModelInput: an upstream view dropped ChannelContract, "
+                "so temporal availability/origin metadata was lost. Pass mask_unavailable=False "
+                "explicitly if unmasked output is intended."
+            )
 
         model_x = observation.x
         if mask_unavailable:

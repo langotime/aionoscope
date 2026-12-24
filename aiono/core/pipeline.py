@@ -134,6 +134,8 @@ class SynthPipeline(nn.Module):
             process_meta = meta.get("process")
             if isinstance(process_meta, dict):
                 meta["process"] = {**process_meta, "pipeline_seed_mode": seed_mode}
+            else:
+                meta["pipeline_seed_mode"] = seed_mode
             meta["pipeline_seed"] = seed
             batch[name] = observation.with_updates(meta=meta)
 

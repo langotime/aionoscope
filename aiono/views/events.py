@@ -39,12 +39,14 @@ class EventStreamView(View):
         type_col = type_ids[:, :, None]  # [B, E, 1]
         packed = torch.cat([times_col, type_col, params], dim=2)  # [B, E, 2+P]
 
-        meta = {
+        meta: dict[str, Any] = {
             "view": "EventStreamView",
             "schema": events.schema,
             "mask": events.mask,
             "process": input_state.meta,
         }
+        if input_state.contract is not None:
+            meta["contract_dropped"] = True
         return Observation(x=packed, y=input_state.y, meta=meta, contract=None)
 
 
@@ -146,11 +148,13 @@ class EventImpulseView(View):
             flat.index_add_(0, linear_idx, amp_sel)
             impulse = flat.view(batch_size, num_types, self.seq_len)  # [B, T, L]
 
-        meta = {
+        meta: dict[str, Any] = {
             "view": "EventImpulseView",
             "rounding": self.rounding,
             "process": input_state.meta,
         }
+        if input_state.contract is not None:
+            meta["contract_dropped"] = True
         return Observation(x=impulse, y=input_state.y, meta=meta, contract=None)
 
 
@@ -197,6 +201,12 @@ class KernelConvView(View):
         """Convolve impulse trains into dense components."""
         if isinstance(input_state, LatentState):
             raise TypeError("KernelConvView expects an Observation, got LatentState.")
+        if input_state.contract is not None:
+            raise ValueError(
+                "KernelConvView does not support Observation inputs carrying a ChannelContract "
+                "(symmetric cross-channel convolution invalidates channel masks, obs_mask, and "
+                "temporal cutoffs). Clear or omit the contract before applying KernelConvView."
+            )
 
         process_meta = utils_extract_process_meta(input_state.meta)
         signal = input_state.x  # [B, T, L]

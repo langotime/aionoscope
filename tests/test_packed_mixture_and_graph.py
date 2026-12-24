@@ -357,3 +357,163 @@ def test_packed_mixture_rejects_broadcast_bad_y_2d_latent_and_key_reuse() -> Non
     assert event_out.data["events"].times.shape == (3, 5)
     assert event_out.data["events"].mask[0].tolist() == [True, True, False, False, False]
     assert event_out.data["events"].mask[1].tolist() == [True, True, True, True, True]
+
+
+class _InPlaceDataMutator(ProcessOp):
+    def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+        state.data["existing"].zero_()
+        state.data["new_out"] = torch.ones(state.batch_size, device=state.device)
+        return state
+
+
+class _LabelNamesNode(ProcessOp):
+    def __init__(self, *, names: list[str], enabled_val: bool = True) -> None:
+        super().__init__()
+        self.names = names
+        self.enabled_val = enabled_val
+
+    def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+        state.data["latent"] = torch.ones((state.batch_size, 1, 8), device=state.device)
+        state.y["cls"] = torch.zeros((state.batch_size,), dtype=torch.int64, device=state.device)
+        state.meta.setdefault("label_names", {})["cls"] = list(self.names)
+        state.meta.setdefault("enabled", {})["flag"] = torch.full(
+            (state.batch_size,), self.enabled_val, dtype=torch.bool, device=state.device
+        )
+        return state
+
+
+def test_round2_isolation_label_names_enabled_and_nested_mixture_guards() -> None:
+    device = torch.device("cpu")
+    orig_existing = torch.tensor([1.0, 2.0, 3.0, 4.0], device=device)
+    state = ProcessState(
+        batch_size=4,
+        device=device,
+        data={"existing": orig_existing.clone()},
+        y={"parent": torch.tensor([0, 1, 0, 1], dtype=torch.int64)},
+        meta={},
+    )
+
+    # In-place mutation of parent state.data caught in Switch, Parallel, and Scope without corrupting parent
+    for op in (
+        Switch(label_key="parent", cases={0: _InPlaceDataMutator(), 1: _InPlaceDataMutator()}),
+        Parallel(branches={"a": _InPlaceDataMutator(), "b": _BranchMetaAndLabelNode(tag=1.0)}),
+        Scope(prefix="sc", op=_InPlaceDataMutator()),
+    ):
+        with pytest.raises(ValueError, match="mutated existing key"):
+            op(state, rng=torch.Generator(device=device).manual_seed(1))
+        assert torch.equal(state.data["existing"], orig_existing)
+
+    # Switch merges consistent label_names & enabled masks, and rejects conflicting label_names
+    sw_ok = Switch(
+        label_key="parent",
+        cases={
+            0: _LabelNamesNode(names=["a", "b"], enabled_val=True),
+            1: _LabelNamesNode(names=["a", "b"], enabled_val=False),
+        },
+    )
+    sw_out = sw_ok(state, rng=torch.Generator(device=device).manual_seed(2))
+    assert sw_out.meta["label_names"]["cls"] == ["a", "b"]
+    assert sw_out.meta["enabled"]["flag"].tolist() == [True, False, True, False]
+
+    sw_conflict = Switch(
+        label_key="parent",
+        cases={
+            0: _LabelNamesNode(names=["a", "b"]),
+            1: _LabelNamesNode(names=["b", "a"]),
+        },
+    )
+    with pytest.raises(ValueError, match="conflicting label_names"):
+        sw_conflict(state, rng=torch.Generator(device=device).manual_seed(2))
+
+    # Switch rejects singleton ChannelContract broadcast
+    sw_singleton = Switch(
+        label_key="parent",
+        cases={0: _MalformedBatchFamilyNode("contract")},
+    )
+    with pytest.raises(ValueError, match="batch size mismatch"):
+        sw_singleton(
+            ProcessState(
+                batch_size=2,
+                device=device,
+                data={},
+                y={"parent": torch.tensor([0, 0], dtype=torch.int64)},
+                meta={},
+            ),
+            rng=torch.Generator(device=device).manual_seed(3),
+        )
+
+    # PackedMixtureNode merges consistent label_names and rejects conflicting vocabularies
+    pm_ok = PackedMixtureNode(
+        families={
+            "f0": _LabelNamesNode(names=["x", "y"]),
+            "f1": _LabelNamesNode(names=["x", "y"]),
+        },
+        output_keys={"latent"},
+    )
+    pm_out = pm_ok(
+        ProcessState(
+            batch_size=2,
+            device=device,
+            data={"family_id": torch.tensor([0, 1], dtype=torch.int64)},
+            y={},
+            meta={},
+        ),
+        rng=torch.Generator(device=device).manual_seed(4),
+    )
+    assert pm_out.meta["label_names"]["cls"] == ["x", "y"]
+
+    pm_conflict = PackedMixtureNode(
+        families={
+            "f0": _LabelNamesNode(names=["x", "y"]),
+            "f1": _LabelNamesNode(names=["y", "x"]),
+        },
+        output_keys={"latent"},
+    )
+    with pytest.raises(ValueError, match="conflicting label_names"):
+        pm_conflict(
+            ProcessState(
+                batch_size=2,
+                device=device,
+                data={"family_id": torch.tensor([0, 1], dtype=torch.int64)},
+                y={},
+                meta={},
+            ),
+            rng=torch.Generator(device=device).manual_seed(4),
+        )
+
+    # Nested PackedMixtureNode with same family_key fails fast instead of inheriting outer plan
+    inner_same = PackedMixtureNode(
+        families={"i0": _SpyFamilyNode(offset=1.0), "i1": _SpyFamilyNode(offset=2.0)},
+        weights=[1.0, 0.0],
+        output_keys={"latent"},
+    )
+    outer_nested = PackedMixtureNode(
+        families={"o0": inner_same, "o1": inner_same},
+        output_keys={"latent"},
+    )
+    with pytest.raises(ValueError, match="already written"):
+        outer_nested(
+            ProcessState(
+                batch_size=2,
+                device=device,
+                data={"family_id": torch.tensor([1, 1], dtype=torch.int64)},
+                y={},
+                meta={},
+            ),
+            rng=torch.Generator(device=device).manual_seed(5),
+        )
+
+    # Switch wrapping PackedMixtureNode propagates packed_mixture_keys to catch sequential reuse
+    sw_pm = Switch(
+        label_key="parent",
+        cases={
+            0: PackedMixtureNode(families={"a": _SpyFamilyNode(offset=1.0)}, output_keys={"latent"}),
+            1: PackedMixtureNode(families={"b": _SpyFamilyNode(offset=2.0)}, output_keys={"latent"}),
+        },
+    )
+    sw_pm_out = sw_pm(state, rng=torch.Generator(device=device).manual_seed(6))
+    assert "family_id" in sw_pm_out.meta.get("packed_mixture_keys", [])
+    with pytest.raises(ValueError, match="already written"):
+        PackedMixtureNode(families={"c": _SpyFamilyNode(offset=3.0)}, output_keys={"latent"})(
+            sw_pm_out, rng=torch.Generator(device=device).manual_seed(7)
+        )

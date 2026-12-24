@@ -327,32 +327,45 @@ class NormalizeView(View):
                 contract.future_cutoff,
             )  # [B, C]
             stats_mask = obs_mask & (time_idx < hist_cutoff[:, :, None])  # [B, C, L]
+            work_x = (
+                input_state.x
+                if input_state.x.is_floating_point()
+                else input_state.x.to(torch.float32)
+            )  # [B, C, L]
             safe_x = torch.where(
                 stats_mask,
-                input_state.x,
-                torch.zeros_like(input_state.x),
+                work_x,
+                torch.zeros_like(work_x),
             )  # [B, C, L]
             count = stats_mask.sum(dim=-1, keepdim=True)  # [B, C, 1]
-            safe_count = count.clamp(min=1).to(dtype=safe_x.dtype)  # [B, C, 1]
+            safe_count = count.clamp(min=1).to(dtype=work_x.dtype)  # [B, C, 1]
             mean = safe_x.sum(dim=-1, keepdim=True) / safe_count  # [B, C, 1]
             diff = torch.where(
                 stats_mask,
-                input_state.x - mean,
-                torch.zeros_like(input_state.x),
+                work_x - mean,
+                torch.zeros_like(work_x),
             )  # [B, C, L]
             var = diff.pow(2).sum(dim=-1, keepdim=True) / safe_count  # [B, C, 1]
             std = var.sqrt()  # [B, C, 1]
             max_abs = safe_x.abs().amax(dim=-1, keepdim=True)  # [B, C, 1]
-            min_std = 16.0 * torch.finfo(safe_x.dtype).eps * max_abs  # [B, C, 1]
+            min_std = 16.0 * torch.finfo(work_x.dtype).eps * max_abs  # [B, C, 1]
             active = (contract.channel_mask & ~contract.is_binary)[:, :, None]  # [B, C, 1]
             normalize_mask = active & (count > 0) & (std > min_std)  # [B, C, 1]
+            if not input_state.x.is_floating_point() and torch.any(normalize_mask):
+                raise ValueError(
+                    "NormalizeView requires a floating-point tensor for active continuous channels, "
+                    f"got {input_state.x.dtype}."
+                )
             safe_std = torch.where(normalize_mask, std, torch.ones_like(std))  # [B, C, 1]
-            normalized = (input_state.x - mean) / (safe_std + 1e-8)  # [B, C, L]
-            observed_signal = torch.where(
-                normalize_mask & obs_mask,
-                normalized,
-                input_state.x,
-            )  # [B, C, L]
+            normalized = (work_x - mean) / (safe_std + 1e-8)  # [B, C, L]
+            if input_state.x.is_floating_point():
+                observed_signal = torch.where(
+                    normalize_mask & obs_mask,
+                    normalized,
+                    input_state.x,
+                )  # [B, C, L]
+            else:
+                observed_signal = input_state.x
 
         meta = {
             "view": "NormalizeView",

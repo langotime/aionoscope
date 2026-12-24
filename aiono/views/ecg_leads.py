@@ -331,7 +331,16 @@ class ECGLeadsView(View):
                     device=device,
                     dtype=torch.int64,
                 )  # [B, C]
-            lead_origin = (input_contract.origin + neg_delay.amin(dim=1)).clamp(
+            if num_leads > 0:
+                active_neg_delay = torch.where(
+                    lead_channel_mask,
+                    neg_delay,
+                    torch.zeros_like(neg_delay),
+                )  # [B, C]
+                min_neg_delay = active_neg_delay.amin(dim=1)  # [B]
+            else:
+                min_neg_delay = torch.zeros((batch_size,), device=device, dtype=torch.int64)  # [B]
+            lead_origin = (input_contract.origin + min_neg_delay).clamp(
                 0, seq_len
             )  # [B]
             output_contract = ChannelContract(

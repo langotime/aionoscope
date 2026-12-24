@@ -422,11 +422,34 @@ def test_ecg_leads_view_nan_isolation_padded_sources_and_delay_cutoffs() -> None
     assert torch.all(out.contract.obs_mask[0, 0])
     assert not torch.any(out.contract.obs_mask[0, 2])
 
+    # Active leads only affect lead_origin (padded lead 2 must not shorten origin)
     delays = out.meta["delays"]
     assert out.contract.future_cutoff[0, 0].item() == max(0, 10 + min(0, int(delays[0, 0].item())))
     assert out.contract.future_cutoff[0, 1].item() == max(0, 14 + min(0, int(delays[0, 1].item())))
     assert out.contract.future_cutoff[0, 2].item() == 0
-    assert out.contract.origin[0].item() == max(0, 10 + min(0, int(delays[0].min().item())))
+    active_min_neg = min(0, int(delays[0, 0].item()), int(delays[0, 1].item()))
+    assert out.contract.origin[0].item() == max(0, 10 + active_min_neg)
+
+    # Explicit check: inactive lead with negative delay must not reduce origin
+    A0_padded_lead = torch.tensor([[1.0, 0.0], [0.0, 0.0]], device=device)  # lead 1 inactive
+    c_two = ChannelContract.default_univariate(1, 2, 12, device).replace(
+        origin=torch.tensor([6], dtype=torch.int64, device=device)
+    )
+    st_two = LatentState(
+        centers=torch.empty((1, 0), device=device),
+        latent=torch.randn((1, 2, 12), device=device),
+        events=None,
+        y={},
+        meta={"process": "D"},
+        contract=c_two,
+    )
+    for seed in range(10):
+        o = ECGLeadsView(A0=A0_padded_lead, jitter_std=0.0, max_delay=4, causal_only=False)(
+            st_two, rng=torch.Generator(device=device).manual_seed(seed)
+        )
+        assert o.contract is not None
+        expected_origin = max(0, 6 + min(0, int(o.meta["delays"][0, 0].item())))
+        assert o.contract.origin[0].item() == expected_origin
 
 
 def test_sampling_aggregation_view_rescales_contract_and_clears_binary_on_mean() -> None:
@@ -472,8 +495,31 @@ def test_event_views_invalidate_dense_contract_and_mask_events_in_model_input() 
         schema=schema,
         meta={},
     )
-    contract = ChannelContract.default_univariate(1, 1, 12, device)
-    state = LatentState(
+    # Contract-free EventStreamView: standalone, ViewChain, and chained ClippingView all mask ~event_mask
+    plain_state = LatentState(
+        centers=torch.empty((1, 0), device=device),
+        latent=torch.zeros((1, 1, 12), device=device),
+        events=events,
+        y={},
+        meta={"process": "Dummy"},
+        contract=None,
+    )
+    for obs in (
+        EventStreamView()(plain_state),
+        ViewChain(EventStreamView())(plain_state),
+        ViewChain(EventStreamView(), ClippingView(min_value=-10.0, max_value=10.0))(plain_state),
+    ):
+        mi = ModelInput.from_observation(obs)
+        assert mi.event_mask is not None
+        assert mi.event_mask.tolist() == [[True, False]]
+        assert torch.all(mi.x[0, 1] == 0.0)
+        assert mi.x[0, 0, 2].item() == 1.0
+
+    # Contracted LatentState -> EventStreamView marks contract_dropped=True; masked ModelInput fails fast
+    contract = ChannelContract.default_univariate(1, 1, 12, device).replace(
+        origin=torch.tensor([4], dtype=torch.int64, device=device)
+    )
+    contracted_state = LatentState(
         centers=torch.empty((1, 0), device=device),
         latent=torch.zeros((1, 1, 12), device=device),
         events=events,
@@ -481,22 +527,33 @@ def test_event_views_invalidate_dense_contract_and_mask_events_in_model_input() 
         meta={"process": "Dummy"},
         contract=contract,
     )
-    stream_obs = ViewChain(EventStreamView())(state)
-    assert stream_obs.contract is None
-    stream_input = ModelInput.from_observation(stream_obs)
-    assert stream_input.event_mask is not None
-    assert stream_input.event_mask.tolist() == [[True, False]]
-    assert torch.all(stream_input.x[0, 1] == 0.0)
-    assert stream_input.x[0, 0, 2].item() == 1.0
+    dropped_stream = ViewChain(EventStreamView())(contracted_state)
+    assert dropped_stream.contract is None
+    with pytest.raises(ValueError, match="dropped ChannelContract"):
+        ModelInput.from_observation(dropped_stream)
+    unmasked = ModelInput.from_observation(dropped_stream, mask_unavailable=False)
+    assert unmasked.event_mask is not None
 
-    impulse_obs = EventImpulseView(seq_len=12, amplitude_param="amplitude", rounding="nearest")(state)
+    impulse_obs = EventImpulseView(seq_len=12, amplitude_param="amplitude", rounding="nearest")(
+        contracted_state
+    )
     assert impulse_obs.contract is None
 
-    # KernelConvView always clears contract (convolution smears missingness/support)
-    conv_obs = KernelConvView(kernels=torch.ones((1, 1, 3), device=device), padding=1)(
-        impulse_obs.with_updates(
-            meta={"process": {"process": "Dummy"}},
-            contract=ChannelContract.default_univariate(1, 1, 12, device),
+    # KernelConvView rejects contracted Observation inputs (cannot preserve causal/mask availability)
+    with pytest.raises(ValueError, match="does not support Observation inputs carrying a ChannelContract"):
+        KernelConvView(kernels=torch.ones((1, 1, 3), device=device), padding=1)(
+            impulse_obs.with_updates(
+                meta={"process": {"process": "Dummy"}},
+                contract=ChannelContract.default_univariate(1, 1, 12, device),
+            )
         )
+
+    # NormalizeView handles integer all-binary input without crashing on torch.finfo
+    int_binary = torch.tensor([[[1, 0, 1, 0]]], dtype=torch.int64, device=device)
+    int_contract = ChannelContract.default_univariate(1, 1, 4, device).replace(
+        is_binary=torch.tensor([[True]], device=device)
     )
-    assert conv_obs.contract is None
+    int_out = NormalizeView()(
+        Observation(x=int_binary, y={}, meta={"process": {"process": "D"}}, contract=int_contract)
+    )
+    assert torch.equal(int_out.x, int_binary)

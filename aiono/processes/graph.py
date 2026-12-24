@@ -132,18 +132,99 @@ def _check_label_snapshots_unmutated(
             raise ValueError(f"{context} overwrote existing label '{key}'.")
 
 
-def _clone_state(state: ProcessState) -> tuple[ProcessState, dict[str, torch.Tensor]]:
+def _clone_data_value(value: Any) -> Any:
+    """Clone mutable data leaves (Tensor, ChannelContract, EventBatch) for branch isolation."""
+    if isinstance(value, torch.Tensor):
+        return value.detach().clone() if value.requires_grad else value.clone()
+    if isinstance(value, ChannelContract):
+        return ChannelContract(
+            channel_mask=value.channel_mask.clone(),
+            target_mask=value.target_mask.clone(),
+            known_future_mask=value.known_future_mask.clone(),
+            is_binary=value.is_binary.clone(),
+            obs_mask=value.obs_mask.clone(),
+            origin=value.origin.clone(),
+            future_cutoff=value.future_cutoff.clone(),
+        )
+    if isinstance(value, EventBatch):
+        return EventBatch(
+            times=value.times.clone(),
+            type_ids=value.type_ids.clone(),
+            params=value.params.clone(),
+            mask=value.mask.clone(),
+            schema=value.schema,
+            meta=_clone_meta_value(value.meta),
+        )
+    return value
+
+
+def _data_values_equal(first: Any, second: Any) -> bool:
+    if isinstance(first, torch.Tensor) and isinstance(second, torch.Tensor):
+        return _tensors_equal_nan(first, second)
+    if isinstance(first, ChannelContract) and isinstance(second, ChannelContract):
+        return (
+            _tensors_equal_nan(first.channel_mask, second.channel_mask)
+            and _tensors_equal_nan(first.target_mask, second.target_mask)
+            and _tensors_equal_nan(first.known_future_mask, second.known_future_mask)
+            and _tensors_equal_nan(first.is_binary, second.is_binary)
+            and _tensors_equal_nan(first.obs_mask, second.obs_mask)
+            and _tensors_equal_nan(first.origin, second.origin)
+            and _tensors_equal_nan(first.future_cutoff, second.future_cutoff)
+        )
+    if isinstance(first, EventBatch) and isinstance(second, EventBatch):
+        return (
+            first.schema == second.schema
+            and _tensors_equal_nan(first.times, second.times)
+            and _tensors_equal_nan(first.type_ids, second.type_ids)
+            and _tensors_equal_nan(first.params, second.params)
+            and _tensors_equal_nan(first.mask, second.mask)
+        )
+    return first is second
+
+
+def _check_parent_data_preserved(
+    parent_data: dict[str, Any],
+    branch_data_before: dict[str, Any],
+    candidate_data: dict[str, Any],
+    *,
+    context: str,
+    ignore_keys: set[str] | None = None,
+) -> None:
+    ignored = ignore_keys or set()
+    for key, parent_val in parent_data.items():
+        if key in ignored:
+            continue
+        if key not in candidate_data:
+            continue
+        cand_val = candidate_data[key]
+        if cand_val is not branch_data_before[key]:
+            raise ValueError(
+                f"{context} overwrote existing key '{key}'. "
+                "Write new keys or move the node outside."
+            )
+        if not _data_values_equal(parent_val, cand_val):
+            raise ValueError(
+                f"{context} mutated existing key '{key}' in place. "
+                "Write new keys instead of mutating parent state."
+            )
+
+
+def _clone_state(
+    state: ProcessState,
+) -> tuple[ProcessState, dict[str, Any], dict[str, torch.Tensor]]:
     """Copy ProcessState with isolated data, y tensors, and metadata containers."""
+    cloned_data = {key: _clone_data_value(val) for key, val in state.data.items()}
+    branch_data_before = dict(cloned_data)
     cloned_y = _clone_labels(state.y)
     branch_y_snapshot = dict(cloned_y)
     branch_state = ProcessState(
         batch_size=state.batch_size,
         device=state.device,
-        data=dict(state.data),
+        data=cloned_data,
         y=cloned_y,
         meta=_clone_meta_value(state.meta),
     )
-    return branch_state, branch_y_snapshot
+    return branch_state, branch_data_before, branch_y_snapshot
 
 
 def _new_trace_entries(parent_meta: dict[str, Any], branch_meta: dict[str, Any]) -> list[Any]:
@@ -242,6 +323,17 @@ def _contract_select(
     mask: torch.Tensor,
 ) -> ChannelContract:
     """Select per-sample ChannelContract rows from base or other according to bool[B] mask."""
+    expected_batch = int(mask.shape[0])
+    if base.channel_mask.shape[0] != expected_batch:
+        raise ValueError(
+            "Switch base ChannelContract batch size mismatch. "
+            f"Expected {expected_batch}, got {base.channel_mask.shape[0]}."
+        )
+    if other.channel_mask.shape[0] != expected_batch:
+        raise ValueError(
+            "Switch candidate ChannelContract batch size mismatch. "
+            f"Expected {expected_batch}, got {other.channel_mask.shape[0]}."
+        )
     if base.obs_mask.shape != other.obs_mask.shape:
         raise ValueError(
             "Switch ChannelContract shape mismatch. "
@@ -544,14 +636,11 @@ class Switch(ProcessOp):
             child_generators[: len(self.cases)],
             strict=True,
         ):
-            branch_state, branch_y_snapshot = _clone_state(state)
+            branch_state, branch_data_before, branch_y_snapshot = _clone_state(state)
             candidate = op(branch_state, rng=child_rng)
-            for key in state.data:
-                if key in candidate.data and candidate.data[key] is not state.data[key]:
-                    raise ValueError(
-                        f"Switch branch overwrote existing key '{key}'. "
-                        "Write new keys or move the node outside Switch."
-                    )
+            _check_parent_data_preserved(
+                state.data, branch_data_before, candidate.data, context="Switch branch"
+            )
             _check_parent_labels_preserved(
                 branch_y_snapshot, candidate.y, context="Switch branch"
             )
@@ -562,17 +651,14 @@ class Switch(ProcessOp):
             candidates[case_id] = candidate
 
         if self.default is not None:
-            branch_state, branch_y_snapshot = _clone_state(state)
+            branch_state, branch_data_before, branch_y_snapshot = _clone_state(state)
             base_state = self.default(
                 branch_state,
                 rng=child_generators[-1],
             )
-            for key in state.data:
-                if key in base_state.data and base_state.data[key] is not state.data[key]:
-                    raise ValueError(
-                        f"Switch default branch overwrote existing key '{key}'. "
-                        "Write new keys or move the node outside Switch."
-                    )
+            _check_parent_data_preserved(
+                state.data, branch_data_before, base_state.data, context="Switch default branch"
+            )
             _check_parent_labels_preserved(
                 branch_y_snapshot, base_state.y, context="Switch default branch"
             )
@@ -604,14 +690,87 @@ class Switch(ProcessOp):
                     f"Got {sorted(candidate_new_y_keys)} vs {sorted(new_y_keys)}."
                 )
 
-        # Merge consistent newly added label_names across branches
-        base_label_names = base_state.meta.get("label_names")
-        if isinstance(base_label_names, dict):
-            new_ln_keys = set(base_label_names.keys()) - set(parent_label_names.keys())
-            for key in sorted(new_ln_keys):
-                merged_meta.setdefault("label_names", {})[key] = _clone_meta_value(
-                    base_label_names[key]
+        # Merge newly added label_names across branches, requiring identical class mappings.
+        all_branches = list(candidates.values()) + (
+            [base_state] if self.default is not None else []
+        )
+        new_label_names: dict[str, Any] = {}
+        for branch in all_branches:
+            branch_ln = branch.meta.get("label_names")
+            if not isinstance(branch_ln, dict):
+                continue
+            for key, names in branch_ln.items():
+                if key in parent_label_names:
+                    if names != parent_label_names[key]:
+                        raise ValueError(
+                            f"Switch branch mutated label_names['{key}']: "
+                            f"{names!r} vs {parent_label_names[key]!r}."
+                        )
+                    continue
+                if key in new_label_names and new_label_names[key] != names:
+                    raise ValueError(
+                        f"Switch branches define conflicting label_names for '{key}': "
+                        f"{names!r} vs {new_label_names[key]!r}."
+                    )
+                new_label_names[key] = _clone_meta_value(names)
+        if new_label_names:
+            merged_meta.setdefault("label_names", {}).update(new_label_names)
+
+        # Merge newly added enabled masks per sample across branches.
+        parent_enabled = (
+            state.meta["enabled"] if isinstance(state.meta.get("enabled"), dict) else {}
+        )
+        base_enabled = (
+            base_state.meta["enabled"] if isinstance(base_state.meta.get("enabled"), dict) else {}
+        )
+        new_enabled_keys = set(base_enabled.keys()) - set(parent_enabled.keys())
+        for candidate in candidates.values():
+            cand_enabled = (
+                candidate.meta["enabled"]
+                if isinstance(candidate.meta.get("enabled"), dict)
+                else {}
+            )
+            cand_new_enabled = set(cand_enabled.keys()) - set(parent_enabled.keys())
+            if cand_new_enabled != new_enabled_keys:
+                raise ValueError(
+                    "Switch branches must write the same new enabled keys. "
+                    f"Got {sorted(cand_new_enabled)} vs {sorted(new_enabled_keys)}."
                 )
+        if new_enabled_keys:
+            merged_enabled = merged_meta.setdefault("enabled", {})
+            for key in sorted(new_enabled_keys):
+                merged_mask = base_enabled[key]
+                if not isinstance(merged_mask, torch.Tensor) or merged_mask.shape != (
+                    state.batch_size,
+                ):
+                    raise ValueError(
+                        f"Switch enabled['{key}'] must be a Tensor of shape {(state.batch_size,)}."
+                    )
+                for case_id, candidate in candidates.items():
+                    cand_mask = candidate.meta["enabled"][key]
+                    if not isinstance(cand_mask, torch.Tensor) or cand_mask.shape != (
+                        state.batch_size,
+                    ):
+                        raise ValueError(
+                            f"Switch enabled['{key}'] must be a Tensor of shape {(state.batch_size,)}."
+                        )
+                    updated_mask = merged_mask.clone()
+                    updated_mask[masks[case_id]] = cand_mask[masks[case_id]]
+                    merged_mask = updated_mask
+                merged_enabled[key] = merged_mask
+
+        # Propagate packed_mixture_keys so downstream PackedMixtureNodes detect key reuse.
+        parent_pm_keys = set(state.meta.get("packed_mixture_keys", []))
+        propagated_pm_keys: set[str] = set()
+        for branch in all_branches:
+            for pm_key in branch.meta.get("packed_mixture_keys", []):
+                if pm_key not in parent_pm_keys:
+                    propagated_pm_keys.add(pm_key)
+        if propagated_pm_keys:
+            target_pm = merged_meta.setdefault("packed_mixture_keys", [])
+            for pm_key in sorted(propagated_pm_keys):
+                if pm_key not in target_pm:
+                    target_pm.append(pm_key)
 
         merged_data = dict(state.data)
         for key in new_keys:
@@ -723,14 +882,11 @@ class Parallel(ProcessOp):
             child_generators,
             strict=True,
         ):
-            branch_state, branch_y_snapshot = _clone_state(state)
+            branch_state, branch_data_before, branch_y_snapshot = _clone_state(state)
             candidate = op(branch_state, rng=child_rng)
-            for key in state.data:
-                if key in candidate.data and candidate.data[key] is not state.data[key]:
-                    raise ValueError(
-                        f"Parallel branch overwrote existing key '{key}'. "
-                        "Write new keys or use Scope."
-                    )
+            _check_parent_data_preserved(
+                state.data, branch_data_before, candidate.data, context=f"Parallel branch '{name}'"
+            )
             _check_parent_labels_preserved(
                 branch_y_snapshot, candidate.y, context=f"Parallel branch '{name}'"
             )
@@ -767,6 +923,13 @@ class Parallel(ProcessOp):
                 prefix=name,
                 context=f"Parallel branch '{name}'",
             )
+            parent_pm = set(state.meta.get("packed_mixture_keys", []))
+            for pm_key in candidate.meta.get("packed_mixture_keys", []):
+                if pm_key not in parent_pm:
+                    qualified_pm = f"{name}.{pm_key}"
+                    target_pm = merged_meta.setdefault("packed_mixture_keys", [])
+                    if qualified_pm not in target_pm:
+                        target_pm.append(qualified_pm)
             trace_entries.extend(_new_trace_entries(state.meta, candidate.meta))
 
         return ProcessState(
@@ -792,14 +955,11 @@ class Scope(ProcessOp):
     def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
         """Run a subgraph and add a prefix to its new outputs and labels."""
         self._record_seed(state, rng)
-        branch_state, branch_y_snapshot = _clone_state(state)
+        branch_state, branch_data_before, branch_y_snapshot = _clone_state(state)
         candidate = self.op(branch_state, rng=rng)
-        for key in state.data:
-            if key in candidate.data and candidate.data[key] is not state.data[key]:
-                raise ValueError(
-                    f"Scope '{self.prefix}' overwrote existing key '{key}'. "
-                    "Write new keys inside Scope."
-                )
+        _check_parent_data_preserved(
+            state.data, branch_data_before, candidate.data, context=f"Scope '{self.prefix}'"
+        )
         _check_parent_labels_preserved(
             branch_y_snapshot, candidate.y, context=f"Scope '{self.prefix}'"
         )
@@ -844,6 +1004,13 @@ class Scope(ProcessOp):
             prefix=self.prefix,
             context=f"Scope '{self.prefix}'",
         )
+        parent_pm = set(state.meta.get("packed_mixture_keys", []))
+        for pm_key in candidate.meta.get("packed_mixture_keys", []):
+            if pm_key not in parent_pm:
+                qualified_pm = f"{self.prefix}.{pm_key}"
+                target_pm = merged_meta.setdefault("packed_mixture_keys", [])
+                if qualified_pm not in target_pm:
+                    target_pm.append(qualified_pm)
         return ProcessState(
             batch_size=state.batch_size,
             device=state.device,
@@ -1002,6 +1169,12 @@ class PackedMixtureNode(ProcessOp):
         trace_entries = merged_meta.setdefault("trace_seeds", [])
         family_counts: dict[str, int] = {}
         family_seeds: dict[str, int] = {}
+        parent_label_names = (
+            dict(state.meta["label_names"])
+            if isinstance(state.meta.get("label_names"), dict)
+            else {}
+        )
+        new_family_label_names: dict[str, Any] = {}
 
         offset = 0
         for family_idx, family_name in enumerate(self.family_names):
@@ -1020,7 +1193,12 @@ class PackedMixtureNode(ProcessOp):
             sub_data_snapshot = {
                 key: _slice_value(val, row_indices, batch_size)
                 for key, val in state.data.items()
+                if key != self.family_key
             }
+            sub_data_cloned = {
+                key: _clone_data_value(val) for key, val in sub_data_snapshot.items()
+            }
+            sub_data_before = dict(sub_data_cloned)
             sub_y_snapshot = {
                 key: _slice_value(val, row_indices, batch_size)
                 for key, val in state.y.items()
@@ -1032,23 +1210,24 @@ class PackedMixtureNode(ProcessOp):
                 row_indices,
                 batch_size,
             )
+            sub_meta.setdefault("packed_mixture_keys", []).append(self.family_key)
             sub_state = ProcessState(
                 batch_size=active_count,
                 device=device,
-                data=dict(sub_data_snapshot),
+                data=sub_data_cloned,
                 y=sub_y_cloned,
                 meta=sub_meta,
             )
 
             candidate = self.families[family_name](sub_state, rng=family_rng)
 
-            for key, orig_val in sub_data_snapshot.items():
-                if key not in self.output_keys and key != self.family_key:
-                    if key in candidate.data and candidate.data[key] is not orig_val:
-                        raise ValueError(
-                            f"PackedMixtureNode family '{family_name}' overwrote existing "
-                            f"data key '{key}' outside output_keys."
-                        )
+            _check_parent_data_preserved(
+                sub_data_snapshot,
+                sub_data_before,
+                candidate.data,
+                context=f"PackedMixtureNode family '{family_name}'",
+                ignore_keys=self.output_keys | {self.family_key},
+            )
 
             missing_outputs = self.output_keys - set(candidate.data.keys())
             if missing_outputs:
@@ -1118,7 +1297,27 @@ class PackedMixtureNode(ProcessOp):
             for key in new_y_keys:
                 collected_y[key].append((row_indices, candidate.y[key]))
 
+            cand_ln = candidate.meta.get("label_names")
+            if isinstance(cand_ln, dict):
+                for key, names in cand_ln.items():
+                    if key in parent_label_names:
+                        if names != parent_label_names[key]:
+                            raise ValueError(
+                                f"PackedMixtureNode family '{family_name}' mutated "
+                                f"label_names['{key}']: {names!r} vs {parent_label_names[key]!r}."
+                            )
+                        continue
+                    if key in new_family_label_names and new_family_label_names[key] != names:
+                        raise ValueError(
+                            f"PackedMixtureNode families define conflicting label_names for '{key}': "
+                            f"{names!r} vs {new_family_label_names[key]!r}."
+                        )
+                    new_family_label_names[key] = _clone_meta_value(names)
+
             trace_entries.extend(_new_trace_entries(state.meta, candidate.meta))
+
+        if new_family_label_names:
+            merged_meta.setdefault("label_names", {}).update(new_family_label_names)
 
         merged_data = dict(state.data)
         merged_data[self.family_key] = family_ids
