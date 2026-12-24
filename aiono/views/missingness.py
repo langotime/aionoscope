@@ -361,4 +361,16 @@ class MissingnessView(View):
             observed_signal,
         )  # [B, C, L]
 
-        return Observation(x=observed_signal, y=input_state.y, meta=meta)
+        output_contract = input_state.contract
+        if output_contract is not None:
+            output_contract.validate_for_signal(input_state.x, name="MissingnessView")
+            dropped_mask = ~(masks["dropout_mask"] & masks["gap_mask"])  # [B, C, L]
+            output_contract = output_contract.replace(
+                obs_mask=output_contract.obs_mask & ~dropped_mask
+            )
+
+        return input_state.with_updates(
+            x=observed_signal,
+            meta=meta,
+            contract=output_contract,
+        )

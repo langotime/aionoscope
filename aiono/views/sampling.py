@@ -61,18 +61,41 @@ class SamplingAggregationView(View):
 
         process_meta = utils_extract_process_meta(input_state.meta)
         batch_size, channels, seq_len = input_state.x.shape
+        input_contract = input_state.contract
+        if input_contract is not None:
+            input_contract.validate_for_signal(input_state.x, name="SamplingAggregationView")
 
         if self.mode == "downsample":
             if self.stride is None or self.stride <= 0:
                 raise ValueError("stride must be a positive integer for downsample mode.")
             observed_signal = input_state.x[:, :, :: self.stride]  # [B, C, L']
+            output_contract = None
+            if input_contract is not None:
+                new_obs_mask = input_contract.obs_mask[:, :, :: self.stride]  # [B, C, L']
+                new_len = new_obs_mask.shape[2]
+                # Half-open cutoff [0, t) keeps indices i < t, i.e., ceil(t / stride) samples.
+                new_origin = ((input_contract.origin + self.stride - 1) // self.stride).clamp(
+                    0, new_len
+                )  # [B]
+                new_future_cutoff = (
+                    (input_contract.future_cutoff + self.stride - 1) // self.stride
+                ).clamp(0, new_len)  # [B, C]
+                output_contract = input_contract.replace(
+                    obs_mask=new_obs_mask,
+                    origin=new_origin,
+                    future_cutoff=new_future_cutoff,
+                )
             meta = {
                 "view": "SamplingAggregationView",
                 "mode": self.mode,
                 "stride": self.stride,
                 "process": process_meta,
             }
-            return Observation(x=observed_signal, y=input_state.y, meta=meta)
+            return input_state.with_updates(
+                x=observed_signal,
+                meta=meta,
+                contract=output_contract,
+            )
 
         # --- Aggregation Modes ("mean", "max") ---
         if self.window is None or self.window <= 0:
@@ -95,10 +118,32 @@ class SamplingAggregationView(View):
         else:  # self.mode == "max"
             observed_signal = reshaped_signal.max(dim=-1).values  # [B, C, L']
 
+        output_contract = None
+        if input_contract is not None:
+            reshaped_mask = input_contract.obs_mask.view(
+                batch_size,
+                channels,
+                seq_len // self.window,
+                self.window,
+            )  # [B, C, L', W]
+            new_obs_mask = reshaped_mask.all(dim=-1)  # [B, C, L']
+            # Floor division guarantees no aggregated bucket mixes samples >= cutoff into < cutoff.
+            new_origin = input_contract.origin // self.window  # [B]
+            new_future_cutoff = input_contract.future_cutoff // self.window  # [B, C]
+            output_contract = input_contract.replace(
+                obs_mask=new_obs_mask,
+                origin=new_origin,
+                future_cutoff=new_future_cutoff,
+            )
+
         meta = {
             "view": "SamplingAggregationView",
             "mode": self.mode,
             "window": self.window,
             "process": process_meta,
         }
-        return Observation(x=observed_signal, y=input_state.y, meta=meta)
+        return input_state.with_updates(
+            x=observed_signal,
+            meta=meta,
+            contract=output_contract,
+        )

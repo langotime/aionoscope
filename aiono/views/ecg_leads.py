@@ -13,7 +13,7 @@ from ..core.samplers import (
     sampler_sample_scalar,
 )
 from ..core.rng import rng_make_generator
-from ..core.types import LatentState, Observation
+from ..core.types import ChannelContract, LatentState, Observation
 from ..core.utils import utils_extract_process_meta
 from .base import View
 
@@ -47,9 +47,12 @@ class ECGLeadsView(View):
         | Callable[[int, torch.Generator, torch.device], torch.Tensor],
         jitter_std: SamplerLike[float],
         max_delay: SamplerLike[int],
+        causal_only: bool = False,
     ) -> None:
         """Initialize ECG lead mixing parameters."""
         super().__init__()
+        if not isinstance(causal_only, bool):
+            raise TypeError(f"causal_only must be a bool, got {type(causal_only).__name__}.")
 
         self._A0_callable: (
             Callable[[int, torch.Generator, torch.device], torch.Tensor] | None
@@ -88,6 +91,7 @@ class ECGLeadsView(View):
 
         self.jitter_std = jitter_std
         self.max_delay = max_delay
+        self.causal_only = causal_only
         self.jitter_std_sampler = jitter_std_sampler
         self.max_delay_sampler = max_delay_sampler
 
@@ -115,6 +119,7 @@ class ECGLeadsView(View):
             latent_signal = input_state.latent  # [B, K, L]
             labels = input_state.y
             process_meta = input_state.meta
+            input_contract = input_state.contract
         elif isinstance(input_state, Observation):
             latent_signal = input_state.x  # [B, K, L]
             if latent_signal.ndim != 3:
@@ -124,10 +129,14 @@ class ECGLeadsView(View):
                 )
             labels = input_state.y
             process_meta = utils_extract_process_meta(input_state.meta)
+            input_contract = input_state.contract
         else:
             raise TypeError(
                 f"ECGLeadsView expects LatentState or Observation, got {type(input_state).__name__}."
             )
+
+        if input_contract is not None:
+            input_contract.validate_for_signal(latent_signal, name="ECGLeadsView")
 
         batch_size, latent_channels, seq_len = latent_signal.shape
         device = latent_signal.device
@@ -233,10 +242,12 @@ class ECGLeadsView(View):
 
         # --- Apply Channel-wise Delays ---
         delays = torch.zeros((batch_size, base_A0.shape[1]), device=device, dtype=torch.int64)  # [B, C]
+        shifted_idx: torch.Tensor | None = None
         if max_delay > 0:
             # Sample random delays for each channel in the batch
+            low_delay = 0 if self.causal_only else -max_delay
             delays = torch.randint(
-                -max_delay,
+                low_delay,
                 max_delay + 1,
                 (batch_size, base_A0.shape[1]),
                 generator=generator,
@@ -249,6 +260,42 @@ class ECGLeadsView(View):
             shifted_idx = shifted_idx.to(torch.int64)  # [B, C, L]
             observed_signal = torch.gather(observed_signal, dim=2, index=shifted_idx)  # [B, C, L]
 
+        output_contract: ChannelContract | None = None
+        if input_contract is not None:
+            num_leads = base_A0.shape[1]
+            active_weights = (mixing_matrix != 0).to(dtype=torch.float32)  # [B, C, K]
+            source_missing = (~input_contract.obs_mask).to(dtype=torch.float32)  # [B, K, L]
+            lead_has_missing = (
+                torch.einsum("bck,bkl->bcl", active_weights, source_missing) > 0
+            )  # [B, C, L]
+            lead_obs_mask = ~lead_has_missing  # [B, C, L]
+            if shifted_idx is not None:
+                lead_obs_mask = torch.gather(lead_obs_mask, dim=2, index=shifted_idx)  # [B, C, L]
+            if latent_channels > 0:
+                lead_future_cutoff = (
+                    input_contract.future_cutoff.amin(dim=1, keepdim=True)
+                    .expand(batch_size, num_leads)
+                    .contiguous()
+                )  # [B, C]
+            else:
+                lead_future_cutoff = torch.full(
+                    (batch_size, num_leads),
+                    seq_len,
+                    device=device,
+                    dtype=torch.int64,
+                )  # [B, C]
+            output_contract = ChannelContract(
+                channel_mask=torch.ones((batch_size, num_leads), device=device, dtype=torch.bool),
+                target_mask=torch.ones((batch_size, num_leads), device=device, dtype=torch.bool),
+                known_future_mask=torch.zeros(
+                    (batch_size, num_leads), device=device, dtype=torch.bool
+                ),
+                is_binary=torch.zeros((batch_size, num_leads), device=device, dtype=torch.bool),
+                obs_mask=lead_obs_mask,
+                origin=input_contract.origin,
+                future_cutoff=lead_future_cutoff,
+            )
+
         samples = {
             "jitter_std": jitter_std,
             "max_delay": max_delay_tensor,
@@ -260,6 +307,7 @@ class ECGLeadsView(View):
         meta = {
             "view": "ECGLeadsView",
             "seed": seed,
+            "causal_only": self.causal_only,
             "A0": meta_A0,
             "A": mixing_matrix,
             "jitter_std": jitter_std,
@@ -270,4 +318,4 @@ class ECGLeadsView(View):
             "process": process_meta,
         }
 
-        return Observation(x=observed_signal, y=labels, meta=meta)
+        return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)

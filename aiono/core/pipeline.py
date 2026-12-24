@@ -83,6 +83,6 @@ class SynthPipeline(nn.Module):
         for (name, view), view_rng in zip(self.views.items(), view_rngs, strict=True):
             observation = view(latent, rng=view_rng)
             meta = {**observation.meta, "pipeline_seed": seed}
-            batch[name] = Observation(x=observation.x, y=observation.y, meta=meta)
+            batch[name] = observation.with_updates(meta=meta)
 
         return batch

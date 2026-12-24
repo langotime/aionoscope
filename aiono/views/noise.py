@@ -6,14 +6,28 @@ import torch
 
 from ..core.samplers import ConstantSampler, SamplerLike, sampler_from_value, sampler_sample
 from ..core.rng import rng_make_generator
-from ..core.types import LatentState, Observation
+from ..core.types import ChannelContract, LatentState, Observation
 from .base import View
 from ._enabled import views_resolve_enabled_mask
-from ._signal import views_extract_signal
+from ._signal import views_extract_contract, views_extract_signal
 
 
 def _enabled_any(mask: torch.Tensor) -> bool:
     return bool(torch.any(mask).item())
+
+
+def _invalidate_binary(
+    contract: ChannelContract | None,
+    applied_mask: torch.Tensor,
+) -> ChannelContract | None:
+    """Clear is_binary for channels where continuous additive noise was applied."""
+    if contract is None:
+        return None
+    if applied_mask.ndim == 1:
+        channel_applied = applied_mask[:, None].expand_as(contract.is_binary)  # [B, C]
+    else:
+        channel_applied = applied_mask  # [B, C]
+    return contract.replace(is_binary=contract.is_binary & ~channel_applied)
 
 
 class GaussianNoiseView(View):
@@ -63,6 +77,7 @@ class GaussianNoiseView(View):
             same shape as the input `[B, C, L]`.
         """
         signal, labels, process_meta = views_extract_signal(input_state, name="GaussianNoiseView")
+        contract = views_extract_contract(input_state, signal, name="GaussianNoiseView")
 
         batch_size = signal.shape[0]
         enabled_mask = views_resolve_enabled_mask(
@@ -78,7 +93,7 @@ class GaussianNoiseView(View):
                 "enabled_key": self.enabled_key,
                 "process": process_meta,
             }
-            return Observation(x=signal, y=labels, meta=meta)
+            return Observation(x=signal, y=labels, meta=meta, contract=contract)
 
         generator, seed, _ = rng_make_generator(rng=rng, device=signal.device)
         noise_std = sampler_sample(
@@ -100,6 +115,7 @@ class GaussianNoiseView(View):
             device=signal.device,
         )  # [B, C, L]
         observed_signal = signal + noise * noise_std[:, None, None]  # [B, C, L]
+        output_contract = _invalidate_binary(contract, noise_std > 0)
 
         samples = {"noise_std": noise_std}
         spec = {"noise_std": self.noise_std_sampler.spec()}
@@ -112,7 +128,7 @@ class GaussianNoiseView(View):
             "spec": spec,
             "process": process_meta,
         }
-        return Observation(x=observed_signal, y=labels, meta=meta)
+        return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
 class UniformNoiseView(View):
@@ -141,6 +157,7 @@ class UniformNoiseView(View):
         rng: torch.Generator | None = None,
     ) -> Observation:
         signal, labels, process_meta = views_extract_signal(input_state, name="UniformNoiseView")
+        contract = views_extract_contract(input_state, signal, name="UniformNoiseView")
 
         batch_size = signal.shape[0]
         enabled_mask = views_resolve_enabled_mask(
@@ -156,7 +173,7 @@ class UniformNoiseView(View):
                 "enabled_key": self.enabled_key,
                 "process": process_meta,
             }
-            return Observation(x=signal, y=labels, meta=meta)
+            return Observation(x=signal, y=labels, meta=meta, contract=contract)
 
         generator, seed, _ = rng_make_generator(rng=rng, device=signal.device)
         amplitude = sampler_sample(
@@ -180,6 +197,7 @@ class UniformNoiseView(View):
         )  # [B, C, L]
         noise = (base * 2.0 - 1.0) * amplitude[:, None, None]  # [B, C, L]
         observed_signal = signal + noise  # [B, C, L]
+        output_contract = _invalidate_binary(contract, amplitude > 0)
 
         samples = {"amplitude": amplitude}
         spec = {"amplitude": self.amplitude_sampler.spec()}
@@ -192,7 +210,7 @@ class UniformNoiseView(View):
             "spec": spec,
             "process": process_meta,
         }
-        return Observation(x=observed_signal, y=labels, meta=meta)
+        return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
 class LaplaceNoiseView(View):
@@ -221,6 +239,7 @@ class LaplaceNoiseView(View):
         rng: torch.Generator | None = None,
     ) -> Observation:
         signal, labels, process_meta = views_extract_signal(input_state, name="LaplaceNoiseView")
+        contract = views_extract_contract(input_state, signal, name="LaplaceNoiseView")
 
         batch_size = signal.shape[0]
         enabled_mask = views_resolve_enabled_mask(
@@ -236,7 +255,7 @@ class LaplaceNoiseView(View):
                 "enabled_key": self.enabled_key,
                 "process": process_meta,
             }
-            return Observation(x=signal, y=labels, meta=meta)
+            return Observation(x=signal, y=labels, meta=meta, contract=contract)
 
         generator, seed, _ = rng_make_generator(rng=rng, device=signal.device)
         scale = sampler_sample(
@@ -258,6 +277,7 @@ class LaplaceNoiseView(View):
         e2 = e2.exponential_(1.0, generator=generator)  # [B, C, L]
         noise = (e1 - e2) * scale[:, None, None]  # [B, C, L]
         observed_signal = signal + noise  # [B, C, L]
+        output_contract = _invalidate_binary(contract, scale > 0)
 
         samples = {"scale": scale}
         spec = {"scale": self.scale_sampler.spec()}
@@ -270,7 +290,7 @@ class LaplaceNoiseView(View):
             "spec": spec,
             "process": process_meta,
         }
-        return Observation(x=observed_signal, y=labels, meta=meta)
+        return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
 def _random_walk_noise(
@@ -321,6 +341,7 @@ class RandomWalkNoiseView(View):
         signal, labels, process_meta = views_extract_signal(
             input_state, name="RandomWalkNoiseView"
         )
+        contract = views_extract_contract(input_state, signal, name="RandomWalkNoiseView")
 
         batch_size = signal.shape[0]
         enabled_mask = views_resolve_enabled_mask(
@@ -336,7 +357,7 @@ class RandomWalkNoiseView(View):
                 "enabled_key": self.enabled_key,
                 "process": process_meta,
             }
-            return Observation(x=signal, y=labels, meta=meta)
+            return Observation(x=signal, y=labels, meta=meta, contract=contract)
 
         generator, seed, _ = rng_make_generator(rng=rng, device=signal.device)
         step_std = sampler_sample(
@@ -359,6 +380,7 @@ class RandomWalkNoiseView(View):
             device=signal.device,
         )  # [B, C, L]
         observed_signal = signal + walk  # [B, C, L]
+        output_contract = _invalidate_binary(contract, step_std > 0)
 
         samples = {"step_std": step_std}
         spec = {"step_std": self.step_std_sampler.spec()}
@@ -371,7 +393,7 @@ class RandomWalkNoiseView(View):
             "spec": spec,
             "process": process_meta,
         }
-        return Observation(x=observed_signal, y=labels, meta=meta)
+        return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
 class ColoredNoiseView(View):
@@ -408,6 +430,7 @@ class ColoredNoiseView(View):
         rng: torch.Generator | None = None,
     ) -> Observation:
         signal, labels, process_meta = views_extract_signal(input_state, name="ColoredNoiseView")
+        contract = views_extract_contract(input_state, signal, name="ColoredNoiseView")
 
         batch_size, channels, seq_len = signal.shape
         enabled_mask = views_resolve_enabled_mask(
@@ -423,7 +446,7 @@ class ColoredNoiseView(View):
                 "enabled_key": self.enabled_key,
                 "process": process_meta,
             }
-            return Observation(x=signal, y=labels, meta=meta)
+            return Observation(x=signal, y=labels, meta=meta, contract=contract)
 
         generator, seed, _ = rng_make_generator(rng=rng, device=signal.device)
         alpha = sampler_sample(
@@ -473,6 +496,7 @@ class ColoredNoiseView(View):
         colored = colored * noise_std[:, None, None]  # [B, C, L]
 
         observed_signal = signal + colored  # [B, C, L]
+        output_contract = _invalidate_binary(contract, noise_std > 0)
 
         samples = {"alpha": alpha, "noise_std": noise_std}
         spec = {
@@ -489,7 +513,7 @@ class ColoredNoiseView(View):
             "spec": spec,
             "process": process_meta,
         }
-        return Observation(x=observed_signal, y=labels, meta=meta)
+        return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
 class BaselineWanderView(View):
@@ -563,6 +587,7 @@ class BaselineWanderView(View):
         signal, labels, process_meta = views_extract_signal(
             input_state, name="BaselineWanderView"
         )
+        contract = views_extract_contract(input_state, signal, name="BaselineWanderView")
 
         batch_size, channels, seq_len = signal.shape
         enabled_mask = views_resolve_enabled_mask(
@@ -578,7 +603,7 @@ class BaselineWanderView(View):
                 "enabled_key": self.enabled_key,
                 "process": process_meta,
             }
-            return Observation(x=signal, y=labels, meta=meta)
+            return Observation(x=signal, y=labels, meta=meta, contract=contract)
 
         if "sample_rate_hz" not in process_meta:
             raise ValueError(
@@ -656,6 +681,7 @@ class BaselineWanderView(View):
         # Create and add the baseline wander
         baseline = amplitude * torch.sin(2.0 * math.pi * freq * time_grid + phase)  # [B, C, L]
         observed_signal = signal + baseline  # [B, C, L]
+        output_contract = _invalidate_binary(contract, amplitude.squeeze(-1) != 0)
 
         samples = {
             "amplitude_std": amplitude_std,
@@ -681,4 +707,4 @@ class BaselineWanderView(View):
             "spec": spec,
             "process": process_meta,
         }
-        return Observation(x=observed_signal, y=labels, meta=meta)
+        return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)

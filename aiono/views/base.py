@@ -101,16 +101,17 @@ class ViewChain(View):
             output = view(output, rng=child_rng)
             if not isinstance(output, Observation):
                 raise TypeError("ViewChain must end with an Observation.")
+            if output.contract is not None:
+                output.contract.validate_for_signal(
+                    output.x,
+                    name=f"ViewChain({view.__class__.__name__})",
+                )
             process_meta = utils_extract_process_meta(output.meta)
             view_meta = dict(output.meta)
             view_meta.pop("process", None)
             view_meta.pop("views", None)
             views_trace.append(view_meta)
-            output = Observation(
-                x=output.x,
-                y=output.y,
-                meta={**output.meta, "views": views_trace},
-            )
+            output = output.with_updates(meta={**output.meta, "views": views_trace})
         if not isinstance(output, Observation):
             raise TypeError("ViewChain must end with an Observation.")
         process_meta = utils_extract_process_meta(output.meta)
@@ -118,4 +119,4 @@ class ViewChain(View):
             "process": process_meta,
             "views": views_trace,
         }
-        return Observation(x=output.x, y=output.y, meta=meta)
+        return output.with_updates(meta=meta)

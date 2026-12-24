@@ -4,7 +4,7 @@ from typing import Any
 
 import torch
 
-from ..core.types import LatentState, Observation
+from ..core.types import ChannelContract, LatentState, Observation
 from ..core.utils import utils_extract_process_meta, utils_sum_latent
 
 
@@ -35,3 +35,28 @@ def views_extract_signal(
         f"{name} expects LatentState or Observation, got {type(input_state).__name__}."
     )
 
+
+def views_extract_contract(
+    input_state: LatentState | Observation,
+    signal: torch.Tensor,
+    *,
+    name: str,
+) -> ChannelContract | None:
+    """Return and validate the preserved ChannelContract for an extracted signal.
+
+    Fails fast if a multivariate ``LatentState`` carrying a ``ChannelContract``
+    was summed down to a single channel; callers must route such states through
+    ``DenseLatentView`` or ``ECGLeadsView`` first.
+    """
+    contract = input_state.contract
+    if contract is None:
+        return None
+    if isinstance(input_state, LatentState) and input_state.latent is not None:
+        if input_state.latent.shape[1] != signal.shape[1]:
+            raise ValueError(
+                f"{name} sums LatentState.latent from K={input_state.latent.shape[1]} "
+                f"to C={signal.shape[1]}, which invalidates its ChannelContract. "
+                "Use DenseLatentView for multivariate passthrough or ECGLeadsView for K->C mixing."
+            )
+    contract.validate_for_signal(signal, name=name)
+    return contract

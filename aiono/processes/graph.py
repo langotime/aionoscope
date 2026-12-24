@@ -8,7 +8,7 @@ from torch import nn
 
 from ..core.events import EventBatch, events_select
 from ..core.rng import rng_make_generator, rng_split
-from ..core.types import LatentState
+from ..core.types import ChannelContract, LatentState
 from ..core.utils import SAMPLES_PREFIX
 from .base import Process
 
@@ -314,7 +314,7 @@ class ProcessGraph(Process):
             raise ValueError("ProcessGraph name must be non-empty.")
         if not outputs:
             raise ValueError("ProcessGraph outputs must be non-empty.")
-        allowed = {"latent", "events", "centers"}
+        allowed = {"latent", "events", "centers", "channel_contract"}
         if not outputs.issubset(allowed):
             raise ValueError(f"ProcessGraph outputs must be in {sorted(allowed)}.")
 
@@ -354,6 +354,8 @@ class ProcessGraph(Process):
             raise ValueError("ProcessGraph outputs require 'events' but it is missing.")
         if "centers" in self.outputs and "centers" not in data:
             raise ValueError("ProcessGraph outputs require 'centers' but it is missing.")
+        if "channel_contract" in self.outputs and "channel_contract" not in data:
+            raise ValueError("ProcessGraph outputs require 'channel_contract' but it is missing.")
 
         sample_marker = f"{SAMPLES_PREFIX}/"
         samples: dict[str, dict[str, Any]] = {}
@@ -403,6 +405,15 @@ class ProcessGraph(Process):
         )  # [B, N]
         latent = data.get("latent")
         events = data.get("events")
+        contract = data.get("channel_contract")
+        if contract is not None:
+            if not isinstance(contract, ChannelContract):
+                raise TypeError(
+                    "ProcessGraph 'channel_contract' must be a ChannelContract, "
+                    f"got {type(contract).__name__}."
+                )
+            if latent is not None:
+                contract.validate_for_signal(latent, name="ProcessGraph")
 
         return LatentState(
             centers=centers,
@@ -410,6 +421,7 @@ class ProcessGraph(Process):
             events=events,
             y=state.y,
             meta=state.meta,
+            contract=contract,
         )
 
 

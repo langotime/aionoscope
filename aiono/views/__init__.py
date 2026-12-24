@@ -1,4 +1,5 @@
 from .base import View, ViewChain
+from .dense import DenseLatentView
 from .ecg_leads import ECGLeadsView
 from .events import EventImpulseView, EventStreamView, KernelConvView
 from .events_basic import EventRenderView
@@ -37,6 +38,7 @@ __all__ = [
     "ECGLeadsView",
     "ColoredNoiseView",
     "DampedSineWaveView",
+    "DenseLatentView",
     "ExponentialTrendView",
     "EventImpulseView",
     "EventRenderView",
