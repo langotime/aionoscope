@@ -13,7 +13,7 @@ from ..core.utils import SAMPLES_PREFIX
 from ..offline.manifest import ShardBankReader
 from ._scan import _autocast_device_type, _fp32_no_autocast
 from ._tier1_common import emit_root_outputs, validate_tier1_dims
-from .graph import ProcessNode, ProcessState
+from .graph import ProcessNode, ProcessState, _resolve_device
 
 if TYPE_CHECKING:
     from ..datasets.hybrid import PrefetchedShardTensor
@@ -231,7 +231,7 @@ class ShardPoolProcessNode(ProcessNode):
                 f"ShardPoolProcessNode({self.node_path!r}) requires floating-point shard data, "
                 f"got {raw_x.dtype}."
             )
-        if raw_x.device != state.device:
+        if _resolve_device(raw_x.device) != _resolve_device(state.device):
             raise ValueError(
                 f"ShardPoolProcessNode({self.node_path!r}) shard device {raw_x.device} "
                 f"does not match state device {state.device}."

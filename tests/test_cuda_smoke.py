@@ -483,7 +483,7 @@ def test_cuda_phase3_hybrid_shards_and_oracle_hygiene(tmp_path) -> None:
         assert gpu_batch["offline"].row_ids.device.type == "cpu"
         obs = pipe(
             batch_size=16,
-            device=device,
+            device=torch.device("cuda"),
             batch_seed=5000 + cpu_batch.global_batch_id,
             preloaded_shards=gpu_batch,
         )["cutoff"]
