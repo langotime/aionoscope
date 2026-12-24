@@ -1,0 +1,403 @@
+"""Tier-1 batched spectral Gaussian Process root generator on GPU.
+
+Design note:
+    Inspired by the spectral GP formulation in ``Abel-ai-lab/Simons``
+    (``6e90b7ed``, Apache-2.0). This clean-room PyTorch implementation uses
+    oversampled 7-smooth cuFFT buffers (``fft_len >= 2 * (H + L)``) with
+    analytical Parseval variance normalization (zero whole-window
+    standardization, zero Cholesky decompositions, and zero PD retry syncs),
+    plus exact Davies-Harte circulant embedding for fGn/fBm.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+
+import torch
+
+from ._scan import _autocast_device_type
+from ._tier1_common import (
+    emit_root_outputs,
+    next_7_smooth,
+    parseval_unit_variance_irfft,
+    record_tier1_meta,
+    sample_hermitian_unit_noise,
+    sample_log_uniform_range,
+    sample_normalized_probs,
+    sample_uniform_range,
+    validate_range,
+    validate_tier1_dims,
+)
+from .graph import ProcessNode, ProcessState
+
+SUPPORTED_GP_KERNELS: tuple[str, ...] = (
+    "rbf",
+    "matern05",
+    "matern15",
+    "matern25",
+    "periodic",
+    "fgn",
+    "fbm",
+)
+_STATIONARY_SPECTRAL_KERNELS = frozenset({"rbf", "matern05", "matern15", "matern25"})
+
+
+class SpectralGPNode(ProcessNode):
+    """Generate ``[B, C, H + L]`` Gaussian Process samples via batched 7-smooth FFT.
+
+    Covers RBF, Matérn (``nu in {0.5, 1.5, 2.5}``), random-phase Periodic
+    harmonics, and exact Davies-Harte fGn/fBm (``H in (0.1, 0.9)``), plus
+    optional analytic linear/quadratic polynomial and white-noise terms.
+    All scaling is analytical (Parseval energy / theoretical variance) with no
+    whole-window standardization.
+    """
+
+    def __init__(
+        self,
+        *,
+        seq_len: int,
+        history_len: int = 0,
+        channels: int = 1,
+        kernels: Sequence[str] = SUPPORTED_GP_KERNELS,
+        kernel_weights: Sequence[float] | None = None,
+        lengthscale_range: tuple[float, float] = (4.0, 64.0),
+        period_range: tuple[float, float] = (12.0, 128.0),
+        periodic_smoothness_range: tuple[float, float] = (0.7, 2.5),
+        num_harmonics: int = 8,
+        hurst_range: tuple[float, float] = (0.15, 0.85),
+        fft_oversample: int = 2,
+        linear_trend_prob: float = 0.25,
+        linear_trend_std: float = 0.5,
+        quad_trend_prob: float = 0.15,
+        quad_trend_std: float = 0.3,
+        white_noise_std_range: tuple[float, float] = (0.0, 0.1),
+        out_key: str = "latent",
+        contract_out_key: str | None = "channel_contract",
+        node_name: str = "SpectralGPNode",
+    ) -> None:
+        super().__init__()
+        total_len = validate_tier1_dims(
+            seq_len=seq_len,
+            history_len=history_len,
+            channels=channels,
+        )
+        if not kernels:
+            raise ValueError("SpectralGPNode requires at least one kernel name.")
+        kernel_tuple = tuple(kernels)
+        unknown = [name for name in kernel_tuple if name not in SUPPORTED_GP_KERNELS]
+        if unknown:
+            raise ValueError(
+                f"Unsupported SpectralGPNode kernels {unknown}; "
+                f"allowed={SUPPORTED_GP_KERNELS}."
+            )
+        if isinstance(fft_oversample, bool) or not isinstance(fft_oversample, int):
+            raise TypeError(f"fft_oversample must be an int, got {type(fft_oversample).__name__}.")
+        if fft_oversample < 2:
+            raise ValueError(
+                f"fft_oversample must be >= 2 to prevent circular wrap-around, got {fft_oversample}."
+            )
+        if isinstance(num_harmonics, bool) or not isinstance(num_harmonics, int) or num_harmonics < 1:
+            raise ValueError(f"num_harmonics must be a positive int, got {num_harmonics!r}.")
+        for prob_name, prob_val in (
+            ("linear_trend_prob", linear_trend_prob),
+            ("quad_trend_prob", quad_trend_prob),
+        ):
+            if not (0.0 <= float(prob_val) <= 1.0):
+                raise ValueError(f"{prob_name} must lie in [0, 1], got {prob_val}.")
+        for std_name, std_val in (
+            ("linear_trend_std", linear_trend_std),
+            ("quad_trend_std", quad_trend_std),
+        ):
+            if float(std_val) < 0.0:
+                raise ValueError(f"{std_name} must be non-negative, got {std_val}.")
+
+        hurst_low, hurst_high = validate_range(hurst_range, name="hurst_range", positive=True)
+        if not (0.1 <= hurst_low and hurst_high <= 0.9):
+            raise ValueError(
+                f"hurst_range must stay strictly inside [0.1, 0.9], got {hurst_range}."
+            )
+
+        self.seq_len = seq_len
+        self.history_len = history_len
+        self.total_len = total_len
+        self.channels = channels
+        self.kernels = kernel_tuple
+        self.lengthscale_range = validate_range(
+            lengthscale_range, name="lengthscale_range", positive=True
+        )
+        self.period_range = validate_range(period_range, name="period_range", positive=True)
+        self.periodic_smoothness_range = validate_range(
+            periodic_smoothness_range, name="periodic_smoothness_range", positive=True
+        )
+        self.num_harmonics = num_harmonics
+        self.hurst_range = (hurst_low, hurst_high)
+        self.fft_len = next_7_smooth(max(fft_oversample * total_len, 64))
+        self.dh_pad_len = next_7_smooth(total_len)
+        self.linear_trend_prob = float(linear_trend_prob)
+        self.linear_trend_std = float(linear_trend_std)
+        self.quad_trend_prob = float(quad_trend_prob)
+        self.quad_trend_std = float(quad_trend_std)
+        self.white_noise_std_range = validate_range(
+            white_noise_std_range, name="white_noise_std_range", positive=False
+        )
+        self.out_key = out_key
+        self.contract_out_key = contract_out_key
+        self.node_name = node_name
+
+        probs = sample_normalized_probs(
+            kernel_weights, len(self.kernels), name="SpectralGPNode"
+        )
+        self.register_buffer("kernel_probs", probs)
+        omega = 2.0 * math.pi * torch.fft.rfftfreq(self.fft_len, d=1.0)  # [fft_len // 2 + 1]
+        self.register_buffer("omega", omega.to(dtype=torch.float32))
+        t_idx = torch.arange(total_len, dtype=torch.float32)  # [H + L]
+        self.register_buffer("time_idx", t_idx)
+        t_rel = (t_idx - float(history_len)) / float(max(seq_len, 1))  # [H + L]
+        self.register_buffer("time_rel", t_rel)
+        dh_lags = torch.arange(self.dh_pad_len + 1, dtype=torch.float64)  # [pad + 1]
+        self.register_buffer("dh_lags", dh_lags)
+
+    def _sample_stationary_spectral(
+        self,
+        kernel_ids: torch.Tensor,
+        lengthscales: torch.Tensor,
+        *,
+        rng: torch.Generator,
+        device: torch.device,
+    ) -> torch.Tensor:
+        omega_sq = (self.omega.to(device=device) ** 2)[None, None, :]  # [1, 1, F]
+        ls = lengthscales[:, :, None]  # [B, C, 1]
+        ls_sq = ls * ls  # [B, C, 1]
+        psd = torch.zeros(
+            (*kernel_ids.shape, self.omega.shape[0]),
+            device=device,
+            dtype=torch.float32,
+        )  # [B, C, F]
+
+        for idx, kernel_name in enumerate(self.kernels):
+            if kernel_name not in _STATIONARY_SPECTRAL_KERNELS:
+                continue
+            if kernel_name == "rbf":
+                k_psd = torch.exp(-0.5 * ls_sq * omega_sq)  # [B, C, F]
+            elif kernel_name == "matern05":
+                k_psd = 1.0 / (1.0 + ls_sq * omega_sq)  # [B, C, F]
+            elif kernel_name == "matern15":
+                lam_sq = 3.0 / ls_sq  # [B, C, 1]
+                k_psd = (lam_sq / (lam_sq + omega_sq)) ** 2  # [B, C, F]
+            else:
+                lam_sq = 5.0 / ls_sq  # [B, C, 1]
+                k_psd = (lam_sq / (lam_sq + omega_sq)) ** 3  # [B, C, F]
+            mask = (kernel_ids == idx)[:, :, None]  # [B, C, 1]
+            psd = torch.where(mask, k_psd, psd)  # [B, C, F]
+
+        # For non-stationary rows, substitute unit flat spectrum so Parseval denom stays positive.
+        stationary_ids = [
+            idx for idx, name in enumerate(self.kernels) if name in _STATIONARY_SPECTRAL_KERNELS
+        ]
+        is_stationary = torch.zeros_like(kernel_ids, dtype=torch.bool)  # [B, C]
+        for idx in stationary_ids:
+            is_stationary = is_stationary | (kernel_ids == idx)
+        psd = torch.where(is_stationary[:, :, None], psd, torch.ones_like(psd))  # [B, C, F]
+
+        full = parseval_unit_variance_irfft(psd, self.fft_len, rng=rng, device=device)  # [B, C, fft_len]
+        return full[:, :, : self.total_len]  # [B, C, H + L]
+
+    def _sample_periodic_harmonics(
+        self,
+        batch_size: int,
+        periods: torch.Tensor,
+        smoothness: torch.Tensor,
+        *,
+        rng: torch.Generator,
+        device: torch.device,
+    ) -> torch.Tensor:
+        harmonics = torch.arange(
+            1, self.num_harmonics + 1, device=device, dtype=torch.float32
+        )  # [Nh]
+        weights = torch.exp(
+            -0.5 * (harmonics[None, None, :] / smoothness[:, :, None]) ** 2
+        ) / (harmonics[None, None, :] ** 2)  # [B, C, Nh]
+        weights = weights / weights.sum(dim=-1, keepdim=True).clamp(min=1e-12)  # [B, C, Nh]
+        stds = torch.sqrt(weights)  # [B, C, Nh]
+
+        cos_coeffs = torch.randn(
+            (batch_size, self.channels, self.num_harmonics),
+            generator=rng,
+            device=device,
+            dtype=torch.float32,
+        ) * stds  # [B, C, Nh]
+        sin_coeffs = torch.randn(
+            (batch_size, self.channels, self.num_harmonics),
+            generator=rng,
+            device=device,
+            dtype=torch.float32,
+        ) * stds  # [B, C, Nh]
+
+        base_phase = (
+            (2.0 * math.pi) * self.time_idx.to(device=device)[None, None, :] / periods[:, :, None]
+        )  # [B, C, H + L]
+        signal = torch.zeros(
+            (batch_size, self.channels, self.total_len),
+            device=device,
+            dtype=torch.float32,
+        )  # [B, C, H + L]
+        for harmonic_idx in range(self.num_harmonics):
+            angle = base_phase * float(harmonic_idx + 1)  # [B, C, H + L]
+            signal = (
+                signal
+                + cos_coeffs[:, :, harmonic_idx : harmonic_idx + 1] * torch.cos(angle)
+                + sin_coeffs[:, :, harmonic_idx : harmonic_idx + 1] * torch.sin(angle)
+            )
+        return signal
+
+    def _sample_fgn_davies_harte(
+        self,
+        hurst: torch.Tensor,
+        *,
+        rng: torch.Generator,
+        device: torch.device,
+    ) -> torch.Tensor:
+        # Compute fGn autocovariance in float64 to avoid catastrophic cancellation at large lags.
+        lags = self.dh_lags.to(device=device)[None, None, :]  # [1, 1, pad + 1]
+        two_h = (2.0 * hurst.to(dtype=torch.float64))[:, :, None]  # [B, C, 1]
+        gamma = 0.5 * (
+            (lags + 1.0).pow(two_h)
+            - 2.0 * lags.pow(two_h)
+            + (lags - 1.0).abs().pow(two_h)
+        )  # [B, C, pad + 1]
+        first_row = torch.cat(
+            [gamma, gamma[:, :, 1:-1].flip(dims=(-1,))],
+            dim=-1,
+        )  # [B, C, 2 * pad]
+        dh_len = int(first_row.shape[-1])
+        eigvals = torch.fft.rfft(first_row, dim=-1).real.clamp(min=0.0).to(dtype=torch.float32)  # [B, C, pad + 1]
+        noise = sample_hermitian_unit_noise(
+            hurst.shape,
+            dh_len,
+            rng=rng,
+            device=device,
+            dtype=torch.float32,
+        )  # [B, C, pad + 1]
+        fgn_full = torch.fft.irfft(noise * torch.sqrt(eigvals), n=dh_len, norm="ortho")  # [B, C, 2 * pad]
+        return fgn_full[:, :, : self.total_len]  # [B, C, H + L]
+
+    def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+        """Emit ``[B, C, H + L]`` spectral GP samples with analytical scaling."""
+        self._record_seed(state, rng)
+        batch_size = state.batch_size
+        device = state.device
+        shape_bc = (batch_size, self.channels)
+
+        with torch.amp.autocast(device_type=_autocast_device_type(device), enabled=False):
+            kernel_ids = torch.multinomial(
+                self.kernel_probs.to(device=device),
+                num_samples=batch_size * self.channels,
+                replacement=True,
+                generator=rng,
+            ).reshape(shape_bc)  # [B, C]
+
+            lengthscales = sample_log_uniform_range(
+                self.lengthscale_range, shape_bc, rng=rng, device=device
+            )  # [B, C]
+            periods = sample_log_uniform_range(
+                self.period_range, shape_bc, rng=rng, device=device
+            )  # [B, C]
+            smoothness = sample_uniform_range(
+                self.periodic_smoothness_range, shape_bc, rng=rng, device=device
+            )  # [B, C]
+            hurst = sample_uniform_range(
+                self.hurst_range, shape_bc, rng=rng, device=device
+            )  # [B, C]
+
+            signal = torch.zeros(
+                (batch_size, self.channels, self.total_len),
+                device=device,
+                dtype=torch.float32,
+            )  # [B, C, H + L]
+
+            has_stationary = any(name in _STATIONARY_SPECTRAL_KERNELS for name in self.kernels)
+            if has_stationary:
+                stat_signal = self._sample_stationary_spectral(
+                    kernel_ids, lengthscales, rng=rng, device=device
+                )  # [B, C, H + L]
+                stat_mask = torch.zeros(shape_bc, dtype=torch.bool, device=device)  # [B, C]
+                for idx, name in enumerate(self.kernels):
+                    if name in _STATIONARY_SPECTRAL_KERNELS:
+                        stat_mask = stat_mask | (kernel_ids == idx)
+                signal = torch.where(stat_mask[:, :, None], stat_signal, signal)
+
+            if "periodic" in self.kernels:
+                per_idx = self.kernels.index("periodic")
+                per_signal = self._sample_periodic_harmonics(
+                    batch_size, periods, smoothness, rng=rng, device=device
+                )  # [B, C, H + L]
+                signal = torch.where((kernel_ids == per_idx)[:, :, None], per_signal, signal)
+
+            if "fgn" in self.kernels or "fbm" in self.kernels:
+                fgn_signal = self._sample_fgn_davies_harte(hurst, rng=rng, device=device)  # [B, C, H + L]
+                if "fgn" in self.kernels:
+                    fgn_idx = self.kernels.index("fgn")
+                    signal = torch.where((kernel_ids == fgn_idx)[:, :, None], fgn_signal, signal)
+                if "fbm" in self.kernels:
+                    fbm_idx = self.kernels.index("fbm")
+                    fbm_scale = float(max(self.seq_len, 1)) ** (-hurst[:, :, None])  # [B, C, 1]
+                    fbm_signal = torch.cumsum(fgn_signal, dim=-1) * fbm_scale  # [B, C, H + L]
+                    signal = torch.where((kernel_ids == fbm_idx)[:, :, None], fbm_signal, signal)
+
+            t_rel = self.time_rel.to(device=device)[None, None, :]  # [1, 1, H + L]
+            if self.linear_trend_prob > 0.0 and self.linear_trend_std > 0.0:
+                lin_on = (
+                    torch.rand(shape_bc, generator=rng, device=device) < self.linear_trend_prob
+                ).to(dtype=torch.float32)  # [B, C]
+                lin_slope = (
+                    torch.randn(shape_bc, generator=rng, device=device)
+                    * self.linear_trend_std
+                    * lin_on
+                )  # [B, C]
+                signal = signal + lin_slope[:, :, None] * t_rel
+
+            if self.quad_trend_prob > 0.0 and self.quad_trend_std > 0.0:
+                quad_on = (
+                    torch.rand(shape_bc, generator=rng, device=device) < self.quad_trend_prob
+                ).to(dtype=torch.float32)  # [B, C]
+                quad_coeff = (
+                    torch.randn(shape_bc, generator=rng, device=device)
+                    * self.quad_trend_std
+                    * quad_on
+                )  # [B, C]
+                signal = signal + quad_coeff[:, :, None] * (t_rel * t_rel)
+
+            white_std = sample_uniform_range(
+                self.white_noise_std_range, shape_bc, rng=rng, device=device
+            )  # [B, C]
+            if self.white_noise_std_range[1] > 0.0:
+                white = torch.randn(
+                    (batch_size, self.channels, self.total_len),
+                    generator=rng,
+                    device=device,
+                    dtype=torch.float32,
+                )  # [B, C, H + L]
+                signal = signal + white * white_std[:, :, None]
+
+        emit_root_outputs(
+            state,
+            latent=signal,
+            out_key=self.out_key,
+            contract_out_key=self.contract_out_key,
+        )
+        record_tier1_meta(
+            state,
+            node_key=self.node_name,
+            payload={
+                "kernels": list(self.kernels),
+                "kernel_ids": kernel_ids,
+                "lengthscales": lengthscales,
+                "periods": periods,
+                "hurst": hurst,
+                "white_noise_std": white_std,
+                "history_len": self.history_len,
+                "seq_len": self.seq_len,
+            },
+        )
+        return state
