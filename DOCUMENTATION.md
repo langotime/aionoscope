@@ -102,6 +102,7 @@ Recommended reading order:
 *   `examples/12_multivariate_contract.py`: v2 multivariate `PackedMixtureNode` + `DenseLatentView` + `ChannelContract` + `ModelInput` + multi-worker `SynthBatchIterableDataset`.
 *   `examples/13_tier1_gpu_multivariate.py`: Phase 1 Tier-1 online GPU root mixture + causal couplings + `HistoryCropNode` + artifact views.
 *   `examples/14_covariates_and_interventions.py`: Phase 2 covariates, 5 hidden causal roles, `CovariateForecastNode`, `FutureCutoffView`, structural `do(channel)` interventions, and matched shuffle null controls.
+*   `examples/15_hybrid_online_offline.py`: Phase 3 Tier-2 ODE/GP shard banks, allowlist guards, 3-stage hybrid online+offline prefetch pipeline, and automatic `oracle_valid` invalidation.
 
 ### Component selection examples (06–08)
 
@@ -474,6 +475,26 @@ Measured after the 3-seat review vectorization & batched derangement pass via `u
 
 Speedups vs. initial `b42d3b0` H100 run (`aijob-e00edx487r3f7ccrgg`): `CovariateEffectsNode` at `C=12 (4+8)` improved **4.2×** (`13.737 → 3.277 ms` at `L=512`, `14.516 → 3.672 ms` at `L=2048`), `FullPhase2Pipeline+ModelInput` at `C=12` dropped **`54.89 → 44.71 ms`** (`L=512`) and **`57.58 → 47.95 ms`** (`L=2048`), and batched derangements kept `shuffle_covariates_matched(indep)` at **`0.53–1.33 ms`** (vs. `148.65 ms` pre-batching in `aijob-e00bys451f26rsjk7y`).
 
+## Tier-2 Offline Shard Banks & 3-Stage Hybrid Pipeline (v2 Phase 3)
+
+Phase 3 completes the Aionoscope v2 hybrid architecture: fast Tier-1 pure-PyTorch online GPU generation (~85% of dynamical diversity) paired with immutable Tier-2 offline shard banks (`aiono.offline` + optional `aiono[offline]`) mixed online via `PackedMixtureNode`:
+
+*   **Built-in builders (zero extra deps)**:
+    *   `build_chaotic_ode_bank(...)` (`aiono.offline.ode_bank`): vectorized `float64` RK4 across 10 ODE/DDE families with strictly disjoint default equation pools (`train`: `lorenz`, `chen`, `thomas`, `van_der_pol`, `lotka_volterra`, `thermal_rc`; `val`: `rossler`, `sir_epidemic`; `test`: `mackey_glass`, `hydro_reservoir`).
+    *   `build_exact_gp_bank(...)` (`aiono.offline.gp_bank`): `float64` Wood-Chan circulant embedding logging exact per-trajectory `clipped_spectral_mass` in `meta/clipped_spectral_mass.bin` with automatic dense `float64` Cholesky fallback whenever negative spectral mass exceeds `clip_tol` or a non-stationary `linear` term is present.
+    *   CLI: `uv run python -m aiono.offline.build_shards --builder {ode,gp,synforecast,symbolic,dysts,fsm} --output-dir <dir> --split {train,val,test} ...`.
+*   **Optional lazy adapters (`aiono[offline]`)**: `SynForecastRustBuilder` (`Nixtla/synforecast@8e13c9b7`, setting `has_oracle=True` with `VARXTruth` metadata for `varx`), `SymbolicASTBuilder` (`wwhenxuan/S2Generator@e3fc1397`, canonical AST deduplication and strict `saw_text=False` isolation on TS pretraining banks), `DystsBuilder` (`williamgilpin/dysts`, equation-family disjoint export), and `FSMBankBuilder` (`langotime/aionoscope-fsm`). Absent backends raise actionable `ImportError` hints.
+*   **Allowlist & staging (`aiono.offline.manifest`, `aiono.offline.staging`)**: Every bank seals shard and companion SHA-256 digests under `manifest_sha256`. Default `load_and_verify_manifest` / `ShardBankReader` refuse `val`, `test`, benchmark-tagged banks, and `saw_text=True` banks. `stage_shard_bank_to_local(src, dst)` stages banks idempotently to local NVMe with single SHA-256 verification and atomic temp-dir rename.
+*   **3-stage decoupled execution (`aiono.datasets.hybrid`, `aiono.processes.shard_pool`)**:
+    1. `HybridBatchPlanner` (pure CPU): deterministic global permutation across DDP ranks guaranteeing zero within-batch and zero cross-rank duplicate rows, with Blake2b `plan_digest` and reuse counters.
+    2. `HybridShardPrefetchDataset` + `make_hybrid_dataloader(..., num_workers>0)`: spawned host-I/O-only workers (`multiprocessing_context="spawn"`, zero CUDA inside workers), coalesced ascending `os.pread` reads from raw float32 `.bin` shards, and main-thread page-locked pinning (`pin_memory=True`).
+    3. `ShardPoolProcessNode` & `build_hybrid_multivariate_pipeline(...)`: verifies digests/allowlists/shapes/finiteness on GPU, applies causal prefix-`H` normalization (`apply_prefix_h_normalization`; opt-out via `normalize_prefix_h=False`), propagates `preloaded_shards` (including exact `50/50` pre-sliced offline batches inside `PackedMixtureNode`), records provenance under `SAMPLES_PREFIX` and `meta["process"]["shard_provenance"]`, and invalidates `oracle_valid=False` downstream of nonlinear couplings, `CovariateEffectsNode`, `CovariateForecastNode`, or `FutureCutoffView`.
+*   **Verification scripts**:
+    *   Matched online-vs-offline artifact probe: `uv run python -m scripts.probe_online_offline_fingerprint --device cuda --num-samples 1024 --batch-size 128 --channels 4 --seq-len 256 --history-len 64 --num-workers 2`.
+    *   3-regime hybrid benchmark (`online_only` vs `offline_only` vs `hybrid_50_50`): `uv run python -m scripts.bench_phase3_hybrid --device cuda --batch-size 256 --channels 4 12 --lengths 512 2048 --history-len 64 --num-workers 2 --run-fingerprint`.
+
+See `examples/15_hybrid_online_offline.py` and matching notebook `examples/15_hybrid_online_offline.ipynb` for a complete runnable walkthrough.
+
 ## PTB-XL SCP Labels (ECGProcess)
 
 `ECGProcess` emits ECG-like event streams labeled with the full PTB-XL SCP code set (71 labels). It produces `LatentState.events` and a multi-label `y["scp"]` (bool [B, 71]). The process meta includes `label_groups` to slice rhythm/diagnostic/form codes, so those heads stay slices over one target tensor rather than separate public label APIs.
@@ -548,7 +569,8 @@ For the stable design rules, rendering paths, and metadata contracts, see `ARCHI
 *   `aiono.views`: Observation transforms (e.g., `ECGLeadsView`, `UnitsAbsoluteView`, `SamplingAggregationView`, `MissingnessView`).
 *   `aiono.kernels`: Signal morphology kernels used by some processes.
 *   `aiono.ptbxl`: SCP taxonomy helpers, phenotype tables, and label samplers.
-*   `aiono.datasets`: Iterable datasets for easy integration with `torch.utils.data.DataLoader`.
+*   `aiono.datasets`: Iterable datasets for online (`SynthBatchIterableDataset`) and 3-stage hybrid (`HybridBatchPlanner`, `HybridShardPrefetchDataset`, `make_hybrid_dataloader`) `torch.utils.data.DataLoader` integration.
+*   `aiono.offline`: Tier-2 offline shard bank manifests, NVMe staging, built-in PyTorch ODE/GP builders, optional lazy adapters (`aiono[offline]`), and `build_shards` CLI.
 *   `examples/`: Top-level example scripts and notebooks.
 
 This documentation provides a starting point for using Aionoscope. For more details on specific modules and their parameters, please refer to the in-code docstrings.

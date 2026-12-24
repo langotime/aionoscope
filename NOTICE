@@ -7,13 +7,14 @@ Version 2.0 (see LICENSE).
 
 Third-Party Notices
 -------------------
-No third-party source code is vendored verbatim in v0.1, Phase 0, Phase 1, or
-Phase 2.
+No third-party source code is vendored verbatim in v0.1, Phase 0, Phase 1,
+Phase 2, or Phase 3.
 
-Phase 1 (Tier-1 Online GPU Core) and Phase 2 (Covariates, Causal Roles &
-Interventions) consist of clean-room PyTorch implementations informed by
-algorithms and designs from the following permissively licensed projects
-(strictly excluding NX-AI/tirex, continuousintelligence/ci, and CauKerV2):
+Phase 1 (Tier-1 Online GPU Core), Phase 2 (Covariates, Causal Roles &
+Interventions), and Phase 3 (Tier-2 Offline Shard Banks & Hybrid Prefetch
+Pipeline) consist of clean-room PyTorch implementations informed by algorithms
+and designs from the following permissively licensed projects (strictly
+excluding NX-AI/tirex, continuousintelligence/ci, and CauKerV2):
 
 - Abel-ai-lab/Simons (pinned commit 6e90b7ed)
   URL: https://github.com/Abel-ai-lab/Simons
@@ -21,30 +22,41 @@ algorithms and designs from the following permissively licensed projects
   Design reference: Spectral GP (batched 7-smooth FFT) and causal FFT ARMA/TSI
   formulations in aiono/processes/gp.py and aiono/processes/stochastic.py;
   recoverable Fourier calendar harmonic structure (enforcing period <= L / 2)
-  inspired by calendar.py in aiono/processes/covariates.py.
+  inspired by calendar.py in aiono/processes/covariates.py; chaotic/physical
+  ODE bank design inspired by mech.py in aiono/offline/ode_bank.py.
   (Chunked exp/log OU scans are replaced with clean-room parallel affine scans
   in aiono/processes/_scan.py.)
+
+- williamgilpin/dysts
+  URL: https://github.com/williamgilpin/dysts
+  License: MIT
+  Design reference: Chaotic ODE family formulations in
+  aiono/offline/ode_bank.py and optional lazy-imported DystsBuilder adapter in
+  aiono/offline/adapters.py (equation-family disjoint split export).
 
 - wwhenxuan/S2Generator (pinned commit e3fc1397)
   URL: https://github.com/wwhenxuan/S2Generator
   License: MIT
   Design reference: Lagged causal DAG coupling structure in
   aiono/processes/coupling.py (CausalLaggedSCMNode replaces whole-series
-  extremum thresholds with prefix-H quantiles and strictly causal integer lags).
+  extremum thresholds with prefix-H quantiles and strictly causal integer lags),
+  and optional lazy-imported SymbolicASTBuilder adapter in
+  aiono/offline/adapters.py (canonical AST deduplication, strictly saw_text=False
+  for TS pretraining shards).
 
 - Nixtla/synforecast (pinned commit 8e13c9b7)
   URL: https://github.com/Nixtla/synforecast
   License: Apache-2.0
   Design reference: Matched covariate driver roles (genuine_driver,
   confounded_proxy, consequence, indirect_cause, independent_decoy) inspired by
-  synforecast/groups/ in aiono/processes/covariates.py. No code is vendored
-  verbatim; tracked also as a permitted donor reference for upcoming Phase 3
-  offline multivariate/count generators.
+  synforecast/groups/ in aiono/processes/covariates.py, and optional
+  lazy-imported SynForecastRustBuilder adapter in aiono/offline/adapters.py
+  (Hawkes, INAR, Multiplicative ETS, and VARX with VARXTruth oracle metadata).
 
 - automl/TempoPFN & birla-ai-labs/mix-dont-pick
   URLs: https://github.com/automl/TempoPFN, https://github.com/birla-ai-labs/mix-dont-pick
   License: Apache-2.0
-  Tracked as permitted Apache-2.0 design references (no code ported in Phase 1).
+  Tracked as permitted Apache-2.0 design references (no code ported in v2).
 
 - SpikeEventNode (aiono/processes/stochastic.py) is written clean-room without
   copying code from CauKerV2 and without global robust_normalize.
