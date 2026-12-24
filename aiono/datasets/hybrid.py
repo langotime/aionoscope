@@ -117,6 +117,15 @@ class HybridBatchPlan:
         }
 
 
+def _stable_str_seed_id(*parts: str) -> int:
+    hasher = hashlib.blake2b(digest_size=8)
+    for text in parts:
+        raw = text.encode("utf-8")
+        hasher.update(struct.pack("<Q", len(raw)))
+        hasher.update(raw)
+    return int.from_bytes(hasher.digest(), "little") & ((1 << 63) - 1)
+
+
 class HybridBatchPlanner:
     """Pure-CPU deterministic planner guaranteeing zero within-batch and cross-rank duplicates.
 
@@ -183,9 +192,7 @@ class HybridBatchPlanner:
             return cached
         perm_seed = rng_derive_seed(
             self.master_seed,
-            "hybrid_perm",
-            self.node_path,
-            self.manifest.manifest_sha256,
+            _stable_str_seed_id("hybrid_perm", self.node_path, self.manifest.manifest_sha256),
             epoch,
             cycle,
         )
@@ -219,9 +226,7 @@ class HybridBatchPlanner:
         else:
             crop_seed = rng_derive_seed(
                 self.master_seed,
-                "hybrid_crop",
-                self.node_path,
-                self.manifest.manifest_sha256,
+                _stable_str_seed_id("hybrid_crop", self.node_path, self.manifest.manifest_sha256),
                 epoch,
                 global_batch_id,
             )
