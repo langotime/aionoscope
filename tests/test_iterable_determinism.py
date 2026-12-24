@@ -98,7 +98,8 @@ def test_dataloader_worker_count_invariance_and_max_batches() -> None:
             max_batches=max_batches,
             epoch=1,
         )
-        loader = DataLoader(dataset, batch_size=None, num_workers=num_workers)
+        loader_kwargs = {"multiprocessing_context": "spawn"} if num_workers > 0 else {}
+        loader = DataLoader(dataset, batch_size=None, num_workers=num_workers, **loader_kwargs)
         batches = _collect_by_global_id(loader)
         assert len(batches) == max_batches
         assert sorted(batches.keys()) == list(range(max_batches))
@@ -153,6 +154,7 @@ def test_ddp_rank_disjointness_and_checkpoint_resume() -> None:
             ),
             batch_size=None,
             num_workers=2,
+            multiprocessing_context="spawn",
         )
     )
     rank1 = _collect_by_global_id(
@@ -168,6 +170,7 @@ def test_ddp_rank_disjointness_and_checkpoint_resume() -> None:
             ),
             batch_size=None,
             num_workers=2,
+            multiprocessing_context="spawn",
         )
     )
     assert set(rank0.keys()).isdisjoint(set(rank1.keys()))
@@ -188,6 +191,7 @@ def test_ddp_rank_disjointness_and_checkpoint_resume() -> None:
             ),
             batch_size=None,
             num_workers=2,
+            multiprocessing_context="spawn",
         )
     )
     assert sorted(resumed.keys()) == [6, 8]

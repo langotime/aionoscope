@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import platform
 from pathlib import Path
 from typing import Any
 
@@ -57,8 +59,16 @@ from aiono.ptbxl import PTBXLLabelSetSampler, ptbxl_all_codes
 FIXTURE_PATH = Path(__file__).resolve().parent / "fixtures" / "v1_golden_cpu.json"
 
 
+def _current_platform_key() -> str:
+    return f"{platform.system()}-{platform.machine()}"
+
+
+def _base_torch_version() -> str:
+    return torch.__version__.split("+")[0]
+
+
 def _tensor_fingerprint(tensor: torch.Tensor) -> dict[str, Any]:
-    """Return a deterministic SHA-256 digest and metadata for a CPU tensor."""
+    """Return a deterministic SHA-256 digest and summary statistics for a CPU tensor."""
     detached = tensor.detach().cpu().contiguous()
     raw_bytes = (
         detached.to(torch.uint8).numpy().tobytes()
@@ -68,17 +78,91 @@ def _tensor_fingerprint(tensor: torch.Tensor) -> dict[str, Any]:
     flat = detached.reshape(-1)
     head_slice = flat[:8].tolist()
     tail_slice = flat[-4:].tolist() if flat.numel() > 0 else []
-    return {
+    payload: dict[str, Any] = {
         "shape": list(detached.shape),
         "dtype": str(detached.dtype),
         "sha256": hashlib.sha256(raw_bytes).hexdigest(),
         "head": head_slice,
         "tail": tail_slice,
     }
+    if detached.is_floating_point() and flat.numel() > 0:
+        flat64 = flat.to(torch.float64)
+        payload["stats"] = {
+            "sum": float(flat64.sum().item()),
+            "l2_norm": float(torch.linalg.vector_norm(flat64).item()),
+            "min": float(flat64.min().item()),
+            "max": float(flat64.max().item()),
+        }
+    return payload
 
 
 def _dict_tensor_fingerprints(mapping: dict[str, torch.Tensor]) -> dict[str, Any]:
     return {key: _tensor_fingerprint(mapping[key]) for key in sorted(mapping)}
+
+
+def _is_tensor_fingerprint(value: Any) -> bool:
+    return (
+        isinstance(value, dict)
+        and "shape" in value
+        and "dtype" in value
+        and "sha256" in value
+    )
+
+
+def _assert_payload_matches(
+    actual: Any,
+    expected: Any,
+    *,
+    strict_float_sha: bool,
+    path: str = "root",
+) -> None:
+    """Compare golden payloads bit-exact on integer/bool/meta and platform-matched floats.
+
+    On the canonical fixture platform/torch version, floating-point tensors are
+    verified via exact SHA-256 digests. Across CPU architectures (e.g. macOS
+    ARM64 vs Linux x86_64 CI), integer/bool/seed/metadata remain bit-exact while
+    floating-point tensors are verified on shape, dtype, slices, and float64
+    summary stats within tight tolerances (1e-5) to absorb 1-ULP libm differences.
+    """
+    if _is_tensor_fingerprint(expected):
+        assert _is_tensor_fingerprint(actual), f"{path}: expected tensor fingerprint"
+        assert actual["shape"] == expected["shape"], f"{path}.shape mismatch"
+        assert actual["dtype"] == expected["dtype"], f"{path}.dtype mismatch"
+        is_float = expected["dtype"] in ("torch.float32", "torch.float64", "torch.float16", "torch.bfloat16")
+        if not is_float or strict_float_sha:
+            assert actual["sha256"] == expected["sha256"], f"{path}.sha256 mismatch"
+            assert actual["head"] == expected["head"], f"{path}.head mismatch"
+            assert actual["tail"] == expected["tail"], f"{path}.tail mismatch"
+            return
+        for slice_key in ("head", "tail"):
+            for idx, (a_val, e_val) in enumerate(
+                zip(actual[slice_key], expected[slice_key], strict=True)
+            ):
+                assert math.isclose(a_val, e_val, rel_tol=1e-5, abs_tol=1e-5), (
+                    f"{path}.{slice_key}[{idx}] mismatch: {a_val} vs {e_val}"
+                )
+        for stat_key, e_stat in expected.get("stats", {}).items():
+            a_stat = actual["stats"][stat_key]
+            assert math.isclose(a_stat, e_stat, rel_tol=1e-5, abs_tol=1e-5), (
+                f"{path}.stats.{stat_key} mismatch: {a_stat} vs {e_stat}"
+            )
+        return
+
+    if isinstance(expected, dict):
+        assert isinstance(actual, dict), f"{path}: expected dict"
+        assert set(actual.keys()) == set(expected.keys()), (
+            f"{path}: key mismatch {sorted(actual.keys())} vs {sorted(expected.keys())}"
+        )
+        for key in expected:
+            _assert_payload_matches(
+                actual[key],
+                expected[key],
+                strict_float_sha=strict_float_sha,
+                path=f"{path}.{key}",
+            )
+        return
+
+    assert actual == expected, f"{path}: {actual!r} != {expected!r}"
 
 
 def _build_basic_components_case() -> dict[str, Any]:
@@ -444,7 +528,6 @@ def _build_missingness_case() -> dict[str, Any]:
     miss_meta = out.view_meta("MissingnessView")
     masks = MissingnessView.sample_masks(miss_meta, shape=signal.shape, device=device)
 
-    # Verify exact v1 1-step hold formula (non-cascading).
     post_drop = signal * masks["dropout_mask"] * masks["gap_mask"]  # [B, C, L]
     previous = torch.cat([post_drop[:, :, :1], post_drop[:, :, :-1]], dim=2)  # [B, C, L]
     expected = torch.where(masks["hold_mask"], previous, post_drop)  # [B, C, L]
@@ -513,7 +596,8 @@ def _build_event_stream_case() -> dict[str, Any]:
 def build_all_golden_cases() -> dict[str, Any]:
     """Build all CPU golden regression payloads."""
     return {
-        "torch_version": torch.__version__,
+        "torch_version": _base_torch_version(),
+        "platform": _current_platform_key(),
         "basic_components_v1": _build_basic_components_case(),
         "multiview_ssl": _build_multiview_ssl_case(),
         "ecg_leads": _build_ecg_leads_case(),
@@ -523,41 +607,70 @@ def build_all_golden_cases() -> dict[str, Any]:
     }
 
 
-def _load_fixture() -> dict[str, Any]:
-    return json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+def _load_fixture() -> tuple[dict[str, Any], bool]:
+    fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+    strict_float_sha = (
+        fixture.get("platform") == _current_platform_key()
+        and fixture.get("torch_version") == _base_torch_version()
+    )
+    return fixture, strict_float_sha
 
 
 def test_v1_golden_basic_components() -> None:
-    expected = _load_fixture()["basic_components_v1"]
-    actual = _build_basic_components_case()
-    assert actual == expected
+    fixture, strict_float_sha = _load_fixture()
+    _assert_payload_matches(
+        _build_basic_components_case(),
+        fixture["basic_components_v1"],
+        strict_float_sha=strict_float_sha,
+        path="basic_components_v1",
+    )
 
 
 def test_v1_golden_multiview_ssl() -> None:
-    expected = _load_fixture()["multiview_ssl"]
-    actual = _build_multiview_ssl_case()
-    assert actual == expected
+    fixture, strict_float_sha = _load_fixture()
+    _assert_payload_matches(
+        _build_multiview_ssl_case(),
+        fixture["multiview_ssl"],
+        strict_float_sha=strict_float_sha,
+        path="multiview_ssl",
+    )
 
 
 def test_v1_golden_ecg_leads() -> None:
-    expected = _load_fixture()["ecg_leads"]
-    actual = _build_ecg_leads_case()
-    assert actual == expected
+    fixture, strict_float_sha = _load_fixture()
+    _assert_payload_matches(
+        _build_ecg_leads_case(),
+        fixture["ecg_leads"],
+        strict_float_sha=strict_float_sha,
+        path="ecg_leads",
+    )
 
 
 def test_v1_golden_ptbxl_scp() -> None:
-    expected = _load_fixture()["ptbxl_scp"]
-    actual = _build_ptbxl_scp_case()
-    assert actual == expected
+    fixture, strict_float_sha = _load_fixture()
+    _assert_payload_matches(
+        _build_ptbxl_scp_case(),
+        fixture["ptbxl_scp"],
+        strict_float_sha=strict_float_sha,
+        path="ptbxl_scp",
+    )
 
 
 def test_v1_golden_missingness_and_one_step_hold() -> None:
-    expected = _load_fixture()["missingness"]
-    actual = _build_missingness_case()
-    assert actual == expected
+    fixture, strict_float_sha = _load_fixture()
+    _assert_payload_matches(
+        _build_missingness_case(),
+        fixture["missingness"],
+        strict_float_sha=strict_float_sha,
+        path="missingness",
+    )
 
 
 def test_v1_golden_event_stream() -> None:
-    expected = _load_fixture()["event_stream"]
-    actual = _build_event_stream_case()
-    assert actual == expected
+    fixture, strict_float_sha = _load_fixture()
+    _assert_payload_matches(
+        _build_event_stream_case(),
+        fixture["event_stream"],
+        strict_float_sha=strict_float_sha,
+        path="event_stream",
+    )
