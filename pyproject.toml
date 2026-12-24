@@ -10,6 +10,14 @@ dependencies = [
     "pytest>=7.0",
 ]
 
+[project.optional-dependencies]
+# Optional Tier-2 offline shard tooling (zero core dependency bloat).
+# Third-party builders (synforecast, dysts, s2generator, aionoscope-fsm) are
+# lazy-imported in aiono/offline/adapters.py with actionable install hints.
+offline = [
+    "numpy>=1.26",
+]
+
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
