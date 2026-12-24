@@ -1,3 +1,8 @@
+from .artifacts import (
+    CorrelatedDropoutView,
+    DiscretizationView,
+    PersistentSampleHoldView,
+)
 from .base import View, ViewChain
 from .dense import DenseLatentView
 from .ecg_leads import ECGLeadsView
@@ -37,8 +42,10 @@ __all__ = [
     "ClippingView",
     "ECGLeadsView",
     "ColoredNoiseView",
+    "CorrelatedDropoutView",
     "DampedSineWaveView",
     "DenseLatentView",
+    "DiscretizationView",
     "ExponentialTrendView",
     "EventImpulseView",
     "EventRenderView",
@@ -50,6 +57,7 @@ __all__ = [
     "LogTrendView",
     "MissingnessView",
     "NormalizeView",
+    "PersistentSampleHoldView",
     "PiecewiseLinearTrendView",
     "QuadraticTrendView",
     "RandomWalkNoiseView",

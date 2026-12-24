@@ -49,7 +49,8 @@ The library is built around a unidirectional flow:
 *   **Per-sample component mixing**: Processes can write `LatentState.meta["enabled"][key]` masks (`bool[B]`) and component Views can gate themselves with `enabled_key=...`, so a single static `ViewChain` can produce heterogeneous 1/2/3/... component mixtures without branching pipelines (including mixed component counts within one batch via `EnableComponentsNode(num_enabled=...)`).
 *   **Multi-event rendering**: `EventRenderView` materializes simple event types by summing over events, so mixtures like “spike + gaussian bump + trend” remain straightforward and reproducible.
 *   **Multivariate v2 contracts (Phase 0)**: `ChannelContract`, `ModelInput`, `DenseLatentView`, `PackedMixtureNode`, and multi-worker deterministic `SynthBatchIterableDataset` (a v2 counter-seeded stream-order change relative to v0.1) enable variable-channel, covariate-aware generators while keeping single-call `aiono_basic_components/v1` generation strictly frozen (protected by golden CPU regression tests).
-*   **Licensing**: Licensed under Apache-2.0 (`LICENSE`) with a root `NOTICE` file prepared for Phase 1–3 third-party attributions.
+*   **Tier-1 Online GPU Core (Phase 1)**: Pure-PyTorch `H + L` root mixture (`build_tier1_root_mixture` — 14 families spanning spectral GP / Davies-Harte fGn/fBm, FFT ARMA/SARIMA, TSI, regime-switching OU, GARCH/GJR-GARCH, SV/EGARCH, ETS, Merton/Kou jumps, heavy tails, changepoints, spikes, non-sinusoidal waves, counter resets, and multiphasic pulses), causal multivariate couplings (`LinearFactorCouplingNode`, `FunctionalCouplingNode`, `CausalLaggedSCMNode`, `CointegrationCouplingNode`, `RegimeCouplingNode`, `HistoryCropNode`), and observation artifact views (`CorrelatedDropoutView`, `PersistentSampleHoldView`, `DiscretizationView`).
+*   **Licensing**: Licensed under Apache-2.0 (`LICENSE`) with a root `NOTICE` file recording Phase 1 clean-room design references.
 *   **Modular**: Components are composable `nn.Module`s.
 
 ## Why These Features Exist
@@ -87,6 +88,7 @@ For imbalanced **k-hot mixtures** (`num_enabled > 1`), see `examples/08_imbalanc
 *   `examples/08_imbalanced_mixtures.py`: imbalanced k-hot mixtures via `component_order`.
 *   `examples/09_ptbxl_rhythm_12.py`, `examples/10_ptbxl_form_19.py`, `examples/11_ptbxl_diagnostic_44.py`: PTB-XL rhythm/form/diagnostic slices over the same `y["scp"]` tensor.
 *   `examples/12_multivariate_contract.py`: v2 multivariate `PackedMixtureNode` + `DenseLatentView` + `ChannelContract` + `ModelInput` + multi-worker `SynthBatchIterableDataset`.
+*   `examples/13_tier1_gpu_multivariate.py`: Phase 1 Tier-1 online GPU root mixture + causal couplings + `HistoryCropNode` + artifact views.
 
 ## Installation
 

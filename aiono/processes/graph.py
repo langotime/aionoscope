@@ -137,7 +137,7 @@ def _clone_data_value(value: Any) -> Any:
     if isinstance(value, torch.Tensor):
         return value.detach().clone() if value.requires_grad else value.clone()
     if isinstance(value, ChannelContract):
-        return ChannelContract(
+        return ChannelContract._construct_unchecked(
             channel_mask=value.channel_mask.clone(),
             target_mask=value.target_mask.clone(),
             known_future_mask=value.known_future_mask.clone(),
@@ -454,7 +454,7 @@ def _scatter_values(
             obs_mask[row_indices] = val.obs_mask
             origin[row_indices] = val.origin
             future_cutoff[row_indices] = val.future_cutoff
-        return ChannelContract(
+        return ChannelContract._construct_unchecked(
             channel_mask=channel_mask,
             target_mask=target_mask,
             known_future_mask=known_future_mask,
@@ -1169,6 +1169,7 @@ class PackedMixtureNode(ProcessOp):
         trace_entries = merged_meta.setdefault("trace_seeds", [])
         family_counts: dict[str, int] = {}
         family_seeds: dict[str, int] = {}
+        family_meta: dict[str, dict[str, Any]] = {}
         parent_label_names = (
             dict(state.meta["label_names"])
             if isinstance(state.meta.get("label_names"), dict)
@@ -1315,6 +1316,15 @@ class PackedMixtureNode(ProcessOp):
                     new_family_label_names[key] = _clone_meta_value(names)
 
             trace_entries.extend(_new_trace_entries(state.meta, candidate.meta))
+            provenance_payload: dict[str, Any] = {}
+            for prov_key in ("causal_dag", "cointegration", "regime_coupling", "tier1_params"):
+                if prov_key in candidate.meta and prov_key not in state.meta:
+                    provenance_payload[prov_key] = _clone_meta_value(candidate.meta[prov_key])
+            if provenance_payload:
+                family_meta[family_name] = {
+                    "row_indices": row_indices,
+                    **provenance_payload,
+                }
 
         if new_family_label_names:
             merged_meta.setdefault("label_names", {}).update(new_family_label_names)
@@ -1343,11 +1353,14 @@ class PackedMixtureNode(ProcessOp):
         merged_meta["family_counts"] = family_counts
         merged_meta["family_seeds"] = family_seeds
         merged_meta.setdefault("packed_mixture_keys", []).append(self.family_key)
-        merged_meta.setdefault("packed_mixtures", {})[self.family_key] = {
+        packed_entry: dict[str, Any] = {
             "family_names": list(self.family_names),
             "family_counts": family_counts,
             "family_seeds": family_seeds,
         }
+        if family_meta:
+            packed_entry["family_meta"] = family_meta
+        merged_meta.setdefault("packed_mixtures", {})[self.family_key] = packed_entry
 
         return ProcessState(
             batch_size=batch_size,

@@ -7,11 +7,38 @@ Version 2.0 (see LICENSE).
 
 Third-Party Notices
 -------------------
-No third-party source code is vendored in v0.1 / Phase 0.
+No third-party source code is vendored verbatim in v0.1, Phase 0, or Phase 1.
 
-When Phases 1-3 vendor, port, or adapt Apache-2.0 or MIT-licensed third-party
-components, record each component below with:
-- Component / project name and upstream URL
-- Copyright notice
-- License identifier (Apache-2.0 / MIT) and required notice text
-- Files affected in this repository
+Phase 1 (Tier-1 Online GPU Core) consists of clean-room PyTorch implementations
+informed by algorithms and designs from the following permissively licensed
+projects (strictly excluding NX-AI/tirex, continuousintelligence/ci, and
+CauKerV2):
+
+- Abel-ai-lab/Simons (pinned commit 6e90b7ed)
+  URL: https://github.com/Abel-ai-lab/Simons
+  License: Apache-2.0
+  Design reference: Spectral GP (batched 7-smooth FFT) and causal FFT ARMA/TSI
+  formulations in aiono/processes/gp.py and aiono/processes/stochastic.py.
+  (Chunked exp/log OU scans are replaced with clean-room parallel affine scans
+  in aiono/processes/_scan.py.)
+
+- wwhenxuan/S2Generator (pinned commit e3fc1397)
+  URL: https://github.com/wwhenxuan/S2Generator
+  License: MIT
+  Design reference: Lagged causal DAG coupling structure in
+  aiono/processes/coupling.py (CausalLaggedSCMNode replaces whole-series
+  extremum thresholds with prefix-H quantiles and strictly causal integer lags).
+
+- Nixtla/synforecast (pinned commit 8e13c9b7)
+  URL: https://github.com/Nixtla/synforecast
+  License: Apache-2.0
+  Tracked as a permitted Apache-2.0 donor reference for upcoming Phase 2/3
+  offline multivariate/count generators (no code ported in Phase 1).
+
+- automl/TempoPFN & birla-ai-labs/mix-dont-pick
+  URLs: https://github.com/automl/TempoPFN, https://github.com/birla-ai-labs/mix-dont-pick
+  License: Apache-2.0
+  Tracked as permitted Apache-2.0 design references (no code ported in Phase 1).
+
+- SpikeEventNode (aiono/processes/stochastic.py) is written clean-room without
+  copying code from CauKerV2 and without global robust_normalize.

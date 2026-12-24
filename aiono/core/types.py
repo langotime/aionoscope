@@ -113,28 +113,64 @@ class ChannelContract:
                     f"channel_mask device {device}."
                 )
 
-        if torch.any(self.target_mask & ~self.channel_mask):
-            raise ValueError("ChannelContract.target_mask must be a subset of channel_mask.")
-        if torch.any(self.known_future_mask & ~self.channel_mask):
-            raise ValueError(
-                "ChannelContract.known_future_mask must be a subset of channel_mask."
-            )
-        if torch.any(self.target_mask & self.known_future_mask):
-            raise ValueError(
-                "ChannelContract.known_future_mask must be disjoint from target_mask."
-            )
-
+        # Fuse invariant checks into a single host-device synchronization on CUDA.
         seq_len = self.obs_mask.shape[2]
-        if self.origin.numel() > 0 and torch.any((self.origin < 0) | (self.origin > seq_len)):
-            raise ValueError(
-                f"ChannelContract.origin values must lie in [0, {seq_len}]."
-            )
-        if self.future_cutoff.numel() > 0 and torch.any(
-            (self.future_cutoff < 0) | (self.future_cutoff > seq_len)
-        ):
-            raise ValueError(
-                f"ChannelContract.future_cutoff values must lie in [0, {seq_len}]."
-            )
+        bad_target = torch.any(self.target_mask & ~self.channel_mask)
+        bad_known = torch.any(self.known_future_mask & ~self.channel_mask)
+        bad_disjoint = torch.any(self.target_mask & self.known_future_mask)
+        if self.origin.numel() > 0:
+            bad_origin = torch.any((self.origin < 0) | (self.origin > seq_len))
+        else:
+            bad_origin = torch.tensor(False, dtype=torch.bool, device=device)
+        if self.future_cutoff.numel() > 0:
+            bad_cutoff = torch.any((self.future_cutoff < 0) | (self.future_cutoff > seq_len))
+        else:
+            bad_cutoff = torch.tensor(False, dtype=torch.bool, device=device)
+
+        flags = torch.stack([bad_target, bad_known, bad_disjoint, bad_origin, bad_cutoff])
+        if torch.any(flags):
+            flag_list = flags.tolist()
+            if flag_list[0]:
+                raise ValueError("ChannelContract.target_mask must be a subset of channel_mask.")
+            if flag_list[1]:
+                raise ValueError(
+                    "ChannelContract.known_future_mask must be a subset of channel_mask."
+                )
+            if flag_list[2]:
+                raise ValueError(
+                    "ChannelContract.known_future_mask must be disjoint from target_mask."
+                )
+            if flag_list[3]:
+                raise ValueError(
+                    f"ChannelContract.origin values must lie in [0, {seq_len}]."
+                )
+            if flag_list[4]:
+                raise ValueError(
+                    f"ChannelContract.future_cutoff values must lie in [0, {seq_len}]."
+                )
+
+    @classmethod
+    def _construct_unchecked(
+        cls,
+        *,
+        channel_mask: torch.Tensor,
+        target_mask: torch.Tensor,
+        known_future_mask: torch.Tensor,
+        is_binary: torch.Tensor,
+        obs_mask: torch.Tensor,
+        origin: torch.Tensor,
+        future_cutoff: torch.Tensor,
+    ) -> ChannelContract:
+        """Internal constructor bypassing ``__post_init__`` sync checks for already-valid tensors."""
+        instance = object.__new__(cls)
+        object.__setattr__(instance, "channel_mask", channel_mask)
+        object.__setattr__(instance, "target_mask", target_mask)
+        object.__setattr__(instance, "known_future_mask", known_future_mask)
+        object.__setattr__(instance, "is_binary", is_binary)
+        object.__setattr__(instance, "obs_mask", obs_mask)
+        object.__setattr__(instance, "origin", origin)
+        object.__setattr__(instance, "future_cutoff", future_cutoff)
+        return instance
 
     def replace(
         self,
@@ -148,16 +184,50 @@ class ChannelContract:
         future_cutoff: torch.Tensor | None = None,
     ) -> ChannelContract:
         """Return a validated copy with selected fields replaced."""
+        next_channel = self.channel_mask if channel_mask is None else channel_mask
+        next_target = self.target_mask if target_mask is None else target_mask
+        next_known = (
+            self.known_future_mask if known_future_mask is None else known_future_mask
+        )
+        next_binary = self.is_binary if is_binary is None else is_binary
+        next_obs = self.obs_mask if obs_mask is None else obs_mask
+        next_origin = self.origin if origin is None else origin
+        next_cutoff = self.future_cutoff if future_cutoff is None else future_cutoff
+
+        # Fast path when only is_binary/obs_mask change with matching shape, dtype, and device.
+        if (
+            channel_mask is None
+            and target_mask is None
+            and known_future_mask is None
+            and origin is None
+            and future_cutoff is None
+            and isinstance(next_binary, torch.Tensor)
+            and isinstance(next_obs, torch.Tensor)
+            and next_binary.dtype == torch.bool
+            and next_obs.dtype == torch.bool
+            and next_binary.shape == self.is_binary.shape
+            and next_obs.shape == self.obs_mask.shape
+            and next_binary.device == self.channel_mask.device
+            and next_obs.device == self.channel_mask.device
+        ):
+            return self._construct_unchecked(
+                channel_mask=next_channel,
+                target_mask=next_target,
+                known_future_mask=next_known,
+                is_binary=next_binary,
+                obs_mask=next_obs,
+                origin=next_origin,
+                future_cutoff=next_cutoff,
+            )
+
         return ChannelContract(
-            channel_mask=self.channel_mask if channel_mask is None else channel_mask,
-            target_mask=self.target_mask if target_mask is None else target_mask,
-            known_future_mask=(
-                self.known_future_mask if known_future_mask is None else known_future_mask
-            ),
-            is_binary=self.is_binary if is_binary is None else is_binary,
-            obs_mask=self.obs_mask if obs_mask is None else obs_mask,
-            origin=self.origin if origin is None else origin,
-            future_cutoff=self.future_cutoff if future_cutoff is None else future_cutoff,
+            channel_mask=next_channel,
+            target_mask=next_target,
+            known_future_mask=next_known,
+            is_binary=next_binary,
+            obs_mask=next_obs,
+            origin=next_origin,
+            future_cutoff=next_cutoff,
         )
 
     def slice_batch(self, indices: torch.Tensor | slice) -> ChannelContract:
@@ -182,7 +252,7 @@ class ChannelContract:
                 "ChannelContract.slice_batch expects a 1-D torch.Tensor or slice, "
                 f"got {type(indices).__name__}."
             )
-        return ChannelContract(
+        return self._construct_unchecked(
             channel_mask=self.channel_mask[indices],  # [B', C]
             target_mask=self.target_mask[indices],  # [B', C]
             known_future_mask=self.known_future_mask[indices],  # [B', C]
@@ -229,7 +299,7 @@ class ChannelContract:
             if value <= 0:
                 raise ValueError(f"{name} must be positive, got {value}.")
         target_device = torch.device(device)
-        return cls(
+        return cls._construct_unchecked(
             channel_mask=torch.ones((batch_size, channels), dtype=torch.bool, device=target_device),
             target_mask=torch.ones((batch_size, channels), dtype=torch.bool, device=target_device),
             known_future_mask=torch.zeros(
