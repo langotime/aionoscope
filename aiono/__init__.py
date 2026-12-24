@@ -24,14 +24,24 @@ from .benchmarks import (
     UniformRange,
     resolve_aiono_basic_components_periodic_contract,
 )
-from .core.types import LatentState, Observation
+from .core.types import ChannelContract, LatentState, ModelInput, Observation
 from .kernels.pqrst import make_pqrst_kernel_bank, pqrst_kernel_size
 from .kernels.ptbxl import make_ptbxl_kernel_bank, ptbxl_kernel_size
 from .processes.curriculum import CurriculumProcess
 from .processes.constant import ConstantLatentNode, ConstantProcess
 from .processes.ecg import ECGProcess, ECGRhythmParams, ECGMorphologyParams
 from .processes.pulse_train import PulseTrainProcess
-from .processes.graph import ProcessChain, ProcessGraph, ProcessOp, ProcessState, Scope, Seq, Switch, Parallel
+from .processes.graph import (
+    PackedMixtureNode,
+    Parallel,
+    ProcessChain,
+    ProcessGraph,
+    ProcessOp,
+    ProcessState,
+    Scope,
+    Seq,
+    Switch,
+)
 from .processes.nodes import (
     DedupeEventsNode,
     EnableComponentsNode,
@@ -49,6 +59,7 @@ from .processes.nodes import (
     UnionEventsNode,
 )
 from .processes.trend_season import TrendSeasonAnomalyProcess
+from .views.dense import DenseLatentView
 from .views.ecg_leads import ECGLeadsView
 from .views.events import EventImpulseView, EventStreamView, KernelConvView
 from .views.events_basic import EventRenderView
@@ -86,6 +97,7 @@ __all__ = [
     "BaselineWanderView",
     "BernoulliSampler",
     "CategoricalSampler",
+    "ChannelContract",
     "ChirpView",
     "ChoiceSampler",
     "ClippingView",
@@ -96,6 +108,7 @@ __all__ = [
     "CurriculumProcess",
     "CurriculumSchedule",
     "DampedSineWaveView",
+    "DenseLatentView",
     "ECGProcess",
     "ECGRhythmParams",
     "ECGMorphologyParams",
@@ -120,7 +133,9 @@ __all__ = [
     "LatentState",
     "MissingnessView",
     "MapTypeNode",
+    "ModelInput",
     "NormalSampler",
+    "PackedMixtureNode",
     "Parallel",
     "NormalizeView",
     "Observation",

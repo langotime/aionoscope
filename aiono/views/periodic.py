@@ -9,7 +9,7 @@ from ..core.samplers import ConstantSampler, SamplerLike, sampler_from_value, sa
 from ..core.rng import rng_make_generator
 from ..core.types import LatentState, Observation
 from ._enabled import views_resolve_enabled_mask
-from ._signal import views_extract_signal
+from ._signal import views_extract_contract, views_extract_signal, views_invalidate_binary
 from .base import View
 
 
@@ -79,6 +79,7 @@ class SineWaveView(View):
         rng: torch.Generator | None = None,
     ) -> Observation:
         signal, labels, process_meta = views_extract_signal(input_state, name="SineWaveView")
+        contract = views_extract_contract(input_state, signal, name="SineWaveView")
         if signal.shape[2] != self.seq_len:
             raise ValueError(
                 "SineWaveView seq_len mismatch. "
@@ -95,7 +96,7 @@ class SineWaveView(View):
         )  # [B]
         if self.enabled_key is not None and not _enabled_any(enabled_mask):
             meta = {"view": "SineWaveView", "enabled_key": self.enabled_key, "process": process_meta}
-            return Observation(x=signal, y=labels, meta=meta)
+            return Observation(x=signal, y=labels, meta=meta, contract=contract)
 
         sample_rate_hz = _require_sample_rate_hz(process_meta, name="SineWaveView")
         t_sec = self.sample_idx / sample_rate_hz  # [1, 1, L]
@@ -167,7 +168,10 @@ class SineWaveView(View):
             "spec": spec,
             "process": process_meta,
         }
-        return Observation(x=observed_signal, y=labels, meta=meta)
+        output_contract = views_invalidate_binary(
+            contract, enabled_mask if self.enabled_key is not None else True
+        )
+        return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
 class TriangleWaveView(View):
@@ -204,6 +208,7 @@ class TriangleWaveView(View):
         rng: torch.Generator | None = None,
     ) -> Observation:
         signal, labels, process_meta = views_extract_signal(input_state, name="TriangleWaveView")
+        contract = views_extract_contract(input_state, signal, name="TriangleWaveView")
         if signal.shape[2] != self.seq_len:
             raise ValueError(
                 "TriangleWaveView seq_len mismatch. "
@@ -220,7 +225,7 @@ class TriangleWaveView(View):
         )  # [B]
         if self.enabled_key is not None and not _enabled_any(enabled_mask):
             meta = {"view": "TriangleWaveView", "enabled_key": self.enabled_key, "process": process_meta}
-            return Observation(x=signal, y=labels, meta=meta)
+            return Observation(x=signal, y=labels, meta=meta, contract=contract)
 
         sample_rate_hz = _require_sample_rate_hz(process_meta, name="TriangleWaveView")
         t_sec = self.sample_idx / sample_rate_hz  # [1, 1, L]
@@ -291,7 +296,10 @@ class TriangleWaveView(View):
             "spec": spec,
             "process": process_meta,
         }
-        return Observation(x=observed_signal, y=labels, meta=meta)
+        output_contract = views_invalidate_binary(
+            contract, enabled_mask if self.enabled_key is not None else True
+        )
+        return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
 class SawtoothWaveView(View):
@@ -328,6 +336,7 @@ class SawtoothWaveView(View):
         rng: torch.Generator | None = None,
     ) -> Observation:
         signal, labels, process_meta = views_extract_signal(input_state, name="SawtoothWaveView")
+        contract = views_extract_contract(input_state, signal, name="SawtoothWaveView")
         if signal.shape[2] != self.seq_len:
             raise ValueError(
                 "SawtoothWaveView seq_len mismatch. "
@@ -344,7 +353,7 @@ class SawtoothWaveView(View):
         )  # [B]
         if self.enabled_key is not None and not _enabled_any(enabled_mask):
             meta = {"view": "SawtoothWaveView", "enabled_key": self.enabled_key, "process": process_meta}
-            return Observation(x=signal, y=labels, meta=meta)
+            return Observation(x=signal, y=labels, meta=meta, contract=contract)
 
         sample_rate_hz = _require_sample_rate_hz(process_meta, name="SawtoothWaveView")
         t_sec = self.sample_idx / sample_rate_hz  # [1, 1, L]
@@ -415,7 +424,10 @@ class SawtoothWaveView(View):
             "spec": spec,
             "process": process_meta,
         }
-        return Observation(x=observed_signal, y=labels, meta=meta)
+        output_contract = views_invalidate_binary(
+            contract, enabled_mask if self.enabled_key is not None else True
+        )
+        return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
 class SquareWaveView(View):
@@ -454,6 +466,7 @@ class SquareWaveView(View):
         rng: torch.Generator | None = None,
     ) -> Observation:
         signal, labels, process_meta = views_extract_signal(input_state, name="SquareWaveView")
+        contract = views_extract_contract(input_state, signal, name="SquareWaveView")
         if signal.shape[2] != self.seq_len:
             raise ValueError(
                 "SquareWaveView seq_len mismatch. "
@@ -470,7 +483,7 @@ class SquareWaveView(View):
         )  # [B]
         if self.enabled_key is not None and not _enabled_any(enabled_mask):
             meta = {"view": "SquareWaveView", "enabled_key": self.enabled_key, "process": process_meta}
-            return Observation(x=signal, y=labels, meta=meta)
+            return Observation(x=signal, y=labels, meta=meta, contract=contract)
 
         sample_rate_hz = _require_sample_rate_hz(process_meta, name="SquareWaveView")
         t_sec = self.sample_idx / sample_rate_hz  # [1, 1, L]
@@ -554,7 +567,10 @@ class SquareWaveView(View):
             "spec": spec,
             "process": process_meta,
         }
-        return Observation(x=observed_signal, y=labels, meta=meta)
+        output_contract = views_invalidate_binary(
+            contract, enabled_mask if self.enabled_key is not None else True
+        )
+        return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
 class ChirpView(View):
@@ -593,6 +609,7 @@ class ChirpView(View):
         rng: torch.Generator | None = None,
     ) -> Observation:
         signal, labels, process_meta = views_extract_signal(input_state, name="ChirpView")
+        contract = views_extract_contract(input_state, signal, name="ChirpView")
         if signal.shape[2] != self.seq_len:
             raise ValueError(
                 "ChirpView seq_len mismatch. "
@@ -609,7 +626,7 @@ class ChirpView(View):
         )  # [B]
         if self.enabled_key is not None and not _enabled_any(enabled_mask):
             meta = {"view": "ChirpView", "enabled_key": self.enabled_key, "process": process_meta}
-            return Observation(x=signal, y=labels, meta=meta)
+            return Observation(x=signal, y=labels, meta=meta, contract=contract)
 
         sample_rate_hz = _require_sample_rate_hz(process_meta, name="ChirpView")
         t_sec = self.sample_idx / sample_rate_hz  # [1, 1, L]
@@ -696,7 +713,10 @@ class ChirpView(View):
             "spec": spec,
             "process": process_meta,
         }
-        return Observation(x=observed_signal, y=labels, meta=meta)
+        output_contract = views_invalidate_binary(
+            contract, enabled_mask if self.enabled_key is not None else True
+        )
+        return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
 class DampedSineWaveView(View):
@@ -737,6 +757,7 @@ class DampedSineWaveView(View):
         signal, labels, process_meta = views_extract_signal(
             input_state, name="DampedSineWaveView"
         )
+        contract = views_extract_contract(input_state, signal, name="DampedSineWaveView")
         if signal.shape[2] != self.seq_len:
             raise ValueError(
                 "DampedSineWaveView seq_len mismatch. "
@@ -753,7 +774,7 @@ class DampedSineWaveView(View):
         )  # [B]
         if self.enabled_key is not None and not _enabled_any(enabled_mask):
             meta = {"view": "DampedSineWaveView", "enabled_key": self.enabled_key, "process": process_meta}
-            return Observation(x=signal, y=labels, meta=meta)
+            return Observation(x=signal, y=labels, meta=meta, contract=contract)
 
         sample_rate_hz = _require_sample_rate_hz(process_meta, name="DampedSineWaveView")
         t_sec = self.sample_idx / sample_rate_hz  # [1, 1, L]
@@ -836,5 +857,8 @@ class DampedSineWaveView(View):
             "spec": spec,
             "process": process_meta,
         }
-        return Observation(x=observed_signal, y=labels, meta=meta)
+        output_contract = views_invalidate_binary(
+            contract, enabled_mask if self.enabled_key is not None else True
+        )
+        return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 

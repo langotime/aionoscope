@@ -1,7 +1,17 @@
 from .base import Process
 from .constant import ConstantLatentNode, ConstantProcess
 from .curriculum import CurriculumProcess
-from .graph import ProcessChain, ProcessGraph, ProcessOp, ProcessState, Scope, Seq, Switch, Parallel
+from .graph import (
+    PackedMixtureNode,
+    Parallel,
+    ProcessChain,
+    ProcessGraph,
+    ProcessOp,
+    ProcessState,
+    Scope,
+    Seq,
+    Switch,
+)
 from .nodes import (
     DedupeEventsNode,
     EnableComponentsNode,
@@ -35,6 +45,7 @@ __all__ = [
     "GateEventsByEnabledNode",
     "GateEventsNode",
     "MapTypeNode",
+    "PackedMixtureNode",
     "Parallel",
     "Process",
     "ProcessChain",

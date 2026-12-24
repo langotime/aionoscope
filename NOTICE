@@ -1,0 +1,17 @@
+Aionoscope
+Copyright 2026 Langotime (Aionoscope contributors)
+
+This product includes software developed as part of the Aionoscope project
+(https://github.com/langotime/aionoscope), licensed under the Apache License,
+Version 2.0 (see LICENSE).
+
+Third-Party Notices
+-------------------
+No third-party source code is vendored in v0.1 / Phase 0.
+
+When Phases 1-3 vendor, port, or adapt Apache-2.0 or MIT-licensed third-party
+components, record each component below with:
+- Component / project name and upstream URL
+- Copyright notice
+- License identifier (Apache-2.0 / MIT) and required notice text
+- Files affected in this repository

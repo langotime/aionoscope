@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -7,8 +8,8 @@ import torch
 from torch import nn
 
 from ..core.events import EventBatch, events_select
-from ..core.rng import rng_make_generator, rng_split
-from ..core.types import LatentState
+from ..core.rng import rng_derive_seed, rng_make_generator, rng_split
+from ..core.types import ChannelContract, LatentState
 from ..core.utils import SAMPLES_PREFIX
 from .base import Process
 
@@ -45,6 +46,11 @@ class ProcessOp(nn.Module):
 GraphSpec = ProcessOp | list[ProcessOp]
 
 
+def _resolve_device(device: torch.device | str) -> torch.device:
+    """Normalize un-indexed devices (e.g. 'cuda', 'mps', 'cpu:0') to canonical form."""
+    return torch.empty(0, device=device).device
+
+
 def _normalize_graphspec(graph: GraphSpec) -> ProcessOp:
     """Normalize a graph spec into a concrete ProcessOp."""
     if isinstance(graph, ProcessOp):
@@ -54,14 +60,471 @@ def _normalize_graphspec(graph: GraphSpec) -> ProcessOp:
     raise TypeError(f"GraphSpec must be ProcessOp or list[ProcessOp], got {type(graph).__name__}.")
 
 
-def _clone_state(state: ProcessState) -> ProcessState:
-    """Shallow-copy ProcessState with new data/y dicts."""
-    return ProcessState(
+def _clone_meta_value(value: Any) -> Any:
+    """Recursively copy dict/list metadata containers and clone tensor leaves."""
+    if isinstance(value, torch.Tensor):
+        return value.detach().clone() if value.requires_grad else value.clone()
+    if isinstance(value, dict):
+        return {key: _clone_meta_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_clone_meta_value(item) for item in value]
+    return value
+
+
+def _clone_labels(labels: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    return {
+        key: (value.detach().clone() if value.requires_grad else value.clone())
+        if isinstance(value, torch.Tensor)
+        else value
+        for key, value in labels.items()
+    }
+
+
+def _tensors_equal_nan(first: torch.Tensor, second: torch.Tensor) -> bool:
+    if first.shape != second.shape or first.dtype != second.dtype or first.device != second.device:
+        return False
+    if first.is_floating_point() or first.is_complex():
+        nan_a = torch.isnan(first)
+        nan_b = torch.isnan(second)
+        if not torch.equal(nan_a, nan_b):
+            return False
+        return bool(torch.equal(first[~nan_a], second[~nan_b]))
+    return bool(torch.equal(first, second))
+
+
+def _check_parent_labels_preserved(
+    before: dict[str, torch.Tensor],
+    after: dict[str, torch.Tensor],
+    *,
+    context: str,
+) -> None:
+    for key, orig_val in before.items():
+        if key not in after:
+            raise ValueError(
+                f"{context} deleted existing label '{key}'. "
+                "Write new label keys instead of modifying parent labels."
+            )
+        new_val = after[key]
+        if new_val is not orig_val:
+            raise ValueError(
+                f"{context} overwrote existing label '{key}'. "
+                "Write new label keys or move the node outside."
+            )
+
+
+def _check_label_snapshots_unmutated(
+    snapshot: dict[str, torch.Tensor],
+    current: dict[str, torch.Tensor],
+    *,
+    context: str,
+) -> None:
+    for key, orig_val in snapshot.items():
+        if key not in current:
+            raise ValueError(f"{context} deleted existing label '{key}'.")
+        cur_val = current[key]
+        if isinstance(orig_val, torch.Tensor) and isinstance(cur_val, torch.Tensor):
+            if not _tensors_equal_nan(orig_val, cur_val):
+                raise ValueError(
+                    f"{context} mutated existing label '{key}' in place. "
+                    "Write new label keys instead of mutating parent labels."
+                )
+        elif cur_val is not orig_val:
+            raise ValueError(f"{context} overwrote existing label '{key}'.")
+
+
+def _clone_data_value(value: Any) -> Any:
+    """Clone mutable data leaves (Tensor, ChannelContract, EventBatch) for branch isolation."""
+    if isinstance(value, torch.Tensor):
+        return value.detach().clone() if value.requires_grad else value.clone()
+    if isinstance(value, ChannelContract):
+        return ChannelContract(
+            channel_mask=value.channel_mask.clone(),
+            target_mask=value.target_mask.clone(),
+            known_future_mask=value.known_future_mask.clone(),
+            is_binary=value.is_binary.clone(),
+            obs_mask=value.obs_mask.clone(),
+            origin=value.origin.clone(),
+            future_cutoff=value.future_cutoff.clone(),
+        )
+    if isinstance(value, EventBatch):
+        return EventBatch(
+            times=value.times.clone(),
+            type_ids=value.type_ids.clone(),
+            params=value.params.clone(),
+            mask=value.mask.clone(),
+            schema=value.schema,
+            meta=_clone_meta_value(value.meta),
+        )
+    return value
+
+
+def _data_values_equal(first: Any, second: Any) -> bool:
+    if isinstance(first, torch.Tensor) and isinstance(second, torch.Tensor):
+        return _tensors_equal_nan(first, second)
+    if isinstance(first, ChannelContract) and isinstance(second, ChannelContract):
+        return (
+            _tensors_equal_nan(first.channel_mask, second.channel_mask)
+            and _tensors_equal_nan(first.target_mask, second.target_mask)
+            and _tensors_equal_nan(first.known_future_mask, second.known_future_mask)
+            and _tensors_equal_nan(first.is_binary, second.is_binary)
+            and _tensors_equal_nan(first.obs_mask, second.obs_mask)
+            and _tensors_equal_nan(first.origin, second.origin)
+            and _tensors_equal_nan(first.future_cutoff, second.future_cutoff)
+        )
+    if isinstance(first, EventBatch) and isinstance(second, EventBatch):
+        return (
+            first.schema == second.schema
+            and _tensors_equal_nan(first.times, second.times)
+            and _tensors_equal_nan(first.type_ids, second.type_ids)
+            and _tensors_equal_nan(first.params, second.params)
+            and _tensors_equal_nan(first.mask, second.mask)
+        )
+    return first is second
+
+
+def _check_parent_data_preserved(
+    parent_data: dict[str, Any],
+    branch_data_before: dict[str, Any],
+    candidate_data: dict[str, Any],
+    *,
+    context: str,
+    ignore_keys: set[str] | None = None,
+) -> None:
+    ignored = ignore_keys or set()
+    for key, parent_val in parent_data.items():
+        if key in ignored:
+            continue
+        if key not in candidate_data:
+            continue
+        cand_val = candidate_data[key]
+        if cand_val is not branch_data_before[key]:
+            raise ValueError(
+                f"{context} overwrote existing key '{key}'. "
+                "Write new keys or move the node outside."
+            )
+        if not _data_values_equal(parent_val, cand_val):
+            raise ValueError(
+                f"{context} mutated existing key '{key}' in place. "
+                "Write new keys instead of mutating parent state."
+            )
+
+
+def _clone_state(
+    state: ProcessState,
+) -> tuple[ProcessState, dict[str, Any], dict[str, torch.Tensor]]:
+    """Copy ProcessState with isolated data, y tensors, and metadata containers."""
+    cloned_data = {key: _clone_data_value(val) for key, val in state.data.items()}
+    branch_data_before = dict(cloned_data)
+    cloned_y = _clone_labels(state.y)
+    branch_y_snapshot = dict(cloned_y)
+    branch_state = ProcessState(
         batch_size=state.batch_size,
         device=state.device,
-        data=dict(state.data),
-        y=dict(state.y),
-        meta=state.meta,
+        data=cloned_data,
+        y=cloned_y,
+        meta=_clone_meta_value(state.meta),
+    )
+    return branch_state, branch_data_before, branch_y_snapshot
+
+
+def _new_trace_entries(parent_meta: dict[str, Any], branch_meta: dict[str, Any]) -> list[Any]:
+    """Return trace_seeds entries appended by a branch relative to parent_meta."""
+    parent_trace = parent_meta.get("trace_seeds", [])
+    branch_trace = branch_meta.get("trace_seeds", [])
+    if len(branch_trace) <= len(parent_trace):
+        return []
+    return list(branch_trace[len(parent_trace) :])
+
+
+def _merge_namespaced_meta_dict(
+    *,
+    merged_meta: dict[str, Any],
+    parent_meta: dict[str, Any],
+    branch_meta: dict[str, Any],
+    meta_key: str,
+    prefix: str,
+    context: str,
+) -> None:
+    branch_sub = branch_meta.get(meta_key)
+    if not isinstance(branch_sub, dict):
+        return
+    parent_sub = parent_meta.get(meta_key)
+    parent_keys = set(parent_sub.keys()) if isinstance(parent_sub, dict) else set()
+    new_keys = set(branch_sub.keys()) - parent_keys
+    if not new_keys:
+        return
+    target = merged_meta.setdefault(meta_key, {})
+    if not isinstance(target, dict):
+        raise TypeError(f"{context} meta['{meta_key}'] must be a dict.")
+    for key in sorted(new_keys):
+        qualified = f"{prefix}.{key}"
+        if qualified in target:
+            raise ValueError(
+                f"{context} metadata key '{meta_key}.{qualified}' collides with existing entry."
+            )
+        target[qualified] = _clone_meta_value(branch_sub[key])
+
+
+def _validate_module_key(key: str, *, context: str) -> None:
+    if not isinstance(key, str) or not key:
+        raise ValueError(f"{context} keys must be non-empty strings, got {key!r}.")
+    if "." in key:
+        raise ValueError(f"{context} keys must not contain '.', got {key!r}.")
+
+
+def _slice_event_batch(events: EventBatch, indices: torch.Tensor) -> EventBatch:
+    return EventBatch(
+        times=events.times[indices],  # [b_k, E]
+        type_ids=events.type_ids[indices],  # [b_k, E]
+        params=events.params[indices],  # [b_k, E, P]
+        mask=events.mask[indices],  # [b_k, E]
+        schema=events.schema,
+        meta=_clone_meta_value(events.meta),
+    )
+
+
+def _slice_value(value: Any, indices: torch.Tensor, batch_size: int) -> Any:
+    """Slice batch-leading tensors, ChannelContract, or EventBatch along dim 0."""
+    if isinstance(value, ChannelContract):
+        return value.slice_batch(indices)
+    if isinstance(value, EventBatch):
+        return _slice_event_batch(value, indices)
+    if isinstance(value, torch.Tensor) and value.ndim >= 1 and value.shape[0] == batch_size:
+        return value[indices]
+    return value
+
+
+def _slice_meta_enabled(
+    meta: dict[str, Any],
+    indices: torch.Tensor,
+    batch_size: int,
+) -> dict[str, Any]:
+    """Slice batch-leading tensors inside meta['enabled'] for packed sub-batches."""
+    enabled = meta.get("enabled")
+    if not isinstance(enabled, dict):
+        return meta
+    sliced_enabled: dict[str, Any] = {}
+    for key, mask in enabled.items():
+        if isinstance(mask, torch.Tensor):
+            if mask.ndim < 1 or mask.shape[0] != batch_size:
+                raise ValueError(
+                    f"meta['enabled']['{key}'] must have leading batch dim {batch_size}, "
+                    f"got {tuple(mask.shape)}."
+                )
+            sliced_enabled[key] = mask[indices]
+        else:
+            sliced_enabled[key] = mask
+    return {**meta, "enabled": sliced_enabled}
+
+
+def _contract_select(
+    base: ChannelContract,
+    other: ChannelContract,
+    mask: torch.Tensor,
+) -> ChannelContract:
+    """Select per-sample ChannelContract rows from base or other according to bool[B] mask."""
+    expected_batch = int(mask.shape[0])
+    if base.channel_mask.shape[0] != expected_batch:
+        raise ValueError(
+            "Switch base ChannelContract batch size mismatch. "
+            f"Expected {expected_batch}, got {base.channel_mask.shape[0]}."
+        )
+    if other.channel_mask.shape[0] != expected_batch:
+        raise ValueError(
+            "Switch candidate ChannelContract batch size mismatch. "
+            f"Expected {expected_batch}, got {other.channel_mask.shape[0]}."
+        )
+    if base.obs_mask.shape != other.obs_mask.shape:
+        raise ValueError(
+            "Switch ChannelContract shape mismatch. "
+            f"{tuple(other.obs_mask.shape)} vs {tuple(base.obs_mask.shape)}."
+        )
+    if base.channel_mask.device != other.channel_mask.device:
+        raise ValueError(
+            "Switch ChannelContract device mismatch. "
+            f"{other.channel_mask.device} vs {base.channel_mask.device}."
+        )
+    mask_2d = mask[:, None]  # [B, 1]
+    mask_3d = mask[:, None, None]  # [B, 1, 1]
+    return ChannelContract(
+        channel_mask=torch.where(mask_2d, other.channel_mask, base.channel_mask),
+        target_mask=torch.where(mask_2d, other.target_mask, base.target_mask),
+        known_future_mask=torch.where(
+            mask_2d, other.known_future_mask, base.known_future_mask
+        ),
+        is_binary=torch.where(mask_2d, other.is_binary, base.is_binary),
+        obs_mask=torch.where(mask_3d, other.obs_mask, base.obs_mask),
+        origin=torch.where(mask, other.origin, base.origin),
+        future_cutoff=torch.where(mask_2d, other.future_cutoff, base.future_cutoff),
+    )
+
+
+def _scatter_values(
+    key: str,
+    entries: list[tuple[torch.Tensor, Any]],
+    *,
+    batch_size: int,
+    device: torch.device,
+    tensor_only: bool = False,
+) -> Any:
+    """Scatter per-family output slices back into a full batch-size container."""
+    resolved_device = _resolve_device(device)
+    first_val = entries[0][1]
+    if tensor_only and not isinstance(first_val, torch.Tensor):
+        raise TypeError(
+            f"PackedMixtureNode label '{key}' must be a torch.Tensor, "
+            f"got {type(first_val).__name__}."
+        )
+
+    if isinstance(first_val, torch.Tensor):
+        if first_val.ndim < 1:
+            raise ValueError(
+                f"PackedMixtureNode output '{key}' must have batch dimension (ndim >= 1), "
+                f"got scalar tensor."
+            )
+        tail_shape = first_val.shape[1:]
+        dtype = first_val.dtype
+        out = torch.empty((batch_size, *tail_shape), dtype=dtype, device=resolved_device)  # [B, ...]
+        for row_indices, val in entries:
+            expected_rows = int(row_indices.shape[0])
+            if not isinstance(val, torch.Tensor):
+                raise TypeError(
+                    f"PackedMixtureNode output '{key}' type mismatch: "
+                    f"expected Tensor, got {type(val).__name__}."
+                )
+            if val.ndim < 1 or val.shape[0] != expected_rows:
+                raise ValueError(
+                    f"PackedMixtureNode output '{key}' batch size mismatch: "
+                    f"expected leading dim {expected_rows}, got {tuple(val.shape)}."
+                )
+            if val.shape[1:] != tail_shape:
+                raise ValueError(
+                    f"PackedMixtureNode output '{key}' trailing shape mismatch: "
+                    f"{tuple(val.shape[1:])} vs {tuple(tail_shape)}."
+                )
+            if val.dtype != dtype:
+                raise ValueError(
+                    f"PackedMixtureNode output '{key}' dtype mismatch: "
+                    f"{val.dtype} vs {dtype}."
+                )
+            if _resolve_device(val.device) != resolved_device:
+                raise ValueError(
+                    f"PackedMixtureNode output '{key}' device mismatch: "
+                    f"{val.device} vs {resolved_device}."
+                )
+            out[row_indices] = val
+        return out
+
+    if isinstance(first_val, ChannelContract):
+        channels = first_val.channel_mask.shape[1]
+        seq_len = first_val.obs_mask.shape[2]
+        channel_mask = torch.empty((batch_size, channels), dtype=torch.bool, device=resolved_device)  # [B, C]
+        target_mask = torch.empty((batch_size, channels), dtype=torch.bool, device=resolved_device)  # [B, C]
+        known_future_mask = torch.empty((batch_size, channels), dtype=torch.bool, device=resolved_device)  # [B, C]
+        is_binary = torch.empty((batch_size, channels), dtype=torch.bool, device=resolved_device)  # [B, C]
+        obs_mask = torch.empty((batch_size, channels, seq_len), dtype=torch.bool, device=resolved_device)  # [B, C, L]
+        origin = torch.empty((batch_size,), dtype=torch.int64, device=resolved_device)  # [B]
+        future_cutoff = torch.empty((batch_size, channels), dtype=torch.int64, device=resolved_device)  # [B, C]
+        for row_indices, val in entries:
+            expected_rows = int(row_indices.shape[0])
+            if not isinstance(val, ChannelContract):
+                raise TypeError(
+                    f"PackedMixtureNode output '{key}' type mismatch: "
+                    f"expected ChannelContract, got {type(val).__name__}."
+                )
+            if val.channel_mask.shape[0] != expected_rows:
+                raise ValueError(
+                    f"PackedMixtureNode ChannelContract '{key}' batch size mismatch: "
+                    f"expected {expected_rows}, got {val.channel_mask.shape[0]}."
+                )
+            if val.obs_mask.shape[1:] != (channels, seq_len):
+                raise ValueError(
+                    f"PackedMixtureNode ChannelContract '{key}' (C, L) mismatch: "
+                    f"{tuple(val.obs_mask.shape[1:])} vs {(channels, seq_len)}."
+                )
+            if _resolve_device(val.channel_mask.device) != resolved_device:
+                raise ValueError(
+                    f"PackedMixtureNode ChannelContract '{key}' device mismatch: "
+                    f"{val.channel_mask.device} vs {resolved_device}."
+                )
+            channel_mask[row_indices] = val.channel_mask
+            target_mask[row_indices] = val.target_mask
+            known_future_mask[row_indices] = val.known_future_mask
+            is_binary[row_indices] = val.is_binary
+            obs_mask[row_indices] = val.obs_mask
+            origin[row_indices] = val.origin
+            future_cutoff[row_indices] = val.future_cutoff
+        return ChannelContract(
+            channel_mask=channel_mask,
+            target_mask=target_mask,
+            known_future_mask=known_future_mask,
+            is_binary=is_binary,
+            obs_mask=obs_mask,
+            origin=origin,
+            future_cutoff=future_cutoff,
+        )
+
+    if isinstance(first_val, EventBatch):
+        schema = first_val.schema
+        param_dim = first_val.params.shape[2]
+        times_dtype = first_val.times.dtype
+        params_dtype = first_val.params.dtype
+        max_events = 0
+        for row_indices, val in entries:
+            expected_rows = int(row_indices.shape[0])
+            if not isinstance(val, EventBatch):
+                raise TypeError(
+                    f"PackedMixtureNode output '{key}' type mismatch: "
+                    f"expected EventBatch, got {type(val).__name__}."
+                )
+            if val.times.shape[0] != expected_rows:
+                raise ValueError(
+                    f"PackedMixtureNode EventBatch '{key}' batch size mismatch: "
+                    f"expected {expected_rows}, got {val.times.shape[0]}."
+                )
+            if _resolve_device(val.times.device) != resolved_device:
+                raise ValueError(
+                    f"PackedMixtureNode EventBatch '{key}' device mismatch: "
+                    f"{val.times.device} vs {resolved_device}."
+                )
+            if val.schema != schema:
+                raise ValueError(f"PackedMixtureNode EventBatch '{key}' schema mismatch.")
+            if val.params.shape[2] != param_dim:
+                raise ValueError(
+                    f"PackedMixtureNode EventBatch '{key}' param dim mismatch: "
+                    f"{val.params.shape[2]} vs {param_dim}."
+                )
+            if val.times.dtype != times_dtype or val.params.dtype != params_dtype:
+                raise ValueError(f"PackedMixtureNode EventBatch '{key}' dtype mismatch.")
+            max_events = max(max_events, int(val.times.shape[1]))
+        times = torch.zeros((batch_size, max_events), dtype=times_dtype, device=resolved_device)  # [B, E]
+        type_ids = torch.zeros((batch_size, max_events), dtype=torch.int64, device=resolved_device)  # [B, E]
+        params = torch.zeros(
+            (batch_size, max_events, param_dim),
+            dtype=params_dtype,
+            device=resolved_device,
+        )  # [B, E, P]
+        mask = torch.zeros((batch_size, max_events), dtype=torch.bool, device=resolved_device)  # [B, E]
+        for row_indices, val in entries:
+            num_events = int(val.times.shape[1])
+            if num_events == 0:
+                continue
+            times[row_indices, :num_events] = val.times
+            type_ids[row_indices, :num_events] = val.type_ids
+            params[row_indices, :num_events, :] = val.params
+            mask[row_indices, :num_events] = val.mask
+        return EventBatch(
+            times=times,
+            type_ids=type_ids,
+            params=params,
+            mask=mask,
+            schema=schema,
+            meta={},
+        )
+
+    raise TypeError(
+        f"PackedMixtureNode does not support scattering output '{key}' of type "
+        f"{type(first_val).__name__}."
     )
 
 
@@ -110,7 +573,18 @@ class Switch(ProcessOp):
         if not cases:
             raise ValueError("Switch requires at least one case.")
         self.label_key = label_key
-        self.cases = {key: _normalize_graphspec(op) for key, op in cases.items()}
+        case_modules: dict[str, nn.Module] = {}
+        self.cases: dict[int, ProcessOp] = {}
+        for key, op in cases.items():
+            if isinstance(key, bool) or not isinstance(key, int):
+                raise TypeError(f"Switch case keys must be ints, got {type(key).__name__}.")
+            mod_key = f"case_{key}"
+            if mod_key in case_modules:
+                raise ValueError(f"Duplicate Switch case key '{key}'.")
+            normalized = _normalize_graphspec(op)
+            case_modules[mod_key] = normalized
+            self.cases[key] = normalized
+        self._case_modules = nn.ModuleDict(case_modules)
         self.default = _normalize_graphspec(default) if default is not None else None
 
     def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
@@ -148,36 +622,57 @@ class Switch(ProcessOp):
             device=state.device,
         )
 
+        merged_meta = _clone_meta_value(state.meta)
+        trace_entries = merged_meta.setdefault("trace_seeds", [])
+        parent_label_names = (
+            dict(state.meta["label_names"])
+            if isinstance(state.meta.get("label_names"), dict)
+            else {}
+        )
+
         candidates: dict[int, ProcessState] = {}
         for (case_id, op), child_rng in zip(
             self.cases.items(),
             child_generators[: len(self.cases)],
             strict=True,
         ):
-            branch_state = _clone_state(state)
+            branch_state, branch_data_before, branch_y_snapshot = _clone_state(state)
             candidate = op(branch_state, rng=child_rng)
-            for key in state.data:
-                if key in candidate.data and candidate.data[key] is not state.data[key]:
-                    raise ValueError(
-                        f"Switch branch overwrote existing key '{key}'. "
-                        "Write new keys or move the node outside Switch."
-                    )
+            _check_parent_data_preserved(
+                state.data, branch_data_before, candidate.data, context="Switch branch"
+            )
+            _check_parent_labels_preserved(
+                branch_y_snapshot, candidate.y, context="Switch branch"
+            )
+            _check_label_snapshots_unmutated(
+                state.y, candidate.y, context="Switch branch"
+            )
+            trace_entries.extend(_new_trace_entries(state.meta, candidate.meta))
             candidates[case_id] = candidate
 
-        base_state = None
         if self.default is not None:
-            branch_state = _clone_state(state)
+            branch_state, branch_data_before, branch_y_snapshot = _clone_state(state)
             base_state = self.default(
                 branch_state,
                 rng=child_generators[-1],
             )
+            _check_parent_data_preserved(
+                state.data, branch_data_before, base_state.data, context="Switch default branch"
+            )
+            _check_parent_labels_preserved(
+                branch_y_snapshot, base_state.y, context="Switch default branch"
+            )
+            _check_label_snapshots_unmutated(
+                state.y, base_state.y, context="Switch default branch"
+            )
+            trace_entries.extend(_new_trace_entries(state.meta, base_state.meta))
         else:
             first_case_id = case_ids[0]
             base_state = candidates[first_case_id]
 
         base_keys = set(state.data.keys())
         new_keys = set(base_state.data.keys()) - base_keys
-        for case_id, candidate in candidates.items():
+        for candidate in candidates.values():
             candidate_new_keys = set(candidate.data.keys()) - base_keys
             if candidate_new_keys != new_keys:
                 raise ValueError(
@@ -185,14 +680,110 @@ class Switch(ProcessOp):
                     f"Got {sorted(candidate_new_keys)} vs {sorted(new_keys)}."
                 )
 
+        base_y_keys = set(state.y.keys())
+        new_y_keys = set(base_state.y.keys()) - base_y_keys
+        for candidate in candidates.values():
+            candidate_new_y_keys = set(candidate.y.keys()) - base_y_keys
+            if candidate_new_y_keys != new_y_keys:
+                raise ValueError(
+                    "Switch branches must write the same new label keys. "
+                    f"Got {sorted(candidate_new_y_keys)} vs {sorted(new_y_keys)}."
+                )
+
+        # Merge newly added label_names across branches, requiring identical class mappings.
+        all_branches = list(candidates.values()) + (
+            [base_state] if self.default is not None else []
+        )
+        new_label_names: dict[str, Any] = {}
+        for branch in all_branches:
+            branch_ln = branch.meta.get("label_names")
+            if not isinstance(branch_ln, dict):
+                continue
+            for key, names in branch_ln.items():
+                if key in parent_label_names:
+                    if names != parent_label_names[key]:
+                        raise ValueError(
+                            f"Switch branch mutated label_names['{key}']: "
+                            f"{names!r} vs {parent_label_names[key]!r}."
+                        )
+                    continue
+                if key in new_label_names and new_label_names[key] != names:
+                    raise ValueError(
+                        f"Switch branches define conflicting label_names for '{key}': "
+                        f"{names!r} vs {new_label_names[key]!r}."
+                    )
+                new_label_names[key] = _clone_meta_value(names)
+        if new_label_names:
+            merged_meta.setdefault("label_names", {}).update(new_label_names)
+
+        # Merge newly added enabled masks per sample across branches.
+        parent_enabled = (
+            state.meta["enabled"] if isinstance(state.meta.get("enabled"), dict) else {}
+        )
+        base_enabled = (
+            base_state.meta["enabled"] if isinstance(base_state.meta.get("enabled"), dict) else {}
+        )
+        new_enabled_keys = set(base_enabled.keys()) - set(parent_enabled.keys())
+        for candidate in candidates.values():
+            cand_enabled = (
+                candidate.meta["enabled"]
+                if isinstance(candidate.meta.get("enabled"), dict)
+                else {}
+            )
+            cand_new_enabled = set(cand_enabled.keys()) - set(parent_enabled.keys())
+            if cand_new_enabled != new_enabled_keys:
+                raise ValueError(
+                    "Switch branches must write the same new enabled keys. "
+                    f"Got {sorted(cand_new_enabled)} vs {sorted(new_enabled_keys)}."
+                )
+        if new_enabled_keys:
+            merged_enabled = merged_meta.setdefault("enabled", {})
+            for key in sorted(new_enabled_keys):
+                merged_mask = base_enabled[key]
+                if not isinstance(merged_mask, torch.Tensor) or merged_mask.shape != (
+                    state.batch_size,
+                ):
+                    raise ValueError(
+                        f"Switch enabled['{key}'] must be a Tensor of shape {(state.batch_size,)}."
+                    )
+                for case_id, candidate in candidates.items():
+                    cand_mask = candidate.meta["enabled"][key]
+                    if not isinstance(cand_mask, torch.Tensor) or cand_mask.shape != (
+                        state.batch_size,
+                    ):
+                        raise ValueError(
+                            f"Switch enabled['{key}'] must be a Tensor of shape {(state.batch_size,)}."
+                        )
+                    updated_mask = merged_mask.clone()
+                    updated_mask[masks[case_id]] = cand_mask[masks[case_id]]
+                    merged_mask = updated_mask
+                merged_enabled[key] = merged_mask
+
+        # Propagate packed_mixture_keys so downstream PackedMixtureNodes detect key reuse.
+        parent_pm_keys = set(state.meta.get("packed_mixture_keys", []))
+        propagated_pm_keys: set[str] = set()
+        for branch in all_branches:
+            for pm_key in branch.meta.get("packed_mixture_keys", []):
+                if pm_key not in parent_pm_keys:
+                    propagated_pm_keys.add(pm_key)
+        if propagated_pm_keys:
+            target_pm = merged_meta.setdefault("packed_mixture_keys", [])
+            for pm_key in sorted(propagated_pm_keys):
+                if pm_key not in target_pm:
+                    target_pm.append(pm_key)
+
         merged_data = dict(state.data)
         for key in new_keys:
-            base_val = base_state.data[key]
-            merged_val = base_val
+            merged_val = base_state.data[key]
             for case_id, candidate in candidates.items():
                 mask = masks[case_id]
                 candidate_val = candidate.data[key]
                 if isinstance(merged_val, torch.Tensor):
+                    if not isinstance(candidate_val, torch.Tensor):
+                        raise TypeError(
+                            f"Switch candidate '{key}' type mismatch: "
+                            f"expected Tensor, got {type(candidate_val).__name__}."
+                        )
                     if candidate_val.shape != merged_val.shape:
                         raise ValueError(
                             f"Switch candidate '{key}' shape mismatch. "
@@ -202,19 +793,53 @@ class Switch(ProcessOp):
                     updated[mask] = candidate_val[mask]
                     merged_val = updated
                 elif isinstance(merged_val, EventBatch):
+                    if not isinstance(candidate_val, EventBatch):
+                        raise TypeError(
+                            f"Switch candidate '{key}' type mismatch: "
+                            f"expected EventBatch, got {type(candidate_val).__name__}."
+                        )
                     merged_val = events_select(merged_val, candidate_val, mask)
+                elif isinstance(merged_val, ChannelContract):
+                    if not isinstance(candidate_val, ChannelContract):
+                        raise TypeError(
+                            f"Switch candidate '{key}' type mismatch: "
+                            f"expected ChannelContract, got {type(candidate_val).__name__}."
+                        )
+                    merged_val = _contract_select(merged_val, candidate_val, mask)
                 else:
                     raise TypeError(
                         f"Switch does not support merging type {type(merged_val).__name__}."
                     )
             merged_data[key] = merged_val
 
+        merged_y = dict(state.y)
+        for key in new_y_keys:
+            merged_val = base_state.y[key]
+            for case_id, candidate in candidates.items():
+                mask = masks[case_id]
+                candidate_val = candidate.y[key]
+                if not isinstance(merged_val, torch.Tensor) or not isinstance(
+                    candidate_val, torch.Tensor
+                ):
+                    raise TypeError(
+                        f"Switch label '{key}' must be a torch.Tensor across all branches."
+                    )
+                if candidate_val.shape != merged_val.shape:
+                    raise ValueError(
+                        f"Switch label '{key}' shape mismatch. "
+                        f"{candidate_val.shape} vs {merged_val.shape}."
+                    )
+                updated = merged_val.clone()
+                updated[mask] = candidate_val[mask]
+                merged_val = updated
+            merged_y[key] = merged_val
+
         return ProcessState(
             batch_size=state.batch_size,
             device=state.device,
             data=merged_data,
-            y=dict(state.y),
-            meta=state.meta,
+            y=merged_y,
+            meta=merged_meta,
         )
 
 
@@ -226,10 +851,17 @@ class Parallel(ProcessOp):
         super().__init__()
         if not branches:
             raise ValueError("Parallel requires at least one branch.")
-        self.branches = {name: _normalize_graphspec(op) for name, op in branches.items()}
+        branch_modules: dict[str, nn.Module] = {}
+        self.branches: dict[str, ProcessOp] = {}
+        for name, op in branches.items():
+            _validate_module_key(name, context="Parallel branch")
+            normalized = _normalize_graphspec(op)
+            branch_modules[f"branch_{name}"] = normalized
+            self.branches[name] = normalized
+        self._branch_modules = nn.ModuleDict(branch_modules)
 
     def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
-        """Run branches in parallel and prefix their new keys."""
+        """Run branches in parallel and prefix their new keys and labels."""
         self._record_seed(state, rng)
 
         child_generators = rng_split(
@@ -239,31 +871,73 @@ class Parallel(ProcessOp):
         )
 
         base_keys = set(state.data.keys())
+        base_y_keys = set(state.y.keys())
         merged_data = dict(state.data)
+        merged_y = dict(state.y)
+        merged_meta = _clone_meta_value(state.meta)
+        trace_entries = merged_meta.setdefault("trace_seeds", [])
 
         for (name, op), child_rng in zip(
             self.branches.items(),
             child_generators,
             strict=True,
         ):
-            branch_state = _clone_state(state)
+            branch_state, branch_data_before, branch_y_snapshot = _clone_state(state)
             candidate = op(branch_state, rng=child_rng)
-            for key in state.data:
-                if key in candidate.data and candidate.data[key] is not state.data[key]:
+            _check_parent_data_preserved(
+                state.data, branch_data_before, candidate.data, context=f"Parallel branch '{name}'"
+            )
+            _check_parent_labels_preserved(
+                branch_y_snapshot, candidate.y, context=f"Parallel branch '{name}'"
+            )
+            _check_label_snapshots_unmutated(
+                state.y, candidate.y, context=f"Parallel branch '{name}'"
+            )
+            for key in set(candidate.data.keys()) - base_keys:
+                qualified = f"{name}.{key}"
+                if qualified in merged_data:
                     raise ValueError(
-                        f"Parallel branch overwrote existing key '{key}'. "
-                        "Write new keys or use Scope."
+                        f"Parallel branch '{name}' output '{qualified}' collides with existing data key."
                     )
-            new_keys = set(candidate.data.keys()) - base_keys
-            for key in new_keys:
-                merged_data[f"{name}.{key}"] = candidate.data[key]
+                merged_data[qualified] = candidate.data[key]
+            for key in set(candidate.y.keys()) - base_y_keys:
+                qualified = f"{name}.{key}"
+                if qualified in merged_y:
+                    raise ValueError(
+                        f"Parallel branch '{name}' label '{qualified}' collides with existing label key."
+                    )
+                merged_y[qualified] = candidate.y[key]
+            _merge_namespaced_meta_dict(
+                merged_meta=merged_meta,
+                parent_meta=state.meta,
+                branch_meta=candidate.meta,
+                meta_key="enabled",
+                prefix=name,
+                context=f"Parallel branch '{name}'",
+            )
+            _merge_namespaced_meta_dict(
+                merged_meta=merged_meta,
+                parent_meta=state.meta,
+                branch_meta=candidate.meta,
+                meta_key="label_names",
+                prefix=name,
+                context=f"Parallel branch '{name}'",
+            )
+            parent_pm = set(state.meta.get("packed_mixture_keys", []))
+            for pm_key in candidate.meta.get("packed_mixture_keys", []):
+                if pm_key not in parent_pm:
+                    qualified_pm = f"{name}.{pm_key}"
+                    target_pm = merged_meta.setdefault("packed_mixture_keys", [])
+                    if qualified_pm not in target_pm:
+                        target_pm.append(qualified_pm)
+            trace_entries.extend(_new_trace_entries(state.meta, candidate.meta))
 
         return ProcessState(
             batch_size=state.batch_size,
             device=state.device,
             data=merged_data,
-            y=dict(state.y),
-            meta=state.meta,
+            y=merged_y,
+            meta=merged_meta,
         )
 
 
@@ -279,21 +953,408 @@ class Scope(ProcessOp):
         self.op = _normalize_graphspec(op)
 
     def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
-        """Run a subgraph and add a prefix to its new outputs."""
+        """Run a subgraph and add a prefix to its new outputs and labels."""
         self._record_seed(state, rng)
-        branch_state = _clone_state(state)
+        branch_state, branch_data_before, branch_y_snapshot = _clone_state(state)
         candidate = self.op(branch_state, rng=rng)
+        _check_parent_data_preserved(
+            state.data, branch_data_before, candidate.data, context=f"Scope '{self.prefix}'"
+        )
+        _check_parent_labels_preserved(
+            branch_y_snapshot, candidate.y, context=f"Scope '{self.prefix}'"
+        )
+        _check_label_snapshots_unmutated(
+            state.y, candidate.y, context=f"Scope '{self.prefix}'"
+        )
         base_keys = set(state.data.keys())
-        new_keys = set(candidate.data.keys()) - base_keys
+        base_y_keys = set(state.y.keys())
         merged_data = dict(state.data)
-        for key in new_keys:
-            merged_data[f"{self.prefix}.{key}"] = candidate.data[key]
+        merged_y = dict(state.y)
+        merged_meta = _clone_meta_value(state.meta)
+        merged_meta.setdefault("trace_seeds", []).extend(
+            _new_trace_entries(state.meta, candidate.meta)
+        )
+        for key in set(candidate.data.keys()) - base_keys:
+            qualified = f"{self.prefix}.{key}"
+            if qualified in merged_data:
+                raise ValueError(
+                    f"Scope '{self.prefix}' output '{qualified}' collides with existing data key."
+                )
+            merged_data[qualified] = candidate.data[key]
+        for key in set(candidate.y.keys()) - base_y_keys:
+            qualified = f"{self.prefix}.{key}"
+            if qualified in merged_y:
+                raise ValueError(
+                    f"Scope '{self.prefix}' label '{qualified}' collides with existing label key."
+                )
+            merged_y[qualified] = candidate.y[key]
+        _merge_namespaced_meta_dict(
+            merged_meta=merged_meta,
+            parent_meta=state.meta,
+            branch_meta=candidate.meta,
+            meta_key="enabled",
+            prefix=self.prefix,
+            context=f"Scope '{self.prefix}'",
+        )
+        _merge_namespaced_meta_dict(
+            merged_meta=merged_meta,
+            parent_meta=state.meta,
+            branch_meta=candidate.meta,
+            meta_key="label_names",
+            prefix=self.prefix,
+            context=f"Scope '{self.prefix}'",
+        )
+        parent_pm = set(state.meta.get("packed_mixture_keys", []))
+        for pm_key in candidate.meta.get("packed_mixture_keys", []):
+            if pm_key not in parent_pm:
+                qualified_pm = f"{self.prefix}.{pm_key}"
+                target_pm = merged_meta.setdefault("packed_mixture_keys", [])
+                if qualified_pm not in target_pm:
+                    target_pm.append(qualified_pm)
         return ProcessState(
             batch_size=state.batch_size,
             device=state.device,
             data=merged_data,
-            y=dict(state.y),
-            meta=state.meta,
+            y=merged_y,
+            meta=merged_meta,
+        )
+
+
+class PackedMixtureNode(ProcessOp):
+    """Execute mixture families strictly on their active rows and scatter results.
+
+    Family IDs are either sampled via multinomial draw from ``weights`` or read
+    directly from ``state.data[family_key]`` (supporting pre-planned batches).
+    Each family with ``b_k > 0`` active rows executes once with a batch size of
+    ``b_k`` and an independent counter-derived child RNG.
+
+    Note: While per-family child seeds use ``rng_derive_seed``, execution still
+    performs device-to-host syncs for ``base_seed`` (``.item()``), active counts
+    (``.tolist()``), and any ``ChannelContract`` validation checks on CUDA.
+    """
+
+    def __init__(
+        self,
+        *,
+        families: dict[str, GraphSpec],
+        weights: Sequence[float] | None = None,
+        output_keys: set[str],
+        family_key: str = "family_id",
+        history_len: int = 0,
+    ) -> None:
+        """Initialize the packed mixture node."""
+        super().__init__()
+        if not families:
+            raise ValueError("PackedMixtureNode requires at least one family.")
+        if not output_keys:
+            raise ValueError("PackedMixtureNode output_keys must be non-empty.")
+        if not family_key:
+            raise ValueError("PackedMixtureNode family_key must be non-empty.")
+        if family_key in output_keys:
+            raise ValueError(
+                f"PackedMixtureNode family_key '{family_key}' must not appear in output_keys."
+            )
+        if isinstance(history_len, bool) or not isinstance(history_len, int):
+            raise TypeError(
+                f"PackedMixtureNode history_len must be an int, got {type(history_len).__name__}."
+            )
+        if history_len < 0:
+            raise ValueError(f"PackedMixtureNode history_len must be >= 0, got {history_len}.")
+
+        family_modules: dict[str, nn.Module] = {}
+        self.families: dict[str, ProcessOp] = {}
+        self.family_names: list[str] = []
+        for name, spec in families.items():
+            _validate_module_key(name, context="PackedMixtureNode family")
+            normalized = _normalize_graphspec(spec)
+            family_modules[f"family_{name}"] = normalized
+            self.families[name] = normalized
+            self.family_names.append(name)
+        self._family_modules = nn.ModuleDict(family_modules)
+
+        num_families = len(self.family_names)
+        if weights is None:
+            probs = torch.full((num_families,), 1.0 / num_families, dtype=torch.float32)  # [K]
+        else:
+            if len(weights) != num_families:
+                raise ValueError(
+                    "PackedMixtureNode weights length must match number of families. "
+                    f"Got {len(weights)} vs {num_families}."
+                )
+            weight_tensor = torch.tensor(list(weights), dtype=torch.float32)  # [K]
+            if not torch.all(torch.isfinite(weight_tensor)) or torch.any(weight_tensor < 0):
+                raise ValueError("PackedMixtureNode weights must be finite and non-negative.")
+            total = float(weight_tensor.sum().item())
+            if total <= 0.0:
+                raise ValueError("PackedMixtureNode weights must have positive sum.")
+            probs = weight_tensor / total  # [K]
+        self.register_buffer("probs", probs)
+
+        self.output_keys = set(output_keys)
+        self.family_key = family_key
+        self.history_len = history_len
+
+    def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+        """Partition rows by family ID, run only active families, and scatter outputs."""
+        self._record_seed(state, rng)
+        batch_size = state.batch_size
+        device = _resolve_device(state.device)
+        num_families = len(self.family_names)
+
+        written_keys = state.meta.get("packed_mixture_keys", [])
+        if self.family_key in written_keys:
+            raise ValueError(
+                f"PackedMixtureNode family_key '{self.family_key}' was already written by an "
+                "earlier PackedMixtureNode. Use a distinct family_key per node."
+            )
+
+        if self.family_key in state.data:
+            raw_ids = state.data[self.family_key]
+            if not isinstance(raw_ids, torch.Tensor):
+                raise TypeError(
+                    f"Pre-planned '{self.family_key}' must be a torch.Tensor, "
+                    f"got {type(raw_ids).__name__}."
+                )
+            if raw_ids.shape != (batch_size,):
+                raise ValueError(
+                    f"Pre-planned '{self.family_key}' must have shape {(batch_size,)}, "
+                    f"got {tuple(raw_ids.shape)}."
+                )
+            if raw_ids.dtype not in (torch.int64, torch.int32):
+                raise ValueError(
+                    f"Pre-planned '{self.family_key}' must have int32/int64 dtype, "
+                    f"got {raw_ids.dtype}."
+                )
+            if _resolve_device(raw_ids.device) != device:
+                raise ValueError(
+                    f"Pre-planned '{self.family_key}' device {raw_ids.device} "
+                    f"does not match state device {device}."
+                )
+            family_ids = raw_ids.to(torch.int64)  # [B]
+            if torch.any((family_ids < 0) | (family_ids >= num_families)):
+                raise ValueError(
+                    f"Pre-planned '{self.family_key}' values must lie in [0, {num_families - 1}]."
+                )
+        else:
+            family_ids = torch.multinomial(
+                self.probs.to(device=device),
+                num_samples=batch_size,
+                replacement=True,
+                generator=rng,
+            ).to(torch.int64)  # [B]
+
+        base_seed = int(
+            torch.randint(
+                low=0,
+                high=2**63 - 1,
+                size=(1,),
+                generator=rng,
+                device=device,
+                dtype=torch.int64,
+            ).item()
+        )
+
+        counts = torch.bincount(family_ids, minlength=num_families)  # [K]
+        order = torch.argsort(family_ids, stable=True)  # [B]
+        counts_list = counts.tolist()
+
+        base_y_keys = set(state.y.keys())
+        collected_outputs: dict[str, list[tuple[torch.Tensor, Any]]] = {
+            key: [] for key in self.output_keys
+        }
+        collected_y: dict[str, list[tuple[torch.Tensor, Any]]] = {}
+        expected_new_y_keys: set[str] | None = None
+
+        merged_meta = _clone_meta_value(state.meta)
+        trace_entries = merged_meta.setdefault("trace_seeds", [])
+        family_counts: dict[str, int] = {}
+        family_seeds: dict[str, int] = {}
+        parent_label_names = (
+            dict(state.meta["label_names"])
+            if isinstance(state.meta.get("label_names"), dict)
+            else {}
+        )
+        new_family_label_names: dict[str, Any] = {}
+
+        offset = 0
+        for family_idx, family_name in enumerate(self.family_names):
+            active_count = int(counts_list[family_idx])
+            family_counts[family_name] = active_count
+            if active_count == 0:
+                continue
+            row_indices = order[offset : offset + active_count]  # [b_k]
+            offset += active_count
+
+            family_seed = rng_derive_seed(base_seed, family_idx)
+            family_seeds[family_name] = family_seed
+            family_rng = torch.Generator(device=device)
+            family_rng.manual_seed(family_seed)
+
+            sub_data_snapshot = {
+                key: _slice_value(val, row_indices, batch_size)
+                for key, val in state.data.items()
+                if key != self.family_key
+            }
+            sub_data_cloned = {
+                key: _clone_data_value(val) for key, val in sub_data_snapshot.items()
+            }
+            sub_data_before = dict(sub_data_cloned)
+            sub_y_snapshot = {
+                key: _slice_value(val, row_indices, batch_size)
+                for key, val in state.y.items()
+            }
+            sub_y_cloned = _clone_labels(sub_y_snapshot)
+            sub_y_before = dict(sub_y_cloned)
+            sub_meta = _slice_meta_enabled(
+                _clone_meta_value(state.meta),
+                row_indices,
+                batch_size,
+            )
+            sub_meta.setdefault("packed_mixture_keys", []).append(self.family_key)
+            sub_state = ProcessState(
+                batch_size=active_count,
+                device=device,
+                data=sub_data_cloned,
+                y=sub_y_cloned,
+                meta=sub_meta,
+            )
+
+            candidate = self.families[family_name](sub_state, rng=family_rng)
+
+            _check_parent_data_preserved(
+                sub_data_snapshot,
+                sub_data_before,
+                candidate.data,
+                context=f"PackedMixtureNode family '{family_name}'",
+                ignore_keys=self.output_keys | {self.family_key},
+            )
+
+            missing_outputs = self.output_keys - set(candidate.data.keys())
+            if missing_outputs:
+                raise ValueError(
+                    f"PackedMixtureNode family '{family_name}' is missing required output keys "
+                    f"{sorted(missing_outputs)}."
+                )
+
+            latent_out = candidate.data.get("latent") if "latent" in self.output_keys else None
+            contract_out = (
+                candidate.data.get("channel_contract")
+                if "channel_contract" in self.output_keys
+                else None
+            )
+            if isinstance(contract_out, ChannelContract) and isinstance(latent_out, torch.Tensor):
+                contract_out.validate_for_signal(
+                    latent_out,
+                    name=f"PackedMixtureNode({family_name})",
+                )
+
+            if self.history_len > 0:
+                if "latent" in self.output_keys:
+                    if not isinstance(latent_out, torch.Tensor) or latent_out.ndim != 3:
+                        raise ValueError(
+                            f"PackedMixtureNode family '{family_name}' output 'latent' must be "
+                            f"3-D [b_k, C, H+L] when history_len={self.history_len}."
+                        )
+                    if latent_out.shape[2] <= self.history_len:
+                        raise ValueError(
+                            f"PackedMixtureNode family '{family_name}' output 'latent' "
+                            f"length {latent_out.shape[2]} must exceed history_len={self.history_len}."
+                        )
+                if "channel_contract" in self.output_keys:
+                    if not isinstance(contract_out, ChannelContract):
+                        raise TypeError(
+                            f"PackedMixtureNode family '{family_name}' output 'channel_contract' "
+                            f"must be a ChannelContract, got {type(contract_out).__name__}."
+                        )
+                    if contract_out.obs_mask.shape[2] <= self.history_len:
+                        raise ValueError(
+                            f"PackedMixtureNode family '{family_name}' channel_contract length "
+                            f"{contract_out.obs_mask.shape[2]} must exceed history_len={self.history_len}."
+                        )
+
+            for out_key in self.output_keys:
+                collected_outputs[out_key].append((row_indices, candidate.data[out_key]))
+
+            _check_parent_labels_preserved(
+                sub_y_before,
+                candidate.y,
+                context=f"PackedMixtureNode family '{family_name}'",
+            )
+            _check_label_snapshots_unmutated(
+                sub_y_snapshot,
+                candidate.y,
+                context=f"PackedMixtureNode family '{family_name}'",
+            )
+            new_y_keys = set(candidate.y.keys()) - base_y_keys
+            if expected_new_y_keys is None:
+                expected_new_y_keys = new_y_keys
+                collected_y = {key: [] for key in new_y_keys}
+            elif new_y_keys != expected_new_y_keys:
+                raise ValueError(
+                    f"PackedMixtureNode family '{family_name}' wrote label keys "
+                    f"{sorted(new_y_keys)} vs expected {sorted(expected_new_y_keys)}."
+                )
+            for key in new_y_keys:
+                collected_y[key].append((row_indices, candidate.y[key]))
+
+            cand_ln = candidate.meta.get("label_names")
+            if isinstance(cand_ln, dict):
+                for key, names in cand_ln.items():
+                    if key in parent_label_names:
+                        if names != parent_label_names[key]:
+                            raise ValueError(
+                                f"PackedMixtureNode family '{family_name}' mutated "
+                                f"label_names['{key}']: {names!r} vs {parent_label_names[key]!r}."
+                            )
+                        continue
+                    if key in new_family_label_names and new_family_label_names[key] != names:
+                        raise ValueError(
+                            f"PackedMixtureNode families define conflicting label_names for '{key}': "
+                            f"{names!r} vs {new_family_label_names[key]!r}."
+                        )
+                    new_family_label_names[key] = _clone_meta_value(names)
+
+            trace_entries.extend(_new_trace_entries(state.meta, candidate.meta))
+
+        if new_family_label_names:
+            merged_meta.setdefault("label_names", {}).update(new_family_label_names)
+
+        merged_data = dict(state.data)
+        merged_data[self.family_key] = family_ids
+        for out_key in self.output_keys:
+            merged_data[out_key] = _scatter_values(
+                out_key,
+                collected_outputs[out_key],
+                batch_size=batch_size,
+                device=device,
+            )
+
+        merged_y = dict(state.y)
+        for key, entries in collected_y.items():
+            merged_y[key] = _scatter_values(
+                key,
+                entries,
+                batch_size=batch_size,
+                device=device,
+                tensor_only=True,
+            )
+
+        merged_meta["family_names"] = list(self.family_names)
+        merged_meta["family_counts"] = family_counts
+        merged_meta["family_seeds"] = family_seeds
+        merged_meta.setdefault("packed_mixture_keys", []).append(self.family_key)
+        merged_meta.setdefault("packed_mixtures", {})[self.family_key] = {
+            "family_names": list(self.family_names),
+            "family_counts": family_counts,
+            "family_seeds": family_seeds,
+        }
+
+        return ProcessState(
+            batch_size=batch_size,
+            device=device,
+            data=merged_data,
+            y=merged_y,
+            meta=merged_meta,
         )
 
 
@@ -314,7 +1375,7 @@ class ProcessGraph(Process):
             raise ValueError("ProcessGraph name must be non-empty.")
         if not outputs:
             raise ValueError("ProcessGraph outputs must be non-empty.")
-        allowed = {"latent", "events", "centers"}
+        allowed = {"latent", "events", "centers", "channel_contract"}
         if not outputs.issubset(allowed):
             raise ValueError(f"ProcessGraph outputs must be in {sorted(allowed)}.")
 
@@ -354,6 +1415,8 @@ class ProcessGraph(Process):
             raise ValueError("ProcessGraph outputs require 'events' but it is missing.")
         if "centers" in self.outputs and "centers" not in data:
             raise ValueError("ProcessGraph outputs require 'centers' but it is missing.")
+        if "channel_contract" in self.outputs and "channel_contract" not in data:
+            raise ValueError("ProcessGraph outputs require 'channel_contract' but it is missing.")
 
         sample_marker = f"{SAMPLES_PREFIX}/"
         samples: dict[str, dict[str, Any]] = {}
@@ -403,6 +1466,15 @@ class ProcessGraph(Process):
         )  # [B, N]
         latent = data.get("latent")
         events = data.get("events")
+        contract = data.get("channel_contract")
+        if contract is not None:
+            if not isinstance(contract, ChannelContract):
+                raise TypeError(
+                    "ProcessGraph 'channel_contract' must be a ChannelContract, "
+                    f"got {type(contract).__name__}."
+                )
+            if latent is not None:
+                contract.validate_for_signal(latent, name="ProcessGraph")
 
         return LatentState(
             centers=centers,
@@ -410,6 +1482,7 @@ class ProcessGraph(Process):
             events=events,
             y=state.y,
             meta=state.meta,
+            contract=contract,
         )
 
 

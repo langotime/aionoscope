@@ -99,6 +99,7 @@ Recommended reading order:
 *   `examples/05_param_samplers.py`: how sampler objects control distributions and how sampler specs appear in `meta`.
 *   `examples/06_basic_components.py`: canonical `aiono_basic_components/v1` benchmark-aligned per-sample component gating (`enabled` masks) with `EnableComponentsNode(num_enabled=2)`.
 *   `examples/09_ptbxl_rhythm_12.py`, `examples/10_ptbxl_form_19.py`, `examples/11_ptbxl_diagnostic_44.py`: PTB-XL rhythm/form/diagnostic slices over the same `y["scp"]` tensor.
+*   `examples/12_multivariate_contract.py`: v2 multivariate `PackedMixtureNode` + `DenseLatentView` + `ChannelContract` + `ModelInput` + multi-worker `SynthBatchIterableDataset`.
 
 ### Component selection examples (06–08)
 
@@ -416,6 +417,18 @@ resampled_signal = batch["normalized_and_resampled"].x # Shape: [4, 8, 256]
 labels = batch["clean"].y
 print(labels)
 ```
+
+## Multivariate Contracts and Multi-Worker Replay (v2 Phase 0)
+
+Phase 0 introduces multivariate availability contracts, active-row mixture packing, and deterministic multi-worker batch replay. Single-call `SynthPipeline(..., rng=fresh_generator)` preserves exact `aiono_basic_components/v1` bitwise parity (`tests/test_v1_golden_regression.py`), while `SynthBatchIterableDataset` intentionally switches to counter-based `(seed, epoch, global_batch_id)` seeding (a breaking stream-order change relative to v0.1 in exchange for worker-count invariance and DDP disjointness):
+
+*   **`ChannelContract`**: Attach a `ChannelContract` via `state.data["channel_contract"]` (with `"channel_contract"` in `ProcessGraph.outputs`) containing `channel_mask`, `target_mask`, `known_future_mask`, `is_binary`, `obs_mask` (`True` = observed, `~obs_mask` = missing/NaN), `origin`, and `future_cutoff`. Do not mutate contract tensors in place.
+*   **`ModelInput`**: Pass observations to models via `ModelInput.from_observation(obs)`, exposing only `x`, `contract`, and optional `event_mask` (rejecting non-tensor `x` and contract subclasses) and zero-filling unavailable positions (padded channels, `~obs_mask`, post-`origin` targets/past-only covariates, post-`future_cutoff` known-future covariates, and masked event rows). Keep `Observation.x` separately for supervision targets.
+*   **`DenseLatentView`**: Use `DenseLatentView` at the head of a `ViewChain` to pass multivariate `[B, C, L]` latents straight through without summing channels. Views update `contract` explicitly (`MissingnessView` propagates `obs_mask` through 1-step hold; noise, additive trend/periodic, `UnitsPercentOfCapacityView`, narrow `ClippingView`, and `mean` `SamplingAggregationView` clear `is_binary` when applied; `NormalizeView` computes causal history-only statistics over `t < min(origin, future_cutoff)` and skips padded/binary/missing/float32-constant channels; `ECGLeadsView` excludes padded/missing sources, shifts `future_cutoff`/`origin` for negative delays, and supports `causal_only=True`; `EventStreamView` and `EventImpulseView` emit `contract=None` with `contract_dropped=True` when the input had a contract so masked `ModelInput` fails fast; `KernelConvView` rejects contracted inputs).
+*   **`PackedMixtureNode`**: Runs each mixture family only on its `b_k > 0` active rows (supporting sampled or pre-planned `state.data[family_key]`, rejecting reuse of a `family_key` written by an earlier node), slices `meta["enabled"]` masks, validates `channel_contract` against `latent` and `total_len > history_len` on temporal outputs when `history_len > 0`, validates exact batch sizes on scatter, isolates per-family RNGs/labels/metadata, and records `family_counts`/`family_seeds` under `meta` (and `meta["packed_mixtures"][family_key]`).
+*   **Multi-worker `SynthBatchIterableDataset`**: Accepts `epoch`, `rank`, `world_size`, and `start_batch_idx`. Seeds each batch strictly from `(seed, epoch, global_batch_id)` via `rng_derive_seed` and `SynthPipeline(..., batch_seed=...)`, partitioning `local_batch_idx` across DataLoader workers so `max_batches` is an absolute per-rank end index and worker counts (`0`, `2`, `4`) produce identical batch sets. Keep `world_size` fixed when resuming with `start_batch_idx` and update `dataset.epoch` explicitly before re-iterating for a new epoch. Batch provenance is recorded at `obs.meta["process"]["provenance"]`, and `SynthPipeline` records `obs.meta["process"]["pipeline_seed_mode"]` (`"v1_rng_split"` vs `"counter"`).
+
+See `examples/12_multivariate_contract.py` (multi-worker `num_workers=2` with replay check) and matching notebook `examples/12_multivariate_contract.ipynb` (`num_workers=0` for Jupyter portability with replay check) for an end-to-end walkthrough.
 
 ## PTB-XL SCP Labels (ECGProcess)
 

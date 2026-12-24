@@ -7,7 +7,7 @@ from ..core.rng import rng_make_generator
 from ..core.types import LatentState, Observation
 from ..core.utils import utils_extract_process_meta
 from .base import View
-from ._signal import views_extract_signal
+from ._signal import views_extract_contract, views_extract_signal, views_invalidate_binary
 
 
 class UnitsAbsoluteView(View):
@@ -36,6 +36,7 @@ class UnitsAbsoluteView(View):
             `[B, C, L]`.
         """
         signal, labels, process_meta = views_extract_signal(input_state, name="UnitsAbsoluteView")
+        contract = views_extract_contract(input_state, signal, name="UnitsAbsoluteView")
         observed_signal = signal  # [B, C, L]
 
         meta = {
@@ -43,7 +44,7 @@ class UnitsAbsoluteView(View):
             "units": "absolute",
             "process": process_meta,
         }
-        return Observation(x=observed_signal, y=labels, meta=meta)
+        return Observation(x=observed_signal, y=labels, meta=meta, contract=contract)
 
 
 class UnitsPercentOfCapacityView(View):
@@ -110,6 +111,7 @@ class UnitsPercentOfCapacityView(View):
         signal, labels, process_meta = views_extract_signal(
             input_state, name="UnitsPercentOfCapacityView"
         )
+        contract = views_extract_contract(input_state, signal, name="UnitsPercentOfCapacityView")
         device = signal.device
 
         generator, seed, _ = rng_make_generator(rng=rng, device=device)
@@ -146,6 +148,7 @@ class UnitsPercentOfCapacityView(View):
         )[:, None, None] * capacity  # [B, 1, 1]
 
         observed_signal = 100.0 * signal / capacity  # [B, C, L]
+        output_contract = views_invalidate_binary(contract, True)
 
         samples = {
             "capacity_min": capacity_min,
@@ -166,7 +169,7 @@ class UnitsPercentOfCapacityView(View):
             "spec": spec,
             "process": process_meta,
         }
-        return Observation(x=observed_signal, y=labels, meta=meta)
+        return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
 class ClippingView(View):
@@ -224,6 +227,9 @@ class ClippingView(View):
             raise TypeError("ClippingView expects an Observation, got LatentState.")
 
         process_meta = utils_extract_process_meta(input_state.meta)
+        contract = input_state.contract
+        if contract is not None:
+            contract.validate_for_signal(input_state.x, name="ClippingView")
         generator, seed, _ = rng_make_generator(rng=rng, device=input_state.x.device)
         batch_size = input_state.x.shape[0]
         min_value = sampler_sample(
@@ -249,6 +255,9 @@ class ClippingView(View):
             min=min_value[:, None, None],
             max=max_value[:, None, None],
         )  # [B, C, L]
+        output_contract = views_invalidate_binary(
+            contract, (min_value > 0.0) | (max_value < 1.0)
+        )
         samples = {
             "min_value": min_value,
             "max_value": max_value,
@@ -266,7 +275,7 @@ class ClippingView(View):
             "spec": spec,
             "process": process_meta,
         }
-        return Observation(x=observed_signal, y=input_state.y, meta=meta)
+        return input_state.with_updates(x=observed_signal, meta=meta, contract=output_contract)
 
 
 class NormalizeView(View):
@@ -299,16 +308,67 @@ class NormalizeView(View):
             raise TypeError("NormalizeView expects an Observation, got LatentState.")
 
         process_meta = utils_extract_process_meta(input_state.meta)
-        mean = input_state.x.mean(dim=-1, keepdim=True)  # [B, C, 1]
-        std = input_state.x.std(dim=-1, keepdim=True, unbiased=False)  # [B, C, 1]
-        if torch.any(std <= 0):
-            # Add a small epsilon for numerical stability if needed, or raise.
-            # For synthetic data, std should ideally not be zero.
-            raise ValueError("NormalizeView requires positive std for normalization.")
-        observed_signal = (input_state.x - mean) / (std + 1e-8)  # [B, C, L]
+        contract = input_state.contract
+        if contract is None:
+            mean = input_state.x.mean(dim=-1, keepdim=True)  # [B, C, 1]
+            std = input_state.x.std(dim=-1, keepdim=True, unbiased=False)  # [B, C, 1]
+            if torch.any(std <= 0):
+                # Add a small epsilon for numerical stability if needed, or raise.
+                # For synthetic data, std should ideally not be zero.
+                raise ValueError("NormalizeView requires positive std for normalization.")
+            observed_signal = (input_state.x - mean) / (std + 1e-8)  # [B, C, L]
+        else:
+            contract.validate_for_signal(input_state.x, name="NormalizeView")
+            seq_len = input_state.x.shape[2]
+            obs_mask = contract.obs_mask  # [B, C, L]
+            time_idx = torch.arange(seq_len, device=input_state.x.device)[None, None, :]  # [1, 1, L]
+            hist_cutoff = torch.minimum(
+                contract.origin[:, None],
+                contract.future_cutoff,
+            )  # [B, C]
+            stats_mask = obs_mask & (time_idx < hist_cutoff[:, :, None])  # [B, C, L]
+            work_x = (
+                input_state.x
+                if input_state.x.is_floating_point()
+                else input_state.x.to(torch.float32)
+            )  # [B, C, L]
+            safe_x = torch.where(
+                stats_mask,
+                work_x,
+                torch.zeros_like(work_x),
+            )  # [B, C, L]
+            count = stats_mask.sum(dim=-1, keepdim=True)  # [B, C, 1]
+            safe_count = count.clamp(min=1).to(dtype=work_x.dtype)  # [B, C, 1]
+            mean = safe_x.sum(dim=-1, keepdim=True) / safe_count  # [B, C, 1]
+            diff = torch.where(
+                stats_mask,
+                work_x - mean,
+                torch.zeros_like(work_x),
+            )  # [B, C, L]
+            var = diff.pow(2).sum(dim=-1, keepdim=True) / safe_count  # [B, C, 1]
+            std = var.sqrt()  # [B, C, 1]
+            max_abs = safe_x.abs().amax(dim=-1, keepdim=True)  # [B, C, 1]
+            min_std = 16.0 * torch.finfo(work_x.dtype).eps * max_abs  # [B, C, 1]
+            active = (contract.channel_mask & ~contract.is_binary)[:, :, None]  # [B, C, 1]
+            normalize_mask = active & (count > 0) & (std > min_std)  # [B, C, 1]
+            if not input_state.x.is_floating_point() and torch.any(normalize_mask):
+                raise ValueError(
+                    "NormalizeView requires a floating-point tensor for active continuous channels, "
+                    f"got {input_state.x.dtype}."
+                )
+            safe_std = torch.where(normalize_mask, std, torch.ones_like(std))  # [B, C, 1]
+            normalized = (work_x - mean) / (safe_std + 1e-8)  # [B, C, L]
+            if input_state.x.is_floating_point():
+                observed_signal = torch.where(
+                    normalize_mask & obs_mask,
+                    normalized,
+                    input_state.x,
+                )  # [B, C, L]
+            else:
+                observed_signal = input_state.x
 
         meta = {
             "view": "NormalizeView",
             "process": process_meta,
         }
-        return Observation(x=observed_signal, y=input_state.y, meta=meta)
+        return input_state.with_updates(x=observed_signal, meta=meta, contract=contract)

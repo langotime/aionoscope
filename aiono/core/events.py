@@ -76,6 +76,17 @@ class EventBatch:
             raise ValueError(f"params must be float32/float64, got {self.params.dtype}.")
         if self.mask.dtype != torch.bool:
             raise ValueError(f"mask must be bool, got {self.mask.dtype}.")
+        device = self.times.device
+        for field_name, tensor in (
+            ("type_ids", self.type_ids),
+            ("params", self.params),
+            ("mask", self.mask),
+        ):
+            if tensor.device != device:
+                raise ValueError(
+                    f"EventBatch.{field_name} device {tensor.device} does not match "
+                    f"times device {device}."
+                )
 
     def to(self, device: torch.device) -> EventBatch:
         """Move all tensors to a new device."""

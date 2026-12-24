@@ -6,7 +6,7 @@ from ..core.samplers import ConstantSampler, SamplerLike, sampler_from_value, sa
 from ..core.rng import rng_make_generator
 from ..core.types import LatentState, Observation
 from ._enabled import views_resolve_enabled_mask
-from ._signal import views_extract_signal
+from ._signal import views_extract_contract, views_extract_signal, views_invalidate_binary
 from .base import View
 
 
@@ -57,6 +57,7 @@ class LinearTrendView(View):
         rng: torch.Generator | None = None,
     ) -> Observation:
         signal, labels, process_meta = views_extract_signal(input_state, name="LinearTrendView")
+        contract = views_extract_contract(input_state, signal, name="LinearTrendView")
         if signal.shape[2] != self.seq_len:
             raise ValueError(
                 "LinearTrendView seq_len mismatch. "
@@ -77,7 +78,7 @@ class LinearTrendView(View):
                 "enabled_key": self.enabled_key,
                 "process": process_meta,
             }
-            return Observation(x=signal, y=labels, meta=meta)
+            return Observation(x=signal, y=labels, meta=meta, contract=contract)
 
         generator, seed, _ = rng_make_generator(rng=rng, device=signal.device)
         slope = sampler_sample(
@@ -119,7 +120,10 @@ class LinearTrendView(View):
             "spec": spec,
             "process": process_meta,
         }
-        return Observation(x=observed_signal, y=labels, meta=meta)
+        output_contract = views_invalidate_binary(
+            contract, enabled_mask if self.enabled_key is not None else True
+        )
+        return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
 class QuadraticTrendView(View):
@@ -163,6 +167,7 @@ class QuadraticTrendView(View):
         rng: torch.Generator | None = None,
     ) -> Observation:
         signal, labels, process_meta = views_extract_signal(input_state, name="QuadraticTrendView")
+        contract = views_extract_contract(input_state, signal, name="QuadraticTrendView")
         if signal.shape[2] != self.seq_len:
             raise ValueError(
                 "QuadraticTrendView seq_len mismatch. "
@@ -183,7 +188,7 @@ class QuadraticTrendView(View):
                 "enabled_key": self.enabled_key,
                 "process": process_meta,
             }
-            return Observation(x=signal, y=labels, meta=meta)
+            return Observation(x=signal, y=labels, meta=meta, contract=contract)
 
         generator, seed, _ = rng_make_generator(rng=rng, device=signal.device)
         a = sampler_sample(
@@ -236,7 +241,10 @@ class QuadraticTrendView(View):
             "spec": spec,
             "process": process_meta,
         }
-        return Observation(x=observed_signal, y=labels, meta=meta)
+        output_contract = views_invalidate_binary(
+            contract, enabled_mask if self.enabled_key is not None else True
+        )
+        return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
 class LogTrendView(View):
@@ -281,6 +289,7 @@ class LogTrendView(View):
         rng: torch.Generator | None = None,
     ) -> Observation:
         signal, labels, process_meta = views_extract_signal(input_state, name="LogTrendView")
+        contract = views_extract_contract(input_state, signal, name="LogTrendView")
         if signal.shape[2] != self.seq_len:
             raise ValueError(
                 "LogTrendView seq_len mismatch. "
@@ -301,7 +310,7 @@ class LogTrendView(View):
                 "enabled_key": self.enabled_key,
                 "process": process_meta,
             }
-            return Observation(x=signal, y=labels, meta=meta)
+            return Observation(x=signal, y=labels, meta=meta, contract=contract)
 
         generator, seed, _ = rng_make_generator(rng=rng, device=signal.device)
         amplitude = sampler_sample(
@@ -344,7 +353,10 @@ class LogTrendView(View):
             "spec": spec,
             "process": process_meta,
         }
-        return Observation(x=observed_signal, y=labels, meta=meta)
+        output_contract = views_invalidate_binary(
+            contract, enabled_mask if self.enabled_key is not None else True
+        )
+        return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
 class ExponentialTrendView(View):
@@ -387,6 +399,7 @@ class ExponentialTrendView(View):
         signal, labels, process_meta = views_extract_signal(
             input_state, name="ExponentialTrendView"
         )
+        contract = views_extract_contract(input_state, signal, name="ExponentialTrendView")
         if signal.shape[2] != self.seq_len:
             raise ValueError(
                 "ExponentialTrendView seq_len mismatch. "
@@ -407,7 +420,7 @@ class ExponentialTrendView(View):
                 "enabled_key": self.enabled_key,
                 "process": process_meta,
             }
-            return Observation(x=signal, y=labels, meta=meta)
+            return Observation(x=signal, y=labels, meta=meta, contract=contract)
 
         generator, seed, _ = rng_make_generator(rng=rng, device=signal.device)
         rate = sampler_sample(
@@ -446,7 +459,10 @@ class ExponentialTrendView(View):
             "spec": spec,
             "process": process_meta,
         }
-        return Observation(x=observed_signal, y=labels, meta=meta)
+        output_contract = views_invalidate_binary(
+            contract, enabled_mask if self.enabled_key is not None else True
+        )
+        return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
 class SigmoidTrendView(View):
@@ -487,6 +503,7 @@ class SigmoidTrendView(View):
         rng: torch.Generator | None = None,
     ) -> Observation:
         signal, labels, process_meta = views_extract_signal(input_state, name="SigmoidTrendView")
+        contract = views_extract_contract(input_state, signal, name="SigmoidTrendView")
         if signal.shape[2] != self.seq_len:
             raise ValueError(
                 "SigmoidTrendView seq_len mismatch. "
@@ -507,7 +524,7 @@ class SigmoidTrendView(View):
                 "enabled_key": self.enabled_key,
                 "process": process_meta,
             }
-            return Observation(x=signal, y=labels, meta=meta)
+            return Observation(x=signal, y=labels, meta=meta, contract=contract)
 
         generator, seed, _ = rng_make_generator(rng=rng, device=signal.device)
         amplitude = sampler_sample(
@@ -575,7 +592,10 @@ class SigmoidTrendView(View):
             "spec": spec,
             "process": process_meta,
         }
-        return Observation(x=observed_signal, y=labels, meta=meta)
+        output_contract = views_invalidate_binary(
+            contract, enabled_mask if self.enabled_key is not None else True
+        )
+        return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
 class PiecewiseLinearTrendView(View):
@@ -618,6 +638,7 @@ class PiecewiseLinearTrendView(View):
         signal, labels, process_meta = views_extract_signal(
             input_state, name="PiecewiseLinearTrendView"
         )
+        contract = views_extract_contract(input_state, signal, name="PiecewiseLinearTrendView")
         if signal.shape[2] != self.seq_len:
             raise ValueError(
                 "PiecewiseLinearTrendView seq_len mismatch. "
@@ -638,7 +659,7 @@ class PiecewiseLinearTrendView(View):
                 "enabled_key": self.enabled_key,
                 "process": process_meta,
             }
-            return Observation(x=signal, y=labels, meta=meta)
+            return Observation(x=signal, y=labels, meta=meta, contract=contract)
 
         generator, seed, _ = rng_make_generator(rng=rng, device=signal.device)
         slope1 = sampler_sample(
@@ -713,5 +734,8 @@ class PiecewiseLinearTrendView(View):
             "spec": spec,
             "process": process_meta,
         }
-        return Observation(x=observed_signal, y=labels, meta=meta)
+        output_contract = views_invalidate_binary(
+            contract, enabled_mask if self.enabled_key is not None else True
+        )
+        return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 

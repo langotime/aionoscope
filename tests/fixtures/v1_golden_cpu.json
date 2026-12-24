@@ -1,0 +1,1230 @@
+{
+  "torch_version": "2.9.1",
+  "platform": "Darwin-arm64",
+  "basic_components_v1": {
+    "x": {
+      "shape": [
+        16,
+        1,
+        5000
+      ],
+      "dtype": "torch.float32",
+      "sha256": "f98ef445810184add1939f929e12138124ef0aff643a6f13ce189c6f8b7ebd79",
+      "head": [
+        -0.22585844993591309,
+        -0.22585844993591309,
+        -0.22585844993591309,
+        -0.22585844993591309,
+        -0.22585844993591309,
+        -0.22585844993591309,
+        -0.22585844993591309,
+        -0.22585844993591309
+      ],
+      "tail": [
+        0.19079160690307617,
+        0.24010232090950012,
+        0.049903467297554016,
+        0.1306024193763733
+      ],
+      "stats": {
+        "sum": -25408.390864370194,
+        "l2_norm": 485.29468063796173,
+        "min": -8.984123229980469,
+        "max": 10.727551460266113
+      }
+    },
+    "y": {
+      "component_count": {
+        "shape": [
+          16
+        ],
+        "dtype": "torch.int64",
+        "sha256": "3186e9dde16da3da2debe89c23145384856b71b563c85188c2d977c37504cb7e",
+        "head": [
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2
+        ],
+        "tail": [
+          2,
+          2,
+          2,
+          2
+        ]
+      }
+    },
+    "enabled": {
+      "constant": {
+        "shape": [
+          16
+        ],
+        "dtype": "torch.bool",
+        "sha256": "53ea31bd2168117dca13add2c5848414897a78597552fb00621bd5c1cd2f2b1b",
+        "head": [
+          true,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false
+        ],
+        "tail": [
+          false,
+          true,
+          false,
+          false
+        ]
+      },
+      "gaussian": {
+        "shape": [
+          16
+        ],
+        "dtype": "torch.bool",
+        "sha256": "39b4f083398c70917f220cf842820a00b30eabea1bdab0efd0a9cb85c4f8a8a1",
+        "head": [
+          true,
+          false,
+          false,
+          false,
+          true,
+          false,
+          false,
+          false
+        ],
+        "tail": [
+          false,
+          false,
+          false,
+          false
+        ]
+      },
+      "gaussian_noise": {
+        "shape": [
+          16
+        ],
+        "dtype": "torch.bool",
+        "sha256": "3a4c0e1abd80e364e728c6d46924739c7c48399bd9f6181b9482ec67cc57f585",
+        "head": [
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          true
+        ],
+        "tail": [
+          false,
+          true,
+          false,
+          true
+        ]
+      },
+      "level_change": {
+        "shape": [
+          16
+        ],
+        "dtype": "torch.bool",
+        "sha256": "919f88f017a2a56f938427fa1ebd5048ab11ae399a319d14f97f60a625eba74f",
+        "head": [
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          true,
+          true
+        ],
+        "tail": [
+          false,
+          false,
+          true,
+          false
+        ]
+      },
+      "linear_trend": {
+        "shape": [
+          16
+        ],
+        "dtype": "torch.bool",
+        "sha256": "d36c0d1d8e7e9650c79ab7fb200bc46ffd1f793e37eed06fa8e7d1cb5d86981c",
+        "head": [
+          false,
+          false,
+          false,
+          false,
+          false,
+          true,
+          true,
+          false
+        ],
+        "tail": [
+          false,
+          false,
+          false,
+          false
+        ]
+      },
+      "log_trend": {
+        "shape": [
+          16
+        ],
+        "dtype": "torch.bool",
+        "sha256": "7c3ccd10bb7ec37b46d37926ae6274267f007a34aeaf15c882a715a7f3300529",
+        "head": [
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false
+        ],
+        "tail": [
+          false,
+          false,
+          false,
+          true
+        ]
+      },
+      "quadratic_trend": {
+        "shape": [
+          16
+        ],
+        "dtype": "torch.bool",
+        "sha256": "fed74582cc0fa8247491d2f4c7906d1d5d8ae6d3c5cdb3402e890ede71ec26f0",
+        "head": [
+          false,
+          false,
+          true,
+          true,
+          false,
+          false,
+          false,
+          false
+        ],
+        "tail": [
+          false,
+          false,
+          false,
+          false
+        ]
+      },
+      "random_walk_noise": {
+        "shape": [
+          16
+        ],
+        "dtype": "torch.bool",
+        "sha256": "1bf94e6b17080c58c81a785e3e7d6a450861cc819968271fc610dd3ca5b79455",
+        "head": [
+          false,
+          false,
+          false,
+          true,
+          false,
+          false,
+          false,
+          false
+        ],
+        "tail": [
+          true,
+          false,
+          false,
+          false
+        ]
+      },
+      "sawtooth": {
+        "shape": [
+          16
+        ],
+        "dtype": "torch.bool",
+        "sha256": "c7fb74ef9885c76fd3859822bb24352790ff65fcaa03a0213e539faa7d33a3cc",
+        "head": [
+          false,
+          true,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false
+        ],
+        "tail": [
+          true,
+          false,
+          false,
+          false
+        ]
+      },
+      "sigmoid_trend": {
+        "shape": [
+          16
+        ],
+        "dtype": "torch.bool",
+        "sha256": "ac57b8473c4765fcf1bbe503151747f3e3c878469c068b118fb486680d2c8bac",
+        "head": [
+          false,
+          false,
+          false,
+          false,
+          false,
+          true,
+          false,
+          false
+        ],
+        "tail": [
+          false,
+          false,
+          true,
+          false
+        ]
+      },
+      "sine": {
+        "shape": [
+          16
+        ],
+        "dtype": "torch.bool",
+        "sha256": "bdc8351e1b616bd11a7dcf146623b721921745822b1974ceeaaae80018dd9617",
+        "head": [
+          false,
+          true,
+          true,
+          false,
+          false,
+          false,
+          false,
+          false
+        ],
+        "tail": [
+          false,
+          false,
+          false,
+          false
+        ]
+      },
+      "spike": {
+        "shape": [
+          16
+        ],
+        "dtype": "torch.bool",
+        "sha256": "374708fff7719dd5979ec875d56cd2286f6d3cf7ec317a3b25632aab28ec37bb",
+        "head": [
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false
+        ],
+        "tail": [
+          false,
+          false,
+          false,
+          false
+        ]
+      },
+      "square": {
+        "shape": [
+          16
+        ],
+        "dtype": "torch.bool",
+        "sha256": "374708fff7719dd5979ec875d56cd2286f6d3cf7ec317a3b25632aab28ec37bb",
+        "head": [
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false
+        ],
+        "tail": [
+          false,
+          false,
+          false,
+          false
+        ]
+      },
+      "uniform_noise": {
+        "shape": [
+          16
+        ],
+        "dtype": "torch.bool",
+        "sha256": "c363a7bc246a6180ed9330821f26c31b9a43d94a8462e5d95d8d6face2253822",
+        "head": [
+          false,
+          false,
+          false,
+          false,
+          true,
+          false,
+          false,
+          false
+        ],
+        "tail": [
+          false,
+          false,
+          false,
+          false
+        ]
+      }
+    },
+    "pipeline_seed": 1234,
+    "trace_seeds": [
+      {
+        "op": "Seq",
+        "seed": 3532910284440527571
+      },
+      {
+        "op": "EnableComponentsNode",
+        "seed": 7589678049696617151
+      },
+      {
+        "op": "ConstantLatentNode",
+        "seed": 7456380816209170705
+      },
+      {
+        "op": "SingleEventNode",
+        "seed": 3426914260692811123
+      },
+      {
+        "op": "GateEventsByEnabledNode",
+        "seed": 6186338403089315590
+      },
+      {
+        "op": "SingleEventNode",
+        "seed": 3862164885019304992
+      },
+      {
+        "op": "GateEventsByEnabledNode",
+        "seed": 8560100881333146089
+      },
+      {
+        "op": "SingleEventNode",
+        "seed": 7234432971457458978
+      },
+      {
+        "op": "GateEventsByEnabledNode",
+        "seed": 2112700354733008270
+      },
+      {
+        "op": "UnionEventsNode",
+        "seed": 7310652736434049268
+      }
+    ],
+    "views": [
+      "EventRenderView",
+      "GaussianNoiseView",
+      "UniformNoiseView",
+      "RandomWalkNoiseView",
+      "LinearTrendView",
+      "QuadraticTrendView",
+      "LogTrendView",
+      "SigmoidTrendView",
+      "SineWaveView",
+      "SawtoothWaveView",
+      "SquareWaveView"
+    ]
+  },
+  "multiview_ssl": {
+    "view1": {
+      "x": {
+        "shape": [
+          4,
+          1,
+          512
+        ],
+        "dtype": "torch.float32",
+        "sha256": "f1ed5a07e2cbebaf6d9511ac097ed94741307dc3ba41342df15af6f2bbc91dd4",
+        "head": [
+          -0.2654709219932556,
+          0.09741123765707016,
+          -0.5642544031143188,
+          -0.6253453493118286,
+          -1.117486596107483,
+          -1.5758709907531738,
+          -1.976227045059204,
+          -1.6288563013076782
+        ],
+        "tail": [
+          -0.39663392305374146,
+          0.0040216101333498955,
+          0.4207841753959656,
+          0.6164183616638184
+        ],
+        "stats": {
+          "sum": -5.606561899185181e-06,
+          "l2_norm": 45.25483425664861,
+          "min": -2.377004623413086,
+          "max": 4.367424488067627
+        }
+      },
+      "y": {
+        "rhythm": {
+          "shape": [
+            4
+          ],
+          "dtype": "torch.int64",
+          "sha256": "08a4f91a73c9264d29aeedb30697daff6105d49d1af7cc284482999686f030ff",
+          "head": [
+            1,
+            2,
+            0,
+            1
+          ],
+          "tail": [
+            1,
+            2,
+            0,
+            1
+          ]
+        },
+        "shape": {
+          "shape": [
+            4
+          ],
+          "dtype": "torch.int64",
+          "sha256": "e1ac866947084c0726ff606eebe599f856e957db11e2bca2f8d64baed3b6fbaf",
+          "head": [
+            2,
+            1,
+            1,
+            2
+          ],
+          "tail": [
+            2,
+            1,
+            1,
+            2
+          ]
+        }
+      },
+      "delays": {
+        "shape": [
+          4,
+          1
+        ],
+        "dtype": "torch.int64",
+        "sha256": "bdf3c24ec30dcafd7274c7e1f6cf128762d9255dd56366938fe7f24b53270b80",
+        "head": [
+          1,
+          -1,
+          -1,
+          -1
+        ],
+        "tail": [
+          1,
+          -1,
+          -1,
+          -1
+        ]
+      },
+      "pipeline_seed": 42,
+      "trace_seeds": [
+        {
+          "op": "Seq",
+          "seed": 6909045637428952499
+        },
+        {
+          "op": "_PulseTrainParamsNode",
+          "seed": 1170639138655272132
+        },
+        {
+          "op": "SampleLabelsNode",
+          "seed": 3236260051783816897
+        },
+        {
+          "op": "Switch",
+          "seed": 3780512403950804579
+        },
+        {
+          "op": "EventTrainNode",
+          "seed": 4222082200976403145
+        },
+        {
+          "op": "EventTrainNode",
+          "seed": 4139244216613148036
+        },
+        {
+          "op": "EventTrainNode",
+          "seed": 9036432239074578969
+        }
+      ],
+      "views": [
+        "EventImpulseView",
+        "KernelConvView",
+        "ECGLeadsView",
+        "GaussianNoiseView",
+        "BaselineWanderView",
+        "SamplingAggregationView",
+        "NormalizeView"
+      ]
+    },
+    "view2": {
+      "x": {
+        "shape": [
+          4,
+          1,
+          1024
+        ],
+        "dtype": "torch.float32",
+        "sha256": "2a1690f0d82c107de1851f569869be9071d9ba6311226cb0d0be43c51cc55be9",
+        "head": [
+          0.5741478204727173,
+          0.7242902517318726,
+          0.2373812198638916,
+          0.21354295313358307,
+          0.8402910828590393,
+          0.8402910828590393,
+          -0.2940393090248108,
+          -0.7164261937141418
+        ],
+        "tail": [
+          0.8124080896377563,
+          0.7288938164710999,
+          0.15641233325004578,
+          0.7648893594741821
+        ],
+        "stats": {
+          "sum": 6.861836300231516e-05,
+          "l2_norm": 63.9999996821769,
+          "min": -2.7073216438293457,
+          "max": 4.355808734893799
+        }
+      },
+      "y": {
+        "rhythm": {
+          "shape": [
+            4
+          ],
+          "dtype": "torch.int64",
+          "sha256": "08a4f91a73c9264d29aeedb30697daff6105d49d1af7cc284482999686f030ff",
+          "head": [
+            1,
+            2,
+            0,
+            1
+          ],
+          "tail": [
+            1,
+            2,
+            0,
+            1
+          ]
+        },
+        "shape": {
+          "shape": [
+            4
+          ],
+          "dtype": "torch.int64",
+          "sha256": "e1ac866947084c0726ff606eebe599f856e957db11e2bca2f8d64baed3b6fbaf",
+          "head": [
+            2,
+            1,
+            1,
+            2
+          ],
+          "tail": [
+            2,
+            1,
+            1,
+            2
+          ]
+        }
+      },
+      "delays": {
+        "shape": [
+          4,
+          1
+        ],
+        "dtype": "torch.int64",
+        "sha256": "6f23e2827fcd4756d1c81813b60837036fb641aecccc0b0469653300d310a726",
+        "head": [
+          3,
+          -2,
+          3,
+          -3
+        ],
+        "tail": [
+          3,
+          -2,
+          3,
+          -3
+        ]
+      },
+      "pipeline_seed": 42,
+      "trace_seeds": [
+        {
+          "op": "Seq",
+          "seed": 6909045637428952499
+        },
+        {
+          "op": "_PulseTrainParamsNode",
+          "seed": 1170639138655272132
+        },
+        {
+          "op": "SampleLabelsNode",
+          "seed": 3236260051783816897
+        },
+        {
+          "op": "Switch",
+          "seed": 3780512403950804579
+        },
+        {
+          "op": "EventTrainNode",
+          "seed": 4222082200976403145
+        },
+        {
+          "op": "EventTrainNode",
+          "seed": 4139244216613148036
+        },
+        {
+          "op": "EventTrainNode",
+          "seed": 9036432239074578969
+        }
+      ],
+      "views": [
+        "EventImpulseView",
+        "KernelConvView",
+        "ECGLeadsView",
+        "GaussianNoiseView",
+        "BaselineWanderView",
+        "MissingnessView",
+        "NormalizeView"
+      ]
+    }
+  },
+  "ecg_leads": {
+    "x": {
+      "shape": [
+        4,
+        4,
+        256
+      ],
+      "dtype": "torch.float32",
+      "sha256": "ae3f8318b1f8ae1e4d4e7cf6fba13e5cb16264737628f44f75cecc17d4bfc017",
+      "head": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "tail": [
+        -2.16982320999648e-09,
+        -1.1617433681720968e-09,
+        -6.160656984555146e-10,
+        -3.235768597509292e-10
+      ],
+      "stats": {
+        "sum": 267.86016975477855,
+        "l2_norm": 21.375532305282942,
+        "min": -1.5332915782928467,
+        "max": 2.1075644493103027
+      }
+    },
+    "y": {
+      "rhythm": {
+        "shape": [
+          4
+        ],
+        "dtype": "torch.int64",
+        "sha256": "f11ceb244436cf69897685f7e9831280a29b0c387183cf6fdeb9f22efc53025f",
+        "head": [
+          2,
+          2,
+          1,
+          2
+        ],
+        "tail": [
+          2,
+          2,
+          1,
+          2
+        ]
+      },
+      "shape": {
+        "shape": [
+          4
+        ],
+        "dtype": "torch.int64",
+        "sha256": "698bdc7f7bcf2e25a572179df9363572e0119450db2dcd6c67a54cf5eef03be4",
+        "head": [
+          1,
+          0,
+          1,
+          1
+        ],
+        "tail": [
+          1,
+          0,
+          1,
+          1
+        ]
+      }
+    },
+    "A": {
+      "shape": [
+        4,
+        4,
+        3
+      ],
+      "dtype": "torch.float32",
+      "sha256": "bd6982495d48f1571b256dc312532c553f71f1128ea607f7b3a3347eef8f3217",
+      "head": [
+        0.8338954448699951,
+        1.0167651176452637,
+        0.9456865787506104,
+        0.41905832290649414,
+        0.5712499618530273,
+        0.7523329854011536,
+        -0.538356602191925,
+        -0.1476549208164215
+      ],
+      "tail": [
+        0.5239142179489136,
+        -1.0458157062530518,
+        -0.6290093660354614,
+        -0.006675731390714645
+      ],
+      "stats": {
+        "sum": 10.613289738306776,
+        "l2_norm": 4.869570690780358,
+        "min": -1.0458157062530518,
+        "max": 1.114257574081421
+      }
+    },
+    "delays": {
+      "shape": [
+        4,
+        4
+      ],
+      "dtype": "torch.int64",
+      "sha256": "599324600d1b4f0ab4105d6e72e710f9124c385655037bb949ed463e71b8d1db",
+      "head": [
+        2,
+        -2,
+        0,
+        -2,
+        -3,
+        -1,
+        1,
+        0
+      ],
+      "tail": [
+        -3,
+        -1,
+        0,
+        1
+      ]
+    },
+    "pipeline_seed": 77,
+    "trace_seeds": [
+      {
+        "op": "Seq",
+        "seed": 7731197143054623328
+      },
+      {
+        "op": "_PulseTrainParamsNode",
+        "seed": 4979246981354940053
+      },
+      {
+        "op": "SampleLabelsNode",
+        "seed": 1263140888675144542
+      },
+      {
+        "op": "Switch",
+        "seed": 8804784237010164534
+      },
+      {
+        "op": "EventTrainNode",
+        "seed": 7619354542098753090
+      },
+      {
+        "op": "EventTrainNode",
+        "seed": 2778283880589546430
+      },
+      {
+        "op": "EventTrainNode",
+        "seed": 5586776387839333188
+      }
+    ]
+  },
+  "ptbxl_scp": {
+    "x": {
+      "shape": [
+        4,
+        12,
+        512
+      ],
+      "dtype": "torch.float32",
+      "sha256": "7a153feb28027e838a2fd706b5b4bd81f95adf49040ed35f2aba334be6bdb68d",
+      "head": [
+        -0.8631914854049683,
+        -0.619888186454773,
+        -0.8446497917175293,
+        -0.8646894097328186,
+        -0.705258309841156,
+        -0.920236349105835,
+        -0.5987906455993652,
+        -0.6783509254455566
+      ],
+      "tail": [
+        0.7259522676467896,
+        0.6185791492462158,
+        0.3821296691894531,
+        0.990231990814209
+      ],
+      "stats": {
+        "sum": -1.1918718882952817e-06,
+        "l2_norm": 156.76733570041185,
+        "min": -4.1793389320373535,
+        "max": 4.366825580596924
+      }
+    },
+    "y": {
+      "scp": {
+        "shape": [
+          4,
+          71
+        ],
+        "dtype": "torch.bool",
+        "sha256": "9e977e50336bf44e5e34305ac0deaddc0de53bb72e9478068409bdc94cbfaf9b",
+        "head": [
+          false,
+          true,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false
+        ],
+        "tail": [
+          false,
+          false,
+          false,
+          false
+        ]
+      }
+    },
+    "label_groups": {
+      "rhythm": [
+        59,
+        60,
+        61,
+        62,
+        63,
+        64,
+        65,
+        66,
+        67,
+        68,
+        69,
+        70
+      ],
+      "diagnostic": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39,
+        40,
+        41,
+        42,
+        43
+      ],
+      "form": [
+        0,
+        1,
+        2,
+        3,
+        44,
+        45,
+        46,
+        47,
+        48,
+        49,
+        50,
+        51,
+        52,
+        53,
+        54,
+        55,
+        56,
+        57,
+        58
+      ]
+    },
+    "pipeline_seed": 2026,
+    "trace_seeds": [
+      {
+        "op": "Seq",
+        "seed": 4046212693407858054
+      },
+      {
+        "op": "SampleMultiLabelNode",
+        "seed": 1444748321173339853
+      },
+      {
+        "op": "_ECGRhythmTimingNode",
+        "seed": 4319057068531015639
+      },
+      {
+        "op": "_ECGComponentEventsNode",
+        "seed": 9103878841619622417
+      },
+      {
+        "op": "_ECGOverlayEventsNode",
+        "seed": 587120633202543968
+      },
+      {
+        "op": "UnionEventsNode",
+        "seed": 7647640533703184443
+      }
+    ],
+    "views": [
+      "EventImpulseView",
+      "KernelConvView",
+      "GaussianNoiseView",
+      "NormalizeView"
+    ]
+  },
+  "missingness": {
+    "x": {
+      "shape": [
+        2,
+        2,
+        16
+      ],
+      "dtype": "torch.float32",
+      "sha256": "ef2c3f9c0e493cc2958119c64954be9a0d9506da85513885fe7850f4b3b86eaa",
+      "head": [
+        0.0,
+        0.0,
+        1.0,
+        3.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "tail": [
+        59.0,
+        60.0,
+        62.0,
+        63.0
+      ],
+      "stats": {
+        "sum": 1369.0,
+        "l2_norm": 241.20323380916767,
+        "min": 0.0,
+        "max": 63.0
+      }
+    },
+    "dropout_mask": {
+      "shape": [
+        2,
+        2,
+        16
+      ],
+      "dtype": "torch.bool",
+      "sha256": "d71880998afc465a716ebfa10906a417db9f2b6d5ae3a8eedbf8abe572d2fd44",
+      "head": [
+        true,
+        true,
+        true,
+        true,
+        false,
+        true,
+        true,
+        true
+      ],
+      "tail": [
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    "gap_mask": {
+      "shape": [
+        2,
+        2,
+        16
+      ],
+      "dtype": "torch.bool",
+      "sha256": "5c563f27c741596dcc03c5137f0a7bbe5e26be7c0befce5346dc2c126f6ce191",
+      "head": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        false,
+        false,
+        false
+      ],
+      "tail": [
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    "hold_mask": {
+      "shape": [
+        2,
+        2,
+        16
+      ],
+      "dtype": "torch.bool",
+      "sha256": "e011979e5052e554295884123510eac51891e5083e377cabec94c8f9f78527a1",
+      "head": [
+        true,
+        true,
+        true,
+        false,
+        false,
+        true,
+        false,
+        true
+      ],
+      "tail": [
+        true,
+        true,
+        false,
+        false
+      ]
+    },
+    "mask_seed": 1290891780647779165
+  },
+  "event_stream": {
+    "x": {
+      "shape": [
+        4,
+        7,
+        3
+      ],
+      "dtype": "torch.float32",
+      "sha256": "98a5b52617582ff67c6cd140dafa984cc616a49fd541295374ebfe77a2d9c9e7",
+      "head": [
+        56.48309326171875,
+        1.0,
+        0.5,
+        129.48312377929688,
+        1.0,
+        0.5,
+        275.48309326171875,
+        1.0
+      ],
+      "tail": [
+        0.5,
+        487.9851989746094,
+        1.0,
+        0.5
+      ],
+      "stats": {
+        "sum": 7057.2991924881935,
+        "l2_norm": 1509.398746753556,
+        "min": 0.0,
+        "max": 494.48309326171875
+      }
+    },
+    "y": {},
+    "mask": {
+      "shape": [
+        4,
+        7
+      ],
+      "dtype": "torch.bool",
+      "sha256": "22dfc40c154d98ebea12e7f903423d6c49f543265dd67003210b02c013cb637a",
+      "head": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "tail": [
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    "pipeline_seed": 314,
+    "trace_seeds": [
+      {
+        "op": "Seq",
+        "seed": 7689960173940581998
+      },
+      {
+        "op": "SingleEventNode",
+        "seed": 2162652829186942627
+      },
+      {
+        "op": "EventTrainNode",
+        "seed": 7931923085319657872
+      },
+      {
+        "op": "UnionEventsNode",
+        "seed": 5182620244123391059
+      }
+    ]
+  }
+}
