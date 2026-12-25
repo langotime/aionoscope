@@ -118,13 +118,59 @@ def _has_anticipatory_effects_meta(meta: dict[str, Any]) -> bool:
     return False
 
 
+def _propagate_signal_lineage(
+    meta: dict[str, Any],
+    *,
+    in_key: str,
+    out_key: str,
+) -> None:
+    """Propagate source-identity token sets and record cross-key edges across ``in_key -> out_key``."""
+    if out_key == in_key:
+        return
+    raw_src = meta.get("_signal_source_id")
+    src_map: dict[str, int] = dict(raw_src) if isinstance(raw_src, dict) else {}
+    raw_toks = meta.get("_signal_source_tokens")
+    tok_map: dict[str, list[tuple[Any, ...]]] = (
+        {k: list(v) for k, v in raw_toks.items()} if isinstance(raw_toks, dict) else {}
+    )
+    in_tokens = list(tok_map.get(in_key, []))
+    if not in_tokens:
+        if in_key in src_map:
+            in_tokens = [("id", int(src_map[in_key]))]
+        else:
+            raw_next = meta.get("_next_signal_source_id")
+            next_id = (
+                int(raw_next) if isinstance(raw_next, int) and not isinstance(raw_next, bool) else 0
+            ) + 1
+            meta["_next_signal_source_id"] = next_id
+            in_tokens = [("id", next_id)]
+            src_map[in_key] = next_id
+        tok_map[in_key] = in_tokens
+    merged_out = sorted(set(in_tokens))
+    tok_map[out_key] = merged_out
+    meta["_signal_source_tokens"] = tok_map
+    if len(merged_out) == 1 and merged_out[0][0] == "id":
+        src_map[out_key] = int(merged_out[0][1])
+    elif in_key in src_map:
+        src_map[out_key] = int(src_map[in_key])
+    meta["_signal_source_id"] = src_map
+    raw_edges = meta.get("_cross_key_edges")
+    edges: list[tuple[str, str]] = list(raw_edges) if isinstance(raw_edges, list) else []
+    edge = (in_key, out_key)
+    if edge not in edges:
+        edges.append(edge)
+    meta["_cross_key_edges"] = edges
+    meta["_has_cross_key_coupling"] = True
+
+
 def _propagate_role_firewall_meta(
     dst_meta: dict[str, Any],
     src_meta: dict[str, Any],
     *,
     parent_meta: dict[str, Any] | None = None,
+    key_prefix: str = "",
 ) -> None:
-    """Propagate scalar crop, history, disqualifying role, and anticipation flags added by ``src_meta``."""
+    """Propagate scalar crop, history, lineage, disqualifying role, and anticipation flags."""
     if src_meta.get("_history_cropped") is True and (
         parent_meta is None or parent_meta.get("_history_cropped") is not True
     ):
@@ -134,6 +180,34 @@ def _propagate_role_firewall_meta(
     if src_req > parent_req:
         _record_required_history_len(dst_meta, src_req)
 
+    # Propagate source-identity counter, per-key token sets, and single-source IDs (M33).
+    src_next = src_meta.get("_next_signal_source_id")
+    if isinstance(src_next, int) and not isinstance(src_next, bool):
+        dst_next = dst_meta.get("_next_signal_source_id")
+        if not isinstance(dst_next, int) or isinstance(dst_next, bool) or src_next > dst_next:
+            dst_meta["_next_signal_source_id"] = src_next
+    par_toks = parent_meta.get("_signal_source_tokens") if (parent_meta is not None and isinstance(parent_meta.get("_signal_source_tokens"), dict)) else {}
+    src_toks = src_meta.get("_signal_source_tokens")
+    if isinstance(src_toks, dict) and src_toks:
+        dst_toks = dict(dst_meta.get("_signal_source_tokens", {})) if isinstance(dst_meta.get("_signal_source_tokens"), dict) else {}
+        for k, v in src_toks.items():
+            if not isinstance(v, (list, tuple, set)):
+                continue
+            v_sorted = sorted(set(v))
+            if par_toks.get(k) != v_sorted:
+                out_k = f"{key_prefix}.{k}" if (key_prefix and k not in par_toks) else k
+                existing = set(dst_toks.get(out_k, ()))
+                dst_toks[out_k] = sorted(existing | set(v_sorted))
+        dst_meta["_signal_source_tokens"] = dst_toks
+    par_ids = parent_meta.get("_signal_source_id") if (parent_meta is not None and isinstance(parent_meta.get("_signal_source_id"), dict)) else {}
+    src_ids = src_meta.get("_signal_source_id")
+    if isinstance(src_ids, dict) and src_ids:
+        dst_ids = dict(dst_meta.get("_signal_source_id", {})) if isinstance(dst_meta.get("_signal_source_id"), dict) else {}
+        for k, v in src_ids.items():
+            if par_ids.get(k) != v:
+                out_k = f"{key_prefix}.{k}" if (key_prefix and k not in par_ids) else k
+                dst_ids[out_k] = v
+        dst_meta["_signal_source_id"] = dst_ids
     if src_meta.get("_has_cross_key_coupling") is True:
         dst_meta["_has_cross_key_coupling"] = True
     src_edges = src_meta.get("_cross_key_edges")
@@ -142,8 +216,16 @@ def _propagate_role_firewall_meta(
         par_edge_set = set(par_edges) if isinstance(par_edges, list) else set()
         merged_edges = list(dst_meta.get("_cross_key_edges", [])) if isinstance(dst_meta.get("_cross_key_edges"), list) else []
         for edge in src_edges:
-            if edge not in merged_edges:
-                merged_edges.append(edge)
+            if isinstance(edge, tuple) and len(edge) == 2:
+                e_in, e_out = edge
+                if key_prefix and e_out not in par_toks and e_out not in par_ids:
+                    mapped_edge = (e_in, f"{key_prefix}.{e_out}")
+                else:
+                    mapped_edge = edge
+            else:
+                mapped_edge = edge
+            if mapped_edge not in merged_edges:
+                merged_edges.append(mapped_edge)
         dst_meta["_cross_key_edges"] = merged_edges
         has_new_edge = any(e not in par_edge_set for e in src_edges)
     else:
@@ -2007,7 +2089,9 @@ class Scope(ProcessOp):
             prefix=self.prefix,
             context=f"Scope '{self.prefix}'",
         )
-        _propagate_role_firewall_meta(merged_meta, candidate.meta, parent_meta=state.meta)
+        _propagate_role_firewall_meta(
+            merged_meta, candidate.meta, parent_meta=state.meta, key_prefix=self.prefix
+        )
         _merge_oracle_and_shard_meta(
             merged_meta=merged_meta,
             parent_meta=state.meta,

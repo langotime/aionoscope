@@ -55,6 +55,7 @@ from .graph import (
     _derive_host_seed_from_rng,
     _has_disqualifying_role_meta,
     _normalize_host_probs,
+    _propagate_signal_lineage,
     _record_required_history_len,
     _stable_name_salt,
 )
@@ -1450,6 +1451,9 @@ class CovariateDriversNode(ProcessNode):
         src_map = dict(state.meta.get("_signal_source_id", {}))
         src_map[self.out_key] = next_src_id
         state.meta["_signal_source_id"] = src_map
+        tok_map = dict(state.meta.get("_signal_source_tokens", {}))
+        tok_map[self.out_key] = [("id", next_src_id)]
+        state.meta["_signal_source_tokens"] = tok_map
         drv_meta_dict: dict[str, Any] = {
             "out_key": self.out_key,
             "source_id": next_src_id,
@@ -1461,15 +1465,21 @@ class CovariateDriversNode(ProcessNode):
             "cat_max_classes": self.cat_num_classes_range[1],
         }
         state.data["_covariate_driver_meta"] = drv_meta_dict
-        dm_by_key = dict(state.data.get("_covariate_driver_meta_by_key", {}))
+        dm_by_key = dict(state.meta.get("_covariate_driver_meta_by_key", {}))
         dm_by_key[self.out_key] = drv_meta_dict
-        state.data["_covariate_driver_meta_by_key"] = dm_by_key
-        ls_by_key = dict(state.data.get("_covariate_link_state_by_key", {}))
+        state.meta["_covariate_driver_meta_by_key"] = dm_by_key
+        ls_by_key = dict(state.meta.get("_covariate_link_state_by_key", {}))
         ls_by_key[self.out_key] = None
-        state.data["_covariate_link_state_by_key"] = ls_by_key
+        state.meta["_covariate_link_state_by_key"] = ls_by_key
         rm_by_key = dict(state.meta.get("_covariate_roles_by_key", {}))
         rm_by_key[self.out_key] = {}
         state.meta["_covariate_roles_by_key"] = rm_by_key
+        cal_ex_by_key = dict(state.meta.get("_calendar_exempt_cov_mask_by_key", {}))
+        cal_ex_by_key[self.out_key] = None
+        state.meta["_calendar_exempt_cov_mask_by_key"] = cal_ex_by_key
+        if state.meta.get("_calendar_exempt_cov_mask_out_key") in (None, self.out_key):
+            state.data.pop("_calendar_exempt_cov_mask", None)
+            state.meta.pop("_calendar_exempt_cov_mask_out_key", None)
         state.meta.setdefault("covariate_drivers", {})[self.node_name] = {
             "driver_family_names": list(self.families),
             "driver_family_ids": ids,
@@ -1492,6 +1502,7 @@ class CovariateDriversNode(ProcessNode):
             state.data.pop("_covariate_link_state", None)
         if self.out_key == "covariates":
             state.meta.pop("covariate_roles", None)
+            state.y.pop("covariate_roles", None)
         return state
 
 
@@ -2292,6 +2303,15 @@ class LinkedDriversNode(ProcessNode):
         src_map = dict(state.meta.get("_signal_source_id", {}))
         src_map[self.out_key] = next_src_id
         state.meta["_signal_source_id"] = src_map
+        tok_map = dict(state.meta.get("_signal_source_tokens", {}))
+        tok_map[self.out_key] = [("id", next_src_id)]
+        state.meta["_signal_source_tokens"] = tok_map
+        cal_ex_by_key = dict(state.meta.get("_calendar_exempt_cov_mask_by_key", {}))
+        cal_ex_by_key[self.out_key] = None
+        state.meta["_calendar_exempt_cov_mask_by_key"] = cal_ex_by_key
+        if state.meta.get("_calendar_exempt_cov_mask_out_key") in (None, self.out_key):
+            state.data.pop("_calendar_exempt_cov_mask", None)
+            state.meta.pop("_calendar_exempt_cov_mask_out_key", None)
         link_dict: dict[str, Any] = {
             "out_key": self.out_key,
             "source_id": next_src_id,
@@ -2322,10 +2342,10 @@ class LinkedDriversNode(ProcessNode):
             "emit_role_label": self.emit_role_label,
         }
         state.data[self.link_state_key] = link_dict
-        ls_by_key = dict(state.data.get("_covariate_link_state_by_key", {}))
+        ls_by_key = dict(state.meta.get("_covariate_link_state_by_key", {}))
         ls_by_key[self.out_key] = link_dict
-        state.data["_covariate_link_state_by_key"] = ls_by_key
-        dm_by_key = dict(state.data.get("_covariate_driver_meta_by_key", {}))
+        state.meta["_covariate_link_state_by_key"] = ls_by_key
+        dm_by_key = dict(state.meta.get("_covariate_driver_meta_by_key", {}))
         dm_by_key[self.out_key] = {
             "out_key": self.out_key,
             "source_id": next_src_id,
@@ -2336,7 +2356,7 @@ class LinkedDriversNode(ProcessNode):
             "driver_scales": driver_scales,
             "cat_max_classes": self.cat_num_classes_range[1],
         }
-        state.data["_covariate_driver_meta_by_key"] = dm_by_key
+        state.meta["_covariate_driver_meta_by_key"] = dm_by_key
         roles_dict: dict[str, Any] = {
             "out_key": self.out_key,
             "role_names": list(self.roles),
@@ -2367,6 +2387,7 @@ class LinkedDriversNode(ProcessNode):
         state.meta["_covariate_roles_by_key"] = rm_by_key
         if self.emit_role_label:
             state.y["covariate_roles"] = role_ids
+            state.meta["_covariate_roles_y_source_id"] = next_src_id
         gen_map = dict(state.meta.get("_covariate_key_gen", {}))
         gen_map[self.out_key] = int(gen_map.get(self.out_key, 0)) + 1
         state.meta["_covariate_key_gen"] = gen_map
@@ -2460,10 +2481,18 @@ def _compute_prefix_driver_stats(
             safe_cnt = p_cnt.clamp(min=1).to(dtype=torch.float64)
             p_f64 = prefix.to(dtype=torch.float64)
             abs_sc = torch.where(p_valid, p_f64.abs(), torch.zeros_like(p_f64)).amax(dim=-1, keepdim=True).clamp(min=1.0)
+            p_anchor = masked_thresh.to(dtype=torch.float64)[:, :, None]
+            p_cent = torch.where(p_valid, p_f64 - p_anchor, torch.zeros_like(p_f64))
+            use_cent = torch.isfinite(p_cent).all(dim=-1, keepdim=True) & (abs_sc < 1e300)
             p_scaled = p_f64 / abs_sc
             p_mean_sc = torch.where(p_valid, p_scaled, torch.zeros_like(p_scaled)).sum(dim=-1) / safe_cnt
             p_diff_sc = torch.where(p_valid, p_scaled - p_mean_sc[:, :, None], torch.zeros_like(p_scaled))
-            raw_std = ((p_diff_sc.square().sum(dim=-1) / safe_cnt).sqrt() * abs_sc.squeeze(-1)).to(dtype=prefix.dtype)
+            raw_std_sc = (p_diff_sc.square().sum(dim=-1) / safe_cnt).sqrt() * abs_sc.squeeze(-1)
+            c_mean = p_cent.sum(dim=-1, keepdim=True) / safe_cnt[:, :, None]
+            c_diff = torch.where(p_valid, p_cent - c_mean, torch.zeros_like(p_cent))
+            c_sc = c_diff.abs().amax(dim=-1, keepdim=True).clamp(min=1.0)
+            raw_std_cent = ((c_diff / c_sc).square().sum(dim=-1) / safe_cnt).sqrt() * c_sc.squeeze(-1)
+            raw_std = torch.where(use_cent.squeeze(-1), raw_std_cent, raw_std_sc).to(dtype=prefix.dtype)
             legacy_safe = all_valid & (abs_sc.squeeze(-1) < 1e15)
             legacy_std = prefix.std(dim=-1, unbiased=False)
             eff_std = torch.where(legacy_safe, legacy_std, raw_std)
@@ -2475,11 +2504,17 @@ def _compute_prefix_driver_stats(
         else:
             p_f64 = prefix.to(dtype=torch.float64)
             abs_sc = p_f64.abs().amax(dim=-1, keepdim=True).clamp(min=1.0)
+            p_anchor = cont_thresh.to(dtype=torch.float64)[:, :, None]
+            p_cent = p_f64 - p_anchor
+            use_cent = torch.isfinite(p_cent).all(dim=-1, keepdim=True) & (abs_sc < 1e300)
             p_scaled = p_f64 / abs_sc
             p_mean_sc = p_scaled.mean(dim=-1, keepdim=True)
-            raw_std_stable = (
-                (p_scaled - p_mean_sc).square().mean(dim=-1).sqrt() * abs_sc.squeeze(-1)
-            ).to(dtype=prefix.dtype)
+            raw_std_sc = (p_scaled - p_mean_sc).square().mean(dim=-1).sqrt() * abs_sc.squeeze(-1)
+            c_mean = p_cent.mean(dim=-1, keepdim=True)
+            c_diff = p_cent - c_mean
+            c_sc = c_diff.abs().amax(dim=-1, keepdim=True).clamp(min=1.0)
+            raw_std_cent = (c_diff / c_sc).square().mean(dim=-1).sqrt() * c_sc.squeeze(-1)
+            raw_std_stable = torch.where(use_cent.squeeze(-1), raw_std_cent, raw_std_sc).to(dtype=prefix.dtype)
             raw_std_fast = prefix.std(dim=-1, unbiased=False)  # [B, C_cov]
             raw_std = torch.where(abs_sc.squeeze(-1) < 1e15, raw_std_fast, raw_std_stable)
             cont_scale = torch.where(raw_std > 0.1, raw_std, torch.ones_like(raw_std))  # [B, C_cov]
@@ -2705,10 +2740,11 @@ def _evaluate_covariate_targets_vectorized(
         eff_d_safe = torch.where(eff_valid | is_cat_4d, eff_d, torch.zeros_like(eff_d))
         std_4d = std_c[:, None, :, None]
         thresh_4d = thresh_c[:, None, :, None]
+        raw_diff_d = eff_d_safe - thresh_4d
         cont_norm_d = torch.where(
-            std_4d >= 1e15,
+            torch.isfinite(raw_diff_d),
+            raw_diff_d / std_4d,
             (eff_d_safe / std_4d) - (thresh_4d / std_4d),
-            (eff_d_safe - thresh_4d) / std_4d,
         )
         raw_norm = torch.where(bin_c[:, None, :, None], eff_d_safe, cont_norm_d)  # [B, C_tgt, g_c, T]
         if use_cat_lookup:
@@ -2832,10 +2868,11 @@ def _evaluate_covariate_targets_vectorized(
             eff_p_safe = torch.where(p_valid | p_cat_4d, eff_p, torch.zeros_like(eff_p))
             p_std_4d = p_std[:, None, :, None]
             p_thresh_4d = p_thresh[:, None, :, None]
+            raw_diff_p = eff_p_safe - p_thresh_4d
             cont_norm_p = torch.where(
-                p_std_4d >= 1e15,
+                torch.isfinite(raw_diff_p),
+                raw_diff_p / p_std_4d,
                 (eff_p_safe / p_std_4d) - (p_thresh_4d / p_std_4d),
-                (eff_p_safe - p_thresh_4d) / p_std_4d,
             )
             norm_p = torch.where(p_bin[:, None, :, None], eff_p_safe, cont_norm_p)
             if use_cat_lookup:
@@ -3108,25 +3145,45 @@ class CovariateEffectsNode(ProcessNode):
                 f"{self.node_name} target origin does not match covariate origin."
             )
 
-        ls_by_key = state.data.get("_covariate_link_state_by_key")
+        ls_by_key = state.meta.get("_covariate_link_state_by_key")
         src_map_eff = state.meta.get("_signal_source_id", {})
+        cur_ls_src = src_map_eff.get(self.covariate_key) if isinstance(src_map_eff, dict) else None
+        cand_ls = state.data.get(self.link_state_key)
+        meta_ls_has_key = isinstance(ls_by_key, dict) and self.covariate_key in ls_by_key
+        meta_ls_val = ls_by_key[self.covariate_key] if meta_ls_has_key else None
         if (
             self.link_state_key == "_covariate_link_state"
-            and isinstance(ls_by_key, dict)
-            and self.covariate_key in ls_by_key
+            and meta_ls_has_key
+            and meta_ls_val is None
         ):
-            link_state: dict[str, Any] | None = ls_by_key[self.covariate_key]
+            link_state: dict[str, Any] | None = None
+        elif (
+            isinstance(cand_ls, dict)
+            and cand_ls.get("out_key") in (None, self.covariate_key)
+            and (
+                not isinstance(meta_ls_val, dict)
+                or "source_id" not in meta_ls_val
+                or "source_id" not in cand_ls
+                or int(meta_ls_val["source_id"]) == int(cand_ls["source_id"])
+            )
+            and (
+                not isinstance(cand_ls.get("exact_mask"), torch.Tensor)
+                or cand_ls["exact_mask"].shape[0] == batch_size
+            )
+        ):
+            link_state = cand_ls
+        elif self.link_state_key == "_covariate_link_state" and meta_ls_has_key:
+            link_state = meta_ls_val
+        elif (
+            self.link_state_key == "_covariate_link_state"
+            and isinstance(cand_ls, dict)
+            and cand_ls.get("out_key") is not None
+            and cand_ls.get("out_key") != self.covariate_key
+        ):
+            link_state = None
         else:
-            cand_ls = state.data.get(self.link_state_key)
-            if (
-                self.link_state_key == "_covariate_link_state"
-                and isinstance(cand_ls, dict)
-                and cand_ls.get("out_key") is not None
-                and cand_ls.get("out_key") != self.covariate_key
-            ):
-                link_state = None
-            else:
-                link_state = cand_ls
+            link_state = cand_ls
+        resolved_drv_meta: dict[str, Any] = {}
         if link_state is not None:
             genuine_indices = list(link_state["genuine_indices"])
             conseq_indices = list(link_state["consequence_indices"])
@@ -3142,7 +3199,6 @@ class CovariateEffectsNode(ProcessNode):
             drv_fam_names = list(link_state["driver_family_names"])
             drv_fam_ids = link_state["driver_family_ids"]
             exact_mask = link_state["exact_mask"]
-            cur_ls_src = src_map_eff.get(self.covariate_key) if isinstance(src_map_eff, dict) else None
             if (
                 (
                     "source_id" in link_state
@@ -3170,6 +3226,17 @@ class CovariateEffectsNode(ProcessNode):
             proxy_indices = list(link_state.get("proxy_indices", []))
             indirect_indices = list(link_state.get("indirect_indices", []))
             calendar_indices = list(link_state.get("calendar_indices", []))
+            resolved_drv_meta = {
+                "out_key": self.out_key,
+                "exact_mask": exact_mask,
+                "driver_family_ids": drv_fam_ids,
+                "driver_family_names": drv_fam_names,
+                "driver_scales": analytical_scales,
+                "calendar_periods": link_state.get("calendar_periods"),
+                "cat_max_classes": cat_max_classes,
+            }
+            if "source_id" in link_state:
+                resolved_drv_meta["source_id"] = link_state["source_id"]
         else:
             genuine_indices = list(range(num_cov))
             conseq_indices = []
@@ -3182,7 +3249,7 @@ class CovariateEffectsNode(ProcessNode):
             conseq_lags = None
             conseq_weights = None
             conseq_max_lag = 0
-            dm_by_key = state.data.get("_covariate_driver_meta_by_key")
+            dm_by_key = state.meta.get("_covariate_driver_meta_by_key")
             if isinstance(dm_by_key, dict) and self.covariate_key in dm_by_key:
                 drv_meta = dm_by_key[self.covariate_key]
             else:
@@ -3202,7 +3269,12 @@ class CovariateEffectsNode(ProcessNode):
             )
             analytical_scales = drv_meta.get("driver_scales")
             if (
-                not isinstance(exact_mask, torch.Tensor)
+                (
+                    "source_id" in drv_meta
+                    and cur_ls_src is not None
+                    and int(drv_meta["source_id"]) != int(cur_ls_src)
+                )
+                or not isinstance(exact_mask, torch.Tensor)
                 or exact_mask.shape != (batch_size, num_cov)
                 or (isinstance(drv_fam_ids, torch.Tensor) and drv_fam_ids.shape != (batch_size, num_cov))
                 or (
@@ -3221,6 +3293,12 @@ class CovariateEffectsNode(ProcessNode):
             proxy_indices = []
             indirect_indices = []
             calendar_indices = []
+            resolved_drv_meta = dict(drv_meta)
+            resolved_drv_meta["out_key"] = self.out_key
+            resolved_drv_meta["exact_mask"] = exact_mask
+            resolved_drv_meta["driver_family_names"] = drv_fam_names
+            resolved_drv_meta["driver_family_ids"] = drv_fam_ids
+            resolved_drv_meta["driver_scales"] = analytical_scales
 
         if self.validate_history_budget:
             req_hist = indirect_max_lag + self.max_lag + conseq_max_lag
@@ -3469,7 +3547,13 @@ class CovariateEffectsNode(ProcessNode):
         cov_is_bin_base = cov_contract.is_binary
         cov_is_cat_base = cov_contract.is_categorical
         exact_mask_work = exact_mask
-        cal_exempt_cov_raw = state.data.get("_calendar_exempt_cov_mask")
+        cal_ex_by_key_eff = state.meta.get("_calendar_exempt_cov_mask_by_key")
+        if isinstance(cal_ex_by_key_eff, dict) and self.covariate_key in cal_ex_by_key_eff:
+            cal_exempt_cov_raw = cal_ex_by_key_eff[self.covariate_key]
+        elif state.meta.get("_calendar_exempt_cov_mask_out_key") in (None, self.covariate_key):
+            cal_exempt_cov_raw = state.data.get("_calendar_exempt_cov_mask")
+        else:
+            cal_exempt_cov_raw = None
         cal_exempt_work = cal_exempt_cov_raw
         if self.target_forecast_proxy_prob > 0.0:
             if not proxy_indices:
@@ -3939,6 +4023,25 @@ class CovariateEffectsNode(ProcessNode):
         rm_by_key_out = dict(state.meta.get("_covariate_roles_by_key", {}))
         rm_by_key_out[self.covariate_key] = dict(roles_meta)
         state.meta["_covariate_roles_by_key"] = rm_by_key_out
+        if "covariate_roles" in state.y:
+            y_src = state.meta.get("_covariate_roles_y_source_id")
+            cur_y = state.y["covariate_roles"]
+            y_matches_active = (
+                isinstance(cur_y, torch.Tensor)
+                and cur_y.shape == (batch_size, num_cov)
+                and (y_src is None or cur_ls_src is None or int(y_src) == int(cur_ls_src))
+            )
+            if (
+                isinstance(roles_meta.get("role_ids"), torch.Tensor)
+                and roles_meta.get("emit_role_label", True)
+            ):
+                if not y_matches_active:
+                    state.y["covariate_roles"] = roles_meta["role_ids"]
+                    if cur_ls_src is not None:
+                        state.meta["_covariate_roles_y_source_id"] = int(cur_ls_src)
+            elif not roles_meta.get("emit_role_label", False):
+                state.y.pop("covariate_roles", None)
+                state.meta.pop("_covariate_roles_y_source_id", None)
 
         effects_meta: dict[str, Any] = {
             "modes": list(self.modes),
@@ -3988,10 +4091,16 @@ class CovariateEffectsNode(ProcessNode):
                     )
 
         # Merge any earlier anticipatory_target_mask FIRST so cross-key / alias / DAG guards fire
-        # even when this node has lead_prob=0 (H18).
+        # even when this node has lead_prob=0 (H18); fail closed if owner mismatches target_key (X1).
         for prev_src in (state.meta.get("covariate_effects"), state.meta.get("causal_dag")):
             if isinstance(prev_src, dict) and isinstance(prev_src.get("anticipatory_target_mask"), torch.Tensor):
                 pm = prev_src["anticipatory_target_mask"]
+                pm_owner = prev_src.get("out_key") or prev_src.get("target_key")
+                if pm_owner is not None and pm_owner != self.target_key:
+                    if bool(pm.any().item()):
+                        state.meta["_has_anticipatory_effects"] = True
+                        has_ant_source = True
+                    continue
                 if pm.ndim != 2 or pm.shape[0] != batch_size or pm.shape[1] != num_targets:
                     raise ValueError(
                         f"{self.node_name} incompatible prior anticipatory_target_mask shape "
@@ -4098,24 +4207,43 @@ class CovariateEffectsNode(ProcessNode):
                                     ant_mask[:, num_targets + src_i] | ant_mask[:, num_targets + dst_i]
                                 )
 
-        # Fail closed if the same covariate source identity (including aliased copies: H19) is reused
-        # under active anticipation (H15).
+        # Fail closed if the covariate source-token set overlaps the target's ancestry or any
+        # previously consumed driver source (H15, H19, H20, H21, X1–X3).
         gen_map = state.meta.get("_covariate_key_gen", {})
         cur_cov_gen = int(gen_map.get(self.covariate_key, 0)) if isinstance(gen_map, dict) else 0
+        raw_toks = state.meta.get("_signal_source_tokens")
+        tok_map: dict[str, list[tuple[Any, ...]]] = (
+            {k: list(v) for k, v in raw_toks.items()} if isinstance(raw_toks, dict) else {}
+        )
         src_map_use = state.meta.get("_signal_source_id", {})
-        if isinstance(src_map_use, dict) and self.covariate_key in src_map_use:
-            cur_src_token: tuple[Any, ...] = ("id", int(src_map_use[self.covariate_key]))
+        if self.covariate_key in tok_map and tok_map[self.covariate_key]:
+            cov_tokens: set[tuple[Any, ...]] = set(tok_map[self.covariate_key])
+        elif isinstance(src_map_use, dict) and self.covariate_key in src_map_use:
+            cov_tokens = {("id", int(src_map_use[self.covariate_key]))}
         else:
-            cur_src_token = ("key_gen", self.covariate_key, cur_cov_gen)
+            cov_tokens = {("key_gen", self.covariate_key, cur_cov_gen)}
+        if self.target_key in tok_map and tok_map[self.target_key]:
+            tgt_tokens: set[tuple[Any, ...]] = set(tok_map[self.target_key])
+        elif isinstance(src_map_use, dict) and self.target_key in src_map_use:
+            tgt_tokens = {("id", int(src_map_use[self.target_key]))}
+        else:
+            tgt_tokens = set()
         used_src_tokens = list(state.meta.get("_used_effects_source_ids", []))
+        used_src_set = set(used_src_tokens)
         if has_ant_source and bool(ant_mask.any().item()):
-            if cur_src_token in used_src_tokens:
+            if (cov_tokens & used_src_set) or (cov_tokens & tgt_tokens):
                 state.meta["_has_anticipatory_effects"] = True
-        if cur_src_token not in used_src_tokens:
-            used_src_tokens.append(cur_src_token)
+        for tok in sorted(cov_tokens):
+            if tok not in used_src_set:
+                used_src_tokens.append(tok)
+                used_src_set.add(tok)
         state.meta["_used_effects_source_ids"] = used_src_tokens
+        tok_map[self.out_key] = sorted(tgt_tokens | cov_tokens)
+        state.meta["_signal_source_tokens"] = tok_map
         if has_ant_source:
             effects_meta["anticipatory_target_mask"] = ant_mask
+            effects_meta["target_key"] = self.target_key
+            effects_meta["out_key"] = self.out_key
             # Retire superseded narrower mask from any prior causal_dag so covariate_effects owns the latest width.
             if isinstance(prior_dag_eff, dict) and "anticipatory_target_mask" in prior_dag_eff:
                 state.meta["causal_dag"] = {
@@ -4132,6 +4260,16 @@ class CovariateEffectsNode(ProcessNode):
             ],
             dim=1,
         )
+        # Sync active forecast/driver metadata to the resolved covariate_key (M32 / Seat 1 M1–M2),
+        # preserving object identity when state.data["_covariate_link_state"] is already the sliced dict.
+        state.data["_covariate_driver_meta"] = resolved_drv_meta
+        if link_state is not None:
+            if state.data.get("_covariate_link_state") is not link_state:
+                state.data["_covariate_link_state"] = link_state
+            state.meta["_active_covariate_link_out_key"] = self.out_key
+        else:
+            state.data.pop("_covariate_link_state", None)
+            state.meta.pop("_active_covariate_link_out_key", None)
         if isinstance(cal_exempt_work, torch.Tensor) and cal_exempt_work.shape == (batch_size, num_cov):
             state.data["_covariate_exempt_always_mask"] = torch.cat(
                 [
@@ -4140,6 +4278,10 @@ class CovariateEffectsNode(ProcessNode):
                 ],
                 dim=1,
             )
+            state.meta["_covariate_exempt_always_mask_out_key"] = self.out_key
+        else:
+            state.data.pop("_covariate_exempt_always_mask", None)
+            state.meta.pop("_covariate_exempt_always_mask_out_key", None)
         utils_invalidate_oracle_meta(state.meta, reason=self.node_name)
         return state
 
@@ -4430,6 +4572,7 @@ class PostCouplingRolePlanner(ProcessNode):
         )
         state.data[self.out_key] = signal
         state.data[self.contract_out_key] = out_contract
+        _propagate_signal_lineage(state.meta, in_key=self.in_key, out_key=self.out_key)
 
         channel_roles = torch.where(
             cov_active,
@@ -4548,7 +4691,27 @@ class CovariateForecastNode(ProcessNode):
 
         # 1. Prefer sliced driver metadata inside state.data (safe inside PackedMixtureNode).
         link_state = state.data.get("_covariate_link_state")
+        active_ls_key = state.meta.get("_active_covariate_link_out_key")
+        if (
+            isinstance(link_state, dict)
+            and link_state.get("out_key") not in (None, self.in_key)
+            and active_ls_key != self.in_key
+        ):
+            link_state = None
         drv_meta = state.data.get("_covariate_driver_meta")
+        if (
+            isinstance(drv_meta, dict)
+            and drv_meta.get("out_key") not in (None, self.in_key)
+        ):
+            drv_meta = None
+        if link_state is None:
+            ls_by_k = state.meta.get("_covariate_link_state_by_key")
+            if isinstance(ls_by_k, dict) and self.in_key in ls_by_k:
+                link_state = ls_by_k[self.in_key]
+        if drv_meta is None:
+            dm_by_k = state.meta.get("_covariate_driver_meta_by_key")
+            if isinstance(dm_by_k, dict) and self.in_key in dm_by_k:
+                drv_meta = dm_by_k[self.in_key]
         raw_exact = state.data.get("_covariate_exact_mask")
 
         fam_names: list[str] = []
@@ -4582,6 +4745,8 @@ class CovariateForecastNode(ProcessNode):
             for col_idx in excluded_cols:
                 mask[:, cov_start + col_idx] = False
 
+        if isinstance(fam_ids, torch.Tensor) and fam_ids.shape[1] > channels:
+            fam_ids = None
         if isinstance(raw_exact, torch.Tensor) and raw_exact.shape == (batch_size, channels):
             # When using default EXACT_FORECAST_FAMILIES, raw_exact already excludes non-raw roles.
             if self.keep_exact_families == EXACT_FORECAST_FAMILIES or fam_ids is None:
@@ -4644,11 +4809,21 @@ class CovariateForecastNode(ProcessNode):
             state, batch_size=batch_size, channels=channels, device=device
         )
         always_exempt = state.data.get("_covariate_exempt_always_mask")
-        if isinstance(always_exempt, torch.Tensor) and always_exempt.shape == (batch_size, channels):
+        always_key = state.meta.get("_covariate_exempt_always_mask_out_key")
+        if (
+            always_key in (None, self.in_key)
+            and isinstance(always_exempt, torch.Tensor)
+            and always_exempt.shape == (batch_size, channels)
+        ):
             exempt = exempt | always_exempt.to(device=device, dtype=torch.bool)
         else:
+            cal_only_key = state.meta.get("_calendar_exempt_cov_mask_out_key")
             cal_only_exempt = state.data.get("_calendar_exempt_cov_mask")
-            if isinstance(cal_only_exempt, torch.Tensor) and cal_only_exempt.shape == (batch_size, channels):
+            if (
+                cal_only_key in (None, self.in_key)
+                and isinstance(cal_only_exempt, torch.Tensor)
+                and cal_only_exempt.shape == (batch_size, channels)
+            ):
                 exempt = exempt | cal_only_exempt.to(device=device, dtype=torch.bool)
 
         assert contract.is_categorical is not None
@@ -4690,6 +4865,7 @@ class CovariateForecastNode(ProcessNode):
 
         state.data[self.out_key] = out_x
         state.data[self.contract_key] = contract
+        _propagate_signal_lineage(state.meta, in_key=self.in_key, out_key=self.out_key)
         state.meta["covariate_forecast"] = {
             "eligible_mask": eligible,
             "ar_phi": ar_phi.squeeze(-1),

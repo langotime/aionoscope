@@ -32,37 +32,12 @@ from ._tier1_common import (
     validate_tier1_dims,
     validate_unique_names,
 )
-from .graph import ProcessNode, ProcessState, _record_required_history_len
-
-
-def _propagate_signal_lineage(
-    meta: dict[str, object],
-    *,
-    in_key: str,
-    out_key: str,
-) -> None:
-    """Propagate source identity and record cross-key coupling edges across ``in_key -> out_key``."""
-    if out_key == in_key:
-        return
-    raw_src = meta.get("_signal_source_id")
-    src_map: dict[str, int] = dict(raw_src) if isinstance(raw_src, dict) else {}
-    if in_key in src_map:
-        src_id = int(src_map[in_key])
-    else:
-        raw_next = meta.get("_next_signal_source_id")
-        next_id = (int(raw_next) if isinstance(raw_next, int) and not isinstance(raw_next, bool) else 0) + 1
-        meta["_next_signal_source_id"] = next_id
-        src_id = next_id
-        src_map[in_key] = src_id
-    src_map[out_key] = src_id
-    meta["_signal_source_id"] = src_map
-    raw_edges = meta.get("_cross_key_edges")
-    edges: list[tuple[str, str]] = list(raw_edges) if isinstance(raw_edges, list) else []
-    edge = (in_key, out_key)
-    if edge not in edges:
-        edges.append(edge)
-    meta["_cross_key_edges"] = edges
-    meta["_has_cross_key_coupling"] = True
+from .graph import (
+    ProcessNode,
+    ProcessState,
+    _propagate_signal_lineage,
+    _record_required_history_len,
+)
 
 SUPPORTED_SPECTRUM_MODES: tuple[str, ...] = ("dominant", "uniform", "power_law", "dipole")
 SUPPORTED_FUNCTIONAL_MODES: tuple[str, ...] = (
