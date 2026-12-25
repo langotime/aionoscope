@@ -1318,6 +1318,7 @@ def resolve_contract_with_fq_authority(
     contract_key: str,
     meta: dict[str, Any],
     data: dict[str, Any],
+    expected_signal: torch.Tensor | None = None,
 ) -> ChannelContract:
     """Return ``contract`` with pending/stale planner-managed KF rows revoked without mutating ``data``."""
     raw_auth = meta.get("_fq_kf_authority_by_contract")
@@ -1345,6 +1346,12 @@ def resolve_contract_with_fq_authority(
             still_ok = torch.zeros_like(act_b)
     else:
         still_ok = torch.zeros_like(act_b)
+    if expected_signal is not None and bool((managed & still_ok).any().item()):
+        if int(expected_signal.shape[0]) != int(act_b.shape[0]):
+            still_ok = torch.zeros_like(act_b)
+        else:
+            exp_dig = compute_fq_row_sha256(expected_signal).to(device=act_b.device)
+            still_ok = still_ok & torch.all(exp_dig == r_dig.to(device=act_b.device), dim=1)
     rev = managed & ~still_ok
     if not bool(rev.any().item()):
         return contract

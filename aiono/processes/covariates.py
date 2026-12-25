@@ -3205,6 +3205,7 @@ class CovariateEffectsNode(ProcessNode):
             contract_key=self.covariate_contract_key,
             meta=state.meta,
             data=state.data,
+            expected_signal=cov_fact,
         )
 
         batch_size, num_targets, total_len = base_targets.shape
@@ -3232,6 +3233,7 @@ class CovariateEffectsNode(ProcessNode):
                 contract_key=self.target_contract_key,
                 meta=state.meta,
                 data=state.data,
+                expected_signal=base_targets,
             )
         else:
             tgt_contract = ChannelContract._construct_unchecked(
@@ -4820,6 +4822,7 @@ class PostCouplingRolePlanner(ProcessNode):
             contract_key=self.contract_key,
             meta=state.meta,
             data=state.data,
+            expected_signal=signal,
         )
         active_ch = contract.channel_mask  # [B, C]
         eligible_target = active_ch & ~contract.is_categorical  # [B, C]

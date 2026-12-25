@@ -452,7 +452,7 @@ class VariableChannelCountNode(ProcessNode):
             else:
                 state.meta["fluid_queue_coupled"] = {"__stale__": True, "out_key": self.in_key}
         prev_dag_vc = state.meta.get("causal_dag")
-        if isinstance(prev_dag_vc, dict) and prev_dag_vc.get("out_key") in (None, self.in_key):
+        if self.out_key == self.in_key and isinstance(prev_dag_vc, dict) and prev_dag_vc.get("out_key") in (None, self.in_key):
             from .graph import compute_fq_row_sha256
 
             dag_dig_vc = prev_dag_vc.get("_dag_row_sha256")
