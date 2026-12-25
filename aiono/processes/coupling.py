@@ -1174,10 +1174,13 @@ class CausalKernelCouplingNode(ProcessNode):
         active_count = valid_ch.sum(dim=1)  # [B]
         coupled_row = active_count >= 2  # [B]
         finite_obs = obs_in & valid_ch[:, :, None] & torch.isfinite(signal)  # [B, C, T]
+        orig_dtype = signal.dtype
+        work_dtype = torch.float64 if orig_dtype in (torch.float32, torch.float64) else torch.float32
+        work_sig = signal.to(dtype=work_dtype)
         safe_signal = torch.where(
             finite_obs,
-            signal,
-            torch.zeros_like(signal),
+            work_sig,
+            torch.zeros_like(work_sig),
         )  # [B, C, T]
 
         mode_ids = torch.randint(
@@ -1254,7 +1257,7 @@ class CausalKernelCouplingNode(ProcessNode):
                 g_idx = self.max_lag + t_idx - lags_t[:, :, None]  # [B, C, T]
                 lagged_x = torch.gather(src_pad, dim=-1, index=g_idx)  # [B, C, T]
                 lagged_obs = torch.gather(src_obs_pad, dim=-1, index=g_idx)  # [B, C, T]
-                tap_sum = tap_sum + w_t[:, :, None] * lagged_x
+                tap_sum = tap_sum + w_t[:, :, None].to(dtype=work_dtype) * lagged_x
                 tap_active_cnt = tap_active_cnt + t_on.to(dtype=torch.float32)
                 in_range = t_idx >= lags_t[:, :, None]
                 tap_miss = tap_miss | (t_on[:, :, None] & in_range & ~lagged_obs)
@@ -1287,11 +1290,11 @@ class CausalKernelCouplingNode(ProcessNode):
             delayed_x = torch.gather(src_pad, dim=-1, index=g_idx)  # [B, C, T]
             delayed_obs = torch.gather(src_obs_pad, dim=-1, index=g_idx)  # [B, C, T]
             a_coeff = lam[:, :, None].expand(batch_size, channels, total_len)
-            b_force = (1.0 - lam[:, :, None]) * delayed_x
+            b_force = (1.0 - lam[:, :, None]).to(dtype=work_dtype) * delayed_x
             # Bit-exact causal delayed exponential carryover via parallel affine scan.
-            adstock_resp = blelloch_affine_scan(a_coeff, b_force)  # [B, C, T]
+            adstock_resp = blelloch_affine_scan(a_coeff.to(dtype=work_dtype), b_force)  # [B, C, T]
             # Scale analytically for stationary unit-var input: std = sqrt((1 - lam) / (1 + lam)).
-            ad_gain = torch.sqrt((1.0 + lam) / (1.0 - lam).clamp(min=1e-4))[:, :, None].clamp(max=4.0)
+            ad_gain = torch.sqrt((1.0 + lam) / (1.0 - lam).clamp(min=1e-4))[:, :, None].clamp(max=4.0).to(dtype=work_dtype)
             cand_out = self.self_weight * safe_signal + parent_beta * (adstock_resp * ad_gain)
             upd_ch = in_mode[:, None] & has_parent_cand
             upd = upd_ch[:, :, None]
@@ -1325,14 +1328,22 @@ class CausalKernelCouplingNode(ProcessNode):
             # Flip kernel for true causal FIR convolution: y[t] = sum_{j=0..K-1} fir[j] * z[t - j].
             fir_rev = fir.flip(dims=(-1,))  # [B, C, K]
             z_win = F.pad(z_imp, (k_len - 1, 0)).unfold(-1, k_len, 1)  # [B, T, K]
-            imp_resp = torch.einsum("btk,bck->bct", z_win, fir_rev)  # [B, C, T]
+            imp_resp = torch.einsum("btk,bck->bct", z_win, fir_rev).to(dtype=work_dtype)  # [B, C, T]
             cand_out = self.self_weight * safe_signal + parent_beta * imp_resp
             upd_ch = in_mode[:, None] & valid_ch
             upd = upd_ch[:, :, None]
             out = torch.where(upd, cand_out, out)
             modified_ch = modified_ch | upd_ch
 
-        out = torch.where(coupled_row[:, None, None], out, signal)
+        out_finite = torch.isfinite(out)
+        if orig_dtype.is_floating_point:
+            fmax = float(torch.finfo(orig_dtype).max)
+            in_range_fin = out_finite & (out.abs() <= fmax)
+        else:
+            in_range_fin = out_finite
+        out_obs = out_obs & in_range_fin
+        out_safe = torch.where(in_range_fin, out, torch.zeros_like(out)).to(dtype=orig_dtype)
+        out = torch.where(coupled_row[:, None, None], out_safe, signal)
         state.data[self.out_key] = out
         if contract is not None and self.contract_key is not None:
             # arbitrary_lag and adstock read input safe_signal directly (strictly 1-hop).
@@ -1727,15 +1738,29 @@ class CausalLaggedSCMNode(ProcessNode):
 
             # Lag-bucketed batched GEMM over zero-copy slices eliminates per-parent gather traffic.
             w_typed = weights.to(dtype=out.dtype)
+            src_valid_pad = (
+                F.pad(out_obs, (self.max_lag, 0), value=False)
+                if (self.per_edge_activations and edge_act_ids is not None)
+                else None
+            )
             for lag in range(self.min_lag, self.max_lag + 1):
                 lag_mask = edge_mask & (lags == lag)  # [B, C, C]
                 w_lag = torch.where(lag_mask, w_typed, torch.zeros_like(w_typed))  # [B, C, C]
                 out_slice = padded_out[:, :, self.max_lag - lag : self.max_lag - lag + total_len]  # [B, C, H + L]
                 if self.per_edge_activations and edge_act_ids is not None:
                     # Evaluate 6 activations on [B, C, T] slices and reduce via 6 masked bmm calls (O(BCT) memory).
+                    # Fit quadratic mean/std strictly on lag-aligned valid/finite parent prefix (excluding padding).
+                    assert src_valid_pad is not None
                     p_sl = out_slice[:, :, : self.history_len]
-                    p_mu = p_sl.mean(dim=-1, keepdim=True)
-                    p_sd = p_sl.std(dim=-1, keepdim=True, unbiased=False).clamp(min=1e-3)
+                    q_mask = (
+                        src_valid_pad[:, :, self.max_lag - lag : self.max_lag - lag + self.history_len]
+                        & torch.isfinite(p_sl)
+                    )
+                    q_cnt = q_mask.sum(dim=-1, keepdim=True)
+                    q_safe_cnt = q_cnt.clamp(min=1).to(dtype=work_dtype)
+                    p_mu = torch.where(q_mask, p_sl, torch.zeros_like(p_sl)).sum(dim=-1, keepdim=True) / q_safe_cnt
+                    p_diff = torch.where(q_mask, p_sl - p_mu, torch.zeros_like(p_sl))
+                    p_sd = (p_diff.square().sum(dim=-1, keepdim=True) / q_safe_cnt).sqrt().clamp(min=1e-3)
                     quad_src = ((out_slice - p_mu) / p_sd).clamp(-3.0, 3.0)
                     act_slices = (
                         out_slice,
@@ -1934,6 +1959,27 @@ class CausalLaggedSCMNode(ProcessNode):
         if gate_edge_mask is not None and gate_lags is not None:
             dag_meta["gate_edge_mask"] = gate_edge_mask
             dag_meta["gate_lags"] = gate_lags
+        # Propagate anticipatory target exclusions backward across SCM ancestors (reach^T).
+        prior_ant: torch.Tensor | None = None
+        prior_dag_m = state.meta.get("causal_dag")
+        if isinstance(prior_dag_m, dict) and isinstance(prior_dag_m.get("anticipatory_target_mask"), torch.Tensor):
+            prior_ant = prior_dag_m["anticipatory_target_mask"]
+        else:
+            ce_m = state.meta.get("covariate_effects")
+            if isinstance(ce_m, dict) and isinstance(ce_m.get("anticipatory_target_mask"), torch.Tensor):
+                prior_ant = ce_m["anticipatory_target_mask"]
+        if isinstance(prior_ant, torch.Tensor) and prior_ant.shape == (batch_size, channels):
+            pa_dev = prior_ant.to(device=device, dtype=torch.bool)
+            anc_reach = torch.eye(channels, device=device, dtype=torch.bool)[None, :, :].expand(
+                batch_size, -1, -1
+            ).clone()
+            adj_ant = edge_mask
+            if gate_edge_mask is not None and "gate" in self.mechanisms:
+                adj_ant = adj_ant | (gate_edge_mask & (mech_ids == self.mechanisms.index("gate"))[:, :, None])
+            for _ in range(num_layers - 1):
+                anc_reach = anc_reach | (torch.bmm(anc_reach.float(), adj_ant.float()) > 0.0)
+            anc_forb = pa_dev | (anc_reach.transpose(1, 2) & pa_dev[:, None, :]).any(dim=2)
+            dag_meta["anticipatory_target_mask"] = anc_forb
         state.meta["causal_dag"] = dag_meta
         _record_required_history_len(state.meta, self.history_len)
         utils_invalidate_oracle_meta(state.meta, reason=self.node_name)

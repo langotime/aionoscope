@@ -47,10 +47,9 @@ from .graph import (
     ProcessNode,
     ProcessState,
     _HostProbsCache,
-    _collect_required_history_len,
     _derive_host_seed_from_rng,
     _normalize_host_probs,
-    _record_required_history_len,
+    _propagate_role_firewall_meta,
     _stable_name_salt,
     _systematic_quota_counts,
 )
@@ -498,12 +497,14 @@ class IntermittentDemandNode(ProcessNode):
 
 
 class ForecastPFNNode(ProcessNode):
-    """Parametric trend x multi-frequency Fourier seasonal x unit-mean noise root.
+    """Parametric trend x multi-frequency Fourier seasonal x noise root.
 
     Design reference: ``automl/TempoPFN`` (``5969ec6``, Apache-2.0), clean-room
     GPU implementation using analytically bounded exponential trends (no retry
-    loops), ``int64`` time indices with ``float64`` modular phase reduction, and
-    exact unit-mean Weibull (``shape >= 0.8``) / LogNormal noise factors.
+    loops), ``int64`` time indices with ``float64`` modular phase reduction,
+    exact unit-mean Weibull (``shape >= 0.8``), and LogNormal noise factors
+    (approximately unit-mean for default ``sigma <= 0.45``; exponent clamping
+    at ``[-4, 4]`` reduces the mean for larger ``sigma > 1``).
     """
 
     def __init__(
@@ -614,7 +615,7 @@ class ForecastPFNNode(ProcessNode):
             self.lognormal_sigma_range, shape_bc, rng=rng, device=device
         )[:, :, None]
         z = torch.randn(shape_bct, generator=rng, device=device)
-        ln_noise = torch.exp((ln_sigma * z - 0.5 * ln_sigma * ln_sigma).clamp(-4.0, 4.0))  # exact unit mean
+        ln_noise = torch.exp((ln_sigma * z - 0.5 * ln_sigma * ln_sigma).clamp(-4.0, 4.0))  # ~unit mean for small sigma
         noise = torch.where(use_weibull, weibull_noise, ln_noise)  # [B, C, T]
 
         signal = (trend * seasonal * noise).clamp(max=self.clip_abs)  # [B, C, T]
@@ -833,11 +834,7 @@ class PerChannelRootMixtureNode(ProcessNode):
                     f"PerChannelRootMixtureNode rejects family '{fam_name}' because it emits "
                     "'calendar_timeline'."
                 )
-            if cand.meta.get("_history_cropped") is True:
-                state.meta["_history_cropped"] = True
-            fam_req_hist = _collect_required_history_len(cand.meta)
-            if fam_req_hist > 0:
-                _record_required_history_len(state.meta, fam_req_hist)
+            _propagate_role_firewall_meta(state.meta, cand.meta)
             for ck in _collect_upstream_coupling_keys(cand.meta):
                 if ck not in collected_upstream:
                     collected_upstream.append(ck)
@@ -1167,12 +1164,8 @@ class RootDirichletMixupNode(ProcessNode):
             )
             mixed = (w_norm[:, :, None, :] * safe_comp_x).sum(dim=1)  # [B, C, T]
 
-        # Preserve scalar history/crop provenance independently of discarded k*B-leading metadata.
-        if cand.meta.get("_history_cropped") is True:
-            state.meta["_history_cropped"] = True
-        cand_req_hist = _collect_required_history_len(cand.meta)
-        if cand_req_hist > 0:
-            _record_required_history_len(state.meta, cand_req_hist)
+        # Preserve scalar history/crop/role-firewall provenance independently of discarded k*B-leading metadata.
+        _propagate_role_firewall_meta(state.meta, cand.meta)
 
         # Preserve nested upstream coupling keys so downstream do(target) guard stays intact.
         upstream_keys = _collect_upstream_coupling_keys(cand.meta)

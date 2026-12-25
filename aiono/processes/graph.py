@@ -61,6 +61,74 @@ class ProcessOp(nn.Module):
 GraphSpec = ProcessOp | list[ProcessOp]
 
 
+def _has_disqualifying_role_meta(meta: dict[str, Any]) -> bool:
+    """Return True if ``meta`` contains provenance that disqualifies structural ``known_future`` roles."""
+    disq_keys = (
+        *UPSTREAM_TARGET_COUPLING_KEYS,
+        "covariate_effects",
+        "covariate_roles",
+        "shard_provenance",
+    )
+    if meta.get("_has_disqualifying_role_meta") is True:
+        return True
+    for key in disq_keys:
+        if key in meta:
+            return True
+    uck = meta.get("_upstream_coupling_keys")
+    if isinstance(uck, (list, tuple, set)) and len(uck) > 0:
+        return True
+    cd = meta.get("causal_dag")
+    if isinstance(cd, dict) and cd.get("composed_over_prior_dag") is True:
+        return True
+    packed = meta.get("packed_mixtures")
+    if isinstance(packed, dict):
+        for entry in packed.values():
+            if not isinstance(entry, dict):
+                continue
+            fm = entry.get("family_meta")
+            if isinstance(fm, dict):
+                for payload in fm.values():
+                    if isinstance(payload, dict) and _has_disqualifying_role_meta(payload):
+                        return True
+    return False
+
+
+def _has_anticipatory_effects_meta(meta: dict[str, Any]) -> bool:
+    """Return True if ``meta`` records upstream anticipatory covariate edges."""
+    if meta.get("_has_anticipatory_effects") is True:
+        return True
+    ce = meta.get("covariate_effects")
+    if isinstance(ce, dict) and isinstance(ce.get("anticipatory_target_mask"), torch.Tensor):
+        return True
+    cd = meta.get("causal_dag")
+    if isinstance(cd, dict) and isinstance(cd.get("anticipatory_target_mask"), torch.Tensor):
+        return True
+    packed = meta.get("packed_mixtures")
+    if isinstance(packed, dict):
+        for entry in packed.values():
+            if not isinstance(entry, dict):
+                continue
+            fm = entry.get("family_meta")
+            if isinstance(fm, dict):
+                for payload in fm.values():
+                    if isinstance(payload, dict) and _has_anticipatory_effects_meta(payload):
+                        return True
+    return False
+
+
+def _propagate_role_firewall_meta(dst_meta: dict[str, Any], src_meta: dict[str, Any]) -> None:
+    """Propagate scalar crop, history, disqualifying role, and anticipation flags."""
+    if src_meta.get("_history_cropped") is True:
+        dst_meta["_history_cropped"] = True
+    src_req = _collect_required_history_len(src_meta)
+    if src_req > 0:
+        _record_required_history_len(dst_meta, src_req)
+    if _has_disqualifying_role_meta(src_meta):
+        dst_meta["_has_disqualifying_role_meta"] = True
+    if _has_anticipatory_effects_meta(src_meta):
+        dst_meta["_has_anticipatory_effects"] = True
+
+
 def _resolve_device(device: torch.device | str) -> torch.device:
     """Normalize un-indexed devices (e.g. 'cuda', 'mps', 'cpu:0') to canonical form."""
     return torch.empty(0, device=device).device
@@ -1483,13 +1551,7 @@ class Switch(ProcessOp):
                 target_ck = merged_meta.setdefault("_consumed_preloaded_shards", [])
                 if ck not in target_ck:
                     target_ck.append(ck)
-            if branch.meta.get("_history_cropped") is True:
-                merged_meta["_history_cropped"] = True
-            branch_req_hist = branch.meta.get("_required_history_len")
-            if isinstance(branch_req_hist, int) and branch_req_hist > int(
-                merged_meta.get("_required_history_len", 0)
-            ):
-                merged_meta["_required_history_len"] = branch_req_hist
+            _propagate_role_firewall_meta(merged_meta, branch.meta)
         _merge_oracle_and_shard_meta(
             merged_meta=merged_meta,
             parent_meta=state.meta,
@@ -1696,13 +1758,7 @@ class Parallel(ProcessOp):
                 prefix=name,
                 context=f"Parallel branch '{name}'",
             )
-            if candidate.meta.get("_history_cropped") is True:
-                merged_meta["_history_cropped"] = True
-            cand_req_hist = candidate.meta.get("_required_history_len")
-            if isinstance(cand_req_hist, int) and cand_req_hist > int(
-                merged_meta.get("_required_history_len", 0)
-            ):
-                merged_meta["_required_history_len"] = cand_req_hist
+            _propagate_role_firewall_meta(merged_meta, candidate.meta)
             branch_metas.append(candidate.meta)
             trace_entries.extend(_new_trace_entries(state.meta, candidate.meta))
 
@@ -1826,13 +1882,7 @@ class Scope(ProcessOp):
             prefix=self.prefix,
             context=f"Scope '{self.prefix}'",
         )
-        if candidate.meta.get("_history_cropped") is True:
-            merged_meta["_history_cropped"] = True
-        cand_req_hist = candidate.meta.get("_required_history_len")
-        if isinstance(cand_req_hist, int) and cand_req_hist > int(
-            merged_meta.get("_required_history_len", 0)
-        ):
-            merged_meta["_required_history_len"] = cand_req_hist
+        _propagate_role_firewall_meta(merged_meta, candidate.meta)
         _merge_oracle_and_shard_meta(
             merged_meta=merged_meta,
             parent_meta=state.meta,
@@ -2422,13 +2472,7 @@ class PackedMixtureNode(ProcessOp):
                     if added_sub:
                         provenance_payload[prov_key] = added_sub
             active_family_metas.append(candidate.meta)
-            if candidate.meta.get("_history_cropped") is True:
-                merged_meta["_history_cropped"] = True
-            cand_req_hist = candidate.meta.get("_required_history_len")
-            if isinstance(cand_req_hist, int) and cand_req_hist > int(
-                merged_meta.get("_required_history_len", 0)
-            ):
-                merged_meta["_required_history_len"] = cand_req_hist
+            _propagate_role_firewall_meta(merged_meta, candidate.meta)
             # Propagate matched node_name & consumed preloaded shard tracking.
             for matched_name in candidate.meta.get("_matched_intervention_nodes", []):
                 target_nodes = merged_meta.setdefault("_matched_intervention_nodes", [])

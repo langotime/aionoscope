@@ -140,7 +140,8 @@ class LeadingHistoryPadView(View):
         max_pad = torch.minimum(frac_bound, pos_bound)  # [B]
 
         if self.require_observed and self.min_history_len > 0 and seq_len > 0:
-            in_hist = time_idx < origin[:, None, None]  # [B, 1, L]
+            eff_hist_end = torch.minimum(origin[:, None], contract.future_cutoff)  # [B, C]
+            in_hist = time_idx < eff_hist_end[:, :, None]  # [B, C, L]
             valid_hist = contract.obs_mask & contract.channel_mask[:, :, None] & in_hist  # [B, C, L]
             suffix_obs = torch.flip(
                 torch.cumsum(torch.flip(valid_hist.to(dtype=torch.int64), dims=(-1,)), dim=-1),
@@ -754,7 +755,8 @@ class PrefixCensorAmpModView(View):
                 elif self.floor_mode == "origin_prefix":
                     assert contract is not None
                     time_idx = torch.arange(seq_len, device=device, dtype=torch.int64)[None, None, :]
-                    p_mask = valid_pt & (time_idx < contract.origin[:, None, None])
+                    eff_end = torch.minimum(contract.origin[:, None], contract.future_cutoff)  # [B, C]
+                    p_mask = valid_pt & (time_idx < eff_end[:, :, None])
                     p_clean = torch.where(p_mask, cur, torch.full_like(cur, float("nan")))
                     q_row = torch.nanquantile(p_clean, self.censor_quantile, dim=-1, keepdim=True)
                     floor_val = torch.where(torch.isfinite(q_row), q_row, torch.full_like(q_row, self.fixed_floor)).expand_as(cur)
@@ -1063,7 +1065,8 @@ class RandomCausalFilterView(View):
         )  # [B, C]
 
         with torch.amp.autocast(device_type=_autocast_device_type(device), enabled=False):
-            work = signal.to(dtype=torch.float32)
+            work_dtype = torch.float64 if signal.dtype == torch.float64 else torch.float32
+            work = signal.to(dtype=work_dtype)
             valid_in = obs_in & torch.isfinite(work)
             safe_x = torch.where(valid_in, work, torch.zeros_like(work))
             out_f = safe_x.clone()
@@ -1074,7 +1077,7 @@ class RandomCausalFilterView(View):
                 sel = apply_ch & (mode_ids == idx_m)
                 k_len = self.max_taps
                 raw_w = torch.randn((batch_size, channels, k_len), generator=generator, device=device)
-                fir_w = (raw_w / raw_w.norm(dim=-1, keepdim=True).clamp(min=1e-6)).flip(dims=(-1,))
+                fir_w = (raw_w / raw_w.norm(dim=-1, keepdim=True).clamp(min=1e-6)).flip(dims=(-1,)).to(dtype=work_dtype)
                 x_win = F.pad(safe_x, (k_len - 1, 0)).unfold(-1, k_len, 1)  # [B, C, L, K]
                 fir_out = torch.einsum("bctk,bck->bct", x_win, fir_w)  # [B, C, L]
                 out_f = torch.where(sel[:, :, None], fir_out, out_f)
@@ -1102,9 +1105,14 @@ class RandomCausalFilterView(View):
                 sel = apply_ch & (mode_ids == idx_m)
                 damp_a = sample_uniform_range(
                     self.damp_range, (batch_size, channels), rng=generator, device=device
-                )  # [B, C]
-                cs_raw = blelloch_affine_scan(damp_a[:, :, None].expand_as(safe_x), safe_x)
-                cs_out = cs_raw * torch.sqrt((1.0 - damp_a * damp_a).clamp(min=1e-4))[:, :, None]
+                ).to(dtype=torch.float64)  # [B, C]
+                cs_raw = blelloch_affine_scan(
+                    damp_a[:, :, None].expand(batch_size, channels, seq_len),
+                    safe_x.to(dtype=torch.float64),
+                )
+                cs_out = (
+                    cs_raw * torch.sqrt((1.0 - damp_a * damp_a).clamp(min=1e-4))[:, :, None]
+                ).to(dtype=work_dtype)
                 # Mark the missing/non-finite timestep itself invalid while keeping subsequent
                 # finite timesteps observed under zero-forced recurrence semantics.
                 out_f = torch.where(sel[:, :, None], cs_out, out_f)
@@ -1112,7 +1120,11 @@ class RandomCausalFilterView(View):
 
             out_dtype = signal.dtype if signal.is_floating_point() else torch.float32
             finfo_max = min(float(torch.finfo(out_dtype).max), float(torch.finfo(out_f.dtype).max))
-            out_f_safe = out_f.clamp(min=-finfo_max, max=finfo_max)
+            out_finite = torch.isfinite(out_f)
+            out_obs = torch.where(apply_ch[:, :, None], out_obs & out_finite, out_obs)
+            out_f_safe = torch.where(out_finite, out_f, torch.zeros_like(out_f)).clamp(
+                min=-finfo_max, max=finfo_max
+            )
             out_x = torch.where(apply_ch[:, :, None] & out_obs, out_f_safe.to(dtype=out_dtype), signal)
 
         out_contract = contract.replace(obs_mask=out_obs) if contract is not None else None

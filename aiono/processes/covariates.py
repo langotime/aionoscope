@@ -53,7 +53,9 @@ from .graph import (
     _HostProbsCache,
     _collect_required_history_len,
     _derive_host_seed_from_rng,
+    _has_disqualifying_role_meta,
     _normalize_host_probs,
+    _record_required_history_len,
     _stable_name_salt,
 )
 
@@ -3723,7 +3725,25 @@ class CovariateEffectsNode(ProcessNode):
         if tfp_on is not None and tfp_channel is not None:
             effects_meta["target_forecast_proxy_active"] = tfp_on
             effects_meta["target_forecast_proxy_channel"] = tfp_channel
+        if self.enable_lead and self.max_lead > 0 and num_genuine > 0:
+            lead_gen_edges = use_lead & effective_edge_mask  # [B, C_tgt, G]
+            lead_gen_any = lead_gen_edges.any(dim=1)  # [B, G]
+            ant_mask = torch.zeros(
+                (batch_size, num_targets + num_cov), dtype=torch.bool, device=device
+            )
+            gen_idx_t = torch.tensor(genuine_indices, device=device, dtype=torch.int64)
+            ant_mask[:, num_targets + gen_idx_t] = lead_gen_any
+            if "pairwise_gate" in self.modes:
+                pg_id = self.modes.index("pairwise_gate")
+                pg_lead = (lead_gen_edges & (mode_ids == pg_id)).any(dim=1)  # [B, G]
+                p_forb = (
+                    F.one_hot(partner_positions, num_classes=num_genuine).to(dtype=torch.bool)
+                    & pg_lead[:, :, None]
+                ).any(dim=1)  # [B, G]
+                ant_mask[:, num_targets + gen_idx_t] = ant_mask[:, num_targets + gen_idx_t] | p_forb
+            effects_meta["anticipatory_target_mask"] = ant_mask
         state.meta["covariate_effects"] = effects_meta
+        _record_required_history_len(state.meta, self.history_len)
         state.data[self.out_key] = out_x
         state.data[self.contract_out_key] = out_contract
         state.data["_covariate_exact_mask"] = torch.cat(
@@ -3749,7 +3769,10 @@ class PostCouplingRolePlanner(ProcessNode):
     """Assign target / past-only / structurally eligible known-future roles post-coupling.
 
     Must be placed **before** ``HistoryCropNode`` (validates
-    ``total_len == history_len + seq_len`` and reuses ``_resolve_shared_origin``).
+    ``total_len == history_len + seq_len`` and reuses ``_resolve_shared_origin``)
+    and at the **top level** (not inside ``Scope``/``Parallel``/``PackedMixtureNode``
+    when parent ``y["covariate_roles"]`` already exists, because it retires the
+    superseded covariate-only label in favor of full-width ``y["channel_roles"]``).
 
     Structural eligibility firewall (zero future target leakage):
     - Defaults every endogenous coupled covariate to ``past_only``.
@@ -3866,10 +3889,35 @@ class PostCouplingRolePlanner(ProcessNode):
         assert contract.is_categorical is not None
         active_ch = contract.channel_mask  # [B, C]
         eligible_target = active_ch & ~contract.is_categorical  # [B, C]
+        if state.meta.get("_has_anticipatory_effects") is True:
+            raise ValueError(
+                f"{self.node_name} cannot guarantee leak-free target selection after wrapped "
+                "anticipatory covariate effects."
+            )
+        ant_mask: torch.Tensor | None = None
+        dag_for_ant = state.meta.get("causal_dag")
+        if isinstance(dag_for_ant, dict) and isinstance(
+            dag_for_ant.get("anticipatory_target_mask"), torch.Tensor
+        ):
+            ant_mask = dag_for_ant["anticipatory_target_mask"]
+        else:
+            ce_for_ant = state.meta.get("covariate_effects")
+            if isinstance(ce_for_ant, dict) and isinstance(
+                ce_for_ant.get("anticipatory_target_mask"), torch.Tensor
+            ):
+                ant_mask = ce_for_ant["anticipatory_target_mask"]
+                other_post_eff = set(_upstream_target_coupling_keys(state.meta)) - {"causal_dag"}
+                if other_post_eff and bool(ant_mask.any().item()):
+                    raise ValueError(
+                        f"{self.node_name} cannot guarantee leak-free target selection after "
+                        f"anticipatory covariate effects followed by {sorted(other_post_eff)}."
+                    )
+        if isinstance(ant_mask, torch.Tensor) and ant_mask.shape == (batch_size, channels):
+            eligible_target = eligible_target & ~ant_mask.to(device=device, dtype=torch.bool)
         if bool((active_ch.any(dim=1) & ~eligible_target.any(dim=1)).any().item()):
             raise ValueError(
-                f"{self.node_name} encountered an active row with no eligible non-categorical "
-                "target channel."
+                f"{self.node_name} encountered an active row with no eligible non-categorical, "
+                "non-anticipatory target channel."
             )
         target_draw = (
             torch.rand((batch_size, channels), generator=rng, device=device) < self.target_prob
@@ -3887,56 +3935,17 @@ class PostCouplingRolePlanner(ProcessNode):
         cov_active = active_ch & ~target_mask  # [B, C]
 
         # Strict structural eligibility for known_future_mask (zero future target leakage).
-        def _has_disqualifying_packed_meta(meta: dict[str, Any]) -> bool:
-            packed = meta.get("packed_mixtures")
-            if not isinstance(packed, dict):
-                return False
-            disq_keys = (
-                *UPSTREAM_TARGET_COUPLING_KEYS,
-                "covariate_effects",
-                "covariate_roles",
-                "shard_provenance",
-            )
-
-            def _visit(node_meta: dict[str, Any]) -> bool:
-                for key in disq_keys:
-                    if key in node_meta:
-                        return True
-                uck = node_meta.get("_upstream_coupling_keys")
-                if isinstance(uck, (list, tuple, set)) and len(uck) > 0:
-                    return True
-                cd = node_meta.get("causal_dag")
-                if isinstance(cd, dict) and cd.get("composed_over_prior_dag") is True:
-                    return True
-                sub_packed = node_meta.get("packed_mixtures")
-                if isinstance(sub_packed, dict):
-                    for entry in sub_packed.values():
-                        if not isinstance(entry, dict):
-                            continue
-                        fm = entry.get("family_meta")
-                        if isinstance(fm, dict):
-                            for payload in fm.values():
-                                if isinstance(payload, dict) and _visit(payload):
-                                    return True
-                return False
-
-            for entry in packed.values():
-                if not isinstance(entry, dict):
-                    continue
-                fm = entry.get("family_meta")
-                if isinstance(fm, dict):
-                    for payload in fm.values():
-                        if isinstance(payload, dict) and _visit(payload):
-                            return True
-            return False
-
         coupling_keys = set(_upstream_target_coupling_keys(state.meta))
         has_disqualifying_meta = (
-            "covariate_effects" in state.meta
+            state.meta.get("_has_disqualifying_role_meta") is True
+            or "covariate_effects" in state.meta
             or "covariate_roles" in state.meta
             or "shard_provenance" in state.meta
             or "causal_dag_stacked" in state.meta.get("_upstream_coupling_keys", [])
-            or _has_disqualifying_packed_meta(state.meta)
+            or (
+                isinstance(state.meta.get("packed_mixtures"), dict)
+                and _has_disqualifying_role_meta({"packed_mixtures": state.meta["packed_mixtures"]})
+            )
         )
         kf_eligible = torch.zeros((batch_size, channels), dtype=torch.bool, device=device)
         if (
@@ -4005,14 +4014,25 @@ class PostCouplingRolePlanner(ProcessNode):
         known_future_mask = kf_eligible & (
             torch.rand((batch_size, channels), generator=rng, device=device) < self.known_future_prob
         )
-        future_cutoff = torch.where(
-            known_future_mask,
-            torch.full((batch_size, channels), total_len, dtype=torch.int64, device=device),
+        origin_exp = origin[:, None].expand(batch_size, channels)
+        # Preserve authoritative upstream future_cutoff restrictions (< origin or explicit KF cutoffs).
+        kf_cutoff = torch.where(
+            contract.future_cutoff < origin_exp,
+            contract.future_cutoff,
             torch.where(
-                active_ch,
-                origin[:, None].expand(batch_size, channels),
-                torch.zeros((batch_size, channels), dtype=torch.int64, device=device),
+                contract.known_future_mask,
+                contract.future_cutoff,
+                torch.full((batch_size, channels), total_len, dtype=torch.int64, device=device),
             ),
+        )
+        future_cutoff = torch.where(
+            active_ch,
+            torch.where(
+                known_future_mask,
+                kf_cutoff,
+                torch.minimum(contract.future_cutoff, origin_exp),
+            ),
+            torch.zeros((batch_size, channels), dtype=torch.int64, device=device),
         )  # [B, C]
 
         out_contract = contract.replace(
