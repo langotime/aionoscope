@@ -578,3 +578,354 @@ def test_per_channel_root_mixture_and_permutation_and_mixup() -> None:
             rng=torch.Generator().manual_seed(68),
             interventions=(InterventionSpec(target_channel=0, mode="zero"),),
         )
+
+
+# ---------------------------------------------------------------------------
+# Commit 3: CausalKernelCouplingNode, SCM upgrades, PostCouplingRolePlanner,
+#           and CovariateEffectsNode upgrades
+# ---------------------------------------------------------------------------
+
+
+def test_commit3_legacy_default_golden_parity() -> None:
+    from aiono.processes.coupling import CausalLaggedSCMNode
+    from aiono.processes.covariates import CovariateDriversNode, CovariateEffectsNode
+    from aiono.processes.graph import ProcessGraph
+
+    g = ProcessGraph(
+        name="g",
+        outputs={"latent", "channel_contract"},
+        graph=[
+            SpectralGPNode(seq_len=128, history_len=64, channels=4),
+            CausalLaggedSCMNode(history_len=64, num_hops=2, max_lag=16),
+        ],
+    )
+    ls_scm = g(batch_size=4, device=torch.device("cpu"), rng=torch.Generator().manual_seed(105))
+    assert _tensor_digest(ls_scm.latent) == "c6c9f8e4066bb29b"
+    assert _tensor_digest(ls_scm.meta["causal_dag"]["adjacency"]) == "f667b3dabde4f22c"
+
+    g2 = ProcessGraph(
+        name="g2",
+        outputs={"latent", "channel_contract"},
+        graph=[
+            SpectralGPNode(seq_len=128, history_len=64, channels=2),
+            CovariateDriversNode(seq_len=128, history_len=64, num_covariates=5),
+            CovariateEffectsNode(history_len=64, max_lag=16),
+        ],
+    )
+    ls_cov = g2(batch_size=4, device=torch.device("cpu"), rng=torch.Generator().manual_seed(106))
+    assert _tensor_digest(ls_cov.latent) == "871adea3fa80a947"
+    assert _tensor_digest(ls_cov.meta["covariate_effects"]["mode_ids"]) == "9d48db79533f3e56"
+
+
+@pytest.mark.parametrize("mode", ["arbitrary_lag", "adstock", "shared_event_impulse"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_causal_kernel_coupling_bit_exact_causality_and_contract(
+    mode: str, dtype: torch.dtype
+) -> None:
+    from aiono.core.types import ChannelContract, InterventionSpec
+    from aiono.processes.coupling import CausalKernelCouplingNode
+    from aiono.processes.covariates import CovariateDriversNode, CovariateEffectsNode
+    from aiono.processes.graph import ProcessGraph
+    from tests.test_causality_harness import assert_causal_operator
+
+    total_len = 512
+    history_len = 264
+    node = CausalKernelCouplingNode(
+        history_len=history_len,
+        modes=(mode,),
+        max_lag=256,
+        scale_margin=8,
+    )
+    gen = torch.Generator().manual_seed(71)
+    sig = torch.randn((3, 4, total_len), generator=gen, dtype=dtype)
+
+    def _op(x: torch.Tensor, rng: torch.Generator) -> torch.Tensor:
+        c = ChannelContract.default_univariate(
+            batch_size=x.shape[0], channels=x.shape[1], seq_len=x.shape[2], device=x.device
+        )
+        c = c.replace(
+            is_binary=torch.ones((x.shape[0], x.shape[1]), dtype=torch.bool),
+            is_categorical=torch.zeros((x.shape[0], x.shape[1]), dtype=torch.bool),
+        )
+        st = ProcessState(
+            batch_size=x.shape[0],
+            device=x.device,
+            data={"latent": x, "channel_contract": c},
+            y={},
+            meta={},
+        )
+        out_st = node(st, rng=rng)
+        assert not bool(out_st.data["channel_contract"].is_binary.any().item())
+        assert bool(out_st.meta["kernel_coupling"]["effectively_coupled"].all().item())
+        return out_st.data["latent"]
+
+    assert_causal_operator(_op, sig, origins=(264, 384), seed=72)
+
+    # Guard against do(target) downstream of CausalKernelCouplingNode
+    g_guard = ProcessGraph(
+        name="kc_guard",
+        outputs={"latent", "channel_contract"},
+        graph=[
+            SpectralGPNode(seq_len=64, history_len=32, channels=2),
+            CausalKernelCouplingNode(
+                history_len=32, modes=(mode,), max_lag=16, scale_margin=4
+            ),
+            CovariateDriversNode(seq_len=64, history_len=32, num_covariates=3),
+            CovariateEffectsNode(history_len=32, max_lag=8),
+        ],
+    )
+    with pytest.raises(ValueError, match="kernel_coupling"):
+        g_guard(
+            batch_size=2,
+            device=torch.device("cpu"),
+            rng=torch.Generator().manual_seed(73),
+            interventions=(InterventionSpec(target_channel=0, mode="zero"),),
+        )
+
+    # Validate history budget fails fast for lag modes
+    if mode in ("arbitrary_lag", "adstock"):
+        with pytest.raises(ValueError, match="history_len"):
+            CausalKernelCouplingNode(history_len=100, modes=(mode,), max_lag=256)
+
+
+def test_causal_lagged_scm_latent_roots_per_edge_and_distinct_gate() -> None:
+    from aiono.core.types import ChannelContract
+    from aiono.processes.coupling import CausalLaggedSCMNode
+
+    scm = CausalLaggedSCMNode(
+        history_len=64,
+        num_hops=2,
+        max_lag=16,
+        num_latent_roots=2,
+        per_edge_activations=True,
+        distinct_gating_parent=True,
+    )
+    gp = SpectralGPNode(seq_len=128, history_len=64, channels=5)
+    st = gp(_empty_state(4), rng=torch.Generator().manual_seed(81))
+    # Inject a missing entry to test gating-parent missingness propagation.
+    c_in = st.data["channel_contract"]
+    obs = c_in.obs_mask.clone()
+    obs[:, 0, 40] = False
+    st.data["channel_contract"] = c_in.replace(obs_mask=obs)
+
+    out_st = scm(st, rng=torch.Generator().manual_seed(82))
+    assert out_st.data["latent"].shape == (4, 5, 192)
+    assert torch.isfinite(out_st.data["latent"]).all()
+    dag = out_st.meta["causal_dag"]
+    assert dag["adjacency"].shape == (4, 5, 5)
+    assert dag["latent_adjacency"].shape == (4, 5, 2)
+    assert dag["latent_lags"].shape == (4, 5, 2)
+    # Every latent root has >= 2 observed children when V_b >= 2.
+    assert bool(((dag["latent_adjacency"] != 0.0).sum(dim=1) >= 2).all().item())
+    assert "edge_activation_ids" in dag
+    assert "gate_edge_mask" in dag and "gate_lags" in dag
+    assert isinstance(out_st.data["channel_contract"], ChannelContract)
+
+
+def test_post_coupling_role_planner_blocks_future_target_leakage() -> None:
+    from aiono.core.types import LatentState, ModelInput
+    from aiono.processes.coupling import CausalLaggedSCMNode, HistoryCropNode, LinearFactorCouplingNode
+    from aiono.processes.covariates import (
+        COUPLED_COVARIATE_ROLE_ID,
+        CovariateForecastNode,
+        PostCouplingRolePlanner,
+    )
+    from aiono.processes.graph import ProcessGraph
+    from aiono.processes.roots_v21 import FluidQueueNode
+    from aiono.views.artifacts import VariatePermutationView
+    from aiono.views.dense import DenseLatentView
+
+    seq_len = 96
+    hist_len = 48
+
+    # 1. Perturbing a selected target BEFORE CausalLaggedSCMNode must NOT change ModelInput.x
+    #    on any known_future channel (descendants and latent-root peers are banned).
+    gp_node = SpectralGPNode(seq_len=seq_len, history_len=hist_len, channels=5)
+    scm_node = CausalLaggedSCMNode(history_len=hist_len, num_hops=2, max_lag=8, num_latent_roots=1, distinct_gating_parent=True)
+    planner = PostCouplingRolePlanner(
+        seq_len=seq_len,
+        history_len=hist_len,
+        target_prob=0.35,
+        known_future_prob=1.0,
+        origin_frac_range=(0.5, 0.5),
+        sample_origin=False,
+    )
+    crop = HistoryCropNode(history_len=hist_len)
+    fc = CovariateForecastNode()
+
+    base_st = gp_node(_empty_state(4), rng=torch.Generator().manual_seed(91))
+    base_sig = base_st.data["latent"].clone()
+    base_contract = base_st.data["channel_contract"]
+
+    def _run_pipeline(sig_in: torch.Tensor):
+        st = ProcessState(
+            batch_size=4,
+            device=torch.device("cpu"),
+            data={"latent": sig_in.clone(), "channel_contract": base_contract},
+            y={},
+            meta={},
+        )
+        st = scm_node(st, rng=torch.Generator().manual_seed(92))
+        st = planner(st, rng=torch.Generator().manual_seed(93))
+        st = fc(st, rng=torch.Generator().manual_seed(94))
+        st = crop(st, rng=torch.Generator().manual_seed(95))
+        ls = LatentState(
+            centers=torch.zeros(4, 1),
+            latent=st.data["latent"],
+            events=None,
+            y=st.y,
+            meta=st.meta,
+            contract=st.data["channel_contract"],
+        )
+        obs = DenseLatentView()(ls)
+        perm_obs = VariatePermutationView()(obs, rng=torch.Generator().manual_seed(96))
+        mi = ModelInput.from_observation(perm_obs, mask_unavailable=True, unavailable_fill="zero")
+        return st, obs, perm_obs, mi
+
+    st0, obs0, perm0, mi0 = _run_pipeline(base_sig)
+    assert obs0.y["channel_roles"].shape == (4, 5)
+    assert "covariate_roles" not in obs0.y
+    assert bool(((obs0.y["channel_roles"] == COUPLED_COVARIATE_ROLE_ID) | (obs0.y["channel_roles"] == -1)).all().item())
+    assert perm0.y["channel_roles"].shape == (4, 5)
+
+    # Perturb post-origin values on selected targets BEFORE coupling and verify ModelInput.x is unchanged.
+    origin_uncropped = hist_len + seq_len // 2
+    pert_sig = base_sig.clone()
+    tgt_mask = st0.data["channel_contract"].target_mask
+    pert_sig[:, :, origin_uncropped:] = torch.where(
+        tgt_mask[:, :, None],
+        pert_sig[:, :, origin_uncropped:] + 500.0,
+        pert_sig[:, :, origin_uncropped:],
+    )
+    _, _, _, mi_pert = _run_pipeline(pert_sig)
+    assert torch.equal(mi0.x, mi_pert.x)
+
+    # 2. Simultaneous coupling (LinearFactorCouplingNode) forces ALL known_future_mask = False
+    g_lin = ProcessGraph(
+        name="lin_plan",
+        outputs={"latent", "channel_contract"},
+        graph=[
+            SpectralGPNode(seq_len=seq_len, history_len=hist_len, channels=4),
+            LinearFactorCouplingNode(),
+            PostCouplingRolePlanner(seq_len=seq_len, history_len=hist_len, known_future_prob=1.0),
+        ],
+    )
+    ls_lin = g_lin(batch_size=4, device=torch.device("cpu"), rng=torch.Generator().manual_seed(97))
+    assert not bool(ls_lin.contract.known_future_mask.any().item())
+
+    # 3. FluidQueueNode(coupled_observables=True): known_future allowed ONLY on speed and never with served/utilization
+    g_fq = ProcessGraph(
+        name="fq_plan",
+        outputs={"latent", "channel_contract"},
+        graph=[
+            FluidQueueNode(seq_len=seq_len, history_len=hist_len, channels=3, coupled_observables=True),
+            PostCouplingRolePlanner(seq_len=seq_len, history_len=hist_len, known_future_prob=1.0),
+        ],
+    )
+    ls_fq = g_fq(batch_size=32, device=torch.device("cpu"), rng=torch.Generator().manual_seed(98))
+    fq_names = ls_fq.meta["fluid_queue_coupled"]["observable_names"]
+    fq_ids = ls_fq.meta["fluid_queue_coupled"]["observable_ids"]
+    kf = ls_fq.contract.known_future_mask
+    spd_i, srv_i, util_i = fq_names.index("speed"), fq_names.index("served"), fq_names.index("utilization")
+    assert not bool((kf & (fq_ids != spd_i)).any().item())
+    has_su = ((fq_ids == srv_i) | (fq_ids == util_i)).any(dim=1, keepdim=True)
+    assert not bool((kf & has_su).any().item())
+
+
+def test_covariate_effects_multi_effect_and_target_forecast_proxy() -> None:
+    from aiono.core.types import InterventionSpec
+    from aiono.processes.covariates import (
+        CovariateEffectsNode,
+        CovariateForecastNode,
+        LinkedDriversNode,
+    )
+    from aiono.processes.graph import ProcessGraph
+
+    g = ProcessGraph(
+        name="ce_v21",
+        outputs={"latent", "channel_contract"},
+        graph=[
+            SpectralGPNode(seq_len=96, history_len=48, channels=2),
+            LinkedDriversNode(
+                seq_len=96,
+                history_len=48,
+                roles=(
+                    "genuine_driver",
+                    "genuine_driver",
+                    "confounded_proxy",
+                    "consequence",
+                    "independent_decoy",
+                ),
+            ),
+            CovariateEffectsNode(
+                history_len=48,
+                max_lag=8,
+                multi_effect_prob=1.0,
+                target_forecast_proxy_prob=1.0,
+            ),
+            CovariateForecastNode(),
+        ],
+    )
+    ls = g(batch_size=8, device=torch.device("cpu"), rng=torch.Generator().manual_seed(111))
+    eff_meta = ls.meta["covariate_effects"]
+    assert "multi_effect_mask" in eff_meta
+    assert "secondary_mode_ids" in eff_meta
+    active_m = eff_meta["multi_effect_mask"]
+    assert active_m.any()
+    assert not bool((eff_meta["mode_ids"][active_m] == eff_meta["secondary_mode_ids"][active_m]).any().item())
+    p_ch = eff_meta["target_forecast_proxy_channel"]
+    assert bool(eff_meta["target_forecast_proxy_active"].all().item())
+    # Proxy channel is known_future up to total_len and NOT exempt from CovariateForecastNode
+    assert bool(ls.contract.known_future_mask[:, 2 + p_ch].all().item())
+    assert bool((ls.contract.future_cutoff[:, 2 + p_ch] == 144).all().item())
+    assert bool(ls.meta["covariate_forecast"]["eligible_mask"][:, 2 + p_ch].all().item())
+
+    # do(proxy) modifies observed proxy without touching targets
+    g_no_fc = ProcessGraph(
+        name="ce_v21_do",
+        outputs={"latent", "channel_contract"},
+        graph=[
+            SpectralGPNode(seq_len=96, history_len=48, channels=2),
+            LinkedDriversNode(
+                seq_len=96,
+                history_len=48,
+                roles=(
+                    "genuine_driver",
+                    "genuine_driver",
+                    "confounded_proxy",
+                    "consequence",
+                    "independent_decoy",
+                ),
+            ),
+            CovariateEffectsNode(
+                history_len=48,
+                max_lag=8,
+                target_forecast_proxy_prob=1.0,
+            ),
+        ],
+    )
+    ls_base = g_no_fc(batch_size=4, device=torch.device("cpu"), rng=torch.Generator().manual_seed(112))
+    ls_do_p = g_no_fc(
+        batch_size=4,
+        device=torch.device("cpu"),
+        rng=torch.Generator().manual_seed(112),
+        interventions=(InterventionSpec(target_channel=2 + p_ch, mode="zero"),),
+    )
+    assert torch.equal(ls_base.latent[:, :2, :], ls_do_p.latent[:, :2, :])
+    assert torch.equal(ls_do_p.latent[:, 2 + p_ch, :], torch.zeros_like(ls_do_p.latent[:, 2 + p_ch, :]))
+
+    # target_forecast_proxy_prob > 0 without proxy slot fails fast
+    with pytest.raises(ValueError, match="confounded_proxy"):
+        ProcessGraph(
+            name="no_proxy",
+            outputs={"latent", "channel_contract"},
+            graph=[
+                SpectralGPNode(seq_len=64, history_len=32, channels=2),
+                LinkedDriversNode(
+                    seq_len=64,
+                    history_len=32,
+                    roles=("genuine_driver", "genuine_driver"),
+                ),
+                CovariateEffectsNode(history_len=32, max_lag=8, target_forecast_proxy_prob=1.0),
+            ],
+        )(batch_size=2, device=torch.device("cpu"), rng=torch.Generator().manual_seed(113))
