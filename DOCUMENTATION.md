@@ -660,4 +660,14 @@ For the stable design rules, rendering paths, and metadata contracts, see `ARCHI
 *   `aiono.offline`: Tier-2 offline shard bank manifests, NVMe staging, built-in PyTorch ODE/GP builders, optional lazy adapters (`aiono[offline]`), and `build_shards` CLI.
 *   `examples/`: Top-level example scripts and notebooks.
 
+## Phase 6B Usage: Clean-Room `ci-proto`-Compatible Pipeline, Calendar & Categorical Covariates
+
+See `examples/18_v21_ciproto_adapter_and_calendar.py` (and matching `.ipynb`):
+
+*   `build_v21_ciproto_compatible_pipeline(...)` combines `CalendarProfileNode` (`freq` in `("15min", "30min", "h", "2h", "6h", "D", "W", "ME", "QE")`), `VariableChannelCountNode`, optional target couplings, `LinkedDriversNode` with opt-in `"categorical"` drivers (`SUPPORTED_DRIVER_FAMILIES`; legacy 9-family `DEFAULT_DRIVER_FAMILIES` stays unchanged), `CalendarCovariateMergeNode`, `CovariateEffectsNode`, `HistoryCropNode`, `CovariateForecastNode`, optional `FutureCutoffView`, optional `TargetEncodeCategoricalView`, and optional `VariatePermutationView`. It deliberately omits `NormalizeView` so `to_grouped_forecast_batch` owns the single reversible `(loc, scale, use_arcsinh)` normalization.
+*   Forecasting vs streaming:
+    *   Forecasting: call `TargetEncodeCategoricalView(mode="history_only")` (or `"causal_expanding"`, or leave categoricals raw with `reject_raw_categorical=False`), then `ModelInput.from_observation(obs, unavailable_fill="nan")` -> `to_grouped_forecast_batch(..., norm_scope="history", use_arcsinh=True)`.
+    *   Strict step-wise streaming: use `TargetEncodeCategoricalView(mode="causal_expanding")` (no `NormalizeView`, no active `known_future_mask`), validate via `ModelInput.from_observation(..., require_streaming=True)`, and call `to_grouped_forecast_batch(..., streaming=True, norm_scope="none", binary_mode="declared")`.
+*   Separate supervision: call `extract_grouped_supervision(raw_obs, grouped_batch)` to extract raw future targets, `loss_mask`, and scalar `num_valid_targets` (avoiding `0 / 0` NaNs when `origin == L` or all targets are missing).
+
 This documentation provides a starting point for using Aionoscope. For more details on specific modules and their parameters, please refer to the in-code docstrings.
