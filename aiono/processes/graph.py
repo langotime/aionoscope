@@ -66,6 +66,40 @@ def _resolve_device(device: torch.device | str) -> torch.device:
     return torch.empty(0, device=device).device
 
 
+def _record_required_history_len(meta: dict[str, Any], history_len: int) -> None:
+    """Record the maximum upstream prefix-fitting history length required for leak-free origins."""
+    if isinstance(history_len, bool) or not isinstance(history_len, int) or history_len <= 0:
+        return
+    prev = meta.get("_required_history_len")
+    prev_int = prev if (isinstance(prev, int) and not isinstance(prev, bool)) else 0
+    if history_len > prev_int:
+        meta["_required_history_len"] = history_len
+
+
+def _collect_required_history_len(meta: dict[str, Any]) -> int:
+    """Recursively collect the maximum upstream fitting-history requirement in ``meta``."""
+    req = 0
+    raw_req = meta.get("_required_history_len")
+    if isinstance(raw_req, int) and not isinstance(raw_req, bool):
+        req = max(req, raw_req)
+    dag_entry = meta.get("causal_dag")
+    if isinstance(dag_entry, dict):
+        dag_h = dag_entry.get("history_len")
+        if isinstance(dag_h, int) and not isinstance(dag_h, bool):
+            req = max(req, dag_h)
+    packed = meta.get("packed_mixtures")
+    if isinstance(packed, dict):
+        for entry in packed.values():
+            if not isinstance(entry, dict):
+                continue
+            fm = entry.get("family_meta")
+            if isinstance(fm, dict):
+                for payload in fm.values():
+                    if isinstance(payload, dict):
+                        req = max(req, _collect_required_history_len(payload))
+    return req
+
+
 def _normalize_graphspec(graph: GraphSpec) -> ProcessOp:
     """Normalize a graph spec into a concrete ProcessOp."""
     if isinstance(graph, ProcessOp):

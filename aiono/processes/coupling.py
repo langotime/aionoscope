@@ -32,7 +32,7 @@ from ._tier1_common import (
     validate_tier1_dims,
     validate_unique_names,
 )
-from .graph import ProcessNode, ProcessState
+from .graph import ProcessNode, ProcessState, _record_required_history_len
 
 SUPPORTED_SPECTRUM_MODES: tuple[str, ...] = ("dominant", "uniform", "power_law", "dipole")
 SUPPORTED_FUNCTIONAL_MODES: tuple[str, ...] = (
@@ -1041,6 +1041,8 @@ class FunctionalCouplingNode(ProcessNode):
             "effectively_coupled": coupled_row,
             "tail_shock_on": tail_on,
         }
+        if use_prefix_scale:
+            _record_required_history_len(state.meta, self.history_len)
         utils_invalidate_oracle_meta(state.meta, reason=self.node_name)
         return state
 
@@ -1666,11 +1668,14 @@ class CausalLaggedSCMNode(ProcessNode):
             total_len=total_len,
             device=device,
         )  # [B, C, H + L]
-        safe_signal = torch.where(finite_obs, signal, torch.zeros_like(signal))
+        orig_dtype = signal.dtype
+        work_dtype = torch.float64 if orig_dtype == torch.float64 else torch.float32
+        work_sig = signal.to(dtype=work_dtype)
+        safe_signal = torch.where(finite_obs, work_sig, torch.zeros_like(work_sig))
         p_in = safe_signal[:, :, : self.history_len]  # [B, C, H]
-        p_in_mask = avail_in[:, :, : self.history_len] & torch.isfinite(p_in)  # [B, C, H]
+        p_in_mask = avail_in[:, :, : self.history_len] & finite_obs[:, :, : self.history_len]  # [B, C, H]
         p_in_cnt = p_in_mask.sum(dim=-1, keepdim=True)  # [B, C, 1]
-        safe_in_cnt = p_in_cnt.clamp(min=1).to(dtype=p_in.dtype)
+        safe_in_cnt = p_in_cnt.clamp(min=1).to(dtype=work_dtype)
         p_in_mean = torch.where(p_in_mask, p_in, torch.zeros_like(p_in)).sum(dim=-1, keepdim=True) / safe_in_cnt
         p_in_diff = torch.where(p_in_mask, p_in - p_in_mean, torch.zeros_like(p_in))
         in_std = (p_in_diff.square().sum(dim=-1, keepdim=True) / safe_in_cnt).sqrt()  # [B, C, 1]
@@ -1678,8 +1683,8 @@ class CausalLaggedSCMNode(ProcessNode):
         # Compute latent root contributions separately so depth>=1 child updates preserve them.
         latent_drive = torch.zeros_like(safe_signal)  # [B, C, H + L]
         if latent_signals is not None and latent_weights is not None and latent_lags is not None:
-            pad_u = F.pad(latent_signals.to(dtype=safe_signal.dtype), (self.max_lag, 0))  # [B, U, T + max_lag]
-            lw_typed = latent_weights.to(dtype=safe_signal.dtype)
+            pad_u = F.pad(latent_signals.to(dtype=work_dtype), (self.max_lag, 0))  # [B, U, T + max_lag]
+            lw_typed = latent_weights.to(dtype=work_dtype)
             for lag in range(self.min_lag, self.max_lag + 1):
                 ul_mask = (latent_lags == lag) & (latent_weights != 0.0)  # [B, C, U]
                 uw_lag = torch.where(ul_mask, lw_typed, torch.zeros_like(lw_typed))
@@ -1696,15 +1701,19 @@ class CausalLaggedSCMNode(ProcessNode):
 
         for depth in range(1, num_layers):
             in_depth = (depths == depth) & valid_ch  # [B, C]
-            padded_out = F.pad(out, (self.max_lag, 0))  # [B, C, H + L + max_lag]
+            # Isolate non-finite intermediates before lag bmm so zero-weight edges never propagate NaN/Inf.
+            out_finite = torch.isfinite(out)
+            out_obs = out_obs & out_finite
+            out_for_pad = torch.where(out_finite, out, torch.zeros_like(out))
+            padded_out = F.pad(out_for_pad, (self.max_lag, 0))  # [B, C, H + L + max_lag]
             padded_miss = (
-                F.pad((~out_obs).to(dtype=out.dtype), (self.max_lag, 0))
+                F.pad((~out_obs).to(dtype=work_dtype), (self.max_lag, 0))
                 if track_obs
                 else None
             )  # [B, C, H + L + max_lag]
-            weighted_sum = torch.zeros((batch_size, channels, total_len), device=device, dtype=out.dtype)  # [B, C, H + L]
+            weighted_sum = torch.zeros((batch_size, channels, total_len), device=device, dtype=work_dtype)  # [B, C, H + L]
             gate_drive = (
-                torch.zeros((batch_size, channels, total_len), device=device, dtype=out.dtype)
+                torch.zeros((batch_size, channels, total_len), device=device, dtype=work_dtype)
                 if has_gate
                 else weighted_sum
             )  # [B, C, H + L]
@@ -1794,7 +1803,12 @@ class CausalLaggedSCMNode(ProcessNode):
                 idx = self.mechanisms.index("gate")
                 # Threshold strictly computed from available mature prefix H (zero future leakage!).
                 g_prefix = gate_drive[:, :, mature_start : self.history_len]  # [B, C, Hm]
-                g_pmask = avail_in[:, :, mature_start : self.history_len] & torch.isfinite(g_prefix)
+                g_pmask = (
+                    avail_in[:, :, mature_start : self.history_len]
+                    & finite_obs[:, :, mature_start : self.history_len]
+                    & contrib_obs[:, :, mature_start : self.history_len]
+                    & torch.isfinite(g_prefix)
+                )
                 g_clean = torch.where(g_pmask, g_prefix, torch.full_like(g_prefix, float("nan")))
                 g_med = torch.nanmedian(g_clean, dim=-1, keepdim=True).values  # [B, C, 1]
                 gate_thresh = torch.where(torch.isfinite(g_med), g_med, torch.zeros_like(g_med))
@@ -1806,9 +1820,14 @@ class CausalLaggedSCMNode(ProcessNode):
             # Stabilize variance strictly using available mature prefix H stats, clamped to prevent
             # amplification of constant-prefix channels (e.g. step/plateau roots).
             c_prefix = raw_child[:, :, mature_start : self.history_len]  # [B, C, Hm]
-            c_pmask = avail_in[:, :, mature_start : self.history_len] & torch.isfinite(c_prefix)
+            c_pmask = (
+                avail_in[:, :, mature_start : self.history_len]
+                & finite_obs[:, :, mature_start : self.history_len]
+                & contrib_obs[:, :, mature_start : self.history_len]
+                & torch.isfinite(c_prefix)
+            )
             c_cnt = c_pmask.sum(dim=-1, keepdim=True)  # [B, C, 1]
-            safe_c_cnt = c_cnt.clamp(min=1).to(dtype=c_prefix.dtype)
+            safe_c_cnt = c_cnt.clamp(min=1).to(dtype=work_dtype)
             c_mean = torch.where(c_pmask, c_prefix, torch.zeros_like(c_prefix)).sum(dim=-1, keepdim=True) / safe_c_cnt
             c_diff = torch.where(c_pmask, c_prefix - c_mean, torch.zeros_like(c_prefix))
             child_p_std = (c_diff.square().sum(dim=-1, keepdim=True) / safe_c_cnt).sqrt()  # [B, C, 1]
@@ -1820,12 +1839,22 @@ class CausalLaggedSCMNode(ProcessNode):
             )  # [B, C, 1]
             scale = raw_scale.clamp(min=0.25, max=4.0)  # [B, C, 1]
             stabilized = raw_child * scale  # [B, C, H + L]
+            stab_finite = torch.isfinite(stabilized)
 
             update_mask = (in_depth & has_parent.squeeze(-1))[:, :, None]  # [B, C, 1]
-            out = torch.where(update_mask, stabilized, out)
-            out_obs = torch.where(update_mask, out_obs & contrib_obs, out_obs)
+            out = torch.where(
+                update_mask,
+                torch.where(stab_finite, stabilized, torch.zeros_like(stabilized)),
+                out,
+            )
+            out_obs = torch.where(update_mask, out_obs & contrib_obs & stab_finite, out_obs)
 
-        out = torch.where(coupled_row[:, None, None], out, signal)
+        if orig_dtype in (torch.float16, torch.bfloat16):
+            fmax = float(torch.finfo(orig_dtype).max)
+            out_cast = out.clamp(min=-fmax, max=fmax).to(dtype=orig_dtype)
+        else:
+            out_cast = out.to(dtype=orig_dtype)
+        out = torch.where(coupled_row[:, None, None], out_cast, signal)
         state.data[self.out_key] = out
         if contract is not None and self.contract_key is not None:
             # Propagate masks along transitive closure of DAG value + gating edges (num_hops <= 4).
@@ -1906,9 +1935,7 @@ class CausalLaggedSCMNode(ProcessNode):
             dag_meta["gate_edge_mask"] = gate_edge_mask
             dag_meta["gate_lags"] = gate_lags
         state.meta["causal_dag"] = dag_meta
-        prev_req_hist = int(state.meta.get("_required_history_len", 0))
-        if self.history_len > prev_req_hist:
-            state.meta["_required_history_len"] = int(self.history_len)
+        _record_required_history_len(state.meta, self.history_len)
         utils_invalidate_oracle_meta(state.meta, reason=self.node_name)
         return state
 
@@ -2304,6 +2331,8 @@ class CointegrationCouplingNode(ProcessNode):
             "spread_ratio": spread_ratio.squeeze(-1).squeeze(-1),
             "spread_phi": phi.squeeze(-1).squeeze(-1),
         }
+        if self.preserve_residuals and self.history_len > 0:
+            _record_required_history_len(state.meta, self.history_len)
         utils_invalidate_oracle_meta(state.meta, reason=self.node_name)
         return state
 

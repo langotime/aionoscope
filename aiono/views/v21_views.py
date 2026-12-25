@@ -966,7 +966,7 @@ class CausalTimeWarpView(View):
         out_contract = contract.replace(obs_mask=out_obs) if contract is not None else None
         did_warp = (
             bool(warp_row.any().item())
-            if (self.warp_prob > 0.0 and self.min_speed < 1.0)
+            if (self.warp_prob > 0.0 and self.min_speed < 1.0 and self.max_lag > 0.0)
             else False
         )
         if did_warp:
@@ -1111,7 +1111,9 @@ class RandomCausalFilterView(View):
                 out_obs = torch.where(sel[:, :, None], valid_in, out_obs)
 
             out_dtype = signal.dtype if signal.is_floating_point() else torch.float32
-            out_x = torch.where(apply_ch[:, :, None] & out_obs, out_f.to(dtype=out_dtype), signal)
+            finfo_max = min(float(torch.finfo(out_dtype).max), float(torch.finfo(out_f.dtype).max))
+            out_f_safe = out_f.clamp(min=-finfo_max, max=finfo_max)
+            out_x = torch.where(apply_ch[:, :, None] & out_obs, out_f_safe.to(dtype=out_dtype), signal)
 
         out_contract = contract.replace(obs_mask=out_obs) if contract is not None else None
         updated_process_meta = dict(process_meta)

@@ -13,7 +13,13 @@ from ..core.utils import SAMPLES_PREFIX, utils_invalidate_oracle_meta
 from ..offline.manifest import ShardBankReader
 from ._scan import _autocast_device_type, _fp32_no_autocast
 from ._tier1_common import emit_root_outputs, validate_tier1_dims
-from .graph import ProcessNode, ProcessOp, ProcessState, _resolve_device
+from .graph import (
+    ProcessNode,
+    ProcessOp,
+    ProcessState,
+    _record_required_history_len,
+    _resolve_device,
+)
 
 if TYPE_CHECKING:
     from ..core.pipeline import SynthPipeline
@@ -321,6 +327,7 @@ class ShardPoolProcessNode(ProcessNode):
             latent = apply_prefix_h_normalization(
                 raw_x, history_len=self.history_len, std_floor=self.std_floor
             )  # [B, C_off, H + L]
+            _record_required_history_len(state.meta, self.history_len)
         else:
             latent = raw_x.to(dtype=torch.float32)  # [B, C_off, H + L]
 

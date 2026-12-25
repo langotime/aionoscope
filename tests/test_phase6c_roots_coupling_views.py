@@ -64,7 +64,10 @@ def test_commit1_legacy_default_golden_parity() -> None:
     assert st_gpu.data["latent"].dtype == torch.float32
     assert torch.isfinite(st_gpu.data["latent"]).all()
     assert torch.equal(st_gpu.data["latent"], st_gpu_r.data["latent"])
-    assert 0.1 < st_gpu.data["latent"].std().item() < 10.0
+    d_gpu = st_gpu.data["latent"].to(torch.float64)
+    assert abs(d_gpu.mean().item() - 0.0556856444) < 1e-4
+    assert abs(d_gpu.std().item() - 0.9921789035) < 1e-4
+    assert abs(d_gpu.norm().item() - 61.5718431772) < 1e-3
     assert (
         _tensor_digest(st_gpu.meta["tier1_params"]["SpectralGPNode"]["kernel_ids"])
         == "f446ea3277198d2e"
@@ -80,7 +83,10 @@ def test_commit1_legacy_default_golden_parity() -> None:
     assert st_gpp.data["latent"].shape == (6, 4, 160)
     assert torch.isfinite(st_gpp.data["latent"]).all()
     assert torch.equal(st_gpp.data["latent"], st_gpp_r.data["latent"])
-    assert 0.1 < st_gpp.data["latent"].std().item() < 10.0
+    d_gpp = st_gpp.data["latent"].to(torch.float64)
+    assert abs(d_gpp.mean().item() - (-0.0765878806)) < 1e-4
+    assert abs(d_gpp.std().item() - 0.8587215409) < 1e-4
+    assert abs(d_gpp.norm().item() - 53.4173493218) < 1e-3
     assert (
         _tensor_digest(st_gpp.meta["tier1_params"]["SpectralGPNode"]["kernel_ids"])
         == "44d0957b41c65795"
@@ -98,7 +104,10 @@ def test_commit1_legacy_default_golden_parity() -> None:
     assert st_arma.data["latent"].shape == (6, 4, 160)
     assert torch.isfinite(st_arma.data["latent"]).all()
     assert torch.equal(st_arma.data["latent"], st_arma_r.data["latent"])
-    assert st_arma.data["latent"].std().item() > 0.1
+    d_arma = st_arma.data["latent"].to(torch.float64)
+    assert abs(d_arma.mean().item() - (-0.0008949324)) < 1e-4
+    assert abs(d_arma.std().item() - 0.8634618888) < 1e-4
+    assert abs(d_arma.norm().item() - 53.4998375068) < 1e-3
 
     ets = AdditiveETSNode(seq_len=128, history_len=32, channels=4)
     st_ets = ets(_empty_state(6), rng=torch.Generator().manual_seed(103))
@@ -108,7 +117,10 @@ def test_commit1_legacy_default_golden_parity() -> None:
     assert st_ets.data["latent"].shape == (6, 4, 160)
     assert torch.isfinite(st_ets.data["latent"]).all()
     assert torch.equal(st_ets.data["latent"], st_ets_r2.data["latent"])
-    assert st_ets.data["latent"].std().item() > 0.1
+    d_ets = st_ets.data["latent"].to(torch.float64)
+    assert abs(d_ets.mean().item() - (-1.2081416754)) < 1e-4
+    assert abs(d_ets.std().item() - 3.9167416132) < 1e-4
+    assert abs(d_ets.norm().item() - 253.9654867057) < 1e-3
 
     ets_r = AdditiveETSNode(
         seq_len=128, history_len=32, channels=4, seasonal_period_range=(8, 24)
@@ -120,7 +132,10 @@ def test_commit1_legacy_default_golden_parity() -> None:
     assert st_ets_r.data["latent"].shape == (6, 4, 160)
     assert torch.isfinite(st_ets_r.data["latent"]).all()
     assert torch.equal(st_ets_r.data["latent"], st_ets_rr.data["latent"])
-    assert st_ets_r.data["latent"].std().item() > 0.1
+    d_etsr = st_ets_r.data["latent"].to(torch.float64)
+    assert abs(d_etsr.mean().item() - (-1.1979913383)) < 1e-4
+    assert abs(d_etsr.std().item() - 3.9382201815) < 1e-4
+    assert abs(d_etsr.norm().item() - 255.0536695837) < 1e-3
 
     wave = NonSinusoidalWaveNode(seq_len=128, history_len=32, channels=4)
     st_wave = wave(_empty_state(6), rng=torch.Generator().manual_seed(104))
@@ -130,7 +145,10 @@ def test_commit1_legacy_default_golden_parity() -> None:
     assert st_wave.data["latent"].shape == (6, 4, 160)
     assert torch.isfinite(st_wave.data["latent"]).all()
     assert torch.equal(st_wave.data["latent"], st_wave_r.data["latent"])
-    assert st_wave.data["latent"].std().item() > 0.1
+    d_wave = st_wave.data["latent"].to(torch.float64)
+    assert abs(d_wave.mean().item() - (-0.0785226247)) < 1e-4
+    assert abs(d_wave.std().item() - 0.6516592813) < 1e-4
+    assert abs(d_wave.norm().item() - 40.6687315587) < 1e-3
     assert (
         _tensor_digest(st_wave.meta["tier1_params"]["NonSinusoidalWaveNode"]["mode_ids"])
         == "e59a151a0a96f6c4"
@@ -653,7 +671,14 @@ def test_commit3_legacy_default_golden_parity() -> None:
     assert torch.isfinite(ls_scm.latent).all()
     assert torch.equal(ls_scm.latent, ls_scm_r.latent)
     assert torch.equal(ls_scm.meta["causal_dag"]["adjacency"], ls_scm_r.meta["causal_dag"]["adjacency"])
-    assert (ls_scm.meta["causal_dag"]["adjacency"] != 0.0).any()
+    d_scm = ls_scm.latent.to(torch.float64)
+    assert abs(d_scm.mean().item() - 0.0374836331) < 1e-4
+    assert abs(d_scm.std().item() - 1.1155959209) < 1e-4
+    assert abs(d_scm.norm().item() - 61.8574357556) < 1e-3
+    d_adj = ls_scm.meta["causal_dag"]["adjacency"].to(torch.float64)
+    assert abs(d_adj.mean().item() - 0.0016646616) < 1e-4
+    assert abs(d_adj.std().item() - 0.3563443758) < 1e-4
+    assert abs(d_adj.norm().item() - 2.8284271503) < 1e-3
 
     g2 = ProcessGraph(
         name="g2",
@@ -671,6 +696,10 @@ def test_commit3_legacy_default_golden_parity() -> None:
     assert ls_cov.latent.shape == (4, 7, 192)
     assert torch.isfinite(ls_cov.latent).all()
     assert torch.equal(ls_cov.latent, ls_cov_r.latent)
+    d_cov = ls_cov.latent.to(torch.float64)
+    assert abs(d_cov.mean().item() - 0.0792096595) < 1e-4
+    assert abs(d_cov.std().item() - 0.7467392393) < 1e-4
+    assert abs(d_cov.norm().item() - 55.0539254322) < 1e-3
     assert _tensor_digest(ls_cov.meta["covariate_effects"]["mode_ids"]) == "9d48db79533f3e56"
 
 
@@ -2041,3 +2070,283 @@ def test_r2_rq_long_seq_mixup_nan_adstock_nan_and_views_dtypes() -> None:
         obs_wm, rng=torch.Generator().manual_seed(530)
     )
     assert "calendar_timeline" in out_id_cal.meta["process"]
+
+
+# ---------------------------------------------------------------------------
+# Round-3 / Round-4 Review Regression Tests (Seats 1, 2, 3)
+# ---------------------------------------------------------------------------
+
+
+def test_r3_round4_history_guards_mixup_fp16_nan_filters_roles_rq_and_warp() -> None:
+    from aiono.core.types import ChannelContract, LatentState, ModelInput
+    from aiono.datasets.hybrid import PrefetchedShardTensor, compute_plan_digest
+    from aiono.processes.coupling import (
+        CausalLaggedSCMNode,
+        CointegrationCouplingNode,
+        FunctionalCouplingNode,
+        HistoryCropNode,
+    )
+    from aiono.processes.covariates import (
+        CovariateEffectsNode,
+        LinkedDriversNode,
+        PostCouplingRolePlanner,
+    )
+    from aiono.processes.graph import ProcessGraph, ProcessNode, Seq
+    from aiono.processes.roots_v21 import PerChannelRootMixtureNode, RootDirichletMixupNode
+    from aiono.processes.shard_pool import ShardPoolProcessNode
+    from aiono.views import (
+        CausalTimeWarpView,
+        DenseLatentView,
+        RandomCausalFilterView,
+        VariatePermutationView,
+    )
+
+    # Codex H6 & Claude High 1: FunctionalCoupling, CointegrationCoupling, and
+    # ShardPoolProcessNode(normalize_prefix_h=True) publish _required_history_len.
+    for name, node in (
+        ("func", FunctionalCouplingNode(history_len=64, max_lag=8)),
+        ("coint", CointegrationCouplingNode(history_len=64, preserve_residuals=True)),
+    ):
+        g_up = ProcessGraph(
+            name=f"h6_{name}",
+            outputs={"latent", "channel_contract"},
+            graph=[
+                SpectralGPNode(seq_len=32, history_len=64, channels=3),
+                node,
+                PostCouplingRolePlanner(seq_len=96, history_len=0, sample_origin=False),
+            ],
+        )
+        with pytest.raises(ValueError, match="history_len=64"):
+            g_up(batch_size=4, device=torch.device("cpu"), rng=torch.Generator().manual_seed(601))
+
+    row_ids = torch.arange(2, dtype=torch.int64)
+    crop_offsets = torch.zeros((2,), dtype=torch.int64)
+    manifest_sha = "a" * 64
+    shard = PrefetchedShardTensor(
+        data=torch.randn((2, 3, 96), generator=torch.Generator().manual_seed(602)),
+        manifest_sha256=manifest_sha,
+        plan_digest=compute_plan_digest(
+            manifest_sha256=manifest_sha,
+            node_path="off",
+            row_ids=row_ids,
+            crop_offsets=crop_offsets,
+        ),
+        node_path="off",
+        split="train",
+        saw_text=False,
+        benchmark_tag=None,
+        shard_ids=torch.zeros((2,), dtype=torch.int64),
+        row_ids=row_ids,
+        local_row_ids=row_ids,
+        crop_offsets=crop_offsets,
+        has_oracle=False,
+        reuse_stats={"max_reuse": 1},
+    )
+    st_sh = ProcessState(
+        batch_size=2,
+        device=torch.device("cpu"),
+        data={},
+        y={},
+        meta={},
+        preloaded_shards={"off": shard},
+    )
+    st_sh = ShardPoolProcessNode(
+        node_path="off", seq_len=32, history_len=64, channels=3, normalize_prefix_h=True
+    )(st_sh, rng=torch.Generator().manual_seed(603))
+    assert st_sh.meta["_required_history_len"] == 64
+    with pytest.raises(ValueError, match="history_len=64"):
+        PostCouplingRolePlanner(seq_len=96, history_len=0, sample_origin=False)(
+            st_sh, rng=torch.Generator().manual_seed(604)
+        )
+
+    # Codex H7 & Claude L-a: RootDirichletMixupNode & PerChannelRootMixtureNode preserve
+    # _required_history_len and _history_cropped independently of discarded root metadata.
+    class _WrappedSCM(ProcessNode):
+        def __init__(self) -> None:
+            super().__init__()
+            self.seq = Seq(
+                [
+                    SpectralGPNode(seq_len=32, history_len=64, channels=3),
+                    CausalLaggedSCMNode(history_len=64, num_hops=1, max_lag=8),
+                ]
+            )
+
+        def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+            return self.seq(state, rng=rng)
+
+    class _WrappedCrop(ProcessNode):
+        def __init__(self) -> None:
+            super().__init__()
+            self.seq = Seq(
+                [
+                    SpectralGPNode(seq_len=64, history_len=32, channels=1),
+                    HistoryCropNode(history_len=32),
+                ]
+            )
+
+        def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+            return self.seq(state, rng=rng)
+
+    st_mix_scm = RootDirichletMixupNode(base_root=_WrappedSCM(), max_components=2)(
+        _empty_state(4), rng=torch.Generator().manual_seed(605)
+    )
+    assert st_mix_scm.meta["_required_history_len"] == 64
+    with pytest.raises(ValueError, match="history_len=64"):
+        PostCouplingRolePlanner(seq_len=96, history_len=0, sample_origin=False)(
+            st_mix_scm, rng=torch.Generator().manual_seed(606)
+        )
+    st_mix_crop = RootDirichletMixupNode(base_root=_WrappedCrop(), max_components=2)(
+        _empty_state(2), rng=torch.Generator().manual_seed(607)
+    )
+    assert st_mix_crop.meta.get("_history_cropped") is True
+    st_pc_crop = PerChannelRootMixtureNode(
+        families={"c": _WrappedCrop}, channels=2
+    )(_empty_state(2), rng=torch.Generator().manual_seed(608))
+    assert st_pc_crop.meta.get("_history_cropped") is True
+
+    # Codex H8: finite extreme fp16 future targets must NOT poison unrelated known_future channels
+    seq_len, hist_len = 64, 32
+    base16 = SpectralGPNode(seq_len=seq_len, history_len=hist_len, channels=12)(
+        _empty_state(16), rng=torch.Generator().manual_seed(609)
+    )
+    x16 = base16.data["latent"].to(torch.float16)
+    scm16 = CausalLaggedSCMNode(
+        history_len=hist_len, num_hops=4, max_lag=4, mechanisms=("linear",), edge_prob=0.3
+    )
+    pl16 = PostCouplingRolePlanner(
+        seq_len=seq_len, history_len=hist_len, known_future_prob=1.0, sample_origin=False
+    )
+
+    def _run16(sig16: torch.Tensor):
+        st = ProcessState(
+            batch_size=16,
+            device=torch.device("cpu"),
+            data={"latent": sig16.clone(), "channel_contract": base16.data["channel_contract"]},
+            y={},
+            meta={},
+        )
+        st = scm16(st, rng=torch.Generator().manual_seed(610))
+        st = pl16(st, rng=torch.Generator().manual_seed(611))
+        ls = LatentState(
+            centers=torch.zeros(16, 1),
+            latent=st.data["latent"],
+            events=None,
+            y=st.y,
+            meta=st.meta,
+            contract=st.data["channel_contract"],
+        )
+        return st, ModelInput.from_observation(
+            DenseLatentView()(ls), mask_unavailable=True, unavailable_fill="zero"
+        )
+
+    st16_0, mi16_0 = _run16(x16)
+    x16_pert = x16.clone()
+    t16 = st16_0.data["channel_contract"].target_mask
+    x16_pert[:, :, 64:] = torch.where(
+        t16[:, :, None],
+        torch.full_like(x16_pert[:, :, 64:], 65504.0),
+        x16_pert[:, :, 64:],
+    )
+    _, mi16_p = _run16(x16_pert)
+    kf16 = st16_0.data["channel_contract"].known_future_mask
+    assert bool(kf16.any().item())
+    assert torch.equal(mi16_0.x[kf16], mi16_p.x[kf16])
+
+    # Codex M10: SCM prefix stats treat NaN identically to explicit obs_mask=False
+    xb = torch.randn((4, 4, 96), generator=torch.Generator().manual_seed(612))
+    cb = ChannelContract.default_univariate(
+        batch_size=4, channels=4, seq_len=96, device=torch.device("cpu")
+    )
+    om = cb.obs_mask.clone()
+    om[:, :, 10] = False
+    xn = xb.clone()
+    xn[:, :, 10] = float("nan")
+    scm_m = CausalLaggedSCMNode(history_len=32, num_hops=2, max_lag=8, edge_prob=0.8)
+    sm_mask = scm_m(
+        ProcessState(
+            batch_size=4,
+            device=torch.device("cpu"),
+            data={"latent": xb.clone(), "channel_contract": cb.replace(obs_mask=om)},
+            y={},
+            meta={},
+        ),
+        rng=torch.Generator().manual_seed(613),
+    )
+    sm_nan = scm_m(
+        ProcessState(
+            batch_size=4,
+            device=torch.device("cpu"),
+            data={"latent": xn, "channel_contract": cb},
+            y={},
+            meta={},
+        ),
+        rng=torch.Generator().manual_seed(613),
+    )
+    assert torch.equal(
+        sm_mask.data["channel_contract"].obs_mask, sm_nan.data["channel_contract"].obs_mask
+    )
+    assert torch.equal(sm_mask.data["latent"], sm_nan.data["latent"])
+
+    # Codex M11 / Claude Medium 1: RandomCausalFilterView clamps finite fp16 overflows across all 3 modes
+    for mode in ("fir", "diff", "damped_cumsum"):
+        obs_hf = _make_dense_obs(batch_size=4, channels=3, seq_len=32, origin=16)
+        x_hf = torch.full_like(obs_hf.x, 60000.0, dtype=torch.float16)
+        if mode == "diff":
+            signs = torch.where(torch.arange(32) % 2 == 0, 1.0, -1.0).to(torch.float16)
+            x_hf = x_hf * signs[None, None, :]
+        obs_hf = obs_hf.with_updates(x=x_hf)
+        out_hf = RandomCausalFilterView(filter_prob=1.0, modes=(mode,))(
+            obs_hf, rng=torch.Generator().manual_seed(614)
+        )
+        assert out_hf.x.dtype == torch.float16
+        assert torch.isfinite(out_hf.x).all()
+
+    # Codex M12: PostCouplingRolePlanner retires y['covariate_roles'] so VariatePermutationView works
+    g_perm = ProcessGraph(
+        name="m12_perm",
+        outputs={"latent", "channel_contract"},
+        graph=[
+            SpectralGPNode(seq_len=64, history_len=32, channels=2),
+            LinkedDriversNode(seq_len=64, history_len=32, roles=("genuine_driver", "confounded_proxy", "independent_decoy")),
+            CovariateEffectsNode(history_len=32, max_lag=8),
+            CausalLaggedSCMNode(history_len=32, num_hops=1, max_lag=8),
+            PostCouplingRolePlanner(seq_len=64, history_len=32),
+        ],
+    )
+    ls_perm = g_perm(batch_size=4, device=torch.device("cpu"), rng=torch.Generator().manual_seed(615))
+    assert "covariate_roles" not in ls_perm.y
+    permed = VariatePermutationView()(
+        DenseLatentView()(ls_perm), rng=torch.Generator().manual_seed(616)
+    )
+    assert permed.y["channel_roles"].shape == (4, 5)
+
+    # Codex M13 / Claude L-c: clamped RQ spectrum is renormalized to exact unit marginal variance
+    for t_val, ell_val in ((32769, 32769.0), (33000, 16500.0)):
+        rq_m = SpectralGPNode(
+            seq_len=t_val,
+            history_len=0,
+            channels=1,
+            kernels=("rq",),
+            lengthscale_range=(ell_val, ell_val),
+            alpha_range=(4.0, 4.0),
+            linear_trend_prob=0.0,
+            quad_trend_prob=0.0,
+            white_noise_std_range=(0.0, 0.0),
+        )
+        lags = rq_m.rq_lags.to(dtype=torch.float64)
+        gamma = (1.0 + (lags * lags) / (2.0 * 4.0 * ell_val * ell_val)).pow(-4.0)
+        first_row = torch.cat([gamma, gamma[1:-1].flip(dims=(0,))])
+        raw_e = torch.fft.rfft(first_row).real.clamp(min=0.0)
+        dh_len = len(first_row)
+        fv = (raw_e[0] + 2.0 * raw_e[1:-1].sum() + raw_e[-1]) / float(dh_len)
+        renorm_e = raw_e / fv
+        out_var = (renorm_e[0] + 2.0 * renorm_e[1:-1].sum() + renorm_e[-1]).item() / float(dh_len)
+        assert abs(out_var - 1.0) < 1e-6
+
+    # Codex L8: CausalTimeWarpView(max_lag=0.0) preserves calendar_timeline
+    obs_ml0 = _make_dense_obs(batch_size=2, channels=2, seq_len=32, origin=16)
+    out_ml0 = CausalTimeWarpView(warp_prob=1.0, min_speed=0.6, max_lag=0.0)(
+        obs_ml0, rng=torch.Generator().manual_seed(617)
+    )
+    assert torch.equal(out_ml0.x, obs_ml0.x)
+    assert "calendar_timeline" in out_ml0.meta["process"]

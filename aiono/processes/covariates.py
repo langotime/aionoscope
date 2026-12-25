@@ -51,6 +51,7 @@ from .graph import (
     ProcessNode,
     ProcessState,
     _HostProbsCache,
+    _collect_required_history_len,
     _derive_host_seed_from_rng,
     _normalize_host_probs,
     _stable_name_salt,
@@ -3853,29 +3854,7 @@ class PostCouplingRolePlanner(ProcessNode):
             device=device,
         )  # [B]
 
-        # Enforce upstream fitting-history budget so origins never fall inside SCM prefix stats.
-        def _collect_required_history_len(node_meta: dict[str, Any]) -> int:
-            req = 0
-            raw_req = node_meta.get("_required_history_len")
-            if isinstance(raw_req, int) and not isinstance(raw_req, bool):
-                req = max(req, raw_req)
-            dag_entry = node_meta.get("causal_dag")
-            if isinstance(dag_entry, dict):
-                dag_h = dag_entry.get("history_len")
-                if isinstance(dag_h, int) and not isinstance(dag_h, bool):
-                    req = max(req, dag_h)
-            packed = node_meta.get("packed_mixtures")
-            if isinstance(packed, dict):
-                for entry in packed.values():
-                    if not isinstance(entry, dict):
-                        continue
-                    fm = entry.get("family_meta")
-                    if isinstance(fm, dict):
-                        for payload in fm.values():
-                            if isinstance(payload, dict):
-                                req = max(req, _collect_required_history_len(payload))
-            return req
-
+        # Enforce upstream fitting-history budget so origins never fall inside prefix-fitted stats.
         req_hist = _collect_required_history_len(state.meta)
         if req_hist > 0 and bool((origin < req_hist).any().item()):
             raise ValueError(
@@ -4050,8 +4029,13 @@ class PostCouplingRolePlanner(ProcessNode):
             torch.full((batch_size, channels), COUPLED_COVARIATE_ROLE_ID, dtype=torch.int64, device=device),
             torch.full((batch_size, channels), -1, dtype=torch.int64, device=device),
         )  # [B, C]
+        # Retire superseded covariate-only role labels so VariatePermutationView uses channel_roles cleanly.
+        state.y.pop("covariate_roles", None)
+        label_names_meta = state.meta.setdefault("label_names", {})
+        if isinstance(label_names_meta, dict):
+            label_names_meta.pop("covariate_roles", None)
+            label_names_meta["channel_roles"] = list(EXTENDED_COVARIATE_ROLES)
         state.y["channel_roles"] = channel_roles
-        state.meta.setdefault("label_names", {})["channel_roles"] = list(EXTENDED_COVARIATE_ROLES)
 
         zero_exact = torch.zeros((batch_size, channels), dtype=torch.bool, device=device)
         state.data["_covariate_exact_mask"] = zero_exact

@@ -61,7 +61,9 @@ class SpectralGPNode(ProcessNode):
     Covers RBF, Matérn (``nu in {0.5, 1.5, 2.5}``), random-phase Periodic
     harmonics, exact Davies-Harte fGn/fBm (``H in (0.1, 0.9)``), opt-in
     circulant-embedding Rational Quadratic (``"rq"``, using PSD eigenvalue
-    clamping when ``ell >> T``), and opt-in online
+    clamping renormalized to exact unit marginal variance whenever negative
+    eigenvalues occur, e.g. large ``ell`` relative to ``T`` or the 16,384
+    padding cap; covariance tails are approximate when clamped), and opt-in online
     stationary composition (``"+"`` / ``"*"`` before trends and white noise;
     note that products of independent unit-variance Gaussians are non-Gaussian
     with unit marginal variance). All scaling is analytical (Parseval energy /
@@ -445,7 +447,19 @@ class SpectralGPNode(ProcessNode):
             dim=-1,
         )  # [B, C, 2 * pad]
         dh_len = int(first_row.shape[-1])
-        eigvals = torch.fft.rfft(first_row, dim=-1).real.clamp(min=0.0).to(dtype=torch.float32)  # [B, C, pad + 1]
+        raw_eigs = torch.fft.rfft(first_row, dim=-1).real.clamp(min=0.0)  # [B, C, pad + 1]
+        # Renormalize clamped PSD spectrum to exact unit marginal variance.
+        full_var = (
+            raw_eigs[:, :, 0]
+            + 2.0 * raw_eigs[:, :, 1:-1].sum(dim=-1)
+            + raw_eigs[:, :, -1]
+        ) / float(dh_len)  # [B, C]
+        var_scale = torch.where(
+            full_var > 0.0,
+            full_var.clamp(min=1e-12).rsqrt(),
+            torch.ones_like(full_var),
+        )[:, :, None]
+        eigvals = (raw_eigs * var_scale * var_scale).to(dtype=torch.float32)  # [B, C, pad + 1]
         noise = sample_hermitian_unit_noise(
             alpha.shape,
             dh_len,

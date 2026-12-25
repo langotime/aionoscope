@@ -47,8 +47,10 @@ from .graph import (
     ProcessNode,
     ProcessState,
     _HostProbsCache,
+    _collect_required_history_len,
     _derive_host_seed_from_rng,
     _normalize_host_probs,
+    _record_required_history_len,
     _stable_name_salt,
     _systematic_quota_counts,
 )
@@ -831,6 +833,11 @@ class PerChannelRootMixtureNode(ProcessNode):
                     f"PerChannelRootMixtureNode rejects family '{fam_name}' because it emits "
                     "'calendar_timeline'."
                 )
+            if cand.meta.get("_history_cropped") is True:
+                state.meta["_history_cropped"] = True
+            fam_req_hist = _collect_required_history_len(cand.meta)
+            if fam_req_hist > 0:
+                _record_required_history_len(state.meta, fam_req_hist)
             for ck in _collect_upstream_coupling_keys(cand.meta):
                 if ck not in collected_upstream:
                     collected_upstream.append(ck)
@@ -1159,6 +1166,13 @@ class RootDirichletMixupNode(ProcessNode):
                 slot_active[:, :, None, None], comp_x, torch.zeros_like(comp_x)
             )
             mixed = (w_norm[:, :, None, :] * safe_comp_x).sum(dim=1)  # [B, C, T]
+
+        # Preserve scalar history/crop provenance independently of discarded k*B-leading metadata.
+        if cand.meta.get("_history_cropped") is True:
+            state.meta["_history_cropped"] = True
+        cand_req_hist = _collect_required_history_len(cand.meta)
+        if cand_req_hist > 0:
+            _record_required_history_len(state.meta, cand_req_hist)
 
         # Preserve nested upstream coupling keys so downstream do(target) guard stays intact.
         upstream_keys = _collect_upstream_coupling_keys(cand.meta)
