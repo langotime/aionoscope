@@ -446,7 +446,7 @@ theorem even_rfft_weighted_sum {p : ℕ} (hp : 0 < p) (g : ℕ → ℝ)
 
 /-- Weighted rFFT trace identity for even `m = 2 * p` (`p ≥ 1`):
 `λ_0 + 2 ∑_{k=1}^{p-1} λ_k + λ_p = m * c[0]`.
-(Matches `gp_bank.py:336–342`; `gp.py::_sample_rq_circulant` lines `451–455` apply the same
+(Matches `gp_bank.py:336–342`; `gp.py::_sample_rq_circulant` lines `459–463` apply the same
 `even_rfft_weighted_sum` weights to the **already-clamped** spectrum `max 0 λ_k`, yielding
 `posMass / m` for unit-variance renormalization rather than the unclipped trace `c[0]`.) -/
 theorem circEig_weighted_rfft_sum_even {p : ℕ} (hp : 0 < p) {c : Fin (2 * p) → ℝ}
@@ -827,7 +827,7 @@ theorem modulated_clipping_entrywise_error {R T : ℕ}
   exact mul_le_mul hcs (hE i j) (abs_nonneg _) (Real.sqrt_nonneg _)
 
 /-- Unit-variance renormalized clipping error bound (mirrors `gp.py::_sample_rq_circulant`
-lines `451–461`): for a unit-variance correlation row (`c[0] = 1` and `|c[d]| ≤ 1`), dividing the
+lines `457–469`): for a unit-variance correlation row (`c[0] = 1` and `|c[d]| ≤ 1`), dividing the
 clamped circulant by `full_var = posMass / m` yields entrywise error at most `2 * f / (1 - f)`. -/
 theorem rq_renorm_clipping_error_le_frac {m : ℕ} (hm : 0 < m) {c : Fin m → ℝ}
     (hsym : IsCircSymm m hm c) (hr0 : c ⟨0, hm⟩ = 1) (hcorr : ∀ d : Fin m, |c d| ≤ 1)

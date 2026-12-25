@@ -949,9 +949,10 @@ def build_exact_gp_bank(
     The up-front FFT budget preflight applies when any smooth stationary kernel
     is requested (and ``total_len > 1``); periodic-only runs stay on the
     pure-Fourier path (up to ``_MAX_PURE_FOURIER_MODES``) unless an expansion
-    overflows with ``cholesky_fallback=False``, in which case
-    ``_adaptive_circulant_eigvals`` enforces the same ``2 * T`` power-of-two
-    floor at sampling time.
+    overflows, in which case ``cholesky_fallback=True`` uses dense Cholesky
+    while ``cholesky_fallback=False`` falls back to
+    ``_adaptive_circulant_eigvals`` (enforcing the same ``2 * T`` power-of-two
+    floor at sampling time).
     """
     if split not in SUPPORTED_SPLITS:
         raise ValueError(f"Unsupported split {split!r}; allowed={SUPPORTED_SPLITS}.")

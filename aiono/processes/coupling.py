@@ -610,7 +610,12 @@ class LinearFactorCouplingNode(ProcessNode):
             return state
 
         out_dtype = signal.dtype if signal.is_floating_point() else torch.float32
-        work_dtype = torch.promote_types(torch.float32, out_dtype)
+        # bfloat16 shares float32's exponent range, so use float64 intermediates to avoid inf - inf -> NaN.
+        work_dtype = (
+            torch.float64
+            if out_dtype == torch.bfloat16
+            else torch.promote_types(torch.float32, out_dtype)
+        )
         sig_out = signal if signal.is_floating_point() else signal.to(dtype=out_dtype)
         sig_work = signal.to(dtype=work_dtype)  # [B, C, H + L]
 

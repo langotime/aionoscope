@@ -476,11 +476,15 @@ def test_spectral_gp_periodic_small_smoothness_and_closed_hurst_bounds() -> None
             )
 
     # Smoothness bounds that underflow to 0 or overflow to inf in float32 fail fast.
-    for bad_smooth in ((1e-46, 1e-46), (1e-50, 0.5), (1.0, 1e40)):
-        with pytest.raises(ValueError, match="float32"):
-            SpectralGPNode(
-                seq_len=64, kernels=("periodic",), periodic_smoothness_range=bad_smooth
-            )
+    for pack_kernels in (False, True):
+        for bad_smooth in ((1e-46, 1e-46), (1e-50, 0.5), (1.0, 1e40)):
+            with pytest.raises(ValueError, match="float32"):
+                SpectralGPNode(
+                    seq_len=64,
+                    kernels=("periodic",),
+                    periodic_smoothness_range=bad_smooth,
+                    pack_kernels=pack_kernels,
+                )
 
     # Closed [0.1, 0.9] Hurst bounds accepted; strictly outside rejected.
     SpectralGPNode(seq_len=64, kernels=("fgn",), hurst_range=(0.1, 0.9))

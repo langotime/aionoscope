@@ -28,7 +28,7 @@ subspace-projection theorems mirroring:
 - `aiono/processes/stochastic.py::GarchNode` (lines 617, 679–729)
 - `aiono/processes/stochastic.py::FFTArmaNode` (lines 225–228, 342–376)
 - `aiono/processes/coupling.py::LinearFactorCouplingNode` & `CointegrationRootNode`
-  (lines 230–280, 545–778, 2214–2338).
+  (lines 230–280, 545–783, 2219–2343).
 
 Using an algebraic expectation functional `ExpectationModel` over a commutative `ℝ`-algebra
 keeps all moment proofs elementary and free of `MeasureTheory` boilerplate. -/
@@ -252,7 +252,7 @@ theorem mixup_equal_mean_drift {A : Type*} [CommRing A] [Algebra ℝ A]
 uncorrelated with the prior state, `Var(y_0) = 1 ⇒ Var(y_t) = 1` for all `t : ℕ`
 (marginal variance only; does not separately assert constant mean or autocovariance).
 Note: `aiono/processes/long_range.py:807` clamps `1 - φ²` below at `1e-12` (reachable within
-validated inputs, e.g. `φ = 1 - 2⁻⁴²`); `aiono/processes/coupling.py:2301` clamps at `1e-4`
+validated inputs, e.g. `φ = 1 - 2⁻⁴²`); `aiono/processes/coupling.py:2306` clamps at `1e-4`
 (unreachable because `phi_high < 0.99` implies `1 - φ² > 0.0199`, and its projected spread
 has covariance `P_⊥ = I - Λ Λᵀ`, matching unit variance along unit vectors in `ker Λᵀ`). -/
 theorem ar1_stationary_var {A : Type*} [CommRing A] [Algebra ℝ A]
@@ -281,7 +281,7 @@ theorem ar1_stationary_var {A : Type*} [CommRing A] [Algebra ℝ A]
 
 /-- Witness explaining the numerical innovation-scale floor in `long_range.py:807`:
 when `max (1 - φ²) eps = eps > 1 - φ²`, one AR(1) step strictly inflates variance above `1`.
-(Note: unreachable in `coupling.py:2301` where `phi_high < 0.99` keeps `1 - φ² > 0.0199 > 1e-4`.) -/
+(Note: unreachable in `coupling.py:2306` where `phi_high < 0.99` keeps `1 - φ² > 0.0199 > 1e-4`.) -/
 theorem ar1_clamped_floor_inflates {φ eps : ℝ} (hfloor : 1 - φ ^ 2 < eps) :
     1 < φ ^ 2 + max (1 - φ ^ 2) eps := by
   have hmax : max (1 - φ ^ 2) eps = eps := max_eq_right (le_of_lt hfloor)
@@ -665,10 +665,10 @@ theorem sqNorm_eq_zero_iff {n : ℕ} (x : Fin n → ℝ) : sqNorm x = 0 ↔ x = 
 /-- Active-subspace orthogonal mixing preserves exact projected energy `‖Q x‖² = ‖P x‖²`
 whenever `Qᵀ * Q = P` for a symmetric idempotent projector `P` (`P² = P`, `Pᵀ = P`),
 and annihilates the entire inactive subspace `(1 - P) x` (zero inactive-channel leakage).
-Applies to `LinearFactorCouplingNode(mode="uniform")` (`coupling.py:230-280, 723-727`);
-the default `mode="power_law"`, `dominant`, and `dipole` branches (`coupling.py:636-713, 728-765`)
+Applies to `LinearFactorCouplingNode(mode="uniform")` (`coupling.py:230-280, 728-732`);
+the default `mode="power_law"`, `dominant`, and `dipole` branches (`coupling.py:641-718, 733-770`)
 are Frobenius-normalized rather than orthogonal and enforce zero leakage via explicit masks
-(`coupling.py:713, 767-768`). -/
+(`coupling.py:718, 772-773`). -/
 theorem active_orth_energy_and_no_leak {C : ℕ}
     (Q P : Matrix (Fin C) (Fin C) ℝ)
     (hQtQ : Qᵀ * Q = P) (hPidem : P * P = P) (hPsym : Pᵀ = P) (x : Fin C → ℝ) :
@@ -770,7 +770,7 @@ theorem active_orth_block_zero_leak {C : ℕ} (active : Fin C → Bool)
 
 /-- For orthonormal factor loadings `Λ` (`Λᵀ * Λ = 1`), the complementary projector
 `P_⊥ = 1 - Λ * Λᵀ` is symmetric and idempotent (matching `CointegrationRootNode` in
-`coupling.py:2269-2320`). -/
+`coupling.py:2274-2325`). -/
 theorem cointegration_orth_proj_spec {C r : ℕ} (Λ : Matrix (Fin C) (Fin r) ℝ)
     (hΛ : Λᵀ * Λ = 1) :
     let Pperp := (1 : Matrix (Fin C) (Fin C) ℝ) - Λ * Λᵀ
