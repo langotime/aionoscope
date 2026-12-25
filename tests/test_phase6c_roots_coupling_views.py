@@ -5703,3 +5703,283 @@ def test_r14_round15_calendar_interventions_packed_tombstones_and_noised() -> No
         )
         assert torch.equal(st_vrf.data["ev_fc"][mask_c, 2:, :], pre_vr[mask_c, 2:, :])
         assert bool((st_vrf.data["ev_fc"][~mask_c, 2:, 32:] != pre_vr[~mask_c, 2:, 32:]).any(dim=2).all().item())
+
+
+def test_r15_round16_x3_cal_lineage_decoy_roles_mixed_rows_and_packed_slice() -> None:
+    from aiono.core.types import InterventionSpec
+    from aiono.processes.calendar import CalendarCovariateMergeNode, CalendarProfileNode
+    from aiono.processes.coupling import CausalLaggedSCMNode, IdentityCouplingNode, VariableChannelCountNode
+    from aiono.processes.covariates import (
+        CovariateDriversNode,
+        CovariateEffectsNode,
+        CovariateForecastNode,
+        LinkedDriversNode,
+        PostCouplingRolePlanner,
+    )
+    from aiono.processes.graph import PackedMixtureNode, Parallel, ProcessNode, Scope, Seq, Switch
+
+    # Codex H1 / Claude H2: CalendarMerge on X3 combined output preserves composite ancestry tokens
+    st_x3c = CalendarProfileNode(seq_len=64, history_len=32, channels=2, freq="h")(
+        _empty_state(16), rng=torch.Generator().manual_seed(1801)
+    )
+    st_x3c = CovariateDriversNode(
+        seq_len=64, history_len=32, num_covariates=2, known_future_prob=1.0,
+        out_key="da", contract_out_key="da_c",
+    )(st_x3c, rng=torch.Generator().manual_seed(1802))
+    st_x3c = CovariateEffectsNode(
+        history_len=32, max_lag=4, target_key="latent",
+        covariate_key="da", covariate_contract_key="da_c",
+        out_key="comb", contract_out_key="comb_c", enable_lead=False,
+    )(st_x3c, rng=torch.Generator().manual_seed(1803))
+    toks_before = sorted(set(st_x3c.meta["_signal_source_tokens"]["comb"]))
+    assert len(toks_before) >= 2
+    st_x3c = CalendarCovariateMergeNode(covariate_key="comb", covariate_contract_key="comb_c")(
+        st_x3c, rng=torch.Generator().manual_seed(1804)
+    )
+    assert sorted(set(st_x3c.meta["_signal_source_tokens"]["comb"])) == toks_before
+    st_x3c = CovariateEffectsNode(
+        history_len=32, max_lag=4, target_key="da", target_contract_key="da_c",
+        covariate_key="comb", covariate_contract_key="comb_c",
+        out_key="da_out", contract_out_key="da_out_c", enable_lead=True, lead_prob=1.0,
+    )(st_x3c, rng=torch.Generator().manual_seed(1805))
+    with pytest.raises(ValueError, match="leak-free"):
+        PostCouplingRolePlanner(
+            seq_len=64, history_len=32, in_key="da_out", contract_key="da_out_c", out_key="da_out"
+        )(st_x3c, rng=torch.Generator().manual_seed(1806))
+
+    # Claude H1 / Codex M2 / Seat 1 L1: 2-family Packed after Forecast (no crash & keeps noised mask)
+    st_ph1 = SpectralGPNode(seq_len=64, history_len=32, channels=2)(
+        _empty_state(16), rng=torch.Generator().manual_seed(1807)
+    )
+    st_ph1 = CovariateDriversNode(
+        seq_len=64, history_len=32, num_covariates=2, families=("gauss",), known_future_prob=1.0,
+        out_key="dp", contract_out_key="dp_c",
+    )(st_ph1, rng=torch.Generator().manual_seed(1808))
+    st_ph1 = CovariateEffectsNode(
+        history_len=32, max_lag=4, covariate_key="dp", covariate_contract_key="dp_c", enable_lead=False
+    )(st_ph1, rng=torch.Generator().manual_seed(1809))
+    st_ph1 = CovariateForecastNode(keep_exact_families=())(st_ph1, rng=torch.Generator().manual_seed(1810))
+    st_ph1_v = PackedMixtureNode(
+        families={
+            "v": VariableChannelCountNode(min_channels=4, max_channels=4),
+            "i": IdentityCouplingNode(in_key="latent", out_key="latent", contract_key="channel_contract"),
+        },
+        weights=[0.5, 0.5],
+        output_keys={"latent", "channel_contract"},
+        family_key="fph1",
+    )(st_ph1, rng=torch.Generator().manual_seed(1811))
+    assert st_ph1_v.data["latent"].shape == (16, 4, 96)
+    st_ph1_s = CovariateForecastNode(in_key="dp", contract_key="dp_c", out_key="dp1", keep_exact_families=())(
+        st_ph1, rng=torch.Generator().manual_seed(1812)
+    )
+    pre_dp1 = st_ph1_s.data["dp1"].clone()
+    st_ph1_s2 = PackedMixtureNode(
+        families={
+            "a": CovariateForecastNode(in_key="dp1", contract_key="dp_c", out_key="dp2", keep_exact_families=("gauss",)),
+            "b": CovariateForecastNode(in_key="dp1", contract_key="dp_c", out_key="dp2", keep_exact_families=("gauss",)),
+        },
+        weights=[0.45, 0.55],
+        output_keys={"dp2", "dp_c"},
+        family_key="fph1b",
+    )(st_ph1_s, rng=torch.Generator().manual_seed(1813))
+    assert bool((st_ph1_s2.data["dp2"][:, :, 32:] != pre_dp1[:, :, 32:]).any(dim=2).all().item())
+
+    # Claude H3: in-place SCM on covariates preserves structural roles and decoy/proxy non-descendance
+    st_h3 = SpectralGPNode(seq_len=64, history_len=32, channels=2)(
+        _empty_state(16), rng=torch.Generator().manual_seed(1814)
+    )
+    st_h3 = LinkedDriversNode(
+        seq_len=64, history_len=32, roles=("genuine_driver", "confounded_proxy", "independent_decoy"),
+        emit_role_label=True,
+    )(st_h3, rng=torch.Generator().manual_seed(1815))
+    st_h3 = CausalLaggedSCMNode(
+        history_len=32, num_hops=1, max_lag=2, edge_prob=1.0, in_key="covariates", out_key="covariates", contract_key="covariate_contract"
+    )(st_h3, rng=torch.Generator().manual_seed(1816))
+    h3_data, h3_y, h3_meta = dict(st_h3.data), dict(st_h3.y), dict(st_h3.meta)
+    st_h3_base = CovariateEffectsNode(history_len=32, max_lag=4, enable_lead=False)(
+        st_h3, rng=torch.Generator().manual_seed(1817)
+    )
+    assert st_h3_base.meta["covariate_effects"]["genuine_indices"] == [0]
+    assert "covariate_roles" in st_h3_base.y
+    for iv_ch in (3, 4):  # proxy=2+1, decoy=2+2
+        st_iv_h3 = ProcessState(
+            batch_size=st_h3.batch_size, device=st_h3.device, data=dict(h3_data),
+            y=dict(h3_y), meta=dict(h3_meta),
+            interventions=(InterventionSpec(target_channel=iv_ch, mode="zero"),),
+        )
+        out_iv_h3 = CovariateEffectsNode(history_len=32, max_lag=4, enable_lead=False)(
+            st_iv_h3, rng=torch.Generator().manual_seed(1817)
+        )
+        assert torch.equal(out_iv_h3.data["latent"][:, :2, :], st_h3_base.data["latent"][:, :2, :])
+
+    # Codex H2 / Claude M2: wrapped calendar+decoy rename preserves genuine=[0] & do(decoy)=0 across all 4 wrappers
+    st_h2 = CalendarProfileNode(seq_len=64, history_len=32, channels=2, freq="h")(
+        _empty_state(16), rng=torch.Generator().manual_seed(1818)
+    )
+    st_h2.y["sel"] = torch.zeros((16,), dtype=torch.int64)
+    st_h2 = LinkedDriversNode(
+        seq_len=64, history_len=32, roles=("genuine_driver", "independent_decoy"), emit_role_label=False
+    )(st_h2, rng=torch.Generator().manual_seed(1819))
+    st_h2 = CalendarCovariateMergeNode()(st_h2, rng=torch.Generator().manual_seed(1820))
+
+    class _RenH2(ProcessNode):
+        def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+            s = IdentityCouplingNode(in_key="covariates", out_key="cov_h2", contract_key="covariate_contract")(state, rng=rng)
+            s.data["cov_h2_c"] = s.data["covariate_contract"]
+            return s
+
+    for mode in ("switch", "packed", "scope", "parallel"):
+        if mode == "switch":
+            st_w = Switch(label_key="sel", cases={0: _RenH2()})(st_h2, rng=torch.Generator().manual_seed(1821))
+            ck, ckc = "cov_h2", "cov_h2_c"
+        elif mode == "packed":
+            st_w = PackedMixtureNode(families={"r": _RenH2()}, output_keys={"cov_h2", "cov_h2_c"}, family_key="fh2")(
+                st_h2, rng=torch.Generator().manual_seed(1821)
+            )
+            ck, ckc = "cov_h2", "cov_h2_c"
+        elif mode == "scope":
+            st_w = Scope(prefix="sh2", op=_RenH2())(st_h2, rng=torch.Generator().manual_seed(1821))
+            ck, ckc = "sh2.cov_h2", "sh2.cov_h2_c"
+        else:
+            st_w = Parallel(branches={"ph2": _RenH2()})(st_h2, rng=torch.Generator().manual_seed(1821))
+            ck, ckc = "ph2.cov_h2", "ph2.cov_h2_c"
+        out_b = CovariateEffectsNode(
+            history_len=32, max_lag=4, covariate_key=ck, covariate_contract_key=ckc,
+            out_key="eh2", contract_out_key="eh2_c", enable_lead=False,
+        )(st_w, rng=torch.Generator().manual_seed(1822))
+        assert out_b.meta["covariate_effects"]["genuine_indices"] == [0], mode
+        st_iv_d = ProcessState(
+            batch_size=st_w.batch_size, device=st_w.device, data=dict(st_w.data),
+            y=dict(st_w.y), meta=dict(st_w.meta),
+            interventions=(InterventionSpec(target_channel=3, mode="zero"),),  # decoy=2+1
+        )
+        out_d = CovariateEffectsNode(
+            history_len=32, max_lag=4, covariate_key=ck, covariate_contract_key=ckc,
+            out_key="eh2", contract_out_key="eh2_c", enable_lead=False,
+        )(st_iv_d, rng=torch.Generator().manual_seed(1822))
+        assert torch.equal(out_d.data["eh2"][:, :2, :], out_b.data["eh2"][:, :2, :]), mode
+
+    # Codex M1 / Claude M1: mixed calendar & 5ch gauss rows keep all 5 gauss indices in genuine_indices
+    st_mx = CalendarProfileNode(seq_len=64, history_len=32, channels=2, freq="h")(
+        _empty_state(16), rng=torch.Generator().manual_seed(1823)
+    )
+    st_mx.y["sel"] = torch.arange(16) % 2
+    st_mx = LinkedDriversNode(seq_len=64, history_len=32, roles=("genuine_driver",), emit_role_label=False)(
+        st_mx, rng=torch.Generator().manual_seed(1824)
+    )
+    st_mx = CalendarCovariateMergeNode()(st_mx, rng=torch.Generator().manual_seed(1825))
+    st_mx = CovariateDriversNode(
+        seq_len=64, history_len=32, num_covariates=5, families=("gauss",), known_future_prob=1.0,
+        out_key="gm5", contract_out_key="gm5_c",
+    )(st_mx, rng=torch.Generator().manual_seed(1826))
+
+    class _PickCal(ProcessNode):
+        def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+            s = IdentityCouplingNode(in_key="covariates", out_key="mx_cov", contract_key="covariate_contract")(state, rng=rng)
+            s.data["mx_c"] = s.data["covariate_contract"]
+            return s
+
+    class _PickG5(ProcessNode):
+        def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+            s = IdentityCouplingNode(in_key="gm5", out_key="mx_cov", contract_key="gm5_c")(state, rng=rng)
+            s.data["mx_c"] = s.data["gm5_c"]
+            return s
+
+    for mode in ("switch", "packed"):
+        if mode == "switch":
+            st_m = Switch(label_key="sel", cases={0: _PickCal(), 1: _PickG5()})(st_mx, rng=torch.Generator().manual_seed(1827))
+        else:
+            st_m = PackedMixtureNode(families={"c": _PickCal(), "g": _PickG5()}, weights=[0.5, 0.5], output_keys={"mx_cov", "mx_c"}, family_key="fmx")(
+                st_mx, rng=torch.Generator().manual_seed(1827)
+            )
+        out_m = CovariateEffectsNode(
+            history_len=32, max_lag=4, covariate_key="mx_cov", covariate_contract_key="mx_c",
+            out_key="emx", contract_out_key="emx_c", enable_lead=False,
+        )(st_m, rng=torch.Generator().manual_seed(1828))
+        assert out_m.meta["covariate_effects"]["genuine_indices"] == [0, 1, 2, 3, 4], mode
+
+    # Codex M3: standalone Forecast inside Switch, Packed, and Scope followed by custom-family Forecast
+    st_m3w = SpectralGPNode(seq_len=64, history_len=32, channels=2)(
+        _empty_state(16), rng=torch.Generator().manual_seed(1829)
+    )
+    st_m3w.y["sel"] = torch.zeros((16,), dtype=torch.int64)
+    st_m3w = CovariateDriversNode(
+        seq_len=64, history_len=32, num_covariates=2, families=("gauss",), known_future_prob=1.0,
+        out_key="dw", contract_out_key="dw_c",
+    )(st_m3w, rng=torch.Generator().manual_seed(1830))
+    fc_op = CovariateForecastNode(in_key="dw", contract_key="dw_c", out_key="dw1", keep_exact_families=())
+    for mode in ("switch", "packed", "scope"):
+        if mode == "switch":
+            st_w = Switch(label_key="sel", cases={0: fc_op})(st_m3w, rng=torch.Generator().manual_seed(1831))
+            ik, ck_w = "dw1", "dw_c"
+        elif mode == "packed":
+            st_w = PackedMixtureNode(families={"f": fc_op}, output_keys={"dw1", "dw_c"}, family_key="fm3w")(
+                st_m3w, rng=torch.Generator().manual_seed(1831)
+            )
+            ik, ck_w = "dw1", "dw_c"
+        else:
+            st_w = Scope(prefix="sm3", op=fc_op)(st_m3w, rng=torch.Generator().manual_seed(1831))
+            ik, ck_w = "sm3.dw1", "dw_c"
+        pre_w = st_w.data[ik].clone()
+        st_w2 = CovariateForecastNode(in_key=ik, contract_key=ck_w, out_key="dw2", keep_exact_families=("gauss",))(
+            st_w, rng=torch.Generator().manual_seed(1832)
+        )
+        assert bool((st_w2.data["dw2"][:, :, 32:] != pre_w[:, :, 32:]).any(dim=2).all().item()), mode
+
+    # Codex M4 / Claude L3: regenerated drivers/effects do not resurrect stale forecast_noised_mask
+    st_m4 = CovariateDriversNode(
+        seq_len=64, history_len=32, num_covariates=2, families=("gauss",), known_future_prob=1.0,
+        out_key="regen", contract_out_key="regen_c",
+    )(_empty_state(8), rng=torch.Generator().manual_seed(1833))
+    st_m4 = CovariateForecastNode(in_key="regen", contract_key="regen_c", out_key="regen", keep_exact_families=())(
+        st_m4, rng=torch.Generator().manual_seed(1834)
+    )
+    st_m4 = CovariateDriversNode(
+        seq_len=64, history_len=32, num_covariates=2, families=("calendar",), known_future_prob=1.0,
+        out_key="regen", contract_out_key="regen_c",
+    )(st_m4, rng=torch.Generator().manual_seed(1835))
+    st_m4 = IdentityCouplingNode(in_key="regen", out_key="regen2", contract_key="regen_c")(
+        st_m4, rng=torch.Generator().manual_seed(1836)
+    )
+    pre_m4 = st_m4.data["regen2"].clone()
+    st_m4_fc = CovariateForecastNode(in_key="regen2", contract_key="regen_c", out_key="regen2_fc")(
+        st_m4, rng=torch.Generator().manual_seed(1837)
+    )
+    assert torch.equal(st_m4_fc.data["regen2_fc"], pre_m4)
+
+    # Codex L1: Switch with two unrelated Packed branches keeps untouched fx_meta intact
+    st_l1p = CalendarProfileNode(seq_len=64, history_len=32, channels=2, freq="h")(
+        _empty_state(8), rng=torch.Generator().manual_seed(1838)
+    )
+    st_l1p.y["sel"] = torch.arange(8) % 2
+    st_l1p = LinkedDriversNode(seq_len=64, history_len=32, roles=("genuine_driver",))(
+        st_l1p, rng=torch.Generator().manual_seed(1839)
+    )
+    st_l1p = CovariateEffectsNode(history_len=32, max_lag=4, enable_lead=False)(
+        st_l1p, rng=torch.Generator().manual_seed(1840)
+    )
+    orig_l1p = st_l1p.meta["_effects_forecast_meta_by_key"]["latent"]
+    pk_u = PackedMixtureNode(
+        families={"u": SpectralGPNode(seq_len=64, history_len=32, channels=1, out_key="up", contract_out_key="up_c")},
+        output_keys={"up", "up_c"}, family_key="fup",
+    )
+    st_l1p = Switch(label_key="sel", cases={0: pk_u, 1: pk_u})(st_l1p, rng=torch.Generator().manual_seed(1841))
+    assert st_l1p.meta["_effects_forecast_meta_by_key"]["latent"].get("source_tokens") == orig_l1p.get("source_tokens")
+    assert st_l1p.meta["_effects_forecast_meta_by_key"]["latent"].get("link_state") is not None
+
+    # Codex L2: repeated CalendarCovariateMergeNode preserves earlier calendar exemptions
+    st_l2c = CalendarProfileNode(seq_len=64, history_len=32, channels=2, freq="h")(
+        _empty_state(8), rng=torch.Generator().manual_seed(1842)
+    )
+    st_l2c = LinkedDriversNode(seq_len=64, history_len=32, roles=("genuine_driver",))(
+        st_l2c, rng=torch.Generator().manual_seed(1843)
+    )
+    st_l2c = CalendarCovariateMergeNode()(st_l2c, rng=torch.Generator().manual_seed(1844))
+    st_l2c = CalendarCovariateMergeNode()(st_l2c, rng=torch.Generator().manual_seed(1845))
+    pre_l2c = st_l2c.data["covariates"].clone()
+    st_l2c_fc = CovariateForecastNode(
+        in_key="covariates", contract_key="covariate_contract", out_key="cov_l2_fc", keep_exact_families=()
+    )(st_l2c, rng=torch.Generator().manual_seed(1846))
+    # 1 genuine + 3 continuous cal [1,2,3] + 1 hol + 3 continuous cal [5,6,7] + 1 hol
+    assert torch.equal(st_l2c_fc.data["cov_l2_fc"][:, 1:4, :], pre_l2c[:, 1:4, :])
+    assert torch.equal(st_l2c_fc.data["cov_l2_fc"][:, 5:8, :], pre_l2c[:, 5:8, :])

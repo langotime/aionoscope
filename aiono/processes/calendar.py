@@ -958,18 +958,41 @@ class CalendarCovariateMergeNode(ProcessNode):
         cal_indices = list(range(num_cov, num_cov + num_cal))
         state.data[self.covariate_key] = merged_x
         state.data[self.covariate_contract_key] = merged_c
+        prev_cal_ex_map = state.meta.get("_calendar_exempt_cov_mask_by_key")
+        prev_cal_ex = (
+            prev_cal_ex_map.get(self.covariate_key)
+            if isinstance(prev_cal_ex_map, dict)
+            else None
+        )
+        if (
+            not isinstance(prev_cal_ex, torch.Tensor)
+            and state.meta.get("_calendar_exempt_cov_mask_out_key") == self.covariate_key
+        ):
+            prev_cal_ex = state.data.get("_calendar_exempt_cov_mask")
+        if (
+            isinstance(prev_cal_ex, torch.Tensor)
+            and prev_cal_ex.dtype == torch.bool
+            and prev_cal_ex.shape == (batch_size, num_cov)
+        ):
+            base_cal_ex = prev_cal_ex.to(device=device, dtype=torch.bool)
+        else:
+            base_cal_ex = torch.zeros((batch_size, num_cov), dtype=torch.bool, device=device)
         cal_ex_m = torch.cat(
             [
-                torch.zeros((batch_size, num_cov), dtype=torch.bool, device=device),
+                base_cal_ex,
                 torch.ones((batch_size, num_cal), dtype=torch.bool, device=device),
             ],
             dim=1,
         )
         state.data["_calendar_exempt_cov_mask"] = cal_ex_m
-        cal_ex_map = dict(state.meta.get("_calendar_exempt_cov_mask_by_key", {}))
+        cal_ex_map = dict(prev_cal_ex_map) if isinstance(prev_cal_ex_map, dict) else {}
         cal_ex_map[self.covariate_key] = cal_ex_m
         state.meta["_calendar_exempt_cov_mask_by_key"] = cal_ex_map
         state.meta["_calendar_exempt_cov_mask_out_key"] = self.covariate_key
+        if isinstance(state.meta.get("_forecast_noised_mask_by_key"), dict):
+            fn_ev_c = dict(state.meta["_forecast_noised_mask_by_key"])
+            fn_ev_c.pop(self.covariate_key, None)
+            state.meta["_forecast_noised_mask_by_key"] = fn_ev_c
 
         src_map_cal = dict(state.meta.get("_signal_source_id", {})) if isinstance(state.meta.get("_signal_source_id"), dict) else {}
         cur_cal_src = src_map_cal.get(self.covariate_key)
@@ -982,8 +1005,10 @@ class CalendarCovariateMergeNode(ProcessNode):
             state.meta["_next_signal_source_id"] = cur_cal_src
             src_map_cal[self.covariate_key] = cur_cal_src
             state.meta["_signal_source_id"] = src_map_cal
-            tok_map_cal[self.covariate_key] = [("id", cur_cal_src)]
-            state.meta["_signal_source_tokens"] = tok_map_cal
+            # Preserve any existing composite ancestry tokens (e.g., X3 effects output) (H1 / H2).
+            if self.covariate_key not in tok_map_cal:
+                tok_map_cal[self.covariate_key] = [("id", cur_cal_src)]
+                state.meta["_signal_source_tokens"] = tok_map_cal
         cur_cal_toks = (
             sorted(set(tok_map_cal[self.covariate_key]))
             if self.covariate_key in tok_map_cal
