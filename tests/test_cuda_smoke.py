@@ -685,5 +685,113 @@ def test_cuda_phase5_v21_p0_correctness_and_hygiene() -> None:
             assert node.time_idx.dtype == torch.int64
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device not available")
+def test_cuda_phase6a_fast_pipeline_pooling_chunking_and_resume() -> None:
+    from aiono import (
+        CovariateEffectsNode,
+        LinkedDriversNode,
+        ModelInput,
+        SuperBatchPool,
+        build_v21_fast_pipeline,
+    )
+
+    device = torch.device("cuda:0")
+    batch_size, seq_len, history_len = 16, 128, 32
+    total_len = history_len + seq_len
+
+    pipe = build_v21_fast_pipeline(
+        seq_len=seq_len,
+        history_len=history_len,
+        num_targets=4,
+        p_future_cut=0.5,
+        permute_channels=True,
+        edge_chunk_size=2,
+    ).to(device)
+
+    full = list(
+        SuperBatchPool(
+            pipeline=pipe,
+            batch_size=batch_size,
+            pool_steps=4,
+            device=device,
+            seed=202606,
+            max_batches=8,
+        )
+    )
+    resumed = list(
+        SuperBatchPool(
+            pipeline=pipe,
+            batch_size=batch_size,
+            pool_steps=4,
+            device=device,
+            seed=202606,
+            max_batches=8,
+            start_batch_idx=3,
+        )
+    )
+    assert len(full) == 8 and len(resumed) == 5
+    for offset, r_batch in enumerate(resumed):
+        u_batch = full[3 + offset]
+        torch.testing.assert_close(r_batch["cutoff"].x, u_batch["cutoff"].x, rtol=0.0, atol=0.0)
+        mi = ModelInput.from_observation(r_batch["cutoff"])
+        assert mi.x.device == device and torch.isfinite(mi.x).all()
+
+    # Verify chunked vs unchunked CovariateEffectsNode parity on CUDA
+    roles = tuple(["genuine_driver"] * 6)
+    ld = LinkedDriversNode(
+        seq_len=seq_len,
+        history_len=history_len,
+        roles=roles,
+        origin_frac_range=(0.5, 0.5),
+        pack_families=True,
+    ).to(device)
+    targets = torch.randn(
+        (batch_size, 3, total_len),
+        device=device,
+        generator=torch.Generator(device=device).manual_seed(31),
+    )
+    tgt_c = ChannelContract.default_univariate(batch_size, 3, total_len, device).replace(
+        origin=torch.full((batch_size,), history_len + seq_len // 2, dtype=torch.int64, device=device)
+    )
+    base_st = ld(
+        ProcessState(
+            batch_size=batch_size,
+            device=device,
+            data={"latent": targets, "channel_contract": tgt_c},
+            y={},
+            meta={"origin_sampled": True, "_rng_owned_by_graph": True},
+        ),
+        rng=torch.Generator(device=device).manual_seed(32),
+    )
+    ref = CovariateEffectsNode(history_len=history_len, edge_prob=1.0, edge_chunk_size=None).to(device)(
+        ProcessState(
+            batch_size=batch_size,
+            device=device,
+            data=dict(base_st.data),
+            y=dict(base_st.y),
+            meta=dict(base_st.meta),
+        ),
+        rng=torch.Generator(device=device).manual_seed(33),
+    )
+    chk = CovariateEffectsNode(history_len=history_len, edge_prob=1.0, edge_chunk_size=2).to(device)(
+        ProcessState(
+            batch_size=batch_size,
+            device=device,
+            data=dict(base_st.data),
+            y=dict(base_st.y),
+            meta=dict(base_st.meta),
+        ),
+        rng=torch.Generator(device=device).manual_seed(33),
+    )
+    torch.testing.assert_close(chk.data["latent"], ref.data["latent"], atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(
+        chk.meta["covariate_effects"]["effective_edge_mask"],
+        ref.meta["covariate_effects"]["effective_edge_mask"],
+        rtol=0,
+        atol=0,
+    )
+
+
+
 
 
