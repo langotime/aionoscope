@@ -1062,13 +1062,18 @@ def _revoke_fq_contract_rows(
             pcr_cp = dict(pcr)
             pcr_cp["known_future_mask"] = new_kf.clone()
             meta["post_coupling_roles"] = pcr_cp
-    if isinstance(meta, dict) and isinstance(meta.get("packed_mixtures"), dict):
+    if (
+        isinstance(meta, dict)
+        and int(meta.get("_in_graph_wrapper_depth", 0)) == 0
+        and isinstance(meta.get("packed_mixtures"), dict)
+    ):
         pm_raw = meta["packed_mixtures"]
         pm_cp: dict[str, Any] | None = None
         for mix_k, mix_e in pm_raw.items():
             if not isinstance(mix_e, dict) or not isinstance(mix_e.get("family_meta"), dict):
                 continue
             fm_raw = mix_e["family_meta"]
+            mix_pfx = mix_k.rsplit(".", 1)[0] if isinstance(mix_k, str) and "." in mix_k else ""
             fm_cp: dict[str, Any] | None = None
             for fam_n, fam_p in fm_raw.items():
                 if not isinstance(fam_p, dict) or not isinstance(fam_p.get("post_coupling_roles"), dict):
@@ -1076,16 +1081,27 @@ def _revoke_fq_contract_rows(
                 fpcr = fam_p["post_coupling_roles"]
                 fpcr_kf = fpcr.get("known_future_mask")
                 r_idx = fam_p.get("row_indices")
+                raw_fpcr_ck = fpcr.get("contract_key", contract_key)
+                ck_matches = raw_fpcr_ck == contract_key or (
+                    bool(mix_pfx)
+                    and isinstance(raw_fpcr_ck, str)
+                    and not raw_fpcr_ck.startswith(f"{mix_pfx}.")
+                    and f"{mix_pfx}.{raw_fpcr_ck}" == contract_key
+                )
                 if (
                     isinstance(fpcr_kf, torch.Tensor)
                     and isinstance(r_idx, torch.Tensor)
                     and fpcr_kf.ndim == 2
                     and fpcr_kf.shape[1] == new_kf.shape[1]
                     and int(fpcr_kf.shape[0]) == int(r_idx.shape[0])
-                    and fpcr.get("contract_key", contract_key) == contract_key
+                    and ck_matches
                 ):
                     idx_d = r_idx.to(device=new_kf.device)
-                    if bool(rm[idx_d].any().item()):
+                    if idx_d.numel() == 0 or int(idx_d.min().item()) < 0 or int(idx_d.max().item()) >= int(new_kf.shape[0]):
+                        continue
+                    if bool(rm[idx_d].any().item()) and torch.equal(
+                        fpcr_kf.to(device=new_kf.device), cc.known_future_mask[idx_d]
+                    ):
                         if fm_cp is None:
                             fm_cp = dict(fm_raw)
                         fpcr_cp = dict(fpcr)
@@ -3718,7 +3734,8 @@ class Switch(ProcessOp):
                         and par_auth_sw[ck].get("signal_key") == s_key_sw
                         and s_key_sw in new_keys
                     ):
-                        _revoke_fq_contract_rows(merged_data, ck, asm_managed_sw & ~asm_act_sw, meta=merged_meta)
+                        if int(state.meta.get("_in_graph_wrapper_depth", 0)) == 0:
+                            _revoke_fq_contract_rows(merged_data, ck, asm_managed_sw & ~asm_act_sw, meta=merged_meta)
                     elif (
                         isinstance(par_auth_sw, dict)
                         and isinstance(par_auth_sw.get(ck), dict)
@@ -5399,7 +5416,11 @@ class PackedMixtureNode(ProcessOp):
                             asm_act_pk = asm_act_pk & torch.all(cur_sig_dig_pk == asm_dig_a_pk, dim=1)
                         else:
                             asm_act_pk = torch.zeros_like(asm_act_pk)
-                    if ck in merged_data and isinstance(merged_data[ck], ChannelContract):
+                    if (
+                        ck in merged_data
+                        and isinstance(merged_data[ck], ChannelContract)
+                        and (ck in self.output_keys or int(state.meta.get("_in_graph_wrapper_depth", 0)) == 0)
+                    ):
                         _revoke_fq_contract_rows(merged_data, ck, asm_managed_pk & ~asm_act_pk, meta=merged_meta)
                     if bool(asm_managed_pk.any().item()):
                         dst_auth_pk[ck] = {
@@ -5409,7 +5430,15 @@ class PackedMixtureNode(ProcessOp):
                             "managed_rows": asm_managed_pk,
                         }
                 elif ck in merged_data and isinstance(merged_data[ck], ChannelContract):
-                    _revoke_fq_contract_rows(merged_data, ck, asm_managed_pk, meta=merged_meta)
+                    if ck in self.output_keys or int(state.meta.get("_in_graph_wrapper_depth", 0)) == 0:
+                        _revoke_fq_contract_rows(merged_data, ck, asm_managed_pk, meta=merged_meta)
+                    elif bool(asm_managed_pk.any().item()):
+                        dst_auth_pk[ck] = {
+                            "signal_key": par_sig_k or next(iter(sig_keys_pk), "latent"),
+                            "row_digests": torch.zeros((batch_size, 32), dtype=torch.uint8, device=device),
+                            "active_rows": torch.zeros((batch_size,), dtype=torch.bool, device=device),
+                            "managed_rows": asm_managed_pk,
+                        }
             if dst_auth_pk:
                 merged_meta["_fq_kf_authority_by_contract"] = dst_auth_pk
             else:

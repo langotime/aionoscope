@@ -4522,8 +4522,9 @@ class CovariateEffectsNode(ProcessNode):
         _record_required_history_len(state.meta, self.history_len)
         state.data[self.out_key] = out_x
         state.data[self.contract_out_key] = out_contract
-        from .graph import retire_fq_kf_authority
+        from .graph import invalidate_fq_if_owner, retire_fq_kf_authority
 
+        invalidate_fq_if_owner(state.meta, self.out_key, data=state.data, contract_out_key=self.contract_out_key)
         retire_fq_kf_authority(state.meta, self.contract_out_key)
         # Respect upstream exactness eviction (e.g. SCM on covariate_key) and prior noised masks
         # without altering CovariateEffectsNode's own structural output (Codex M2 / Claude M1 & L2).
@@ -4949,19 +4950,21 @@ class PostCouplingRolePlanner(ProcessNode):
                 ).any(dim=1, keepdim=True)
                 has_speed_target = (is_speed & target_mask).any(dim=1, keepdim=True)
                 kf_eligible = cov_active & is_speed & ~has_served_or_util & ~has_speed_target
-                from .graph import record_fq_kf_authority
-
-                record_fq_kf_authority(
-                    state.meta,
-                    contract_key=self.contract_out_key,
-                    signal_key=self.out_key,
-                    signal=signal,
-                )
-                wrote_fq_auth_pc = True
 
         known_future_mask = kf_eligible & (
             torch.rand((batch_size, channels), generator=rng, device=device) < self.known_future_prob
         )
+        # Protect all planner-granted known-future masks (queue, causal_dag, etc.) with signal digests (R27).
+        if bool(known_future_mask.any().item()):
+            from .graph import record_fq_kf_authority
+
+            record_fq_kf_authority(
+                state.meta,
+                contract_key=self.contract_out_key,
+                signal_key=self.out_key,
+                signal=signal,
+            )
+            wrote_fq_auth_pc = True
         origin_exp = origin[:, None].expand(batch_size, channels)
         # Preserve authoritative upstream future_cutoff restrictions (< origin or explicit KF cutoffs).
         kf_cutoff = torch.where(

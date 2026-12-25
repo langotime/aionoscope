@@ -8709,3 +8709,106 @@ def test_r25_round26_managed_rows_scope_parallel_cross_key_and_slice() -> None:
     # Codex L3: zero-element tensor with unusual stride works in compute_fq_row_sha256
     weird_zero = torch.empty((4, 2, 0)).as_strided((4, 2, 0), (2, 1, 2))
     assert compute_fq_row_sha256(weird_zero).shape == (4, 32)
+
+
+def test_r26_round27_scm_authority_nested_packed_and_scoped_diag() -> None:
+    """Round-27 regression tests for R26 Codex probe + Claude H1-H2/L1 and Seat 1 L1."""
+    from aiono.core.types import ModelInput
+    from aiono.processes.coupling import CausalLaggedSCMNode, IdentityCouplingNode
+    from aiono.processes.covariates import PostCouplingRolePlanner
+    from aiono.processes.gp import SpectralGPNode
+    from aiono.processes.graph import PackedMixtureNode, ProcessGraph, ProcessNode, Scope, Seq
+    from aiono.processes.roots_v21 import FluidQueueNode
+    from aiono.views.dense import DenseLatentView
+
+    class _CopyCh0ToCh1(ProcessNode):
+        def __init__(self, key: str = "latent") -> None:
+            super().__init__()
+            self.key = key
+
+        def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+            x = state.data[self.key]
+            x[:, 1, :] = x[:, 0, :]
+            return state
+
+    class _QPlan(ProcessNode):
+        def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+            s = FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True)(state, rng=rng)
+            return PostCouplingRolePlanner(seq_len=64, history_len=32, known_future_prob=1.0)(s, rng=rng)
+
+    class _ScmPlan(ProcessNode):
+        def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+            s = SpectralGPNode(seq_len=64, history_len=32, channels=2)(state, rng=rng)
+            s = CausalLaggedSCMNode(history_len=32, edge_prob=0.5, min_lag=1, max_lag=4)(s, rng=rng)
+            return PostCouplingRolePlanner(seq_len=64, history_len=32, known_future_prob=1.0)(s, rng=rng)
+
+    def _assert_no_kf(ops: list[ProcessNode], *, seed: int = 10, batch_size: int = 256) -> None:
+        st = ProcessGraph(name="r27_no_kf", outputs={"latent", "channel_contract"}, graph=ops)(
+            batch_size=batch_size, device=torch.device("cpu"), rng=torch.Generator().manual_seed(seed)
+        )
+        mi = ModelInput.from_observation(DenseLatentView()(st))
+        assert not bool(mi.contract.known_future_mask.any().item())
+        assert bool((mi.contract.future_cutoff <= mi.contract.origin[:, None]).all().item())
+
+    # Claude H1 / Codex mid-run probe: mixed Queue+SCM and pure SCM revoke KF on subsequent fresh queue or copy
+    for sched in ("deterministic_quota", "multinomial"):
+        st_mix = PackedMixtureNode(
+            families={"q": _QPlan(), "s": _ScmPlan()}, weights=[0.5, 0.5],
+            output_keys={"latent", "channel_contract"}, schedule_mode=sched, family_key=f"fr27_m_{sched}",
+        )(_empty_state(256), rng=torch.Generator().manual_seed(10))
+        is_scm = st_mix.data[f"fr27_m_{sched}"] == 1
+        assert int(st_mix.data["channel_contract"].known_future_mask[is_scm].sum().item()) > 0
+        _assert_no_kf([
+            PackedMixtureNode(
+                families={"q": _QPlan(), "s": _ScmPlan()}, weights=[0.5, 0.5],
+                output_keys={"latent", "channel_contract"}, schedule_mode=sched, family_key=f"fr27_mf_{sched}",
+            ),
+            FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True, contract_out_key=None),
+        ])
+        _assert_no_kf([
+            PackedMixtureNode(
+                families={"q": _QPlan(), "s": _ScmPlan()}, weights=[0.5, 0.5],
+                output_keys={"latent", "channel_contract"}, schedule_mode=sched, family_key=f"fr27_mc_{sched}",
+            ),
+            PackedMixtureNode(families={"c": _CopyCh0ToCh1()}, output_keys={"latent"}, family_key=f"fr27_mc2_{sched}"),
+        ])
+    _assert_no_kf([
+        _ScmPlan(),
+        FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True, contract_out_key=None),
+    ])
+    _assert_no_kf([
+        _ScmPlan(),
+        PackedMixtureNode(families={"c": _CopyCh0ToCh1()}, output_keys={"latent"}, family_key="fr27_scmc"),
+    ])
+
+    # Claude H2: nested Packed revocation does not crash with IndexError on parent row_indices
+    for sched in ("deterministic_quota", "multinomial"):
+        for rep_node in (
+            FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True, contract_out_key=None),
+            _CopyCh0ToCh1(),
+        ):
+            st_nest = Seq([
+                PackedMixtureNode(families={"qp": _QPlan()}, output_keys={"latent", "channel_contract"}, family_key="fr27_n1"),
+                PackedMixtureNode(
+                    families={
+                        "a": PackedMixtureNode(families={"r": rep_node}, output_keys={"latent"}, family_key="fr27_n_in"),
+                        "b": IdentityCouplingNode(in_key="latent", out_key="latent", contract_key="channel_contract"),
+                    },
+                    weights=[0.5, 0.5], output_keys={"latent"}, schedule_mode=sched, family_key="fr27_n2",
+                ),
+            ])(_empty_state(256), rng=torch.Generator().manual_seed(10))
+            is_a = st_nest.data["fr27_n2"] == 0
+            assert not bool(st_nest.data["channel_contract"].known_future_mask[is_a].any().item())
+
+    # Claude L1: scoped family diagnostics sync on revocation
+    st_scl1 = Seq([
+        Scope(
+            prefix="sc",
+            op=PackedMixtureNode(families={"qp": _QPlan()}, output_keys={"latent", "channel_contract"}, family_key="fr27_sc"),
+        ),
+        PackedMixtureNode(families={"m": _CopyCh0ToCh1("sc.latent")}, output_keys={"sc.latent"}, family_key="fr27_scm"),
+    ])(_empty_state(128), rng=torch.Generator().manual_seed(10))
+    assert not bool(st_scl1.data["sc.channel_contract"].known_future_mask.any().item())
+    assert not bool(
+        st_scl1.meta["packed_mixtures"]["sc.fr27_sc"]["family_meta"]["qp"]["post_coupling_roles"]["known_future_mask"].any().item()
+    )
