@@ -1395,3 +1395,68 @@ def test_phase7b_long_range_precedent_cuda_smoke() -> None:
         assert float((cf_gen.latent[:, :1, :] - r1.latent[:, :1, :]).abs().max().item()) > 0.1
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device not available")
+def test_cuda_clamped_affine_scan_parity_and_autocast() -> None:
+    """Verify blelloch_clamped_affine_scan on CUDA (signed/switching a, T=4096, fp32/bf16/fp64)."""
+    from aiono import blelloch_clamped_affine_scan
+
+    indexed = torch.device("cuda:0")
+    unindexed = torch.device("cuda")
+    seq_len = 4096
+    gen = torch.Generator(device=indexed).manual_seed(1601)
+    a64 = -0.98 + 1.96 * torch.rand((4, 3, seq_len), generator=gen, device=indexed, dtype=torch.float64)
+    # Include exact zeros and a degenerate lo == hi slice.
+    a64[:, 0, ::17] = 0.0
+    b64 = torch.randn((4, 3, seq_len), generator=gen, device=indexed, dtype=torch.float64)
+    lo64 = -0.8 - 0.7 * torch.rand((4, 3, seq_len), generator=gen, device=indexed, dtype=torch.float64)
+    hi64 = 0.8 + 0.7 * torch.rand((4, 3, seq_len), generator=gen, device=indexed, dtype=torch.float64)
+    lo64[:, 2, ::31] = 0.25
+    hi64[:, 2, ::31] = 0.25
+    y0_64 = torch.randn((4, 3), generator=gen, device=indexed, dtype=torch.float64) * 3.0
+
+    # Sequential float64 reference on CUDA.
+    ref_steps = []
+    acc = y0_64.clone()
+    for t in range(seq_len):
+        acc = torch.clamp(a64[..., t] * acc + b64[..., t], min=lo64[..., t], max=hi64[..., t])
+        ref_steps.append(acc)
+    ref64 = torch.stack(ref_steps, dim=-1)
+
+    out64_a = blelloch_clamped_affine_scan(a64, b64, lo64, hi64, y0_64)
+    out64_b = blelloch_clamped_affine_scan(a64, b64, lo64, hi64, y0_64)
+    assert out64_a.device == indexed and out64_a.dtype == torch.float64
+    assert torch.equal(out64_a, out64_b)
+    assert torch.isfinite(out64_a).all()
+    assert torch.allclose(out64_a, ref64, atol=1e-11, rtol=1e-11)
+
+    for dtype, atol, rtol in ((torch.float32, 1e-5, 1e-5), (torch.bfloat16, 2e-2, 2e-2)):
+        a_d = a64.to(dtype)
+        b_d = b64.to(dtype)
+        lo_d = lo64.to(dtype)
+        hi_d = hi64.to(dtype)
+        y0_d = y0_64.to(dtype)
+        # Sequential float64 reference over the exact quantized inputs.
+        q_acc = y0_d.to(torch.float64)
+        q_steps = []
+        a_q, b_q, lo_q, hi_q = a_d.double(), b_d.double(), lo_d.double(), hi_d.double()
+        for t in range(seq_len):
+            q_acc = torch.clamp(a_q[..., t] * q_acc + b_q[..., t], min=lo_q[..., t], max=hi_q[..., t])
+            q_steps.append(q_acc)
+        q_ref = torch.stack(q_steps, dim=-1).to(dtype)
+
+        with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
+            out_amp = blelloch_clamped_affine_scan(
+                a_d.to(unindexed), b_d.to(unindexed), lo_d.to(unindexed), hi_d.to(unindexed), y0_d.to(unindexed)
+            )
+        out_plain = blelloch_clamped_affine_scan(a_d, b_d, lo_d, hi_d, y0_d)
+        assert out_amp.dtype == dtype and out_amp.device == indexed
+        assert torch.equal(out_amp, out_plain)
+        assert torch.isfinite(out_plain).all()
+        assert torch.allclose(out_plain, q_ref, atol=atol, rtol=rtol)
+
+    bad_lo = lo64.clone()
+    bad_lo[0, 0, 123] = hi64[0, 0, 123] + 1e-3
+    with pytest.raises(ValueError, match="lo <= hi"):
+        blelloch_clamped_affine_scan(a64, b64, bad_lo, hi64, y0_64)
+
+

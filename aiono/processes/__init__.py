@@ -1,3 +1,4 @@
+from ._scan import blelloch_clamped_affine_scan
 from .base import Process
 from .calendar import (
     ALL_COVARIATE_ROLES,
@@ -228,6 +229,7 @@ __all__ = [
     "UnionEventsNode",
     "VariableChannelCountNode",
     "apply_prefix_h_normalization",
+    "blelloch_clamped_affine_scan",
     "build_calendar_features",
     "build_hybrid_multivariate_pipeline",
     "build_tier1_covariate_pipeline",
