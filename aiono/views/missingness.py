@@ -439,4 +439,5 @@ class MissingnessView(View):
             x=observed_signal,
             meta=meta,
             contract=output_contract,
+            preserve_alignment=True,
         )

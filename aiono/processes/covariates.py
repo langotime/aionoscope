@@ -2293,6 +2293,7 @@ class LinkedDriversNode(ProcessNode):
             "rare_post_prob": self.rare_post_prob,
             "cat_num_classes_range": list(self.cat_num_classes_range),
             "cat_unseen_prob": self.cat_unseen_prob,
+            "emit_role_label": self.emit_role_label,
         }
         if self.emit_role_label:
             state.y["covariate_roles"] = role_ids
@@ -3166,16 +3167,26 @@ class CovariateEffectsNode(ProcessNode):
 
         assert cov_contract.is_categorical is not None
         assert tgt_contract.is_categorical is not None
-        if "categorical" in drv_fam_names:
-            has_categorical_effects = True
-        elif not drv_fam_names or set(drv_fam_names) <= {"calendar_timeline"}:
-            has_categorical_effects = bool(cov_contract.is_categorical.any().item())
-            if has_categorical_effects and not has_explicit_cat_max:
+        has_cat_cols = bool(cov_contract.is_categorical.any().item())
+        has_cat_family = "categorical" in drv_fam_names
+        if has_cat_cols or has_cat_family:
+            if not has_explicit_cat_max:
                 raise ValueError(
-                    f"{self.node_name} detected is_categorical channels without driver "
+                    f"{self.node_name} detected categorical covariates without explicit "
                     "cardinality metadata ('cat_max_classes'). Preserve '_covariate_driver_meta' "
                     "or pass 'cat_max_classes' inside link_state."
                 )
+            if (
+                has_cat_cols
+                and drv_fam_names
+                and not has_cat_family
+                and not (set(drv_fam_names) <= {"calendar_timeline"})
+            ):
+                raise ValueError(
+                    f"{self.node_name} detected is_categorical channels in covariate_contract, "
+                    f"but driver_family_names={drv_fam_names!r} omits 'categorical'."
+                )
+            has_categorical_effects = True
         else:
             has_categorical_effects = False
         # Allocate and draw categorical effect lookup tables ONLY when categorical is configured

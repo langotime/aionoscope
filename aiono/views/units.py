@@ -295,7 +295,12 @@ class ClippingView(View):
             "process": process_meta,
         }
         views_propagate_firewall_meta(input_state, meta)
-        return input_state.with_updates(x=observed_signal, meta=meta, contract=output_contract)
+        return input_state.with_updates(
+            x=observed_signal,
+            meta=meta,
+            contract=output_contract,
+            preserve_alignment=True,
+        )
 
 
 class NormalizeView(View):
@@ -465,4 +470,9 @@ class NormalizeView(View):
                 }
 
         views_propagate_firewall_meta(input_state, meta)
-        return input_state.with_updates(x=observed_signal, meta=meta, contract=contract)
+        return input_state.with_updates(
+            x=observed_signal,
+            meta=meta,
+            contract=contract,
+            preserve_alignment=True,
+        )

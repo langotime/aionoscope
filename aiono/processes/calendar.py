@@ -1081,12 +1081,15 @@ class CalendarCovariateMergeNode(ProcessNode):
                 "role_names": [*["genuine_driver"] * num_cov, *([CALENDAR_KNOWN_FUTURE_ROLE] * num_cal)],
                 "role_vocab": list(ALL_COVARIATE_ROLES),
                 "role_ids": synth_roles_ids,
+                "driver_family_names": list(synth_link["driver_family_names"]),
+                "driver_family_ids": synth_link["driver_family_ids"],
                 "calendar_indices": cal_indices,
                 "calendar_covariate_names": cal_names,
             }
 
+        emit_role_label = bool(roles_meta.get("emit_role_label", True))
         if "covariate_roles" in state.y and isinstance(state.y["covariate_roles"], torch.Tensor):
             state.y["covariate_roles"] = torch.cat([state.y["covariate_roles"], cal_role_ids], dim=1)
-        elif "covariate_roles" not in state.y:
+        elif "covariate_roles" not in state.y and emit_role_label:
             state.y["covariate_roles"] = state.meta["covariate_roles"]["role_ids"]
         return state

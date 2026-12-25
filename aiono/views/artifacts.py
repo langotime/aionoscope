@@ -299,7 +299,12 @@ class CorrelatedDropoutView(View):
         if contract_dropped:
             meta["contract_dropped"] = True
         views_propagate_firewall_meta(input_state, meta)
-        return input_state.with_updates(x=out_x, meta=meta, contract=out_contract)
+        return input_state.with_updates(
+            x=out_x,
+            meta=meta,
+            contract=out_contract,
+            preserve_alignment=True,
+        )
 
 
 class PersistentSampleHoldView(View):
@@ -441,7 +446,12 @@ class PersistentSampleHoldView(View):
         if contract_dropped:
             meta["contract_dropped"] = True
         views_propagate_firewall_meta(input_state, meta)
-        return input_state.with_updates(x=out_x, meta=meta, contract=out_contract)
+        return input_state.with_updates(
+            x=out_x,
+            meta=meta,
+            contract=out_contract,
+            preserve_alignment=True,
+        )
 
 
 class DiscretizationView(View):
@@ -785,7 +795,12 @@ class DiscretizationView(View):
         if contract_dropped:
             meta["contract_dropped"] = True
         views_propagate_firewall_meta(input_state, meta)
-        return input_state.with_updates(x=out_x, meta=meta, contract=out_contract)
+        return input_state.with_updates(
+            x=out_x,
+            meta=meta,
+            contract=out_contract,
+            preserve_alignment=True,
+        )
 
 
 class FutureCutoffView(View):
@@ -903,7 +918,11 @@ class FutureCutoffView(View):
         if invalidated:
             meta["oracle_valid"] = False
         views_propagate_firewall_meta(input_state, meta)
-        return input_state.with_updates(meta=meta, contract=out_contract)
+        return input_state.with_updates(
+            meta=meta,
+            contract=out_contract,
+            preserve_alignment=True,
+        )
 
 
 def _validate_perm_tensor(perm: torch.Tensor, *, name: str) -> None:
@@ -1221,6 +1240,7 @@ class TargetEncodeCategoricalView(View):
                     if seq_len == 0
                     else contract
                 ),
+                preserve_alignment=True,
             )
 
         y_f64 = signal.to(dtype=torch.float64)  # [B, C, L]
@@ -1303,6 +1323,7 @@ class TargetEncodeCategoricalView(View):
                     torch.nonzero(tgt_active.any(dim=0), as_tuple=False).flatten().tolist()
                 )
                 eps64 = torch.finfo(torch.float64).eps
+                tc_idx_t = torch.arange(seq_len, device=device, dtype=torch.int64)[None, :]
                 std_table_acc = torch.zeros_like(encoded_table)
                 std_tgt_present = torch.zeros((batch_size,), dtype=torch.float64, device=device)
                 for tc in tgt_col_indices:
@@ -1311,17 +1332,29 @@ class TargetEncodeCategoricalView(View):
                     has_tc = tc_cnt > 0
                     tc_safe_cnt = tc_cnt.clamp(min=1).to(dtype=torch.float64)
                     tc_y = torch.where(tc_mask, y_f64[:, tc, :], torch.zeros((batch_size, seq_len), dtype=torch.float64, device=device))
-                    tc_mean = tc_y.sum(dim=-1) / tc_safe_cnt  # [B]
-                    tc_diff = torch.where(tc_mask, y_f64[:, tc, :] - tc_mean[:, None], torch.zeros_like(tc_y))
+                    # Anchor to first valid observation (matching causal_expanding) to prevent
+                    # catastrophic cancellation on high-offset float64 signals (e.g. 1e16 + delta).
+                    first_pos = torch.where(
+                        tc_mask, tc_idx_t, torch.full_like(tc_idx_t, seq_len)
+                    ).amin(dim=1)  # [B]
+                    safe_first = first_pos.clamp(max=seq_len - 1)
+                    anchor = torch.where(
+                        has_tc,
+                        tc_y.gather(dim=1, index=safe_first[:, None]).squeeze(1),
+                        torch.zeros((batch_size,), dtype=torch.float64, device=device),
+                    )  # [B]
+                    tc_yc = torch.where(tc_mask, tc_y - anchor[:, None], torch.zeros_like(tc_y))
+                    tc_mean = tc_yc.sum(dim=-1) / tc_safe_cnt  # [B]
+                    tc_diff = torch.where(tc_mask, tc_yc - tc_mean[:, None], torch.zeros_like(tc_yc))
                     tc_var = tc_diff.pow(2).sum(dim=-1) / tc_safe_cnt
                     tc_std = tc_var.sqrt()
-                    tc_max_abs = tc_y.abs().amax(dim=-1)
+                    tc_max_abs = torch.maximum(tc_yc.abs().amax(dim=-1), anchor.abs())
                     tc_scale = torch.where(
                         (tc_cnt > 1) & (tc_std > 16.0 * eps64 * tc_max_abs),
                         tc_std,
                         torch.ones_like(tc_std),
                     )
-                    tc_z = torch.where(tc_mask, (y_f64[:, tc, :] - tc_mean[:, None]) / tc_scale[:, None], torch.zeros_like(tc_y))
+                    tc_z = torch.where(tc_mask, tc_diff / tc_scale[:, None], torch.zeros_like(tc_yc))
                     c_tc = cat_obs_allowed & tc_mask[:, None, :]
                     z_sum_tc = torch.zeros_like(encoded_table)
                     z_cnt_tc = torch.zeros_like(encoded_table)
@@ -1354,6 +1387,9 @@ class TargetEncodeCategoricalView(View):
                 {
                     "encoded_table": encoded_table,
                     "global_mean": global_mean,
+                    "effective_global_mean": torch.where(
+                        use_std_row, torch.zeros_like(global_mean), global_mean
+                    ),
                     "hist_count": hist_cnt,
                 }
             )
@@ -1511,4 +1547,9 @@ class TargetEncodeCategoricalView(View):
         if contract_dropped:
             meta["contract_dropped"] = True
         views_propagate_firewall_meta(input_state, meta)
-        return input_state.with_updates(x=out_x, meta=meta, contract=out_contract)
+        return input_state.with_updates(
+            x=out_x,
+            meta=meta,
+            contract=out_contract,
+            preserve_alignment=True,
+        )

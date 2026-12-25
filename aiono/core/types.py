@@ -1706,15 +1706,24 @@ class Observation:
         y: dict[str, torch.Tensor] | None = None,
         meta: dict[str, Any] | None = None,
         contract: ChannelContract | None = _UNSET,
+        preserve_alignment: bool = False,
     ) -> Observation:
-        """Return a new Observation preserving unspecified fields (including contract)."""
+        """Return a new Observation preserving unspecified fields (including contract).
+
+        Pass ``preserve_alignment=True`` strictly for order-preserving views that do
+        not slice, permute, mix, or resample rows, channels, or timestamps; otherwise
+        a fresh random UUID ``alignment_token`` is minted.
+        """
         resolved_contract = self.contract if contract is _UNSET else contract
-        return Observation(
+        out = Observation(
             x=self.x if x is None else x,
             y=self.y if y is None else y,
             meta=self.meta if meta is None else meta,
             contract=resolved_contract,
         )
+        if preserve_alignment:
+            object.__setattr__(out, "alignment_token", self.alignment_token)
+        return out
 
     def slice_batch(
         self,

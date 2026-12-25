@@ -116,7 +116,10 @@ class ViewChain(View):
                 view_meta.pop("process", None)
                 view_meta.pop("views", None)
                 views_trace.append(view_meta)
-            output = output.with_updates(meta={**output.meta, "views": views_trace})
+            output = output.with_updates(
+                meta={**output.meta, "views": views_trace},
+                preserve_alignment=True,
+            )
         if not isinstance(output, Observation):
             raise TypeError("ViewChain must end with an Observation.")
         process_meta = utils_extract_process_meta(output.meta)
@@ -127,4 +130,4 @@ class ViewChain(View):
         from ._signal import views_propagate_firewall_meta
 
         views_propagate_firewall_meta(input_state, meta)
-        return output.with_updates(meta=meta)
+        return output.with_updates(meta=meta, preserve_alignment=True)

@@ -342,7 +342,12 @@ def to_grouped_forecast_batch(
     active_idx = torch.nonzero(contract.channel_mask, as_tuple=False)  # [N_rows, 2]
     num_rows = int(active_idx.shape[0])
     if num_rows == 0:
-        empty_f = torch.empty((0, t_win), dtype=raw_x.dtype, device=device)
+        empty_dtype = (
+            torch.float32
+            if norm_scope != "none" and raw_x.dtype in (torch.float16, torch.bfloat16)
+            else raw_x.dtype
+        )
+        empty_f = torch.empty((0, t_win), dtype=empty_dtype, device=device)
         empty_m = torch.empty((0, t_win), dtype=torch.bool, device=device)
         empty_i = torch.empty((0,), dtype=torch.int64, device=device)
         empty_b = torch.empty((0,), dtype=torch.bool, device=device)
@@ -427,11 +432,16 @@ def to_grouped_forecast_batch(
         cnt = stats_mask.sum(dim=-1, keepdim=True)  # [N_rows, 1]
         safe_cnt = cnt.clamp(min=1).to(dtype=torch.float64)
         sx = torch.where(stats_mask, work_x, torch.zeros_like(work_x))
-        mean = sx.sum(dim=-1, keepdim=True) / safe_cnt  # [N_rows, 1]
-        diff = torch.where(stats_mask, work_x - mean, torch.zeros_like(work_x))
-        var = diff.pow(2).sum(dim=-1, keepdim=True) / safe_cnt
-        std = var.sqrt()
         max_abs = sx.abs().amax(dim=-1, keepdim=True)
+        # Rescale by max_abs before squaring/summing so extreme finite float64 values (e.g. 1e308)
+        # never overflow mean/variance to inf or NaN.
+        pre_scale = torch.where(max_abs > 0.0, max_abs, torch.ones_like(max_abs))
+        sx_s = sx / pre_scale
+        mean_s = sx_s.sum(dim=-1, keepdim=True) / safe_cnt  # [N_rows, 1]
+        mean = mean_s * pre_scale  # [N_rows, 1]
+        diff_s = torch.where(stats_mask, work_x / pre_scale - mean_s, torch.zeros_like(work_x))
+        var_s = diff_s.pow(2).sum(dim=-1, keepdim=True) / safe_cnt
+        std = var_s.sqrt() * pre_scale
         min_std = 16.0 * torch.finfo(torch.float64).eps * max_abs
         has_obs = cnt.squeeze(-1) > 0
         nonconst = has_obs & (std.squeeze(-1) > min_std.squeeze(-1))
@@ -544,10 +554,12 @@ def extract_grouped_supervision(
         raise ValueError(
             f"Observation device {raw_x.device} does not match batch device {batch.x.device}."
         )
-    if (
-        batch.source_alignment_token is not None
-        and observation.alignment_token != batch.source_alignment_token
-    ):
+    if batch.source_alignment_token is None:
+        raise ValueError(
+            "extract_grouped_supervision requires GroupedForecastBatch built from "
+            "ModelInput.from_observation(...) (missing source_alignment_token)."
+        )
+    if observation.alignment_token != batch.source_alignment_token:
         raise ValueError(
             "Observation alignment_token does not match GroupedForecastBatch "
             "(mismatched, sliced, or permuted Observation)."
