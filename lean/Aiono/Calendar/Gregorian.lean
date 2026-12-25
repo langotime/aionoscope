@@ -274,7 +274,9 @@ private theorem marchLeap_iff_isLeapYear (era : ℤ) {yoe : ℤ} (hy0 : 0 ≤ yo
 
 /-! ## Exact Gregorian Bijection (All `z : ℤ` and All Valid Civil Dates) -/
 
-/-- Exact left inverse: `daysFromCivil (civilFromDays z) = z` for ALL `z : ℤ` (incl. negative pre-1970). -/
+/-- Exact left inverse: `daysFromCivil (civilFromDays z) = z` for ALL `z : ℤ` (incl. negative pre-1970).
+Note: proved over unbounded `ℤ`; Python uses `int64` tensors which can wrap on extreme out-of-range
+years outside `~[-2.5e11, 2.5e11]` before `days_seconds_to_timestamps_ns` runs. -/
 theorem daysFromCivil_civilFromDays (daysSinceEpoch : ℤ) :
     let (y, m, d) := civilFromDays daysSinceEpoch
     daysFromCivil y m d = daysSinceEpoch := by
@@ -402,7 +404,6 @@ theorem civilFromDays_daysFromCivil {y m d : ℤ} (hvalid : isValidCivilDate y m
   have hdoe1 : doe < 146_097 := by
     unfold marchYearLen at hdoy1
     omega
-  have hz_eq : (era * 146_097 + doe - 719_468) + 719_468 = era * 146_097 + doe := by ring
   have hera_rt : (era * 146_097 + doe) / 146_097 = era := by omega
   have hdoe_rt : (era * 146_097 + doe) - era * 146_097 = doe := by ring
   have hyoe_rt : doeToYoe doe = yoe := by
@@ -679,7 +680,9 @@ theorem goodFridayDays_spec (y : ℤ) :
       rw [hcivil]
       exact ⟨hdow, rfl, Or.inl ⟨rfl, by dsimp only; omega, by dsimp only; omega⟩⟩
 
-/-- The six holidays subtracted in `_business_days_in_range` for year `y`. -/
+/-- The six **candidate** holidays checked in `_business_days_in_range` for year `y`
+(Python subtracts only those falling on weekdays within `[start_day, end_day]`, so Easter Sunday
+is always excluded by `dow < 5`; `_business_days_in_range` itself is not formalized here). -/
 def yearHolidays (y : ℤ) : List ℤ :=
   [ daysFromCivil y 1 1,
     easterSundayDays y - 2,
@@ -745,5 +748,15 @@ theorem daysSecondsToNs_int64_safe {days sec : ℤ}
     have := abs_le.mp hdays; exact this.2
   unfold daysSecondsToNs
   omega
+
+/-- Each individual intermediate product in `days * _NS_PER_DAY + sec * _NS_PER_SECOND`
+also stays strictly inside signed 64-bit two's complement `[-2^63, 2^63)`. -/
+theorem daysSecondsToNs_parts_int64_safe {days sec : ℤ}
+    (hdays : |days| ≤ 106_750) (hsec0 : 0 ≤ sec) (hsec1 : sec < 86_400) :
+    (-(2 ^ 63 : ℤ) ≤ days * 86_400_000_000_000 ∧ days * 86_400_000_000_000 < (2 ^ 63 : ℤ)) ∧
+    (-(2 ^ 63 : ℤ) ≤ sec * 1_000_000_000 ∧ sec * 1_000_000_000 < (2 ^ 63 : ℤ)) := by
+  have hd_lo : -106_750 ≤ days := (abs_le.mp hdays).1
+  have hd_hi : days ≤ 106_750 := (abs_le.mp hdays).2
+  constructor <;> constructor <;> omega
 
 end Aiono.Calendar

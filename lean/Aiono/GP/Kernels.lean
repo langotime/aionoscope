@@ -213,7 +213,7 @@ theorem linearPowMatrix_rank_le {n : ℕ} (m : ℕ) (t : Fin n → ℝ) :
 
 /-! ## Exact Diagonal-Nugget Split (`gp_bank.py::_sample_basis_modulated`) -/
 
-/-- Row-wise squared basis norm `q_i = ∑_r F_{r, i}^2` (mirrors `q_diag = basis.square().sum(dim=0)`). -/
+/-- Column-wise (per-time-step) squared basis norm `q_i = ∑_r F_{r, i}^2` (mirrors `q_diag = basis.square().sum(dim=0)`). -/
 def basisDiagNormSq {R n : ℕ} (F : Matrix (Fin R) (Fin n) ℝ) (i : Fin n) : ℝ :=
   ∑ r : Fin R, F r i ^ 2
 
@@ -221,7 +221,8 @@ theorem basisDiagNormSq_nonneg {R n : ℕ} (F : Matrix (Fin R) (Fin n) ℝ) (i :
     0 ≤ basisDiagNormSq F i :=
   Finset.sum_nonneg fun r _ => sq_nonneg (F r i)
 
-/-- Exact homoscedastic diagonal-nugget split identity (mirrors `gp_bank.py:462`):
+/-- Exact homoscedastic diagonal-nugget split identity (mirrors `gp_bank.py::_sample_basis_modulated`,
+`q_diag`/`q_max`/`delta` at lines `464–466` and `resid_var` at `522–525`):
 `∑_r D_r (K + δ I) D_r + diag(σ² - δ q) = (Fᵀ F) ⊙ K + σ² I` where `D_r = diag(F_{r, ·})`. -/
 theorem diagonal_nugget_identity {R n : ℕ}
     (F : Matrix (Fin R) (Fin n) ℝ) (K : Matrix (Fin n) (Fin n) ℝ) (δ σsq : ℝ) :
@@ -270,7 +271,7 @@ theorem residual_diag_of_zero_basis {R n : ℕ}
     σsq - δ * basisDiagNormSq F i = σsq := by
   simp [hq]
 
-/-- Exact `δ` selection formula from `gp_bank.py::_sample_basis_modulated` line 462:
+/-- Exact `δ` selection formula from `gp_bank.py::_sample_basis_modulated` (line `466`):
 `delta = 0.5 * σ² / q_max` if `σ² > 0` and `q_max > 0`, else `0`. -/
 noncomputable def gpBankDelta (σsq qmax : ℝ) : ℝ :=
   if 0 < σsq ∧ 0 < qmax then σsq / (2 * qmax) else 0
@@ -307,7 +308,7 @@ theorem gpBankDelta_mul_le {R n : ℕ}
   have h := gpBankDelta_residual_ge_half F hσ hqmax i
   linarith
 
-/-- Both sides of `diagonal_nugget_identity` preserve PSD-ness: every modulated summand
+/-- The left-hand side of `diagonal_nugget_identity` is PSD: every modulated summand
 `D_r (K + δ I) D_r` is PSD and the residual diagonal `diag(σ² - δ q)` is PSD. -/
 theorem diagonal_nugget_lhs_posSemidef {R n : ℕ}
     (F : Matrix (Fin R) (Fin n) ℝ) {K : Matrix (Fin n) (Fin n) ℝ} {δ σsq : ℝ}
@@ -328,6 +329,7 @@ theorem diagonal_nugget_lhs_posSemidef {R n : ℕ}
     psd_diagonal_nonneg (residual_diag_nonneg F hbound)
   exact hsum.add hdiag
 
+/-- The right-hand side `(Fᵀ F) ⊙ K + σ² I` of `diagonal_nugget_identity` is PSD when `K` is PSD and `σ² ≥ 0`. -/
 theorem diagonal_nugget_rhs_posSemidef {R n : ℕ}
     (F : Matrix (Fin R) (Fin n) ℝ) {K : Matrix (Fin n) (Fin n) ℝ} {σsq : ℝ}
     (hK : K.PosSemidef) (hσ : 0 ≤ σsq) :

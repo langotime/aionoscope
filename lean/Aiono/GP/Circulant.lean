@@ -12,7 +12,7 @@ import Mathlib.Tactic.NormNum
 import Mathlib.Tactic.Positivity
 import Mathlib.Tactic.Ring
 
-/-! Wood–Chan Toeplitz circulant embedding exactness, wrap-around aliasing counterexample, real symmetric circulant DFT diagonalization, weighted rFFT trace identity, non-PSD counterexample, entrywise spectral clipping error bound (`f * r_0 / (1 - 2f)`), and zero-padded causal linear FFT convolution equivalence mirroring `aiono/offline/gp_bank.py`, `aiono/processes/gp.py`, and `aiono/processes/stochastic.py::FFTArmaNode`. -/
+/-! Wood–Chan Toeplitz circulant embedding exactness, wrap-around aliasing counterexample, real symmetric circulant DFT diagonalization, weighted rFFT trace identity, non-PSD counterexample, entrywise spectral clipping error bounds (`f * r_0 / (1 - 2f)` unmodulated, `√(q_i q_j) · err` basis-modulated, `2f / (1 - f)` unit-variance renormalized), and zero-padded causal linear FFT convolution equivalence (`FFTArmaNode`) plus direct bounded FIR equivalence (`CausalKernelCouplingNode`) mirroring `aiono/offline/gp_bank.py`, `aiono/processes/gp.py::_sample_rq_circulant`, `aiono/processes/stochastic.py::FFTArmaNode`, and `aiono/processes/coupling.py::CausalKernelCouplingNode`. -/
 
 open Finset Matrix
 open scoped BigOperators Matrix ComplexConjugate
@@ -83,11 +83,12 @@ theorem circulantEmbed_eq_firstRow (m : ℕ) (r : ℕ → ℝ) (hm : 0 < m) (i j
     have hsub : m - (j.val + m - i.val) % m = (i.val + m - j.val) % m := by omega
     rw [hsub]
 
-/-- **Wood–Chan Toeplitz Embedding Exactness:** for any `r : ℕ → ℝ`, `T ≥ 1`, and
-`m ≥ max 1 (2 * (T - 1))` with `m ≥ T`, the leading `T × T` principal submatrix of the
-symmetric length-`m` circulant embedding equals the exact Toeplitz matrix `r(|i - j|)`. -/
+/-- **Wood–Chan Toeplitz Embedding Exactness:** for any `r : ℕ → ℝ` and
+`m ≥ max 1 (2 * (T - 1))`, the leading `T × T` principal submatrix of the
+symmetric length-`m` circulant embedding equals the exact Toeplitz matrix `r(|i - j|)`.
+(Note: `max 1 (2 * (T - 1)) ≤ m` automatically implies `T ≤ m` for every `T : ℕ`.) -/
 theorem wood_chan_exact (r : ℕ → ℝ) {T m : ℕ}
-    (_hT : 1 ≤ T) (hm_embed : max 1 (2 * (T - 1)) ≤ m) (_hm_ge_T : T ≤ m)
+    (hm_embed : max 1 (2 * (T - 1)) ≤ m)
     {i j : ℕ} (hi : i < T) (hj : j < T) :
     r (circDist m i j) = r (natDist i j) := by
   congr 1
@@ -114,10 +115,11 @@ theorem wood_chan_exact (r : ℕ → ℝ) {T m : ℕ}
     split_ifs with heq <;> omega
 
 theorem wood_chan_submatrix_exact (r : ℕ → ℝ) {T m : ℕ}
-    (hT : 1 ≤ T) (hm_embed : max 1 (2 * (T - 1)) ≤ m) (hm_ge_T : T ≤ m) :
-    (circulantEmbed m r).submatrix (Fin.castLE hm_ge_T) (Fin.castLE hm_ge_T) = toeplitzMat T r := by
+    (hm_embed : max 1 (2 * (T - 1)) ≤ m) :
+    (circulantEmbed m r).submatrix
+      (Fin.castLE (by omega : T ≤ m)) (Fin.castLE (by omega : T ≤ m)) = toeplitzMat T r := by
   ext i j
-  exact wood_chan_exact r hT hm_embed hm_ge_T i.isLt j.isLt
+  exact wood_chan_exact r hm_embed i.isLt j.isLt
 
 /-- **Wrap-Around Aliasing Counterexample:** at `T = 4, m = 4` (satisfying `T ≤ m < 2(T - 1)`),
 `C[0, 3] = r(1) ≠ r(3)` for the stationary OU lag kernel `r(k) = (1/2)^k`. -/
@@ -442,8 +444,11 @@ theorem even_rfft_weighted_sum {p : ℕ} (hp : 0 < p) (g : ℕ → ℝ)
   rw [hlow, hhigh]
   ring
 
-/-- Weighted rFFT trace identity for even `m = 2 * p` (`p ≥ 1`), matching `gp_bank.py` and `gp.py:390`:
-`λ_0 + 2 ∑_{k=1}^{p-1} λ_k + λ_p = m * c[0]`. -/
+/-- Weighted rFFT trace identity for even `m = 2 * p` (`p ≥ 1`):
+`λ_0 + 2 ∑_{k=1}^{p-1} λ_k + λ_p = m * c[0]`.
+(Matches `gp_bank.py:326–332`; `gp.py::_sample_rq_circulant` lines `451–455` apply the same
+`even_rfft_weighted_sum` weights to the **already-clamped** spectrum `max 0 λ_k`, yielding
+`posMass / m` for unit-variance renormalization rather than the unclipped trace `c[0]`.) -/
 theorem circEig_weighted_rfft_sum_even {p : ℕ} (hp : 0 < p) {c : Fin (2 * p) → ℝ}
     (hsym : IsCircSymm (2 * p) (by omega) c) :
     circEig (2 * p) c 0 +
@@ -716,13 +721,12 @@ theorem clipped_frac_lt_half {m : ℕ} (hm : 0 < m) {c : Fin m → ℝ}
   rw [div_lt_div_iff₀ htot_pos (by norm_num : (0 : ℝ) < 2)]
   nlinarith
 
-/-- Exact algebraic link between `gp_bank.py`'s `clipped_frac` and mean clipped spectral mass:
-when `r_0 = (1 / m) ∑ λ_k > 0` and `f = negMass / (posMass + negMass) < 1/2`,
-`(1 / m) * negMass = f * r_0 / (1 - 2 * f)`. -/
-theorem neg_mass_eq_clipped_frac_formula {m : ℕ} (hm : 0 < m) {c : Fin m → ℝ}
+/-- Exact algebraic identity linking `f = negMass / (posMass + negMass)` to mean clipped spectral mass:
+when `r_0 = c[0] > 0` and `f < 1/2`, `(1 / m) * negMass = f * r_0 / (1 - 2 * f)`. -/
+theorem neg_mass_eq_clipped_frac_of_lt_half {m : ℕ} (hm : 0 < m) {c : Fin m → ℝ}
     (hsym : IsCircSymm m hm c)
     (hr0 : 0 < c ⟨0, hm⟩)
-    (hf_lt : negMass m c / (posMass m c + negMass m c) < 1 / 2) :
+    (_hf_lt : negMass m c / (posMass m c + negMass m c) < 1 / 2) :
     let f := negMass m c / (posMass m c + negMass m c)
     (1 / (m : ℝ)) * negMass m c = f * c ⟨0, hm⟩ / (1 - 2 * f) := by
   dsimp only
@@ -730,14 +734,11 @@ theorem neg_mass_eq_clipped_frac_formula {m : ℕ} (hm : 0 < m) {c : Fin m → �
   have hm_pos : (0 : ℝ) < m := Nat.cast_pos.mpr hm
   have hneg_nn : 0 ≤ negMass m c := negMass_nonneg m c
   have htot_pos : 0 < posMass m c + negMass m c := by nlinarith
-  have hden_pos : 0 < 1 - 2 * (negMass m c / (posMass m c + negMass m c)) := by linarith
   have htot_ne : posMass m c + negMass m c ≠ 0 := ne_of_gt htot_pos
-  have hden_ne : 1 - 2 * (negMass m c / (posMass m c + negMass m c)) ≠ 0 := ne_of_gt hden_pos
   have hm_ne : (m : ℝ) ≠ 0 := ne_of_gt hm_pos
   have hr0_eq : c ⟨0, hm⟩ = (posMass m c - negMass m c) / (m : ℝ) := by
     field_simp [hm_ne]; linarith
   have hsub_pos : 0 < posMass m c - negMass m c := by nlinarith
-  have hsub_ne : -negMass m c + posMass m c ≠ 0 := by linarith
   have hden_eq : 1 - 2 * (negMass m c / (posMass m c + negMass m c)) =
       (posMass m c - negMass m c) / (posMass m c + negMass m c) := by
     field_simp [htot_ne]; ring
@@ -745,18 +746,156 @@ theorem neg_mass_eq_clipped_frac_formula {m : ℕ} (hm : 0 < m) {c : Fin m → �
   have hpn_ne : posMass m c - negMass m c ≠ 0 := ne_of_gt hsub_pos
   field_simp [htot_ne, hm_ne, hpn_ne]
 
-/-- Combined entrywise covariance error bound directly in terms of `gp_bank.py`'s `clipped_frac`. -/
+/-- Same identity without the redundant `f < 1/2` hypothesis (derived automatically from `r_0 > 0`).
+Runtime caveat: `gp_bank.py:331` clamps `tot_mass` below at `1e-15`, so Python's `clipped_frac`
+agrees with `f` precisely when `posMass + negMass ≥ 1e-15` (guaranteed if `m * r_0 ≥ 1e-15`). -/
+theorem neg_mass_eq_clipped_frac_formula {m : ℕ} (hm : 0 < m) {c : Fin m → ℝ}
+    (hsym : IsCircSymm m hm c) (hr0 : 0 < c ⟨0, hm⟩) :
+    let f := negMass m c / (posMass m c + negMass m c)
+    (1 / (m : ℝ)) * negMass m c = f * c ⟨0, hm⟩ / (1 - 2 * f) :=
+  neg_mass_eq_clipped_frac_of_lt_half hm hsym hr0 (clipped_frac_lt_half hm hsym hr0).2
+
+/-- Combined entrywise covariance error bound for an **unmodulated**, un-renormalized circulant
+embedding directly in terms of `f = negMass / (posMass + negMass)` (matching `gp_bank.py`'s
+`wood_chan` `clipped_frac` whenever `posMass + negMass ≥ 1e-15`; note that `_draw_from_circulant_eigvals`
+covariance equivalence in `float64` is verified numerically by `pytest`). -/
 theorem spectral_clipping_error_le_frac {m : ℕ} (hm : 0 < m) {c : Fin m → ℝ}
     (hsym : IsCircSymm m hm c) (hr0 : 0 < c ⟨0, hm⟩) (i j : Fin m) :
     let f := negMass m c / (posMass m c + negMass m c)
     |clippedCirculant m c i j - c ⟨(j.val + m - i.val) % m, Nat.mod_lt _ hm⟩| ≤
       f * c ⟨0, hm⟩ / (1 - 2 * f) := by
   dsimp only
-  have hf := (clipped_frac_lt_half hm hsym hr0).2
-  rw [← neg_mass_eq_clipped_frac_formula hm hsym hr0 hf]
+  rw [← neg_mass_eq_clipped_frac_formula hm hsym hr0]
   exact spectral_clipping_entrywise_error hm hsym i j
 
-/-! ## Linear FFT Convolution No-Wrap-Around (`FFTArmaNode` & `CausalKernelCouplingNode`) -/
+/-- Leading `T × T` Toeplitz block error bound combining `wood_chan_exact` and
+`spectral_clipping_error_le_frac` (for `m ≥ max 1 (2 * (T - 1))` and `r 0 > 0`). -/
+theorem spectral_clipping_toeplitz_error_le_frac (r : ℕ → ℝ) {T m : ℕ}
+    (hm_embed : max 1 (2 * (T - 1)) ≤ m) (hr0 : 0 < r 0)
+    (i j : Fin T) :
+    let c := circulantFirstRow m r
+    let f := negMass m c / (posMass m c + negMass m c)
+    |clippedCirculant m c
+        (Fin.castLE (by omega : T ≤ m) i) (Fin.castLE (by omega : T ≤ m) j) -
+        toeplitzMat T r i j| ≤
+      f * r 0 / (1 - 2 * f) := by
+  dsimp only
+  have hm : 0 < m := lt_of_lt_of_le Nat.zero_lt_one (le_trans (le_max_left _ _) hm_embed)
+  have hsym := circulantFirstRow_symm m r hm
+  have hc0 : circulantFirstRow m r ⟨0, hm⟩ = r 0 := by simp [circulantFirstRow]
+  have hwc := wood_chan_exact r hm_embed i.isLt j.isLt
+  have hent := circulantEmbed_eq_firstRow m r hm
+    (Fin.castLE (by omega : T ≤ m) i) (Fin.castLE (by omega : T ≤ m) j)
+  simp only [Fin.val_castLE] at hent
+  have hsub : toeplitzMat T r i j =
+      circulantFirstRow m r ⟨(j.val + m - i.val) % m, Nat.mod_lt _ hm⟩ := by
+    rw [← hent]
+    exact hwc.symm
+  rw [hsub]
+  have herr := spectral_clipping_error_le_frac hm hsym (by rwa [hc0])
+    (Fin.castLE (by omega : T ≤ m) i) (Fin.castLE (by omega : T ≤ m) j)
+  dsimp only at herr
+  rw [hc0] at herr
+  have hfin : (⟨((Fin.castLE (by omega : T ≤ m) j).val + m -
+      (Fin.castLE (by omega : T ≤ m) i).val) % m, Nat.mod_lt _ hm⟩ : Fin m) =
+      ⟨(j.val + m - i.val) % m, Nat.mod_lt _ hm⟩ := by
+    ext; simp [Fin.val_castLE]
+  rw [hfin] at herr
+  exact herr
+
+/-- Basis-modulated clipping error propagation (for `gp_bank.py::_sample_basis_modulated`):
+if `|E_{i, j}| ≤ err`, then `|((Fᵀ F) ⊙ E)_{i, j}| ≤ √(q_i q_j) · err` by Cauchy–Schwarz,
+where `q_i = ∑_r F_{r, i}^2`. -/
+theorem modulated_clipping_entrywise_error {R T : ℕ}
+    (F : Matrix (Fin R) (Fin T) ℝ) (E : Matrix (Fin T) (Fin T) ℝ) {err : ℝ}
+    (hE : ∀ i j, |E i j| ≤ err) (i j : Fin T) :
+    |((Fᵀ * F) ⊙ E) i j| ≤
+      Real.sqrt (basisDiagNormSq F i * basisDiagNormSq F j) * err := by
+  simp only [Matrix.hadamard_apply, Matrix.mul_apply, Matrix.transpose_apply, abs_mul]
+  have hcs :
+      |∑ r : Fin R, F r i * F r j| ≤
+        Real.sqrt (basisDiagNormSq F i * basisDiagNormSq F j) := by
+    have hsq := Finset.sum_mul_sq_le_sq_mul_sq Finset.univ (fun r => F r i) (fun r => F r j)
+    have hnn : 0 ≤ basisDiagNormSq F i * basisDiagNormSq F j :=
+      mul_nonneg (basisDiagNormSq_nonneg F i) (basisDiagNormSq_nonneg F j)
+    have habs_sq : (|∑ r : Fin R, F r i * F r j|) ^ 2 ≤
+        (Real.sqrt (basisDiagNormSq F i * basisDiagNormSq F j)) ^ 2 := by
+      rw [sq_abs, Real.sq_sqrt hnn]
+      exact hsq
+    nlinarith [abs_nonneg (∑ r : Fin R, F r i * F r j),
+      Real.sqrt_nonneg (basisDiagNormSq F i * basisDiagNormSq F j)]
+  exact mul_le_mul hcs (hE i j) (abs_nonneg _) (Real.sqrt_nonneg _)
+
+/-- Unit-variance renormalized clipping error bound (mirrors `gp.py::_sample_rq_circulant`
+lines `451–461`): for a unit-variance correlation row (`c[0] = 1` and `|c[d]| ≤ 1`), dividing the
+clamped circulant by `full_var = posMass / m` yields entrywise error at most `2 * f / (1 - f)`. -/
+theorem rq_renorm_clipping_error_le_frac {m : ℕ} (hm : 0 < m) {c : Fin m → ℝ}
+    (hsym : IsCircSymm m hm c) (hr0 : c ⟨0, hm⟩ = 1) (hcorr : ∀ d : Fin m, |c d| ≤ 1)
+    (i j : Fin m) :
+    let f := negMass m c / (posMass m c + negMass m c)
+    let fullVar := posMass m c / (m : ℝ)
+    |clippedCirculant m c i j / fullVar - c ⟨(j.val + m - i.val) % m, Nat.mod_lt _ hm⟩| ≤
+      2 * f / (1 - f) := by
+  dsimp only
+  let d : Fin m := ⟨(j.val + m - i.val) % m, Nat.mod_lt _ hm⟩
+  have hm_pos : (0 : ℝ) < m := Nat.cast_pos.mpr hm
+  have hm_ne : (m : ℝ) ≠ 0 := ne_of_gt hm_pos
+  have hsub := posMass_sub_negMass hm hsym
+  rw [hr0, mul_one] at hsub
+  have hneg_nn : 0 ≤ negMass m c := negMass_nonneg m c
+  have hpos_pos : 0 < posMass m c := by linarith
+  have hpos_ne : posMass m c ≠ 0 := ne_of_gt hpos_pos
+  have htot_pos : 0 < posMass m c + negMass m c := by linarith
+  have htot_ne : posMass m c + negMass m c ≠ 0 := ne_of_gt htot_pos
+  have hfv_pos : 0 < posMass m c / (m : ℝ) := div_pos hpos_pos hm_pos
+  have hclip_err : |clippedCirculant m c i j - c d| ≤ negMass m c / (m : ℝ) := by
+    simpa [one_div, div_eq_mul_inv, mul_comm] using spectral_clipping_entrywise_error hm hsym i j
+  have hrew :
+      clippedCirculant m c i j / (posMass m c / (m : ℝ)) - c d =
+        (clippedCirculant m c i j - c d) / (posMass m c / (m : ℝ)) +
+          c d * (1 - posMass m c / (m : ℝ)) / (posMass m c / (m : ℝ)) := by
+    field_simp [ne_of_gt hfv_pos]
+    ring
+  have h1_sub : |1 - posMass m c / (m : ℝ)| = negMass m c / (m : ℝ) := by
+    have heq : 1 - posMass m c / (m : ℝ) = -(negMass m c / (m : ℝ)) := by
+      field_simp [hm_ne]; linarith
+    rw [heq, abs_neg, abs_of_nonneg (div_nonneg hneg_nn hm_pos.le)]
+  have hbound :
+      |clippedCirculant m c i j / (posMass m c / (m : ℝ)) - c d| ≤
+        2 * negMass m c / posMass m c := by
+    rw [hrew]
+    calc
+      |(clippedCirculant m c i j - c d) / (posMass m c / (m : ℝ)) +
+          c d * (1 - posMass m c / (m : ℝ)) / (posMass m c / (m : ℝ))|
+        ≤ |(clippedCirculant m c i j - c d) / (posMass m c / (m : ℝ))| +
+            |c d * (1 - posMass m c / (m : ℝ)) / (posMass m c / (m : ℝ))| := abs_add_le _ _
+      _ = |clippedCirculant m c i j - c d| / (posMass m c / (m : ℝ)) +
+            |c d| * |1 - posMass m c / (m : ℝ)| / (posMass m c / (m : ℝ)) := by
+            rw [abs_div (clippedCirculant m c i j - c d), abs_div (c d * _),
+              abs_mul, abs_of_pos hfv_pos]
+      _ ≤ (negMass m c / (m : ℝ)) / (posMass m c / (m : ℝ)) +
+            1 * (negMass m c / (m : ℝ)) / (posMass m c / (m : ℝ)) := by
+            rw [h1_sub]
+            exact add_le_add
+              (div_le_div_of_nonneg_right hclip_err hfv_pos.le)
+              (div_le_div_of_nonneg_right
+                (mul_le_mul_of_nonneg_right (hcorr d) (div_nonneg hneg_nn hm_pos.le))
+                hfv_pos.le)
+      _ = 2 * negMass m c / posMass m c := by
+            field_simp [hm_ne, hpos_ne]; ring
+  have hfrac_eq :
+      2 * (negMass m c / (posMass m c + negMass m c)) /
+          (1 - negMass m c / (posMass m c + negMass m c)) =
+        2 * negMass m c / posMass m c := by
+    have hden_eq : 1 - negMass m c / (posMass m c + negMass m c) =
+        posMass m c / (posMass m c + negMass m c) := by
+      field_simp [htot_ne]; ring
+    rw [hden_eq]
+    field_simp [htot_ne, hpos_ne]
+  rw [hfrac_eq]
+  exact hbound
+
+/-! ## Linear FFT Convolution (`FFTArmaNode`) & Direct Causal FIR (`CausalKernelCouplingNode`) -/
 
 /-- Zero-pad a signal to length `T` (vanishes for all indices `k ≥ T`). -/
 def zeroPad (T : ℕ) (f : ℕ → ℝ) (k : ℕ) : ℝ :=
@@ -884,5 +1023,94 @@ theorem dft_cyclicConv_eq_mul {m : ℕ} (hm : 0 < m) (a b : ℕ → ℝ) (freq :
         -2 * ↑Real.pi * Complex.I * ↑((freq * t : ℝ) / m) by push_cast; ring, hexp_eq]
     push_cast
     ring
+
+/-- General (non-symmetric) complex DFT/IDFT round-trip for length `m ≥ 1`. -/
+theorem idft_dft_eq {m : ℕ} (hm : 0 < m) (f : ℕ → ℂ) {t : ℕ} (ht : t < m) :
+    (1 / (m : ℂ)) *
+      ∑ freq ∈ Finset.range m,
+        (∑ j ∈ Finset.range m,
+          f j * Complex.exp (-2 * Real.pi * Complex.I * ((freq * j : ℝ) / m : ℝ))) *
+        Complex.exp (2 * Real.pi * Complex.I * ((freq * t : ℝ) / m : ℝ)) =
+      f t := by
+  have hm_ne : (m : ℂ) ≠ 0 := Nat.cast_ne_zero.mpr (Nat.ne_of_gt hm)
+  simp_rw [Finset.sum_mul]
+  rw [Finset.sum_comm]
+  have hinner (j : ℕ) (hj : j ∈ Finset.range m) :
+      ∑ freq ∈ Finset.range m,
+        f j * Complex.exp (-2 * Real.pi * Complex.I * ((freq * j : ℝ) / m : ℝ)) *
+          Complex.exp (2 * Real.pi * Complex.I * ((freq * t : ℝ) / m : ℝ)) =
+      if j = t then (m : ℂ) * f j else 0 := by
+    simp only [Finset.mem_range] at hj
+    have hrew (freq : ℕ) :
+        f j * Complex.exp (-2 * Real.pi * Complex.I * ((freq * j : ℝ) / m : ℝ)) *
+          Complex.exp (2 * Real.pi * Complex.I * ((freq * t : ℝ) / m : ℝ)) =
+        f j * Complex.exp (2 * Real.pi * Complex.I *
+          ((freq : ℝ) * (((t : ℤ) - (j : ℤ) : ℤ) : ℝ) / m : ℝ)) := by
+      rw [mul_assoc, ← Complex.exp_add]
+      congr 2
+      push_cast
+      ring
+    simp_rw [hrew, ← Finset.mul_sum]
+    have hfin :
+        ∑ freq ∈ Finset.range m,
+          Complex.exp (2 * Real.pi * Complex.I *
+            ((freq : ℝ) * (((t : ℤ) - (j : ℤ) : ℤ) : ℝ) / m : ℝ)) =
+        ∑ freq : Fin m,
+          Complex.exp (2 * Real.pi * Complex.I *
+            ((freq.val : ℝ) * (((t : ℤ) - (j : ℤ) : ℤ) : ℝ) / m : ℝ)) :=
+      (Fin.sum_univ_eq_sum_range _ m).symm
+    rw [hfin, sum_roots_of_unity hm ((t : ℤ) - (j : ℤ))]
+    have hiff : m ∣ ((t : ℤ) - (j : ℤ)).natAbs ↔ j = t := by
+      constructor
+      · intro hdvd
+        have hlt : ((t : ℤ) - (j : ℤ)).natAbs < m := by omega
+        have hzero : ((t : ℤ) - (j : ℤ)).natAbs = 0 :=
+          Nat.eq_zero_of_dvd_of_lt hdvd hlt
+        omega
+      · intro hjt; subst hjt; simp
+    by_cases hjt : j = t
+    · simp [hjt, mul_comm]
+    · have hndvd : ¬ m ∣ ((t : ℤ) - (j : ℤ)).natAbs := fun h => hjt (hiff.mp h)
+      simp [hndvd, hjt]
+  rw [Finset.sum_congr rfl hinner, Finset.sum_ite_eq']
+  simp only [Finset.mem_range.mpr ht, ↓reduceIte]
+  field_simp [hm_ne]
+
+/-- Full end-to-end FFT linear convolution identity certifying `FFTArmaNode` (`m ≥ 2 * T`):
+`IDFT(DFT(zeroPad T h) * DFT(zeroPad T x))[t] = causalLinearConv h x t` for all `t < T`. -/
+theorem idft_dft_cyclicConv_zeroPad_eq_causalLinearConv {T m : ℕ}
+    (hm_conv : 2 * T - 1 ≤ m) (h x : ℕ → ℝ) {t : ℕ} (ht : t < T) :
+    (1 / (m : ℂ)) *
+      ∑ freq ∈ Finset.range m,
+        ((∑ k ∈ Finset.range m,
+            (zeroPad T h k : ℂ) *
+              Complex.exp (-2 * Real.pi * Complex.I * ((freq * k : ℝ) / m : ℝ))) *
+         (∑ j ∈ Finset.range m,
+            (zeroPad T x j : ℂ) *
+              Complex.exp (-2 * Real.pi * Complex.I * ((freq * j : ℝ) / m : ℝ)))) *
+        Complex.exp (2 * Real.pi * Complex.I * ((freq * t : ℝ) / m : ℝ)) =
+      (causalLinearConv h x t : ℂ) := by
+  have hm : 0 < m := by omega
+  have ht_m : t < m := by omega
+  have hconv (freq : ℕ) := dft_cyclicConv_eq_mul hm (zeroPad T h) (zeroPad T x) freq
+  simp_rw [← hconv]
+  rw [idft_dft_eq hm (fun s => (cyclicConv m (zeroPad T h) (zeroPad T x) s : ℂ)) ht_m]
+  exact_mod_cast cyclicConv_zeroPad_eq_causalLinearConv hm_conv h x ht
+
+/-- Bounded time-domain causal FIR equivalence (certifying `CausalKernelCouplingNode`'s
+`shared_event_impulse` `unfold` + `einsum` path, which avoids FFT altogether): if `h k = 0`
+for all `k ≥ K`, the `K`-tap causal FIR sum equals `causalLinearConv h x t`. -/
+theorem firConv_eq_causalLinearConv (K : ℕ) (h x : ℕ → ℝ)
+    (hsupp : ∀ k, K ≤ k → h k = 0) (t : ℕ) :
+    (∑ k ∈ Finset.range K, if k ≤ t then h k * x (t - k) else 0) = causalLinearConv h x t := by
+  unfold causalLinearConv
+  rw [← Finset.sum_filter]
+  have hfilt : (Finset.range K).filter (· ≤ t) = Finset.range (min K (t + 1)) := by
+    ext k; simp only [Finset.mem_filter, Finset.mem_range]; omega
+  rw [hfilt]
+  refine Finset.sum_subset (Finset.range_mono (Nat.min_le_right K (t + 1))) fun k hk hknot => ?_
+  simp only [Finset.mem_range] at hk hknot
+  have hkK : K ≤ k := by omega
+  simp [hsupp k hkK]
 
 end Aiono.GP

@@ -28,7 +28,9 @@ noncomputable def periodicKernel (l p τ : ℝ) : ℝ :=
   Real.exp (-2 * (Real.sin (Real.pi * τ / p)) ^ 2 / l ^ 2)
 
 /-- Exact Jacobi–Anger exponent identity: with `z = 1 / l^2` (`l ≠ 0`),
-`exp(-2 sin^2(π τ / p) / l^2) = exp(-z) * exp(z cos(2 π τ / p))`. -/
+`exp(-2 sin^2(π τ / p) / l^2) = exp(-z) * exp(z cos(2 π τ / p))`.
+Note: in Python (`gp_bank.py:218, 939`) the supported domain is `p > 0` and `l > 0`;
+Lean's totalized division `x / 0 = 0` makes `p = 0` degenerate to `1 = 1`. -/
 theorem periodicKernel_eq_exp_cos {l : ℝ} (hl : l ≠ 0) (p τ : ℝ) :
     let z := 1 / l ^ 2
     periodicKernel l p τ = Real.exp (-z) * Real.exp (z * Real.cos (2 * Real.pi * τ / p)) := by
@@ -648,7 +650,7 @@ if a previous approximation has error `≤ η₁`, multiplying by a nonnegative 
 with total weight `≤ 1` and dropping nonnegative mass `≤ η₂` yields total error `≤ η₁ + η₂`. -/
 theorem periodic_product_step_drop_error_bound
     (prevExact prevKept nextFactor prodKept dropped : List CosTerm)
-    {η₁ η₂ : ℝ} (hη₁ : 0 ≤ η₁)
+    {η₁ η₂ : ℝ}
     (hprev : ∀ τ, |evalCosSum prevExact τ - evalCosSum prevKept τ| ≤ η₁)
     (hnext_nn : cosTermsNonneg nextFactor) (hnext_w : cosWeightSum nextFactor ≤ 1)
     (hdrop_nn : cosTermsNonneg dropped) (hdrop_w : cosWeightSum dropped ≤ η₂)
@@ -656,6 +658,7 @@ theorem periodic_product_step_drop_error_bound
       evalCosSum prodKept τ + evalCosSum dropped τ)
     (τ : ℝ) :
     |evalCosSum (cosProd prevExact nextFactor) τ - evalCosSum prodKept τ| ≤ η₁ + η₂ := by
+  have hη₁ : 0 ≤ η₁ := le_trans (abs_nonneg _) (hprev 0)
   have h1 : |evalCosSum (cosProd prevExact nextFactor) τ -
       evalCosSum (cosProd prevKept nextFactor) τ| ≤ η₁ := by
     rw [cosProd_eval, cosProd_eval, ← sub_mul, abs_mul]
@@ -681,9 +684,46 @@ theorem periodic_product_step_drop_error_bound
           rw [this]; exact abs_add_le _ _
     _ ≤ η₁ + η₂ := add_le_add h1 h2
 
+/-- Inductive specification of iterative product-to-sum multiplication with per-step
+nonnegative term dropping (mirroring `gp_bank.py::_periodic_product_cosine_terms`). -/
+inductive IterCosDrop : List (List CosTerm) → List CosTerm → ℝ → Prop where
+  | nil : IterCosDrop [] [⟨1, 0⟩] 0
+  | cons {prevFactors : List (List CosTerm)} {prevKept nextFactor prodKept dropped : List CosTerm}
+      {ηPrev ηStep : ℝ}
+      (hprev : IterCosDrop prevFactors prevKept ηPrev)
+      (hnext_nn : cosTermsNonneg nextFactor)
+      (hnext_w : cosWeightSum nextFactor ≤ 1)
+      (hdrop_nn : cosTermsNonneg dropped)
+      (hdrop_w : cosWeightSum dropped ≤ ηStep)
+      (hsplit : ∀ τ, evalCosSum (cosProd prevKept nextFactor) τ =
+        evalCosSum prodKept τ + evalCosSum dropped τ) :
+      IterCosDrop (nextFactor :: prevFactors) prodKept (ηPrev + ηStep)
+
+/-- Iterative dropped-mass error bound: if `finalKept` is produced by sequentially multiplying
+nonnegative cosine factors of weight `≤ 1` and dropping nonnegative terms of total mass `≤ η`,
+then the uniform `L∞` error against the exact product `cosListProd factors` is at most `η`. -/
+theorem cosListProd_iter_drop_error_bound
+    {factors : List (List CosTerm)} {finalKept : List CosTerm} {η : ℝ}
+    (h : IterCosDrop factors finalKept η) (τ : ℝ) :
+    |evalCosSum (cosListProd factors) τ - evalCosSum finalKept τ| ≤ η := by
+  induction h generalizing τ with
+  | nil => simp [cosListProd]
+  | @cons prevFactors prevKept nextFactor prodKept dropped ηPrev ηStep
+      hprev hnext_nn hnext_w hdrop_nn hdrop_w hsplit ih =>
+    have hcomm :
+        evalCosSum (cosListProd (nextFactor :: prevFactors)) τ =
+          evalCosSum (cosProd (cosListProd prevFactors) nextFactor) τ := by
+      simp only [cosListProd, List.foldr_cons, cosProd_eval]
+      ring
+    rw [hcomm]
+    exact periodic_product_step_drop_error_bound
+      (cosListProd prevFactors) prevKept nextFactor prodKept dropped
+      (fun t => ih t) hnext_nn hnext_w hdrop_nn hdrop_w hsplit τ
+
 /-- End-to-end `L∞` uniform entrywise error bound across all `τ ∈ ℝ` for a product of `K`
 unit-bounded factors approximated by nonnegative cosine sums with per-factor error `≤ ε_j`
-and product dropped-mass error `≤ η`. -/
+and uniform product-truncation error `≤ η`. This is the general theorem covering `gp_bank.py`'s
+harmonic-order-`K` modified-Bessel expansions once per-factor Bessel tail bounds `≤ ε_j` are supplied. -/
 theorem periodic_product_Linf_error_bound {K : ℕ}
     (f : Fin K → ℝ → ℝ) (approx : Fin K → List CosTerm) (kept : List CosTerm)
     (ε : Fin K → ℝ) (η : ℝ)
@@ -715,9 +755,16 @@ theorem periodic_product_Linf_error_bound {K : ℕ}
   rw [hrew]
   exact le_trans (abs_add_le _ _) (add_le_add htele hdrop)
 
-/-- Specialized end-to-end `L∞` bound directly for products of `periodicKernel` terms
-expanded via `jacobiAngerPartialTerms` with per-factor tail mass `≤ ε_j` and total dropped
-nonnegative cosine mass `≤ η` (matching `gp_bank.py` with `ε_j = 1e-14`, `η = 1e-12`). -/
+/-- Specialized end-to-end `L∞` bound for products of `periodicKernel` terms (`l j ≠ 0`;
+Python additionally enforces `l j > 0` and `p j > 0`) expanded via the degree-`N` **power-series**
+partial sums `jacobiAngerPartialTerms` with per-factor tail mass `≤ ε_j` and uniform
+product-dropping error `hdrop ≤ η`.
+
+Note: `gp_bank.py::_jacobi_anger_weights` instead truncates the modified-Bessel Fourier series
+by harmonic order `K` using Miller's backward recurrence; formally equating Miller's harmonic
+truncation with the degree-`N` Taylor partial sum is outside this theorem. Use
+`periodic_product_Linf_error_bound` together with `cosListProd_iter_drop_error_bound` for
+arbitrary nonnegative cosine expansions (including Bessel harmonic expansions). -/
 theorem jacobiAnger_product_Linf_error_bound {K : ℕ}
     (l p : Fin K → ℝ) (N : Fin K → ℕ) (kept : List CosTerm)
     (ε : Fin K → ℝ) (η : ℝ)
@@ -761,5 +808,23 @@ theorem jacobiAnger_product_Linf_error_bound {K : ℕ}
     rw [harg] at hu
     rw [hper]
     exact hu.trans (htail j)
+
+/-- End-to-end `L∞` bound combining degree-`N` Jacobi–Anger factor truncation (`≤ ε_j`) with
+iterative per-step nonnegative term dropping (`IterCosDrop`, cumulative dropped mass `≤ η`). -/
+theorem jacobiAnger_product_Linf_error_bound_of_iter_drop {K : ℕ}
+    (l p : Fin K → ℝ) (N : Fin K → ℕ) (kept : List CosTerm)
+    (ε : Fin K → ℝ) (η : ℝ)
+    (hl : ∀ j, l j ≠ 0)
+    (htail : ∀ j,
+      1 - cosWeightSum (jacobiAngerPartialTerms (1 / (l j) ^ 2) (2 * Real.pi / p j) (N j)) ≤ ε j)
+    (hdrop : IterCosDrop
+      (List.ofFn fun j =>
+        jacobiAngerPartialTerms (1 / (l j) ^ 2) (2 * Real.pi / p j) (N j))
+      kept η)
+    (τ : ℝ) :
+    |(∏ j : Fin K, periodicKernel (l j) (p j) τ) - evalCosSum kept τ| ≤
+      (∑ j : Fin K, ε j) + η :=
+  jacobiAnger_product_Linf_error_bound l p N kept ε η hl htail
+    (fun t => cosListProd_iter_drop_error_bound hdrop t) τ
 
 end Aiono.GP
