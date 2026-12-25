@@ -8,7 +8,7 @@ Version 2.0 (see LICENSE).
 Third-Party Notices
 -------------------
 No third-party source code is vendored verbatim in v0.1, Phase 0, Phase 1,
-Phase 2, Phase 3, Phase 5, Phase 6A, Phase 6B, Phase 6C, or Phase 7A.
+Phase 2, Phase 3, Phase 5, Phase 6A, Phase 6B, Phase 6C, Phase 7A, or Phase 7B.
 
 Phase 1 (Tier-1 Online GPU Core), Phase 2 (Covariates, Causal Roles &
 Interventions), Phase 3 (Tier-2 Offline Shard Banks & Hybrid Prefetch
@@ -17,9 +17,11 @@ Semantics & Hygiene Fixes), Phase 6A (Wave P1-A GPU Speedups & Super-Batch
 Pooling), Phase 6B (Wave P1-B Clean-Room Grouped Input Adapter,
 Calendar Timeline + CalendarProfileNode, and Categorical Covariates),
 Phase 6C (Wave P1-C Online Tier-1 Roots, Bit-Exact Causal Coupling,
-PostCouplingRolePlanner, and Observation/Augmentation Views), and Phase 7A
+PostCouplingRolePlanner, and Observation/Augmentation Views), Phase 7A
 (Wave P2-A Sealed Manifest Companions, Structured Exact GP Bank, 30-Family
-Sparse-Monomial fp64 RK4 ODE Bank, and Native/Shim SynForecast Adapter)
+Sparse-Monomial fp64 RK4 ODE Bank, and Native/Shim SynForecast Adapter),
+and Phase 7B (Wave P2-B Dedicated O(L) 3D Sparse Long-Range Precedent
+Pipeline — 100% clean-room PyTorch, zero new third-party donors)
 consist of clean-room PyTorch implementations informed by algorithms and
 designs from the following permissively licensed projects and published
 literature (strictly excluding NX-AI/tirex, continuousintelligence/ci,
@@ -113,3 +115,7 @@ CauKerV2, and repositories lacking a verified license file):
 
 - SpikeEventNode (aiono/processes/stochastic.py) is written clean-room without
   copying code from CauKerV2 and without global robust_normalize.
+
+- LongRangePrecedentNode (aiono/processes/long_range.py) uses standard
+  published SplitMix64 (Steele, Lea, & Flood 2014) and Box-Muller (1958)
+  formulas implemented clean-room in PyTorch with zero third-party code.

@@ -924,6 +924,21 @@ class ModelInput:
         event_mask: torch.Tensor | None = None
         contract_dropped = False
         meta = observation.meta if isinstance(observation.meta, dict) else {}
+        proc_meta = meta.get("process")
+        if isinstance(proc_meta, dict):
+            if proc_meta.get("contract_omitted") is True or "long_range_precedent" in proc_meta:
+                contract_dropped = True
+            pm_dict = proc_meta.get("packed_mixtures")
+            if not contract_dropped and isinstance(pm_dict, dict):
+                for pm_entry in pm_dict.values():
+                    fm = pm_entry.get("family_meta") if isinstance(pm_entry, dict) else None
+                    if isinstance(fm, dict) and any(
+                        isinstance(fp, dict)
+                        and (fp.get("contract_omitted") is True or "long_range_precedent" in fp)
+                        for fp in fm.values()
+                    ):
+                        contract_dropped = True
+                        break
         has_origin_fitted_transform = meta.get("firewall_has_origin_fitted_transform") is True
         views = meta.get("views")
         view_entries: list[dict[str, Any]] = []
@@ -1118,6 +1133,7 @@ _BATCH_LEADING_PROCESS_DICT_KEYS: frozenset[str] = frozenset(
         "fluid_queue_coupled",
         "intermittent_demand",
         "forecast_pfn",
+        "long_range_precedent",
         "post_coupling_roles",
     }
 )

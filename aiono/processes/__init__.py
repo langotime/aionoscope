@@ -84,6 +84,13 @@ from .covariates import (
 )
 from .ecg import ECGProcess, ECGRhythmParams, ECGMorphologyParams
 from .gp import EXTENDED_GP_KERNELS, SpectralGPNode
+from .long_range import (
+    LONG_RANGE_ROLE_DISTRACTOR,
+    LONG_RANGE_ROLE_GENUINE,
+    LongRangePrecedentNode,
+    SUPPORTED_LONG_RANGE_EFFECT_MODES,
+    build_v21_long_range_precedent_pipeline,
+)
 from .pulse_train import PulseTrainProcess
 from .roots_v21 import (
     FluidQueueNode,
@@ -175,6 +182,9 @@ __all__ = [
     "JumpDiffusionNode",
     "LinearFactorCouplingNode",
     "LinkedDriversNode",
+    "LONG_RANGE_ROLE_DISTRACTOR",
+    "LONG_RANGE_ROLE_GENUINE",
+    "LongRangePrecedentNode",
     "MAX_CALENDAR_CHANNELS",
     "MapTypeNode",
     "NonSinusoidalWaveNode",
@@ -196,6 +206,7 @@ __all__ = [
     "SUPPORTED_DRIVER_FAMILIES",
     "SUPPORTED_EFFECT_MODES",
     "SUPPORTED_INTERMITTENT_MODES",
+    "SUPPORTED_LONG_RANGE_EFFECT_MODES",
     "SUPPORTED_WAVE_MODES",
     "SampleMultiLabelNode",
     "SampleLabelNode",
@@ -223,6 +234,7 @@ __all__ = [
     "build_tier1_root_mixture",
     "build_v21_covariate_pipeline",
     "build_v21_fast_pipeline",
+    "build_v21_long_range_precedent_pipeline",
     "calendar_channel_names",
     "civil_from_days",
     "days_from_civil",

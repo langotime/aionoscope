@@ -95,6 +95,7 @@ Recommended reading order:
 
 *   `examples/01_simple_pulse.py`: smallest end-to-end “process → view → batch” example.
 *   `examples/02_multiview_ssl.py`: generate multiple observation views from one latent process (SSL-style pairing).
+*   `examples/03_server_metrics.py`: server-metrics trend/season/anomaly process and unit views.
 *   `examples/04_curriculum_learning.py`: curriculum-style progression by selecting among multiple processes.
 *   `examples/05_param_samplers.py`: how sampler objects control distributions and how sampler specs appear in `meta`.
 *   `examples/06_basic_components.py`: canonical `aiono_basic_components/v1` benchmark-aligned per-sample component gating (`enabled` masks) with `EnableComponentsNode(num_enabled=2)`.
@@ -105,6 +106,10 @@ Recommended reading order:
 *   `examples/15_hybrid_online_offline.py`: Phase 3 Tier-2 ODE/GP shard banks, allowlist guards, 3-stage hybrid online+offline prefetch pipeline, and automatic `oracle_valid` invalidation.
 *   `examples/16_v21_correctness_and_variable_width.py`: Phase 5 (Wave P0) `build_v21_covariate_pipeline`, `VariableChannelCountNode`, shared `VariatePermutationView`, `ModelInput.available_mask` / `unavailable_fill="nan"`, `NormalizeView(use_arcsinh=True)`, dyadic `causal_quantile`, oversampled `ColoredNoiseView`, `CointegrationRootNode`, `CointegrationCouplingNode(preserve_residuals=True)`, relative-lengthscale `SpectralGPNode`, and variable-period `AdditiveETSNode`.
 *   `examples/17_v21_gpu_speedup_and_pooling.py`: Phase 6A (Wave P1-A) `build_v21_fast_pipeline`, `SuperBatchPool` with exact mid-pool `start_batch_idx` resume, and `CovariateEffectsNode(edge_chunk_size=...)`.
+*   `examples/18_v21_ciproto_adapter_and_calendar.py`: Phase 6B (Wave P1-B) clean-room `ci-proto`-compatible grouped adapter, calendar timeline, categorical covariates, and `TargetEncodeCategoricalView`.
+*   `examples/19_v21_roots_coupling_and_views.py`: Phase 6C (Wave P1-C) extended Tier-1 roots, `CausalKernelCouplingNode`, `PostCouplingRolePlanner`, and Phase 6C observation/augmentation views.
+*   `examples/20_v21_offline_banks_and_varx_oracle.py`: Phase 7A (Wave P2-A) structured exact GP bank, 30-family skew-coupled ODE bank, and verified `VARXTruth` conditional-mean oracle evaluation.
+*   `examples/21_v21_long_range_precedent_and_summary.py`: Phase 7B (Wave P2-B) `O(L)` 3D sparse `LongRangePrecedentNode` (`L = 64k..1M`), causal `do(distractor)` vs `do(genuine)` checks, matched shuffle control, and `norm_scope="none"` grouped adapter + supervision.
 
 ### Component selection examples (06–08)
 
@@ -485,7 +490,7 @@ Phase 3 completes the Aionoscope v2 hybrid architecture: fast Tier-1 pure-PyTorc
     *   `build_chaotic_ode_bank(...)` (`aiono.offline.ode_bank`): vectorized `float64` RK4 across 10 ODE/DDE families with strictly disjoint default equation pools (`train`: `lorenz`, `chen`, `thomas`, `van_der_pol`, `lotka_volterra`, `thermal_rc`; `val`: `rossler`, `sir_epidemic`; `test`: `mackey_glass`, `hydro_reservoir`).
     *   `build_exact_gp_bank(...)` (`aiono.offline.gp_bank`): `float64` Wood-Chan circulant embedding logging exact per-trajectory `clipped_spectral_mass` in `meta/clipped_spectral_mass.bin` with automatic dense `float64` Cholesky fallback whenever negative spectral mass exceeds `clip_tol` or a non-stationary `linear` term is present.
     *   CLI: `uv run python -m aiono.offline.build_shards --builder {ode,gp,synforecast,symbolic,dysts,fsm} --output-dir <dir> --split {train,val,test} ...`.
-*   **Optional lazy shim adapters (`aiono[offline]`)**: `SynForecastRustBuilder` (`Nixtla/synforecast@8e13c9b7`, requiring non-empty `VARXTruth` metadata when `family="varx"`), `SymbolicASTBuilder` (`wwhenxuan/S2Generator@e3fc1397`, associative+commutative canonical AST deduplication, strict `saw_text=False`, and `eval_manifest_path` refused on `split="train"`), `DystsBuilder` (`GilpinLab/dysts`, Apache-2.0, unpinned), and `FSMBankBuilder` (`langotime/aionoscope-fsm`). Each expects a caller-supplied shim exposing the documented batch protocol; absent backends raise actionable `ImportError` hints.
+*   **Optional adapters (`aiono[offline]`)**: `SynForecastRustBuilder` supports both native `Nixtla/synforecast@8e13c9b7` (`backend_mode="auto"|"native"`) and caller-supplied shims (`backend_mode="shim"`), emitting verified `VARXTruth` metadata (`oracle_capability="verified_varx_v1"`) when recipes validate. `SymbolicASTBuilder` (`wwhenxuan/S2Generator@e3fc1397`, associative+commutative canonical AST deduplication, strict `saw_text=False`, and `eval_manifest_path` refused on `split="train"`), `DystsBuilder` (`GilpinLab/dysts`, Apache-2.0, unpinned), and `FSMBankBuilder` (`langotime/aionoscope-fsm`) remain lazy-imported protocol-shim adapters raising actionable `ImportError` hints when absent.
 *   **Allowlist & staging (`aiono.offline.manifest`, `aiono.offline.staging`)**: Every bank seals shard and companion SHA-256 digests under `manifest_sha256`. Default `load_and_verify_manifest` / `ShardBankReader` refuse `val`, `test`, benchmark-tagged banks, and `saw_text=True` banks, and verify on-disk manifest digests even when given a cached manifest. `stage_shard_bank_to_local(src, dst, digest_addressed=True)` stages banks idempotently under `flock` to digest-addressed local NVMe directories, rejecting overlapping paths and unmanaged non-empty directories.
 *   **3-stage decoupled execution (`aiono.datasets.hybrid`, `aiono.processes.shard_pool`)**:
     1. `HybridBatchPlanner` (pure CPU): deterministic global permutation across DDP ranks guaranteeing zero within-batch and zero cross-rank duplicate rows (verified by `plan_global_step`; `cross_rank_collisions=None` on unverified multi-rank `plan_batch` calls), exact unique/reuse accounting even for non-divisible bank sizes, and Blake2b `plan_digest`.
@@ -689,3 +694,45 @@ See `examples/20_v21_offline_banks_and_varx_oracle.py` (and matching `.ipynb`):
 *   **Structured exact GP bank (`build_exact_gp_bank`):** Pass `--max-fft-pad-factor` / `--max-fft-len` to `python -m aiono.offline.build_shards --builder gp`. Seals per-trajectory expressions and solver modes in `meta/kernel_expressions.json` (read via `ShardBankReader.read_companion_json("kernel_expressions")`) and records solver counts (`num_wood_chan`, `num_structured_wood_chan`, `num_structured_rank`, `num_periodic_fourier`, `num_cholesky_fallback`) in `manifest.extra`.
 *   **Extended 30-family ODE bank (`build_chaotic_ode_bank`):** Pass `catalog="extended"` and optional `skew_prob` (`--catalog extended --skew-prob 0.3` in CLI) for the locked 21/5/4 equivalence-class-disjoint pool with deterministic CUDA-reproducible `fp64` RK4 and sealed `meta/skew_partner_family_ids.bin`. `catalog="default"` (10 families, `skew_prob=0.0`) remains bit-exact compatible.
 *   **Native/shim `SynForecastRustBuilder` & `VARXTruth` oracle:** Pass `backend_mode="auto"|"native"|"shim"`, `n_workers`, and optional `varx_kwargs` (with `--family copula`, `--backend-mode`, `--n-workers` in CLI). On raw un-normalized shards with `oracle_capability="verified_varx_v1"`, select rows by global `row_id` via `select_varx_oracle_entry(reader.read_oracle_meta(), row_id)` and compute exact `float64` conditional-mean forecasts via `evaluate_varx_oracle_forecast(entry, raw_series, origin=..., horizon=...)`. Opaque legacy shim payloads carry `oracle_capability="opaque_shim"` / `oracle_verified=False` and are rejected by the evaluator.
+
+## Phase 7B Usage: `O(L)` 3D Sparse Long-Range Precedent Pipeline (`L = 64k..1M`)
+
+See `examples/21_v21_long_range_precedent_and_summary.py` (and Jupyter-safe matching `.ipynb`; `scripts/smoke_examples.py` imports and calls `run_demo()` directly):
+
+*   **Generator & preset:** `build_v21_long_range_precedent_pipeline(seq_len=..., horizon=512, chunk_size=32768, permute_channels=True, p_future_cut=0.0)` returns an uncut `"clean"` view (`DenseLatentView -> [VariatePermutationView(share_across_views=True)]`) plus a separate `"cutoff"` view (`DenseLatentView -> FutureCutoffView -> [VariatePermutationView]`) when `p_future_cut > 0.0`, with zero `HistoryCropNode` and zero `NormalizeView`. Set `horizon=None` with `origin_frac_range` for random origins (keep an explicit shared `horizon` when running `shuffle_covariates_matched`). Note:
+    *   `extra_hist_events_range` is a **requested** count capped per row by space available strictly before `primary_hist_start` (`max_fit = primary_hist_start // (width + eff_tail)`) so `d` stays log-uniform; infeasible `(k_min, k_max)` bounds fail fast at construction.
+    *   `max_effect_tail` acts as a **floor** on the effective sparse decay tail (`eff_tail = min(seq_len, max(max_effect_tail, ceil(18 * decay_tau_range[1])))`).
+    *   `dip_alpha_range[1]` is capped at `0.7` (matching the negative dip clamp `-0.7` so dips never silently saturate).
+    *   `meta["process"]["long_range_precedent"]` records pre-permutation canonical channel order (use `inv_perm` for observed-coordinate diagnostics) and canonical `effect_mode_names == SUPPORTED_LONG_RANGE_EFFECT_MODES` aligned with `effect_mode_ids` (plus `enabled_effect_modes`).
+*   **Visible-coordinate interventions:** `InterventionSpec.t_start` / `t_end` are specified directly in visible `[0, seq_len)` coordinates. All 6 modes (`zero`, `constant`, `scale`, `shift`, `replace_tensor`, `permute_batch`) execute through the unified 3D chunked causal structural equation with `zero_run <= eff_tail` truncation matching the sparse factual path (and exact factual prefixes before the earliest active intervention timestamp). Empty `[t, t)` windows are validated and matched by `node_name`, then treated as no-ops (leaving `is_binary` and `intervened=False` intact). `do(target)` raises `ValueError`, and `permute_batch` is rejected inside `PackedMixtureNode` sub-batches and `SuperBatchPool(pool_steps > 1)` (pooled 2D `replace_tensor` specs must span the full `pool_steps * batch_size` dimension). Setting `contract_out_key=None` sets `contract_omitted=True` so masked `ModelInput.from_observation(...)` fails fast instead of exposing future targets.
+*   **Memory guidance at `L = 1,048,576` (`1M`):**
+    *   `LongRangePrecedentNode` keeps working buffers chunk-bounded (`[B, C, chunk_size]`, including per-chunk finiteness validation) while preallocating the `[B, C, L]` output tensor.
+    *   Use `to_grouped_forecast_batch(..., norm_scope="none", use_arcsinh=False)` for trainer-owned scaling (keeps `bfloat16` intact and uses direct 3D indexing without full `[N_rows, L]` row copies; note `strict_avail` still allocates a `[B, C, L]` boolean mask).
+    *   Full-window `norm_scope="history"` allocates multiple full-length `float64`/`int64` temporaries (and promotes `bfloat16` to `float32`), materially increasing peak VRAM per row.
+    *   `extract_grouped_supervision` uses direct 3D indexing (`O(N_targets * horizon)`).
+    *   `SuperBatchPool` retains `pool_steps * batch_size` full rows in memory; size `pool_steps` accordingly at `1M`.
+*   **Benchmark command:** `uv run python -m scripts.bench_phase7b_long_range --seq-lens 65536 262144 1048576 --batch-size 4 --horizon 512 --chunk-size 32768`.
+
+### Verified Dual Nebius Spot GPU Results (`4ef05ff`, `batch_size=4, C=6, horizon=512, chunk_size=32768`)
+
+| Pool | Run ID | Job ID | CUDA `pytest` | `repo_checks` + `examples/21` (`8k / 65k / 1M bf16`) |
+|---|---|---|---|---|
+| **H200 Spot** (`gpu-h200-sxm`) | `aionoscope-p7b-r2-h200-4ef05ff` | `aijob-e00rccxfqc0dm9vn5r` | **350 passed / 1 skipped / 0 failed** (`80s`) | **PASS** (`7s`) |
+| **H100 Spot** (`gpu-h100-sxm`) | `aionoscope-p7b-r2-h100-4ef05ff` | `aijob-e00tyg4a43p8ze58b6` | **350 passed / 1 skipped / 0 failed** (`81s`) | **PASS** (`7s`) |
+
+*(Peak VRAM MiB below includes cached `Observation + ModelInput` baseline for isolated stages `S3`, `S4a`, and `S4b`.)*
+
+| `L` | Dtype | GPU | `S1_node` | `S2_pipe+MI` | Base | `S3_grp8k+sup` | `S4a_full_none` | `S4b_full_hist` |
+|---:|---|---|---:|---:|---:|---:|---:|---:|
+| 65,536 | `float32` | H200 | `20.16 ms / 39.54 MiB` | `22.10 ms / 39.54 MiB` | `15.52 MiB` | `0.92 ms / 28.02 MiB` | `0.70 ms / 75.02 MiB` | `0.97 ms / 138.53 MiB` |
+| 65,536 | `float32` | H100 | `20.30 ms / 39.54 MiB` | `21.92 ms / 39.54 MiB` | `15.52 MiB` | `0.94 ms / 28.02 MiB` | `0.74 ms / 75.02 MiB` | `1.03 ms / 138.53 MiB` |
+| 65,536 | `bfloat16` | H200 | `20.03 ms / 37.54 MiB` | `22.13 ms / 37.54 MiB` | `10.52 MiB` | `0.92 ms / 20.52 MiB` | `0.57 ms / 67.52 MiB` | `0.99 ms / 136.53 MiB` |
+| 65,536 | `bfloat16` | H100 | `20.57 ms / 37.54 MiB` | `23.29 ms / 37.54 MiB` | `10.52 MiB` | `0.93 ms / 20.52 MiB` | `0.60 ms / 67.52 MiB` | `1.05 ms / 136.53 MiB` |
+| 262,144 | `float32` | H200 | `54.00 ms / 57.54 MiB` | `55.71 ms / 86.02 MiB` | `60.02 MiB` | `0.91 ms / 110.02 MiB` | `0.68 ms / 298.02 MiB` | `1.34 ms / 550.03 MiB` |
+| 262,144 | `float32` | H100 | `54.93 ms / 57.54 MiB` | `56.23 ms / 86.02 MiB` | `60.02 MiB` | `0.95 ms / 110.02 MiB` | `0.77 ms / 298.02 MiB` | `1.58 ms / 550.03 MiB` |
+| 262,144 | `bfloat16` | H200 | `54.13 ms / 45.54 MiB` | `54.95 ms / 56.02 MiB` | `36.02 MiB` | `0.94 ms / 74.02 MiB` | `0.64 ms / 262.02 MiB` | `1.34 ms / 538.03 MiB` |
+| 262,144 | `bfloat16` | H100 | `54.75 ms / 45.54 MiB` | `55.79 ms / 56.02 MiB` | `36.02 MiB` | `0.99 ms / 74.02 MiB` | `0.73 ms / 262.02 MiB` | `1.59 ms / 538.03 MiB` |
+| 1,048,576 | `float32` | H200 | `179.22 ms / 137.30 MiB` | `183.89 ms / 344.02 MiB` | `240.02 MiB` | `1.18 ms / 440.02 MiB` | `1.91 ms / 1,192.02 MiB` | `4.13 ms / 2,200.03 MiB` |
+| 1,048,576 | `float32` | H100 | `181.89 ms / 137.30 MiB` | `184.86 ms / 344.02 MiB` | `240.02 MiB` | `1.27 ms / 440.02 MiB` | `2.27 ms / 1,192.02 MiB` | `5.10 ms / 2,200.03 MiB` |
+| 1,048,576 | `bfloat16` | H200 | `180.24 ms / 89.30 MiB` | `179.17 ms / 224.02 MiB` | `144.02 MiB` | `1.10 ms / 296.02 MiB` | `1.77 ms / 1,048.02 MiB` | `4.07 ms / 2,152.03 MiB` |
+| 1,048,576 | `bfloat16` | H100 | `182.81 ms / 89.30 MiB` | `185.11 ms / 224.02 MiB` | `144.02 MiB` | `1.20 ms / 296.02 MiB` | `2.07 ms / 1,048.02 MiB` | `4.98 ms / 2,152.03 MiB` |

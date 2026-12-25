@@ -4870,6 +4870,8 @@ class PackedMixtureNode(ProcessOp):
                 "fluid_queue",
                 "intermittent_demand",
                 "forecast_pfn",
+                "long_range_precedent",
+                "contract_omitted",
                 "post_coupling_roles",
             ):
                 if prov_key not in candidate.meta:
@@ -4916,6 +4918,14 @@ class PackedMixtureNode(ProcessOp):
                 if row_indices_cpu is not None:
                     fam_entry["_row_indices_cpu"] = row_indices_cpu
                 family_meta[family_name] = fam_entry
+            if candidate.meta.get("contract_omitted") is True or (
+                "channel_contract" not in self.output_keys
+                and (
+                    "channel_contract" in candidate.data
+                    or "long_range_precedent" in candidate.meta
+                )
+            ):
+                merged_meta["contract_omitted"] = True
 
         if new_family_label_names:
             merged_meta.setdefault("label_names", {}).update(new_family_label_names)
@@ -5735,6 +5745,8 @@ class ProcessGraph(Process):
                     expected_signal_key={"channel_contract": "latent"},
                 )
                 contract = data["channel_contract"]
+        elif "long_range_precedent" in state.meta:
+            state.meta["contract_omitted"] = True
 
         return LatentState(
             centers=centers,
