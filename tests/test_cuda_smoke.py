@@ -1397,22 +1397,41 @@ def test_phase7b_long_range_precedent_cuda_smoke() -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device not available")
 def test_cuda_clamped_affine_scan_parity_and_autocast() -> None:
-    """Verify blelloch_clamped_affine_scan on CUDA (signed/switching a, T=4096, fp32/bf16/fp64)."""
+    """Verify blelloch_clamped_affine_scan on CUDA (signed/switching a, T={0,1,2,129,4096}, fp32/bf16/fp64)."""
     from aiono import blelloch_clamped_affine_scan
 
-    indexed = torch.device("cuda:0")
+    device = torch.device("cuda", torch.cuda.current_device())
     unindexed = torch.device("cuda")
+    # Edge lengths: empty, singleton, pair, and non-power-of-two.
+    for edge_len in (0, 1, 2, 129):
+        gen_e = torch.Generator(device=device).manual_seed(1600 + edge_len)
+        ae = -0.95 + 1.90 * torch.rand((2, 3, edge_len), generator=gen_e, device=device, dtype=torch.float64)
+        be = torch.randn((2, 3, edge_len), generator=gen_e, device=device, dtype=torch.float64)
+        loe = -0.8 - 0.5 * torch.rand((2, 3, edge_len), generator=gen_e, device=device, dtype=torch.float64)
+        hie = 0.8 + 0.5 * torch.rand((2, 3, edge_len), generator=gen_e, device=device, dtype=torch.float64)
+        y0_e = torch.randn((2, 3), generator=gen_e, device=device, dtype=torch.float64)
+        out_e = blelloch_clamped_affine_scan(ae, be, loe, hie, y0_e)
+        assert out_e.shape == (2, 3, edge_len) and out_e.device == device
+        if edge_len > 0:
+            acc_e = y0_e.clone()
+            ref_e = []
+            for t in range(edge_len):
+                acc_e = torch.clamp(ae[..., t] * acc_e + be[..., t], min=loe[..., t], max=hie[..., t])
+                ref_e.append(acc_e)
+            assert torch.allclose(out_e, torch.stack(ref_e, dim=-1), atol=1e-11, rtol=1e-11)
+
     seq_len = 4096
-    gen = torch.Generator(device=indexed).manual_seed(1601)
-    a64 = -0.98 + 1.96 * torch.rand((4, 3, seq_len), generator=gen, device=indexed, dtype=torch.float64)
-    # Include exact zeros and a degenerate lo == hi slice.
+    gen = torch.Generator(device=device).manual_seed(1601)
+    a64 = -0.98 + 1.96 * torch.rand((4, 3, seq_len), generator=gen, device=device, dtype=torch.float64)
+    # Include exact zeros, negative zero, and a degenerate lo == hi slice.
     a64[:, 0, ::17] = 0.0
-    b64 = torch.randn((4, 3, seq_len), generator=gen, device=indexed, dtype=torch.float64)
-    lo64 = -0.8 - 0.7 * torch.rand((4, 3, seq_len), generator=gen, device=indexed, dtype=torch.float64)
-    hi64 = 0.8 + 0.7 * torch.rand((4, 3, seq_len), generator=gen, device=indexed, dtype=torch.float64)
+    a64[:, 1, ::23] = -0.0
+    b64 = torch.randn((4, 3, seq_len), generator=gen, device=device, dtype=torch.float64)
+    lo64 = -0.8 - 0.7 * torch.rand((4, 3, seq_len), generator=gen, device=device, dtype=torch.float64)
+    hi64 = 0.8 + 0.7 * torch.rand((4, 3, seq_len), generator=gen, device=device, dtype=torch.float64)
     lo64[:, 2, ::31] = 0.25
     hi64[:, 2, ::31] = 0.25
-    y0_64 = torch.randn((4, 3), generator=gen, device=indexed, dtype=torch.float64) * 3.0
+    y0_64 = torch.randn((4, 3), generator=gen, device=device, dtype=torch.float64) * 3.0
 
     # Sequential float64 reference on CUDA.
     ref_steps = []
@@ -1424,12 +1443,16 @@ def test_cuda_clamped_affine_scan_parity_and_autocast() -> None:
 
     out64_a = blelloch_clamped_affine_scan(a64, b64, lo64, hi64, y0_64)
     out64_b = blelloch_clamped_affine_scan(a64, b64, lo64, hi64, y0_64)
-    assert out64_a.device == indexed and out64_a.dtype == torch.float64
+    assert out64_a.device == device and out64_a.dtype == torch.float64
     assert torch.equal(out64_a, out64_b)
     assert torch.isfinite(out64_a).all()
     assert torch.allclose(out64_a, ref64, atol=1e-11, rtol=1e-11)
 
-    for dtype, atol, rtol in ((torch.float32, 1e-5, 1e-5), (torch.bfloat16, 2e-2, 2e-2)):
+    dtypes_and_tols: list[tuple[torch.dtype, float, float]] = [(torch.float32, 1e-5, 1e-5)]
+    if torch.cuda.is_bf16_supported():
+        dtypes_and_tols.append((torch.bfloat16, 2e-2, 2e-2))
+
+    for dtype, atol, rtol in dtypes_and_tols:
         a_d = a64.to(dtype)
         b_d = b64.to(dtype)
         lo_d = lo64.to(dtype)
@@ -1444,19 +1467,39 @@ def test_cuda_clamped_affine_scan_parity_and_autocast() -> None:
             q_steps.append(q_acc)
         q_ref = torch.stack(q_steps, dim=-1).to(dtype)
 
-        with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
-            out_amp = blelloch_clamped_affine_scan(
-                a_d.to(unindexed), b_d.to(unindexed), lo_d.to(unindexed), hi_d.to(unindexed), y0_d.to(unindexed)
-            )
         out_plain = blelloch_clamped_affine_scan(a_d, b_d, lo_d, hi_d, y0_d)
-        assert out_amp.dtype == dtype and out_amp.device == indexed
-        assert torch.equal(out_amp, out_plain)
+        assert out_plain.dtype == dtype and out_plain.device == device
         assert torch.isfinite(out_plain).all()
         assert torch.allclose(out_plain, q_ref, atol=atol, rtol=rtol)
+
+        if torch.cuda.is_bf16_supported():
+            with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
+                out_amp = blelloch_clamped_affine_scan(
+                    a_d.cpu().to(unindexed),
+                    b_d.cpu().to(unindexed),
+                    lo_d.cpu().to(unindexed),
+                    hi_d.cpu().to(unindexed),
+                    y0_d.cpu().to(unindexed),
+                )
+            assert out_amp.dtype == dtype and out_amp.device == device
+            assert torch.equal(out_amp, out_plain)
 
     bad_lo = lo64.clone()
     bad_lo[0, 0, 123] = hi64[0, 0, 123] + 1e-3
     with pytest.raises(ValueError, match="lo <= hi"):
         blelloch_clamped_affine_scan(a64, b64, bad_lo, hi64, y0_64)
+
+    nan_hi = hi64.clone()
+    nan_hi[0, 0, 7] = float("nan")
+    with pytest.raises(ValueError, match="finite"):
+        blelloch_clamped_affine_scan(a64, b64, lo64, nan_hi, y0_64)
+
+    with pytest.raises(ValueError, match="non-finite"):
+        blelloch_clamped_affine_scan(
+            torch.full((1, 1024), 2.0, device=device, dtype=torch.float64),
+            torch.zeros((1, 1024), device=device, dtype=torch.float64),
+            torch.full((1, 1024), -1.0, device=device, dtype=torch.float64),
+            torch.full((1, 1024), 1.0, device=device, dtype=torch.float64),
+        )
 
 

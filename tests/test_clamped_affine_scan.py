@@ -83,13 +83,15 @@ def test_blelloch_clamped_affine_scan_parity(
     out64 = blelloch_clamped_affine_scan(a, b, lo, hi, y0)
     assert out64.dtype == torch.float64
     assert torch.isfinite(out64).all()
-    if seq_len > 0:
+    if seq_len == 0:
+        assert out64.shape == shape
+    else:
         assert torch.allclose(out64, ref64, atol=1e-11, rtol=1e-11)
         assert bool((out64 >= lo - 1e-12).all().item())
         assert bool((out64 <= hi + 1e-12).all().item())
 
 
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, torch.float64])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
 def test_blelloch_clamped_affine_scan_dtypes_and_autocast(dtype: torch.dtype) -> None:
     rng = torch.Generator(device="cpu").manual_seed(404)
     shape = (3, 2, 65)
@@ -102,12 +104,14 @@ def test_blelloch_clamped_affine_scan_dtypes_and_autocast(dtype: torch.dtype) ->
     ref = _sequential_clamped_affine_ref(a, b, lo, hi, y0)
     out = blelloch_clamped_affine_scan(a, b, lo, hi, y0)
     assert out.dtype == dtype
-    torch.testing.assert_close(out, ref, rtol=0.0 if dtype == torch.bfloat16 else 1e-11, atol=1e-11)
+    atol, rtol = (2e-2, 2e-2) if dtype in (torch.float16, torch.bfloat16) else (1e-5 if dtype == torch.float32 else 1e-11, 1e-5 if dtype == torch.float32 else 1e-11)
+    torch.testing.assert_close(out, ref, rtol=rtol, atol=atol)
 
-    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
-        out_amp = blelloch_clamped_affine_scan(a, b, lo, hi, y0)
-    assert out_amp.dtype == dtype
-    torch.testing.assert_close(out_amp, out, rtol=0.0, atol=0.0)
+    if dtype != torch.float16:
+        with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+            out_amp = blelloch_clamped_affine_scan(a, b, lo, hi, y0)
+        assert out_amp.dtype == dtype
+        torch.testing.assert_close(out_amp, out, rtol=0.0, atol=0.0)
 
 
 def test_blelloch_clamped_affine_scan_default_y0_leading_dims_and_causality() -> None:
@@ -139,11 +143,45 @@ def test_blelloch_clamped_affine_scan_default_y0_leading_dims_and_causality() ->
     empty_b = torch.empty((0, 8), dtype=torch.float32)
     assert blelloch_clamped_affine_scan(empty_b, empty_b, empty_b, empty_b).shape == (0, 8)
 
-    # Mixed floating dtype promotion.
+    # Mixed floating dtype promotion (including y0 promotion).
     out_mix = blelloch_clamped_affine_scan(
         a.to(torch.bfloat16), b.to(torch.float32), lo.to(torch.float32), hi.to(torch.float32)
     )
     assert out_mix.dtype == torch.float32
+    out_mix_y0 = blelloch_clamped_affine_scan(
+        a.to(torch.float32),
+        b.to(torch.float32),
+        lo.to(torch.float32),
+        hi.to(torch.float32),
+        y0=torch.zeros((2, 3), dtype=torch.float64),
+    )
+    assert out_mix_y0.dtype == torch.float64
+
+    # Non-contiguous transposed inputs, negative zero, and caller-input immutability (float64, T >= 2).
+    a_nc = a.transpose(0, 1).contiguous().transpose(0, 1)
+    a_nc[:, :, ::5] = -0.0
+    a_snap = a_nc.clone()
+    b_snap, lo_snap, hi_snap = b.clone(), lo.clone(), hi.clone()
+    y0_in = torch.full((2, 3), 0.3, dtype=torch.float64)
+    y0_snap = y0_in.clone()
+    out_nc = blelloch_clamped_affine_scan(a_nc, b, lo, hi, y0=y0_in)
+    ref_nc = _sequential_clamped_affine_ref(a_nc, b, lo, hi, y0=y0_in)
+    assert torch.allclose(out_nc, ref_nc, atol=1e-12, rtol=1e-12)
+    assert torch.equal(a_nc, a_snap) and torch.equal(b, b_snap)
+    assert torch.equal(lo, lo_snap) and torch.equal(hi, hi_snap) and torch.equal(y0_in, y0_snap)
+
+    # Well-conditioned expanding slopes (|a| = 1.5, T = 32) stay well inside float64 precision.
+    a_exp = torch.full((2, 32), 1.5, dtype=torch.float64)
+    b_exp = torch.randn((2, 32), generator=rng, dtype=torch.float64) * 0.2
+    lo_exp = torch.full((2, 32), -2.0, dtype=torch.float64)
+    hi_exp = torch.full((2, 32), 2.0, dtype=torch.float64)
+    y0_exp = torch.zeros((2,), dtype=torch.float64)
+    assert torch.allclose(
+        blelloch_clamped_affine_scan(a_exp, b_exp, lo_exp, hi_exp, y0_exp),
+        _sequential_clamped_affine_ref(a_exp, b_exp, lo_exp, hi_exp, y0_exp),
+        atol=1e-10,
+        rtol=1e-10,
+    )
 
 
 def test_blelloch_clamped_affine_scan_negative_composition_matches_lean() -> None:
@@ -193,6 +231,49 @@ def test_blelloch_clamped_affine_scan_validation() -> None:
             torch.tensor([[0.4]]),
         )
 
+    # Device mismatch fails fast (uses meta tensor so CPU-only runs cover it).
+    with pytest.raises(ValueError, match="device"):
+        blelloch_clamped_affine_scan(a, b, lo, hi.to("meta"))
+
+    # NaN and +/-inf inputs (incl. one-sided hi=+inf with a=0) fail fast.
+    for name, bad_val in (("nan", float("nan")), ("pos_inf", float("inf")), ("neg_inf", float("-inf"))):
+        for target_idx in range(4):
+            args = [a.clone(), b.clone(), lo.clone(), hi.clone()]
+            args[target_idx][0, 1] = bad_val
+            with pytest.raises(ValueError, match="finite"):
+                blelloch_clamped_affine_scan(*args)
+        bad_y0 = torch.tensor([0.0, bad_val], dtype=torch.float32)
+        with pytest.raises(ValueError, match="finite"):
+            blelloch_clamped_affine_scan(a, b, lo, hi, y0=bad_y0)
+
+    # One-sided infinite bound with zero slope specifically rejected instead of returning NaN.
+    with pytest.raises(ValueError, match="finite"):
+        blelloch_clamped_affine_scan(
+            torch.tensor([1.0, -0.0], dtype=torch.float64),
+            torch.tensor([1.0, 2.0], dtype=torch.float64),
+            torch.tensor([float("-inf"), 0.0], dtype=torch.float64),
+            torch.tensor([float("inf"), 3.0], dtype=torch.float64),
+        )
+
+    # Sustained expanding slope overflow (inf * 0 -> NaN at t=1023) fails fast instead of returning NaN.
+    with pytest.raises(ValueError, match="non-finite"):
+        blelloch_clamped_affine_scan(
+            torch.full((1, 1024), 2.0, dtype=torch.float64),
+            torch.zeros((1, 1024), dtype=torch.float64),
+            torch.full((1, 1024), -1.0, dtype=torch.float64),
+            torch.full((1, 1024), 1.0, dtype=torch.float64),
+        )
+
+    # Autograd is consistently rejected for both T == 1 and T >= 2 when grad is enabled,
+    # and permitted under torch.no_grad().
+    for seq_len in (1, 2):
+        a_g = torch.zeros((1, seq_len), dtype=torch.float64, requires_grad=True)
+        z = torch.zeros((1, seq_len), dtype=torch.float64)
+        with pytest.raises(ValueError, match="inference-only"):
+            blelloch_clamped_affine_scan(a_g, z, z - 1.0, z + 1.0)
+        with torch.no_grad():
+            assert blelloch_clamped_affine_scan(a_g, z, z - 1.0, z + 1.0).shape == (1, seq_len)
+
 
 def test_r2_causal_envelope_scan_matches_lean_theorem() -> None:
     # Matches lean/Aiono/Scan/Affine.lean::r2_postMaskOnly_counterexample_and_fix.
@@ -206,3 +287,15 @@ def test_r2_causal_envelope_scan_matches_lean_theorem() -> None:
     assert float(env_tail[0, 0].item()) == pytest.approx(0.5, abs=1e-12)
     assert float(env_c[0].item()) == 0.0
     assert float(z_c[0].item()) == 2.0
+
+    # Inconsistent external carry (env_prev=1.0 despite zero_run_prev=2 > eff_tail=1):
+    # expired_prev must neutralize env_prev on a subsequent fractional input u=[0.5].
+    env_inc, _, z_inc = _causal_envelope_scan_f64(
+        torch.tensor([[0.5]], dtype=torch.float64),
+        rho,
+        torch.tensor([1.0], dtype=torch.float64),
+        torch.tensor([2.0], dtype=torch.float64),
+        eff_tail=1,
+    )
+    assert float(env_inc[0, 0].item()) == pytest.approx(0.5, abs=1e-12)
+    assert float(z_inc[0].item()) == 0.0

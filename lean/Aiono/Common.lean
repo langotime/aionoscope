@@ -140,7 +140,7 @@ theorem mul_clip_add_of_nonpos {a b lo hi x : ℝ} (ha : a ≤ 0) (h : lo ≤ hi
   have hord : a * hi + b ≤ a * lo + b := by nlinarith
   rw [max_min_distrib_left, max_eq_right hord]
 
-/-- Composition of two clamped affine maps when the outer slope is nonnegative (for the planned two-sided clamped-affine scan). -/
+/-- Composition of two clamped affine maps when the outer slope is nonnegative (used by `blelloch_clamped_affine_scan`). -/
 theorem clip_comp_affine_nonneg {a₁ b₁ lo₁ hi₁ a₂ b₂ lo₂ hi₂ : ℝ}
     (ha₂ : 0 ≤ a₂) (x : ℝ) :
     clip lo₂ hi₂ (a₂ * clip lo₁ hi₁ (a₁ * x + b₁) + b₂) =
@@ -149,7 +149,7 @@ theorem clip_comp_affine_nonneg {a₁ b₁ lo₁ hi₁ a₂ b₂ lo₂ hi₂ : �
   rw [mul_clip_add_of_nonneg ha₂, clip_comp_clip]
   ring_nf
 
-/-- Composition of two clamped affine maps when the outer slope is nonpositive (for the planned two-sided clamped-affine scan). -/
+/-- Composition of two clamped affine maps when the outer slope is nonpositive (used by `blelloch_clamped_affine_scan`). -/
 theorem clip_comp_affine_nonpos {a₁ b₁ lo₁ hi₁ a₂ b₂ lo₂ hi₂ : ℝ}
     (ha₂ : a₂ ≤ 0) (h₁ : lo₁ ≤ hi₁) (x : ℝ) :
     clip lo₂ hi₂ (a₂ * clip lo₁ hi₁ (a₁ * x + b₁) + b₂) =

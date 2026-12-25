@@ -120,8 +120,10 @@ noncomputable def cdfCount {R : ℕ} (p : Fin R → ℝ) (u : ℝ) : ℕ :=
     classical
     exact (Finset.univ.filter (fun j : Fin R => cdf p j ≤ u)).card
 
-/-- For any probability vector summing to `1` and `u < 1`, `cdfCount p u < R` strictly (so the
-Python `.clamp(max=num_states - 1)` only guards `float32` rounding). -/
+/-- Over exact `ℝ`, for any probability vector summing to `1` and `u < 1`, `cdfCount p u < R` strictly.
+In `parallel_markov_chain` (`aiono/processes/_scan.py`), `cdf[..., -1] = 1.0` with `u ∈ [0, 1)` already
+keeps the count `< R` (making `.clamp(max=num_states - 1)` a defensive guard), while `float32` CDF
+rounding prior to a trailing zero-probability state can violate `cdfStep_ne_of_prob_eq_zero` at runtime. -/
 theorem cdfCount_lt_card {R : ℕ} (hR : 0 < R) {p : Fin R → ℝ} (hsum : ∑ j, p j = 1)
     {u : ℝ} (hu1 : u < 1) :
     cdfCount p u < R := by

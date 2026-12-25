@@ -116,14 +116,14 @@ theorem hillisSteele_clog_eq_seqPrefix {α : Type*} [Semigroup α] (xs : ℕ →
   have hpow : T ≤ 2 ^ Nat.clog 2 T := Nat.le_pow_clog (by omega : 1 < 2) T
   exact hillisSteele_eq_seqPrefix xs (lt_of_lt_of_le ht hpow)
 
-/-- `Fin T`-indexed wrapper around `hillisSteele_clog_eq_seqPrefix` (padding outside `t < T` with `default` via `t.val`). -/
+/-- `Fin T`-indexed wrapper around `hillisSteele_clog_eq_seqPrefix` (padding outside `t < T` with `pad`). -/
 theorem hillisSteele_fin_eq_seqPrefix {α : Type*} [Semigroup α] {T : ℕ}
     (xs : Fin T → α) (pad : α) (t : Fin T) :
     let ext : ℕ → α := fun i => if h : i < T then xs ⟨i, h⟩ else pad
     hillisSteele ext (Nat.clog 2 T) t.val = seqPrefix ext t.val :=
   hillisSteele_clog_eq_seqPrefix _ t.isLt
 
-/-- Both `seqPrefix` and `hillisSteele` are strictly causal: position `t` depends only on indices `s ≤ t`. -/
+/-- `hillisSteele` is strictly causal: position `t` depends only on indices `s ≤ t` (see `seqPrefix_congr` for `seqPrefix`). -/
 theorem hillisSteele_causal {α : Type*} [Semigroup α] {xs ys : ℕ → α} (k t : ℕ)
     (h : ∀ s, s ≤ t → xs s = ys s) :
     hillisSteele xs k t = hillisSteele ys k t := by

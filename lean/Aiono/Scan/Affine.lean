@@ -68,7 +68,7 @@ theorem hillisSteele_affine_eq_seq (a b : ℕ → ℝ) (y0 : ℝ) {T t : ℕ} (h
   rw [seqAffine_eq_seqRec]
   exact act_hillisSteele_clog_eq_seqRec AffineOp.eval AffineOp.eval_mul _ y0 ht
 
-/-- Absorbing `y0` into index `0` (`b'[0] = b[0] + a[0] * y0`, matching `blelloch_affine_scan` line 96). -/
+/-- Absorbing `y0` into index `0` (`b'[0] = b[0] + a[0] * y0`, matching `blelloch_affine_scan`'s initial-condition fold). -/
 def absorbAffineInit (a b : ℕ → ℝ) (y0 : ℝ) : ℕ → AffineOp
   | 0 => ⟨a 0, b 0 + a 0 * y0⟩
   | t + 1 => ⟨a (t + 1), b (t + 1)⟩
@@ -197,7 +197,7 @@ theorem ets_2x2_decouples (α_l φ α β : ℝ) (ε : ℕ → ℝ) (l0 b0 : ℝ)
       rw [ih1]
 
 /-- Parallel Hillis–Steele form of `ets_2x2_decouples`: the 2×2 matrix scan equals two 1D
-Hillis–Steele scalar affine scans (matching `AdditiveETSNode` lines 999–1012). -/
+Hillis–Steele scalar affine scans (matching `AdditiveETSNode.forward`). -/
 theorem hillisSteele_ets_2x2_eq_two_1d_scans (α_l φ α β : ℝ) (ε : ℕ → ℝ)
     {T t : ℕ} (ht : t < T) :
     let x0 : Fin 2 → ℝ := fun _ => 0
@@ -393,13 +393,23 @@ theorem stridedSeasonal_eq_seqSeasonal {p p_lo T K t : ℕ}
       omega
     simp [seqRec, seasonalResidueOps, stridedInit, hge, seqAffine, AffineOp.eval, ih]
 
-/-- Specialization matching `s_t = (1 - γ) * s_{t - p} + γ * ε_t`. -/
+/-- ETS specialization matching `AdditiveETSNode._sample_strided_seasonal` with independent
+damping `φ_s` and innovation weight `γ` (`s_t = φ_s * s_{t - p} + γ * ε_t`). -/
 theorem stridedSeasonal_ets_eq_seq {p p_lo T K t : ℕ}
+    (hp_lo : 0 < p_lo) (hle : p_lo ≤ p) (hstop : T ≤ p_lo * 2 ^ K) (ht : t < T)
+    (φ_s γ : ℝ) (ε sInit : ℕ → ℝ) :
+    stridedSeasonal p φ_s (fun s => γ * ε s) sInit K t =
+      seqSeasonal p (lt_of_lt_of_le hp_lo hle) φ_s (fun s => γ * ε s) sInit t :=
+  stridedSeasonal_eq_seqSeasonal hp_lo hle hstop ht φ_s (fun s => γ * ε s) sInit
+
+/-- Textbook specialization `s_t = (1 - γ) * s_{t - p} + γ * ε_t` (note: `AdditiveETSNode`
+samples `φ_s` independently of `γ`; use `stridedSeasonal_ets_eq_seq` for the runtime node). -/
+theorem stridedSeasonal_coupled_gamma_eq_seq {p p_lo T K t : ℕ}
     (hp_lo : 0 < p_lo) (hle : p_lo ≤ p) (hstop : T ≤ p_lo * 2 ^ K) (ht : t < T)
     (γ : ℝ) (ε sInit : ℕ → ℝ) :
     stridedSeasonal p (1 - γ) (fun s => γ * ε s) sInit K t =
       seqSeasonal p (lt_of_lt_of_le hp_lo hle) (1 - γ) (fun s => γ * ε s) sInit t :=
-  stridedSeasonal_eq_seqSeasonal hp_lo hle hstop ht (1 - γ) (fun s => γ * ε s) sInit
+  stridedSeasonal_ets_eq_seq hp_lo hle hstop ht (1 - γ) γ ε sInit
 
 /-! ### Causal zero-run envelope scan (`aiono/processes/long_range.py::_causal_envelope_scan_f64`) -/
 
@@ -560,23 +570,30 @@ theorem envelopeRun_chunk_invariant (effTail : ℕ) (ρ : ℝ) (u : ℕ → ℝ)
     simp only [envelopeRun]
     rw [ih]
 
-/-- Exact chunk-invariance of the two-pass `causalEnvelopeScan` for any `effTail`, split boundary
-`k < n`, offset `j < n - k`, and consistent carry `(zPrev > effTail → envPrev = 0)`.
-(Also holds without `hcons` due to the `expired_prev` guard; `hcons` is propagated to the split carry.) -/
-theorem causalEnvelopeScan_chunk_invariant (u : ℕ → ℝ) (ρ envPrev : ℝ) (zPrev effTail : ℕ)
-    {n k j : ℕ} (hkj : k + j < n) (_hcons : CarryConsistent effTail envPrev zPrev) :
+/-- `envelopeRun` preserves carry consistency across any prefix length `k : ℕ`. -/
+theorem envelopeRun_preserves_consistency (effTail : ℕ) (ρ : ℝ) (u : ℕ → ℝ)
+    (envPrev : ℝ) (zPrev : ℕ) (hcons : CarryConsistent effTail envPrev zPrev) (k : ℕ) :
     let carry := envelopeRun effTail ρ u envPrev zPrev k
-    CarryConsistent effTail carry.1 carry.2 ∧
-      causalEnvelopeScan u ρ envPrev zPrev effTail n (k + j) =
-        causalEnvelopeScan (fun s => u (k + s)) ρ carry.1 carry.2 effTail (n - k) j := by
-  constructor
-  · cases k with
-    | zero => exact _hcons
-    | succ k' => exact envStep_preserves_consistency _ _ _ _ _
-  · rw [causalEnvelopeScan_eq_envelopeRun u ρ envPrev zPrev effTail hkj]
-    rw [causalEnvelopeScan_eq_envelopeRun (fun s => u (k + s)) ρ _ _ effTail (by omega)]
-    have h := congrArg Prod.fst (envelopeRun_chunk_invariant effTail ρ u envPrev zPrev k (j + 1))
-    simpa [Nat.add_assoc] using h
+    CarryConsistent effTail carry.1 carry.2 := by
+  cases k with
+  | zero => exact hcons
+  | succ k' => exact envStep_preserves_consistency _ _ _ _ _
+
+/-- Exact chunk-invariance of the two-pass `causalEnvelopeScan` for any `effTail`, split boundary
+`k < n`, offset `j < n - k`, and any carry (iteration splits unconditionally; see
+`envStep_eq_hereOnly_of_consistent` for the equivalence between `expired_here` and
+`expired_prev ∨ expired_here` under consistent carries, and `envelopeRun_preserves_consistency`
+for propagating consistency to the split carry). -/
+theorem causalEnvelopeScan_chunk_invariant (u : ℕ → ℝ) (ρ envPrev : ℝ) (zPrev effTail : ℕ)
+    {n k j : ℕ} (hkj : k + j < n) :
+    let carry := envelopeRun effTail ρ u envPrev zPrev k
+    causalEnvelopeScan u ρ envPrev zPrev effTail n (k + j) =
+      causalEnvelopeScan (fun s => u (k + s)) ρ carry.1 carry.2 effTail (n - k) j := by
+  dsimp only
+  rw [causalEnvelopeScan_eq_envelopeRun u ρ envPrev zPrev effTail hkj]
+  rw [causalEnvelopeScan_eq_envelopeRun (fun s => u (k + s)) ρ _ _ effTail (by omega)]
+  have h := congrArg Prod.fst (envelopeRun_chunk_invariant effTail ρ u envPrev zPrev k (j + 1))
+  simpa [Nat.add_assoc] using h
 
 /-- Post-masking-only recurrence (the buggy pre-fix baseline): keeps unmasked `rawEnv` in the scan
 and zeros only the emitted output when `zHere > effTail`. -/

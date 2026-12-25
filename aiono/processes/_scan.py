@@ -301,6 +301,8 @@ def blelloch_reflected_affine_scan(
     Uses Hillis-Steele ``O(log T)`` parallel depth / ``O(T log T)`` work in
     ``float64`` (autocast disabled) with the exact associative 3-tuple map
     composition ``(a1, b1, c1) o (a2, b2, c2) = (a2*a1, a2*b1 + b2, max(a2*c1 + b2, c2))``.
+    Requires ``a_t >= 0`` (see ``lean/Aiono/Scan/Tropical.lean::reflectedAffine_neg_counterexample``);
+    for arbitrary signed ``a_t`` use ``blelloch_clamped_affine_scan``.
 
     Args:
         a: Non-negative multiplicative retention factors ``[..., T]``.
@@ -400,10 +402,17 @@ def blelloch_clamped_affine_scan(
     swapping ``(prev_lo, prev_hi)`` whenever ``curr_a < 0``.
 
     Note:
-        Exact mathematical equivalence holds over ``ℝ`` (for finite inputs with
-        ``lo_t <= hi_t``); sustained ``|a_t| > 1`` over very large ``T`` can
-        overflow ``a_cur`` in IEEE-754 ``float64``, which is a floating-point
-        limitation outside the exact real proof.
+        Inference-only (uses ``out=`` buffers; raises ``ValueError`` if autograd
+        is enabled and any input tracks gradients). Exact mathematical
+        equivalence holds over ``ℝ`` for finite inputs with ``lo_t <= hi_t``.
+        Over IEEE-754 ``float64``, well-conditioned / contractive slopes
+        (``∏ |a_s| << 2^53``) match the sequential recurrence closely, whereas
+        sustained expanding slopes (``|a_t| > 1``) can suffer catastrophic
+        cancellation before overflow (e.g., ``a=2, b=-1, lo=0, hi=2, y0=1`` loses
+        its unit offset at ``t=53`` while remaining finite) as well as overflow
+        to ``inf``/``NaN`` (e.g., ``a=2, b=0, lo=-1, hi=1`` hits ``inf * 0`` at
+        ``t=1023``). Non-finite inputs and non-finite final ``float64`` outputs
+        fail fast with ``ValueError``.
 
     Args:
         a: Signed multiplicative coefficients ``[..., T]`` (positive, zero, or negative).
@@ -457,18 +466,45 @@ def blelloch_clamped_affine_scan(
             raise TypeError(f"y0 must be a floating-point tensor, got {y0.dtype}.")
         out_dtype = torch.promote_types(out_dtype, y0.dtype)
 
+    if torch.is_grad_enabled() and (
+        a.requires_grad
+        or b.requires_grad
+        or lo.requires_grad
+        or hi.requires_grad
+        or (y0 is not None and y0.requires_grad)
+    ):
+        raise ValueError(
+            "blelloch_clamped_affine_scan is inference-only and does not support autograd; "
+            "run under torch.no_grad() or pass detached tensors."
+        )
+
     seq_len = int(a.shape[-1])
     if seq_len == 0:
         return torch.empty(a.shape, dtype=out_dtype, device=a.device)
 
     with torch.amp.autocast(device_type=_autocast_device_type(a.device), enabled=False):
-        a_cur = a.to(dtype=torch.float64).contiguous().clone()  # [..., T]
-        b_cur = b.to(dtype=torch.float64).contiguous().clone()  # [..., T]
-        lo_cur = lo.to(dtype=torch.float64).contiguous().clone()  # [..., T]
-        hi_cur = hi.to(dtype=torch.float64).contiguous().clone()  # [..., T]
+        a_cur = a.to(dtype=torch.float64, memory_format=torch.contiguous_format, copy=True)  # [..., T]
+        b_cur = b.to(dtype=torch.float64, memory_format=torch.contiguous_format, copy=True)  # [..., T]
+        lo_cur = lo.to(dtype=torch.float64, memory_format=torch.contiguous_format, copy=True)  # [..., T]
+        hi_cur = hi.to(dtype=torch.float64, memory_format=torch.contiguous_format, copy=True)  # [..., T]
+        y0_cur = None if y0 is None else y0.to(dtype=torch.float64)  # [...]
 
-        # Validate bound ordering once prior to the scan.
-        if bool((lo_cur > hi_cur).any().item()):
+        # Validate finiteness and bound ordering in a single host sync on the happy path
+        # (catches NaN/inf inputs, 0 * inf corruption, and lo > hi).
+        all_finite = (
+            torch.isfinite(a_cur).all()
+            & torch.isfinite(b_cur).all()
+            & torch.isfinite(lo_cur).all()
+            & torch.isfinite(hi_cur).all()
+        )
+        if y0_cur is not None:
+            all_finite = all_finite & torch.isfinite(y0_cur).all()
+        bounds_valid = (lo_cur <= hi_cur).all()
+        if not bool((all_finite & bounds_valid).item()):
+            if not bool(all_finite.item()):
+                raise ValueError(
+                    "blelloch_clamped_affine_scan requires finite inputs for a, b, lo, hi, and y0."
+                )
             raise ValueError("blelloch_clamped_affine_scan requires lo <= hi everywhere.")
 
         if seq_len > 1:
@@ -510,7 +546,13 @@ def blelloch_clamped_affine_scan(
 
         q0 = (
             torch.zeros((*a.shape[:-1], 1), dtype=torch.float64, device=a.device)
-            if y0 is None
-            else y0.to(dtype=torch.float64)[..., None]
+            if y0_cur is None
+            else y0_cur[..., None]
         )  # [..., 1]
-        return torch.clamp(a_cur * q0 + b_cur, min=lo_cur, max=hi_cur).to(dtype=out_dtype)
+        out_f64 = torch.clamp(a_cur * q0 + b_cur, min=lo_cur, max=hi_cur)  # [..., T]
+        if not bool(torch.isfinite(out_f64).all().item()):
+            raise ValueError(
+                "blelloch_clamped_affine_scan encountered non-finite output values "
+                "(likely float64 overflow from sustained |a_t| > 1)."
+            )
+        return out_f64.to(dtype=out_dtype)

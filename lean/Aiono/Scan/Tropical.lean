@@ -450,17 +450,17 @@ theorem queueState_nonneg (A S : ℕ → ℝ) {q0 : ℝ} (hq0 : 0 ≤ q0) (t : �
 
 /-- Service bounds: `0 ≤ served_t ≤ S_t` when `Q_0 ≥ 0`, `A_t ≥ 0`, and `S_t ≥ 0`. -/
 theorem fluidQueue_served_bounds (A S : ℕ → ℝ) {q0 : ℝ} (hq0 : 0 ≤ q0)
-    (hA : ∀ t, 0 ≤ A t) (hS : ∀ t, 0 ≤ S t) (t : ℕ) :
+    {t : ℕ} (hAt : 0 ≤ A t) (hSt : 0 ≤ S t) :
     0 ≤ queueServed A S q0 t ∧ queueServed A S q0 t ≤ S t := by
-  refine ⟨le_min (hS t) (add_nonneg (queueState_nonneg A S hq0 t) (hA t)), min_le_left _ _⟩
+  refine ⟨le_min hSt (add_nonneg (queueState_nonneg A S hq0 t) hAt), min_le_left _ _⟩
 
 /-- Utilization bounds: `served_t / S_t ∈ [0, 1]` for `S_t > 0`, and `served_t / (S_t + ε) ∈ [0, 1]`
 for any `ε ≥ 0` (matching `FluidQueueNode`'s `eps_div = 1e-8`). -/
 theorem fluidQueue_utilization_bounds (A S : ℕ → ℝ) {q0 : ℝ} (hq0 : 0 ≤ q0)
-    (hA : ∀ t, 0 ≤ A t) (hS : ∀ t, 0 ≤ S t) {t : ℕ} (hSt : 0 < S t) {ε : ℝ} (hε : 0 ≤ ε) :
+    {t : ℕ} (hAt : 0 ≤ A t) (hSt : 0 < S t) {ε : ℝ} (hε : 0 ≤ ε) :
     (0 ≤ queueServed A S q0 t / S t ∧ queueServed A S q0 t / S t ≤ 1) ∧
     (0 ≤ queueServed A S q0 t / (S t + ε) ∧ queueServed A S q0 t / (S t + ε) ≤ 1) := by
-  have ⟨hs0, hsle⟩ := fluidQueue_served_bounds A S hq0 hA hS t
+  have ⟨hs0, hsle⟩ := fluidQueue_served_bounds A S hq0 hAt hSt.le
   have hden : 0 < S t + ε := by linarith
   refine ⟨⟨div_nonneg hs0 hSt.le, (div_le_one hSt).2 hsle⟩,
     ⟨div_nonneg hs0 hden.le, (div_le_one hden).2 (by linarith)⟩⟩
