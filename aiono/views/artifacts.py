@@ -25,7 +25,7 @@ from ..core.samplers import (
 )
 from ..core.types import ChannelContract, LatentState, Observation, sanitize_category_codes
 from ..core.utils import utils_extract_process_meta, utils_invalidate_oracle_meta
-from ..processes._scan import _autocast_device_type
+from ..processes._scan import _autocast_device_type, parallel_markov_chain
 from ._signal import views_propagate_firewall_meta
 from .base import View
 
@@ -475,6 +475,8 @@ class DiscretizationView(View):
         freeze_length: SamplerLike[int] = 0,
         duty_period: int = 0,
         duty_cycle: float = 1.0,
+        duty_mode: Literal["periodic", "jittered_periodic", "markov_renewal"] = "periodic",
+        duty_jitter_frac: float = 0.25,
     ) -> None:
         super().__init__()
         if mode not in SUPPORTED_QUANT_MODES:
@@ -491,6 +493,13 @@ class DiscretizationView(View):
             raise ValueError(f"duty_period must be non-negative, got {duty_period}.")
         if not (0.0 < duty_cycle <= 1.0):
             raise ValueError(f"duty_cycle must lie in (0, 1], got {duty_cycle}.")
+        if duty_mode not in ("periodic", "jittered_periodic", "markov_renewal"):
+            raise ValueError(
+                f"Unsupported duty_mode {duty_mode!r}; "
+                "allowed=('periodic', 'jittered_periodic', 'markov_renewal')."
+            )
+        if not (0.0 <= float(duty_jitter_frac) < 1.0):
+            raise ValueError(f"duty_jitter_frac must lie in [0, 1), got {duty_jitter_frac}.")
 
         self.num_levels_sampler = sampler_from_value(num_levels, name="num_levels")
         self.staircase_stride_sampler = sampler_from_value(staircase_stride, name="staircase_stride")
@@ -507,6 +516,8 @@ class DiscretizationView(View):
         self.quantile_scale = float(quantile_scale)
         self.duty_period = duty_period
         self.duty_cycle = float(duty_cycle)
+        self.duty_mode = duty_mode
+        self.duty_jitter_frac = float(duty_jitter_frac)
 
     def _quantize_values(
         self,
@@ -757,10 +768,54 @@ class DiscretizationView(View):
                     else freeze_obs
                 )
 
-        # Causal periodic duty-cycle gating (exempt categorical channels so zeroing never creates code 0).
+        # Causal duty-cycle gating (exempt categorical channels so zeroing never creates code 0).
         if self.duty_period > 0:
-            on_len = max(1, int(round(self.duty_cycle * self.duty_period)))
-            active = (time_idx % self.duty_period) < on_len  # [1, 1, L]
+            if self.duty_cycle >= 1.0:
+                active = torch.ones((batch_size, channels, seq_len), dtype=torch.bool, device=device)
+            elif self.duty_mode == "periodic":
+                on_len = max(1, int(round(self.duty_cycle * self.duty_period)))
+                active = (time_idx % self.duty_period) < on_len  # [1, 1, L]
+            elif self.duty_mode == "jittered_periodic":
+                min_cycle = max(2, int(math.floor(self.duty_period * (1.0 - self.duty_jitter_frac))))
+                max_cycle = max(min_cycle, int(math.ceil(self.duty_period * (1.0 + self.duty_jitter_frac))))
+                num_cycles = math.ceil(seq_len / min_cycle) + 2
+                c_lens = torch.randint(
+                    min_cycle,
+                    max_cycle + 1,
+                    (batch_size, channels, num_cycles),
+                    generator=generator,
+                    device=device,
+                    dtype=torch.int64,
+                )  # [B, C, Nc]
+                c_ends = torch.cumsum(c_lens, dim=-1)  # [B, C, Nc]
+                c_starts = c_ends - c_lens  # [B, C, Nc]
+                c_on = torch.round(self.duty_cycle * c_lens.to(dtype=torch.float32)).to(
+                    dtype=torch.int64
+                ).clamp(min=1)
+                t_exp = time_idx.expand(batch_size, channels, seq_len).contiguous()
+                c_id = torch.searchsorted(c_ends, t_exp, right=True).clamp(max=num_cycles - 1)
+                my_start = torch.gather(c_starts, dim=-1, index=c_id)
+                my_on = torch.gather(c_on, dim=-1, index=c_id)
+                active = (t_exp - my_start) < my_on  # [B, C, L]
+            else:
+                # Exact stationary duty_cycle for all duty_period >= 1 and duty_cycle in (0, 1).
+                alpha_m = min(
+                    self.duty_cycle,
+                    1.0 - self.duty_cycle,
+                    1.0 / max(float(self.duty_period), 1.0),
+                )
+                stay_on = 1.0 - alpha_m / self.duty_cycle
+                stay_off = 1.0 - alpha_m / (1.0 - self.duty_cycle)
+                trans = torch.tensor(
+                    [[stay_off, 1.0 - stay_off], [1.0 - stay_on, stay_on]],
+                    dtype=torch.float32,
+                    device=device,
+                )[None, None, :, :].expand(batch_size, channels, 2, 2)
+                init_s = (
+                    torch.rand((batch_size, channels), generator=generator, device=device)
+                    < self.duty_cycle
+                ).to(dtype=torch.int64)
+                active = parallel_markov_chain(trans, init_s, seq_len, rng=generator) == 1  # [B, C, L]
             if cat_exempt is not None:
                 active = active | cat_exempt
             if out_obs is not None:
@@ -1086,6 +1141,38 @@ class VariatePermutationView(View):
                 y_out["channel_roles"] = torch.gather(
                     prev_roles, dim=1, index=perm.to(device=prev_roles.device)
                 )  # [B, C]
+        if "channel_root_family" in y_out:
+            root_fam = y_out["channel_root_family"]
+            if (
+                not isinstance(root_fam, torch.Tensor)
+                or root_fam.ndim != 2
+                or root_fam.shape[0] != batch_size
+            ):
+                raise ValueError(
+                    "y['channel_root_family'] must be a 2-D Tensor [B, C_root], "
+                    f"got {type(root_fam).__name__} with shape {getattr(root_fam, 'shape', None)}."
+                )
+            num_root = int(root_fam.shape[1])
+            if num_root == channels:
+                full_rf = root_fam
+            elif num_root < channels:
+                full_rf = torch.full(
+                    (batch_size, channels), -1, dtype=root_fam.dtype, device=root_fam.device
+                )
+                full_rf[:, :num_root] = root_fam
+            else:
+                raise ValueError(
+                    f"y['channel_root_family'] width {num_root} exceeds C={channels}."
+                )
+            if contract is not None:
+                full_rf = torch.where(
+                    contract.channel_mask.to(device=full_rf.device),
+                    full_rf,
+                    torch.full_like(full_rf, -1),
+                )
+            y_out["channel_root_family"] = torch.gather(
+                full_rf, dim=1, index=perm.to(device=full_rf.device)
+            )  # [B, C]
 
         prev_views = input_state.meta.get("views")
         prior_perm_count = 0

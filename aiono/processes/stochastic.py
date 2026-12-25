@@ -59,7 +59,8 @@ SUPPORTED_HEAVY_TAILS: tuple[str, ...] = (
     "intermittent",
 )
 SUPPORTED_STEP_MODES: tuple[str, ...] = ("step", "ramp", "plateau", "sigmoid")
-SUPPORTED_WAVE_MODES: tuple[str, ...] = ("sawtooth", "square", "triangle", "rhythm_mix")
+DEFAULT_WAVE_MODES: tuple[str, ...] = ("sawtooth", "square", "triangle", "rhythm_mix")
+SUPPORTED_WAVE_MODES: tuple[str, ...] = DEFAULT_WAVE_MODES + ("polyrhythm", "am_fm")
 
 
 def _sample_standardized_student_t(
@@ -110,6 +111,12 @@ class FFTArmaNode(ProcessNode):
         seasonal_coeff_range: tuple[float, float] = (0.2, 0.75),
         seasonal_period_range: tuple[int, int] | None = None,
         diff_prob: float = 0.0,
+        frac_diff_prob: float = 0.0,
+        frac_diff_d_range: tuple[float, float] = (0.05, 0.90),
+        real_pole_prob: float = 0.0,
+        real_pole_range: tuple[float, float] = (-0.92, 0.95),
+        seasonal_ma_prob: float = 0.0,
+        seasonal_ma_coeff_range: tuple[float, float] = (-0.6, 0.6),
         fft_oversample: int = 2,
         out_key: str = "latent",
         contract_out_key: str | None = "channel_contract",
@@ -133,8 +140,32 @@ class FFTArmaNode(ProcessNode):
             raise ValueError(
                 f"seasonal_coeff_range must lie strictly inside (-0.95, 0.95), got {seasonal_coeff_range}."
             )
-        if not (0.0 <= float(seasonal_prob) <= 1.0) or not (0.0 <= float(diff_prob) <= 1.0):
-            raise ValueError("seasonal_prob and diff_prob must lie in [0, 1].")
+        for prob_name, prob_val in (
+            ("seasonal_prob", seasonal_prob),
+            ("diff_prob", diff_prob),
+            ("frac_diff_prob", frac_diff_prob),
+            ("real_pole_prob", real_pole_prob),
+            ("seasonal_ma_prob", seasonal_ma_prob),
+        ):
+            if not (0.0 <= float(prob_val) <= 1.0):
+                raise ValueError(f"{prob_name} must lie in [0, 1], got {prob_val}.")
+        fd_lo, fd_hi = validate_range(frac_diff_d_range, name="frac_diff_d_range", positive=True)
+        if fd_hi >= 1.0:
+            raise ValueError(
+                f"frac_diff_d_range must lie strictly inside (0, 1), got {frac_diff_d_range}."
+            )
+        rp_lo, rp_hi = validate_range(real_pole_range, name="real_pole_range", positive=False)
+        if rp_lo <= -1.0 or rp_hi >= 1.0:
+            raise ValueError(
+                f"real_pole_range must lie strictly inside (-1, 1), got {real_pole_range}."
+            )
+        sma_lo, sma_hi = validate_range(
+            seasonal_ma_coeff_range, name="seasonal_ma_coeff_range", positive=False
+        )
+        if sma_lo <= -1.0 or sma_hi >= 1.0:
+            raise ValueError(
+                f"seasonal_ma_coeff_range must lie strictly inside (-1, 1), got {seasonal_ma_coeff_range}."
+            )
         if seasonal_period_range is None:
             max_period = max(4, min(64, seq_len // 4))
             period_bounds = (4, max_period)
@@ -155,6 +186,12 @@ class FFTArmaNode(ProcessNode):
         self.seasonal_coeff_range = (s_low, s_high)
         self.seasonal_period_range = period_bounds
         self.diff_prob = float(diff_prob)
+        self.frac_diff_prob = float(frac_diff_prob)
+        self.frac_diff_d_range = (fd_lo, fd_hi)
+        self.real_pole_prob = float(real_pole_prob)
+        self.real_pole_range = (rp_lo, rp_hi)
+        self.seasonal_ma_prob = float(seasonal_ma_prob)
+        self.seasonal_ma_coeff_range = (sma_lo, sma_hi)
         self.fft_len = next_7_smooth(max(fft_oversample * total_len, 64))
         self.out_key = out_key
         self.contract_out_key = contract_out_key
@@ -253,7 +290,79 @@ class FFTArmaNode(ProcessNode):
                 cur = cur_ma
                 ir_accum = ir_ma
 
-            # Exact analytical causal IR norm (zero whole-window standardization!).
+            extra_arma_meta: dict[str, Any] = {}
+            if self.real_pole_prob > 0.0:
+                pole_on = torch.rand(shape_bc, generator=rng, device=device) < self.real_pole_prob  # [B, C]
+                pole_phi = (
+                    sample_uniform_range(self.real_pole_range, shape_bc, rng=rng, device=device)
+                    * pole_on.to(dtype=torch.float32)
+                )  # [B, C]
+                pole_a = pole_phi[:, :, None].expand(shape_bcl)  # [B, C, H + L]
+                cur = blelloch_affine_scan(pole_a, cur, use_float64=True)
+                ir_accum = blelloch_affine_scan(pole_a, ir_accum, use_float64=True)
+                extra_arma_meta["real_pole_phi"] = pole_phi
+
+            if self.seasonal_ma_prob > 0.0:
+                sma_on = torch.rand(shape_bc, generator=rng, device=device) < self.seasonal_ma_prob  # [B, C]
+                sma_coeff = (
+                    sample_uniform_range(
+                        self.seasonal_ma_coeff_range, shape_bc, rng=rng, device=device
+                    )
+                    * sma_on.to(dtype=torch.float32)
+                )  # [B, C]
+                t_idx_i64 = self.time_idx.to(device=device, dtype=torch.int64)[None, None, :]  # [1, 1, H + L]
+                lag_pos = t_idx_i64 - s_period  # [B, C, H + L]
+                valid_lag = lag_pos >= 0  # [B, C, H + L]
+                safe_lag = lag_pos.clamp(min=0)  # [B, C, H + L]
+                cur_shift = torch.where(
+                    valid_lag, torch.gather(cur, dim=-1, index=safe_lag), torch.zeros_like(cur)
+                )
+                ir_shift = torch.where(
+                    valid_lag,
+                    torch.gather(ir_accum, dim=-1, index=safe_lag),
+                    torch.zeros_like(ir_accum),
+                )
+                cur = cur + sma_coeff[:, :, None] * cur_shift
+                ir_accum = ir_accum + sma_coeff[:, :, None] * ir_shift
+                extra_arma_meta["seasonal_ma_coeff"] = sma_coeff
+
+            frac_on: torch.Tensor | None = None
+            if self.frac_diff_prob > 0.0:
+                frac_on = (
+                    torch.rand(shape_bc, generator=rng, device=device) < self.frac_diff_prob
+                )  # [B, C]
+                frac_d = sample_uniform_range(
+                    self.frac_diff_d_range, shape_bc, rng=rng, device=device
+                )  # [B, C]
+                # Guard inactive entries away from 0 to avoid lgamma(0) -> NaN.
+                d_safe = torch.where(
+                    frac_on, frac_d, torch.full_like(frac_d, 0.5)
+                ).to(dtype=torch.float64)[:, :, None]  # [B, C, 1]
+                k_f64 = self.time_idx.to(device=device, dtype=torch.float64)[None, None, :]  # [1, 1, H + L]
+                h_frac = torch.exp(
+                    torch.lgamma(k_f64 + d_safe) - torch.lgamma(d_safe) - torch.lgamma(k_f64 + 1.0)
+                )  # [B, C, H + L]
+                h_frac[:, :, 0] = 1.0
+                hf_fft = torch.fft.rfft(h_frac, n=self.fft_len, dim=-1)  # [B, C, F]
+                cur_frac = torch.fft.irfft(
+                    torch.fft.rfft(cur.to(dtype=torch.float64), n=self.fft_len, dim=-1) * hf_fft,
+                    n=self.fft_len,
+                    dim=-1,
+                )[:, :, : self.total_len].to(dtype=torch.float32)
+                ir_frac = torch.fft.irfft(
+                    torch.fft.rfft(ir_accum.to(dtype=torch.float64), n=self.fft_len, dim=-1)
+                    * hf_fft,
+                    n=self.fft_len,
+                    dim=-1,
+                )[:, :, : self.total_len].to(dtype=torch.float32)
+                cur = torch.where(frac_on[:, :, None], cur_frac, cur)
+                ir_accum = torch.where(frac_on[:, :, None], ir_frac, ir_accum)
+                extra_arma_meta["frac_diff_active"] = frac_on
+                extra_arma_meta["frac_diff_d"] = torch.where(
+                    frac_on, frac_d, torch.zeros_like(frac_d)
+                )
+
+            # Single unified finite-horizon causal IR norm across all enabled factors.
             ir_norm = ir_accum.square().sum(dim=-1, keepdim=True).sqrt().clamp(min=1e-6)  # [B, C, 1]
             signal = cur / ir_norm  # [B, C, H + L]
 
@@ -261,6 +370,8 @@ class FFTArmaNode(ProcessNode):
                 integrate_mask = (
                     torch.rand(shape_bc, generator=rng, device=device) < self.diff_prob
                 )  # [B, C]
+                if frac_on is not None:
+                    integrate_mask = integrate_mask & ~frac_on
                 integrated = torch.cumsum(signal, dim=-1) / math.sqrt(float(max(self.seq_len, 1)))  # [B, C, H + L]
                 signal = torch.where(integrate_mask[:, :, None], integrated, signal)
 
@@ -270,17 +381,15 @@ class FFTArmaNode(ProcessNode):
             out_key=self.out_key,
             contract_out_key=self.contract_out_key,
         )
-        record_tier1_meta(
-            state,
-            node_key=self.node_name,
-            payload={
-                "ar_pairs": self.ar_pairs,
-                "ma_order": self.ma_order,
-                "seasonal_period": s_period.squeeze(-1),
-                "history_len": self.history_len,
-                "seq_len": self.seq_len,
-            },
-        )
+        arma_payload: dict[str, Any] = {
+            "ar_pairs": self.ar_pairs,
+            "ma_order": self.ma_order,
+            "seasonal_period": s_period.squeeze(-1),
+            "history_len": self.history_len,
+            "seq_len": self.seq_len,
+        }
+        arma_payload.update(extra_arma_meta)
+        record_tier1_meta(state, node_key=self.node_name, payload=arma_payload)
         return state
 
 
@@ -760,6 +869,10 @@ class AdditiveETSNode(ProcessNode):
         gamma_range: tuple[float, float] = (0.02, 0.2),
         damping_range: tuple[float, float] = (0.85, 0.98),
         seasonal_damping_range: tuple[float, float] = (0.88, 0.99),
+        secondary_seasonal_period_range: tuple[int, int] | None = None,
+        secondary_gamma_range: tuple[float, float] = (0.02, 0.20),
+        multiplicative_prob: float = 0.0,
+        log_clamp_abs: float = 4.0,
         out_key: str = "latent",
         contract_out_key: str | None = "channel_contract",
         node_name: str = "AdditiveETSNode",
@@ -768,30 +881,51 @@ class AdditiveETSNode(ProcessNode):
         total_len = validate_tier1_dims(seq_len=seq_len, history_len=history_len, channels=channels)
         if seasonal_period < 2:
             raise ValueError(f"seasonal_period must be >= 2, got {seasonal_period}.")
-        if seasonal_period_range is not None:
-            if len(seasonal_period_range) != 2:
-                raise ValueError(
-                    f"seasonal_period_range must be a 2-tuple (low, high), got {seasonal_period_range!r}."
-                )
-            p_lo, p_hi = seasonal_period_range
-            if isinstance(p_lo, bool) or isinstance(p_hi, bool) or not isinstance(p_lo, int) or not isinstance(p_hi, int):
-                raise TypeError("seasonal_period_range entries must be ints.")
+
+        def _validate_period_range(
+            raw_range: tuple[int, int] | None, *, name: str
+        ) -> tuple[int, int] | None:
+            if raw_range is None:
+                return None
+            if len(raw_range) != 2:
+                raise ValueError(f"{name} must be a 2-tuple (low, high), got {raw_range!r}.")
+            p_lo, p_hi = raw_range
+            if (
+                isinstance(p_lo, bool)
+                or isinstance(p_hi, bool)
+                or not isinstance(p_lo, int)
+                or not isinstance(p_hi, int)
+            ):
+                raise TypeError(f"{name} entries must be ints.")
             if p_lo < 2 or p_hi < p_lo:
-                raise ValueError(
-                    f"seasonal_period_range must satisfy 2 <= low <= high, got {seasonal_period_range!r}."
-                )
-            resolved_period_range: tuple[int, int] | None = (p_lo, p_hi)
-        else:
-            resolved_period_range = None
+                raise ValueError(f"{name} must satisfy 2 <= low <= high, got {raw_range!r}.")
+            return (p_lo, p_hi)
+
+        resolved_period_range = _validate_period_range(
+            seasonal_period_range, name="seasonal_period_range"
+        )
+        resolved_secondary_range = _validate_period_range(
+            secondary_seasonal_period_range, name="secondary_seasonal_period_range"
+        )
+        if not (0.0 <= float(multiplicative_prob) <= 1.0):
+            raise ValueError(
+                f"multiplicative_prob must lie in [0, 1], got {multiplicative_prob}."
+            )
+        if float(log_clamp_abs) <= 0.0 or not math.isfinite(float(log_clamp_abs)):
+            raise ValueError(f"log_clamp_abs must be finite and positive, got {log_clamp_abs}.")
         self.seq_len = seq_len
         self.history_len = history_len
         self.total_len = total_len
         self.channels = channels
         self.seasonal_period = seasonal_period
         self.seasonal_period_range = resolved_period_range
+        self.secondary_seasonal_period_range = resolved_secondary_range
         self.alpha_range = validate_range(alpha_range, name="alpha_range", positive=True)
         self.beta_range = validate_range(beta_range, name="beta_range", positive=True)
         self.gamma_range = validate_range(gamma_range, name="gamma_range", positive=True)
+        self.secondary_gamma_range = validate_range(
+            secondary_gamma_range, name="secondary_gamma_range", positive=True
+        )
         d_low, d_high = validate_range(damping_range, name="damping_range", positive=True)
         sd_low, sd_high = validate_range(
             seasonal_damping_range, name="seasonal_damping_range", positive=True
@@ -800,9 +934,47 @@ class AdditiveETSNode(ProcessNode):
             raise ValueError("damping_range and seasonal_damping_range high must be < 1.0.")
         self.damping_range = (d_low, d_high)
         self.seasonal_damping_range = (sd_low, sd_high)
+        self.multiplicative_prob = float(multiplicative_prob)
+        self.log_clamp_abs = float(log_clamp_abs)
         self.out_key = out_key
         self.contract_out_key = contract_out_key
         self.node_name = node_name
+
+    def _sample_strided_seasonal(
+        self,
+        *,
+        period_range: tuple[int, int],
+        gamma: torch.Tensor,
+        phi_s: torch.Tensor,
+        eps_s: torch.Tensor,
+        shape_bc: tuple[int, int],
+        shape_bcl: tuple[int, int, int],
+        rng: torch.Generator,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Exact strided doubling scan for per-(b, c) seasonal periods."""
+        p_lo, p_hi = period_range
+        periods = torch.randint(
+            p_lo, p_hi + 1, shape_bc, generator=rng, device=device, dtype=torch.int64
+        )  # [B, C]
+        s_init_full = torch.randn(shape_bcl, generator=rng, device=device) * 0.5  # [B, C, H + L]
+        t_idx = torch.arange(self.total_len, device=device, dtype=torch.int64)[None, None, :]  # [1, 1, H + L]
+        u_in = gamma[:, :, None] * eps_s  # [B, C, H + L]
+        seasonal = torch.where(
+            t_idx < periods[:, :, None],
+            phi_s[:, :, None] * s_init_full + u_in,
+            u_in,
+        )  # [B, C, H + L]
+        shift_step = 0
+        while (p_lo << shift_step) < self.total_len:
+            lag = (periods << shift_step)[:, :, None]  # [B, C, 1]
+            has_prev = t_idx >= lag  # [B, C, H + L]
+            src_idx = (t_idx - lag).clamp(min=0)  # [B, C, H + L]
+            prev_val = torch.gather(seasonal, dim=-1, index=src_idx)  # [B, C, H + L]
+            a_pow = phi_s.pow(float(1 << shift_step))[:, :, None]  # [B, C, 1]
+            seasonal = torch.where(has_prev, seasonal + a_pow * prev_val, seasonal)
+            shift_step += 1
+        return seasonal, periods
 
     @_fp32_no_autocast
     def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
@@ -855,49 +1027,64 @@ class AdditiveETSNode(ProcessNode):
             ]  # [B, C, H + L]
             recorded_period: int | torch.Tensor = period
         else:
-            # Exact strided doubling scan for per-(b, c) seasonal periods m:
-            # O(B * C * T * log(T / m_min)) work, O(B * C * T) memory, O(log(T / m_min)) depth.
-            p_lo, p_hi = self.seasonal_period_range
-            m = torch.randint(
-                p_lo, p_hi + 1, shape_bc, generator=rng, device=device, dtype=torch.int64
-            )  # [B, C]
-            s_init_full = torch.randn(shape_bcl, generator=rng, device=device) * 0.5  # [B, C, H + L]
-            t_idx = torch.arange(self.total_len, device=device, dtype=torch.int64)[None, None, :]  # [1, 1, H + L]
-            u_in = gamma[:, :, None] * eps_s  # [B, C, H + L]
-            seasonal = torch.where(
-                t_idx < m[:, :, None],
-                phi_s[:, :, None] * s_init_full + u_in,
-                u_in,
-            )  # [B, C, H + L]
-            shift_step = 0
-            while (p_lo << shift_step) < self.total_len:
-                lag = (m << shift_step)[:, :, None]  # [B, C, 1]
-                has_prev = t_idx >= lag  # [B, C, H + L]
-                src_idx = (t_idx - lag).clamp(min=0)  # [B, C, H + L]
-                prev_val = torch.gather(seasonal, dim=-1, index=src_idx)  # [B, C, H + L]
-                a_pow = phi_s.pow(float(1 << shift_step))[:, :, None]  # [B, C, 1]
-                seasonal = torch.where(has_prev, seasonal + a_pow * prev_val, seasonal)
-                shift_step += 1
-            recorded_period = m
+            seasonal, recorded_period = self._sample_strided_seasonal(
+                period_range=self.seasonal_period_range,
+                gamma=gamma,
+                phi_s=phi_s,
+                eps_s=eps_s,
+                shape_bc=shape_bc,
+                shape_bcl=shape_bcl,
+                rng=rng,
+                device=device,
+            )
 
-        signal = level + seasonal + 0.3 * eps  # [B, C, H + L]
+        extra_ets_meta: dict[str, Any] = {}
+        if self.secondary_seasonal_period_range is not None:
+            gamma2 = sample_uniform_range(
+                self.secondary_gamma_range, shape_bc, rng=rng, device=device
+            )  # [B, C]
+            eps_s2 = torch.randn(shape_bcl, generator=rng, device=device, dtype=torch.float32)  # [B, C, H + L]
+            seasonal2, period2 = self._sample_strided_seasonal(
+                period_range=self.secondary_seasonal_period_range,
+                gamma=gamma2,
+                phi_s=phi_s,
+                eps_s=eps_s2,
+                shape_bc=shape_bc,
+                shape_bcl=shape_bcl,
+                rng=rng,
+                device=device,
+            )
+            seasonal = seasonal + seasonal2
+            extra_ets_meta["secondary_gamma"] = gamma2
+            extra_ets_meta["secondary_seasonal_period"] = period2
+
+        # Note: level already integrates phi * prev_trend, so never double-add trend.
+        add_signal = level + seasonal + 0.3 * eps  # [B, C, H + L]
+        if self.multiplicative_prob > 0.0:
+            mult_on = (
+                torch.rand(shape_bc, generator=rng, device=device) < self.multiplicative_prob
+            )  # [B, C]
+            log_mult = torch.exp(add_signal.clamp(-self.log_clamp_abs, self.log_clamp_abs))
+            signal = torch.where(mult_on[:, :, None], log_mult, add_signal)
+            extra_ets_meta["multiplicative_active"] = mult_on
+        else:
+            signal = add_signal
+
         emit_root_outputs(
             state,
             latent=signal,
             out_key=self.out_key,
             contract_out_key=self.contract_out_key,
         )
-        record_tier1_meta(
-            state,
-            node_key=self.node_name,
-            payload={
-                "alpha": alpha,
-                "beta": beta,
-                "gamma": gamma,
-                "phi": phi,
-                "seasonal_period": recorded_period,
-            },
-        )
+        ets_payload: dict[str, Any] = {
+            "alpha": alpha,
+            "beta": beta,
+            "gamma": gamma,
+            "phi": phi,
+            "seasonal_period": recorded_period,
+        }
+        ets_payload.update(extra_ets_meta)
+        record_tier1_meta(state, node_key=self.node_name, payload=ets_payload)
         return state
 
 
@@ -1518,7 +1705,7 @@ class NonSinusoidalWaveNode(ProcessNode):
         seq_len: int,
         history_len: int = 0,
         channels: int = 1,
-        modes: Sequence[str] = SUPPORTED_WAVE_MODES,
+        modes: Sequence[str] = DEFAULT_WAVE_MODES,
         period_range: tuple[float, float] = (12.0, 96.0),
         duty_range: tuple[float, float] = (0.15, 0.85),
         amplitude_range: tuple[float, float] = (0.6, 1.4),
@@ -1614,6 +1801,56 @@ class NonSinusoidalWaveNode(ProcessNode):
             )
             env = 0.55 + 0.45 * mod_sin
             draw = env * (0.7 * torch.sin(carrier_phase) + 0.3 * torch.sin(carrier2_phase))
+            signal = torch.where((mode_ids == idx)[:, :, None], draw, signal)
+
+        if "polyrhythm" in self.modes:
+            idx = self.modes.index("polyrhythm")
+            ratio = sample_uniform_range((1.25, 3.75), shape_bc, rng=rng, device=device)[:, :, None]  # [B, C, 1]
+            p2_f64 = p_f64 * ratio.to(dtype=torch.float64)  # [B, C, 1] (strictly distinct period)
+            ph2_f64 = sample_uniform_range((0.0, 1.0), shape_bc, rng=rng, device=device).to(
+                dtype=torch.float64
+            )[:, :, None]  # [B, C, 1]
+            frac2 = torch.remainder(t_f64 / p2_f64 + ph2_f64, 1.0).to(dtype=torch.float32).clamp(
+                min=0.0, max=fp32_below_one
+            )
+            mix_w = sample_uniform_range((0.35, 0.65), shape_bc, rng=rng, device=device)[:, :, None]
+            wave1 = torch.sin((2.0 * math.pi * frac_f64).to(dtype=torch.float32))
+            wave2 = 4.0 * torch.abs(frac2 - 0.5) - 1.0
+            draw = mix_w * wave1 + (1.0 - mix_w) * wave2
+            signal = torch.where((mode_ids == idx)[:, :, None], draw, signal)
+
+        if "am_fm" in self.modes:
+            idx = self.modes.index("am_fm")
+            fm_period_f64 = p_f64 * sample_uniform_range(
+                (2.5, 6.0), shape_bc, rng=rng, device=device
+            ).to(dtype=torch.float64)[:, :, None]
+            fm_phase_f64 = sample_uniform_range((0.0, 1.0), shape_bc, rng=rng, device=device).to(
+                dtype=torch.float64
+            )[:, :, None]
+            # Keep fm_depth < 1 so instantaneous frequency f_t stays strictly positive.
+            fm_depth = sample_uniform_range((0.1, 0.45), shape_bc, rng=rng, device=device).to(
+                dtype=torch.float64
+            )[:, :, None]
+            am_period_f64 = p_f64 * sample_uniform_range(
+                (3.0, 8.0), shape_bc, rng=rng, device=device
+            ).to(dtype=torch.float64)[:, :, None]
+            am_phase_f64 = sample_uniform_range((0.0, 1.0), shape_bc, rng=rng, device=device).to(
+                dtype=torch.float64
+            )[:, :, None]
+            am_depth = sample_uniform_range((0.2, 0.7), shape_bc, rng=rng, device=device)[:, :, None]
+
+            mod_angle = 2.0 * math.pi * torch.remainder(t_f64 / fm_period_f64 + fm_phase_f64, 1.0)
+            inst_freq = (1.0 / p_f64) * (1.0 + fm_depth * torch.sin(mod_angle))  # [B, C, H + L] > 0
+            # Exclusive prefix integral in float64 modulo 1.0.
+            cum_phase = torch.remainder(
+                torch.cumsum(inst_freq, dim=-1) - inst_freq + ph0_f64,
+                1.0,
+            )  # [B, C, H + L]
+            am_angle = (
+                2.0 * math.pi * torch.remainder(t_f64 / am_period_f64 + am_phase_f64, 1.0)
+            ).to(dtype=torch.float32)
+            env = 1.0 + am_depth * torch.sin(am_angle)
+            draw = env * torch.sin((2.0 * math.pi * cum_phase).to(dtype=torch.float32))
             signal = torch.where((mode_ids == idx)[:, :, None], draw, signal)
 
         signal = signal * amp  # [B, C, H + L]

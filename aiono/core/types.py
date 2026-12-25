@@ -1076,6 +1076,17 @@ _BATCH_SCALAR_SAMPLE_KEYS: frozenset[str] = frozenset(
     }
 )
 _STATIC_VIEW_TENSOR_KEYS: frozenset[str] = frozenset({"A0"})
+UPSTREAM_TARGET_COUPLING_KEYS: tuple[str, ...] = (
+    "causal_dag",
+    "functional_coupling",
+    "linear_coupling",
+    "regime_coupling",
+    "cointegration",
+    "cointegration_root",
+    "kernel_coupling",
+    "fluid_queue_coupled",
+)
+
 _BATCH_LEADING_PROCESS_DICT_KEYS: frozenset[str] = frozenset(
     {
         "calendar_timeline",
@@ -1083,6 +1094,14 @@ _BATCH_LEADING_PROCESS_DICT_KEYS: frozenset[str] = frozenset(
         "covariate_effects",
         "covariate_forecast",
         "covariate_drivers",
+        "_covariate_link_state_by_key",
+        "_covariate_driver_meta_by_key",
+        "_covariate_roles_by_key",
+        "_calendar_exempt_cov_mask_by_key",
+        "_effects_forecast_meta_by_key",
+        "_forecast_noised_mask_by_key",
+        "_forecast_exact_evicted_rows_by_key",
+        "_fq_kf_authority_by_contract",
         "enabled",
         "tier1_params",
         "variable_channel_count",
@@ -1092,6 +1111,14 @@ _BATCH_LEADING_PROCESS_DICT_KEYS: frozenset[str] = frozenset(
         "functional_coupling",
         "linear_coupling",
         "regime_coupling",
+        "kernel_coupling",
+        "per_channel_root_mixture",
+        "root_dirichlet_mixup",
+        "fluid_queue",
+        "fluid_queue_coupled",
+        "intermittent_demand",
+        "forecast_pfn",
+        "post_coupling_roles",
     }
 )
 
@@ -1399,9 +1426,14 @@ def _rebase_packed_mixtures(
                     "shard_provenance",
                 ):
                     continue
-                rebased_payload[p_key] = _slice_nested_batch_tensors(
+                sliced_p = _slice_nested_batch_tensors(
                     p_val, _fam_idx, orig_b_k, clone_tensors=clone_tensors
                 )
+                if p_key == "covariate_roles" and isinstance(sliced_p, dict) and "uncoupled_calendar_channels" in sliced_p:
+                    nested_pool.setdefault("covariate_roles", {})["uncoupled_calendar_channels"] = sliced_p.pop(
+                        "uncoupled_calendar_channels"
+                    )
+                rebased_payload[p_key] = sliced_p
             if nested_pool:
                 rebased_payload["pool"] = nested_pool
             new_fam_meta[fam_name] = rebased_payload
@@ -1487,9 +1519,26 @@ def _slice_process_meta(
                 ] = stale_summary
             out[key] = sliced_roles
         elif key in _BATCH_LEADING_PROCESS_DICT_KEYS and isinstance(val, dict):
-            out[key] = _slice_nested_batch_tensors(
-                val, idx_for_device, batch_size, clone_tensors=clone_tensors
-            )
+            if key == "_covariate_roles_by_key":
+                sliced_by_key: dict[str, Any] = {}
+                for rk, rv in val.items():
+                    if isinstance(rv, dict):
+                        sliced_rv = _slice_nested_batch_tensors(
+                            rv, idx_for_device, batch_size, clone_tensors=clone_tensors
+                        )
+                        if "uncoupled_calendar_channels" in sliced_rv:
+                            stale_summary = sliced_rv.pop("uncoupled_calendar_channels")
+                            pool_scoped.setdefault("_covariate_roles_by_key", {}).setdefault(
+                                rk, {}
+                            )["uncoupled_calendar_channels"] = stale_summary
+                        sliced_by_key[rk] = sliced_rv
+                    else:
+                        sliced_by_key[rk] = _clone_tensors_only(rv) if clone_tensors else rv
+                out[key] = sliced_by_key
+            else:
+                out[key] = _slice_nested_batch_tensors(
+                    val, idx_for_device, batch_size, clone_tensors=clone_tensors
+                )
         else:
             out[key] = _clone_tensors_only(val) if clone_tensors else val
 

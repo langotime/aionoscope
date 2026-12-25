@@ -930,7 +930,213 @@ def test_cuda_phase6b_calendar_categorical_and_grouped_adapter() -> None:
     assert torch.isfinite(amp_st.data["latent"]).all()
 
 
+def test_phase6c_cuda_smoke_and_causality() -> None:
+    """CUDA smoke, determinism, bit-exact causality, and SuperBatchPool parity for Phase 6C."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is not available.")
 
+    from aiono import (
+        AdditiveETSNode,
+        CausalKernelCouplingNode,
+        CausalLaggedSCMNode,
+        CausalTimeWarpView,
+        ChannelContract,
+        CovariateDropoutView,
+        DenseLatentView,
+        DiscretizationView,
+        EXTENDED_GP_KERNELS,
+        FFTArmaNode,
+        FluidQueueNode,
+        ForecastPFNNode,
+        HistoryCropNode,
+        IntermittentDemandNode,
+        LeadingHistoryPadView,
+        NonSinusoidalWaveNode,
+        Observation,
+        ObservationLinkView,
+        PatchMaskingView,
+        PerChannelRootMixtureNode,
+        PostCouplingRolePlanner,
+        PrefixCensorAmpModView,
+        ProcessGraph,
+        ProcessState,
+        RandomCausalFilterView,
+        RootDirichletMixupNode,
+        SpectralGPNode,
+        SuperBatchPool,
+        SynthPipeline,
+        ViewChain,
+    )
+    from aiono.processes._scan import blelloch_lindley_scan, blelloch_reflected_affine_scan
+    from tests.test_causality_harness import assert_causal_operator
 
+    device = torch.device("cuda:0")
 
+    # 1. Parallel tropical and reflected affine scans match serial fp64 references on CUDA.
+    gen = torch.Generator(device=device).manual_seed(601)
+    delta = torch.randn((4, 3, 128), generator=gen, device=device, dtype=torch.float64)
+    y0 = torch.rand((4, 3), generator=gen, device=device, dtype=torch.float64)
+    q_par = blelloch_lindley_scan(delta, y0=y0)
+    q_ref = torch.empty_like(q_par)
+    cur = y0.clone()
+    for t in range(128):
+        cur = torch.maximum(cur + delta[..., t], torch.zeros_like(cur))
+        q_ref[..., t] = cur
+    assert torch.allclose(q_par, q_ref, atol=1e-11, rtol=1e-11)
 
+    a_r = torch.rand((4, 3, 128), generator=gen, device=device, dtype=torch.float64) * 0.95
+    b_r = torch.randn((4, 3, 128), generator=gen, device=device, dtype=torch.float64)
+    r_par = blelloch_reflected_affine_scan(a_r, b_r, y0=y0)
+    r_ref = torch.empty_like(r_par)
+    cur_r = y0.clone()
+    for t in range(128):
+        cur_r = torch.maximum(a_r[..., t] * cur_r + b_r[..., t], torch.zeros_like(cur_r))
+        r_ref[..., t] = cur_r
+    assert torch.allclose(r_par, r_ref, atol=1e-11, rtol=1e-11)
+
+    # 2. Extended & dedicated Tier-1 roots on CUDA under bf16 autocast.
+    def _st(b: int = 8) -> ProcessState:
+        return ProcessState(batch_size=b, device=device, data={}, y={}, meta={})
+
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        for idx, node in enumerate(
+            (
+                SpectralGPNode(
+                    seq_len=96,
+                    history_len=32,
+                    channels=4,
+                    kernels=EXTENDED_GP_KERNELS,
+                    compositional_prob=0.5,
+                    pack_kernels=True,
+                ),
+                FFTArmaNode(
+                    seq_len=96,
+                    history_len=32,
+                    channels=4,
+                    frac_diff_prob=0.5,
+                    real_pole_prob=0.5,
+                    seasonal_ma_prob=0.5,
+                ),
+                AdditiveETSNode(
+                    seq_len=96,
+                    history_len=32,
+                    channels=4,
+                    seasonal_period_range=(6, 12),
+                    secondary_seasonal_period_range=(16, 24),
+                    multiplicative_prob=0.5,
+                ),
+                NonSinusoidalWaveNode(
+                    seq_len=96, history_len=32, channels=4, modes=("polyrhythm", "am_fm")
+                ),
+                FluidQueueNode(seq_len=96, history_len=32, channels=5, coupled_observables=True),
+                IntermittentDemandNode(seq_len=96, history_len=32, channels=4),
+                ForecastPFNNode(seq_len=96, history_len=32, channels=4),
+                RootDirichletMixupNode(
+                    base_root=SpectralGPNode(seq_len=96, history_len=32, channels=3, kernels=("rbf",)),
+                    max_components=3,
+                    crossfade_prob=0.5,
+                ),
+            )
+        ):
+            out = node(_st(8), rng=torch.Generator(device=device).manual_seed(610 + idx))
+            assert out.data["latent"].device == device
+            assert out.data["latent"].dtype == torch.float32
+            assert torch.isfinite(out.data["latent"]).all()
+
+    # 3. Bit-exact causality on CUDA for CausalKernelCouplingNode (max_lag=256) and views.
+    sig = torch.randn(
+        (3, 4, 512), generator=torch.Generator(device=device).manual_seed(650), device=device
+    )
+    for mode in ("arbitrary_lag", "adstock", "shared_event_impulse"):
+        kc = CausalKernelCouplingNode(history_len=264, modes=(mode,), max_lag=256, scale_margin=8)
+
+        def _kc_op(x: torch.Tensor, r: torch.Generator, _kc=kc) -> torch.Tensor:
+            c = ChannelContract.default_univariate(
+                batch_size=x.shape[0], channels=x.shape[1], seq_len=x.shape[2], device=device
+            )
+            return _kc(
+                ProcessState(
+                    batch_size=x.shape[0],
+                    device=device,
+                    data={"latent": x, "channel_contract": c},
+                    y={},
+                    meta={},
+                ),
+                rng=r,
+            ).data["latent"]
+
+        assert_causal_operator(_kc_op, sig, origins=(264, 384), seed=651)
+
+    obs_c = ChannelContract._construct_unchecked(
+        channel_mask=torch.ones((3, 4), dtype=torch.bool, device=device),
+        target_mask=torch.tensor([[True, False, False, False]] * 3, dtype=torch.bool, device=device),
+        known_future_mask=torch.zeros((3, 4), dtype=torch.bool, device=device),
+        is_binary=torch.zeros((3, 4), dtype=torch.bool, device=device),
+        obs_mask=torch.ones((3, 4, 128), dtype=torch.bool, device=device),
+        origin=torch.full((3,), 64, dtype=torch.int64, device=device),
+        future_cutoff=torch.full((3, 4), 64, dtype=torch.int64, device=device),
+        is_categorical=torch.zeros((3, 4), dtype=torch.bool, device=device),
+    )
+    obs_base = Observation(x=sig[:, :, :128], y={}, meta={"process": {}}, contract=obs_c)
+    for view in (
+        ObservationLinkView(boxcox_prob=1.0, count_obs_prob=1.0, negbin_prob=0.5, max_rate=32.0),
+        CausalTimeWarpView(warp_prob=1.0, min_speed=0.5, max_lag=24.0),
+        PrefixCensorAmpModView(censor_prob=1.0, floor_mode="causal_expanding", amp_mod_prob=1.0),
+        RandomCausalFilterView(filter_prob=1.0, max_taps=16),
+        DiscretizationView(duty_period=12, duty_cycle=0.5, duty_mode="markov_renewal"),
+    ):
+        assert_causal_operator(
+            lambda x, r, _v=view: _v(obs_base.with_updates(x=x), rng=r).x,
+            obs_base.x,
+            origins=(32, 64, 96),
+            seed=660,
+        )
+
+    # 4. SuperBatchPool(pool_steps=4) end-to-end on CUDA.
+    proc = ProcessGraph(
+        name="p6c_cuda_pool",
+        outputs={"latent", "channel_contract"},
+        graph=[
+            PerChannelRootMixtureNode(
+                families={
+                    "gp": SpectralGPNode(seq_len=64, history_len=48, channels=1, kernels=EXTENDED_GP_KERNELS),
+                    "pfn": ForecastPFNNode(seq_len=64, history_len=48, channels=1),
+                },
+                channels=4,
+                emit_family_label=True,
+            ),
+            CausalLaggedSCMNode(
+                history_len=48,
+                num_hops=2,
+                max_lag=12,
+                num_latent_roots=1,
+                per_edge_activations=True,
+                distinct_gating_parent=True,
+            ),
+            PostCouplingRolePlanner(seq_len=64, history_len=48, known_future_prob=0.5),
+            HistoryCropNode(history_len=48),
+        ],
+    )
+    pipe = SynthPipeline(
+        process=proc,
+        views={
+            "p6c": ViewChain(
+                DenseLatentView(),
+                LeadingHistoryPadView(pad_prob=0.5, min_history_len=8),
+                PatchMaskingView(mask_prob=0.25, patch_size=16, scope="history"),
+                ObservationLinkView(boxcox_prob=0.25, count_obs_prob=0.2, max_rate=16.0),
+                PrefixCensorAmpModView(censor_prob=0.25, amp_mod_prob=0.25),
+                CausalTimeWarpView(warp_prob=0.25, min_speed=0.6, max_lag=8.0),
+                RandomCausalFilterView(filter_prob=0.25, max_taps=8),
+                CovariateDropoutView(p_drop_channel=0.15),
+            )
+        },
+    ).to(device)
+    pool = SuperBatchPool(
+        pipeline=pipe, batch_size=8, pool_steps=4, device=device, seed=2026063, max_batches=2
+    )
+    for batch in pool:
+        obs = batch["p6c"]
+        assert obs.x.device == device
+        assert obs.y["channel_roles"].shape == (8, 4)
+        assert obs.y["channel_root_family"].shape == (8, 4)

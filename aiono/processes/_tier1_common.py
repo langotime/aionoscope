@@ -144,6 +144,9 @@ def emit_root_outputs(
         raise ValueError("out_key must be non-empty.")
     batch_size, channels, total_len = latent.shape
     state.data[out_key] = latent
+    from .graph import invalidate_fq_if_owner
+
+    invalidate_fq_if_owner(state.meta, out_key, data=state.data, contract_out_key=contract_out_key)
     if contract_out_key is not None:
         if not contract_out_key:
             raise ValueError("contract_out_key must be non-empty when provided.")
@@ -156,6 +159,9 @@ def emit_root_outputs(
         if is_binary is not None:
             contract = contract.replace(is_binary=is_binary)
         state.data[contract_out_key] = contract
+        from .graph import retire_fq_kf_authority
+
+        retire_fq_kf_authority(state.meta, contract_out_key)
 
 
 def record_tier1_meta(

@@ -302,3 +302,5 @@ See `ARCHITECTURE.md` for the design model and metadata contracts, and `DOCUMENT
 *   `aiono.ptbxl`: SCP taxonomy helpers, phenotype tables, and label samplers.
 *   `aiono.datasets`: Iterable dataset wrappers (online `SynthBatchIterableDataset` and 3-stage hybrid `HybridShardPrefetchDataset` / `HybridBatchPlanner`).
 *   `aiono.offline`: Tier-2 shard bank manifests, NVMe staging, built-in PyTorch ODE/GP builders, optional lazy adapters, and `build_shards` CLI.
+
+Phase 6C (Wave P1-C) adds opt-in RQ/compositional GPs, ARFIMA/real-pole/seasonal-MA ARMA, double-seasonal/log-multiplicative ETS, polyrhythm/AM-FM waves, dedicated GPU roots (`FluidQueueNode`, `IntermittentDemandNode`, `ForecastPFNNode`, `PerChannelRootMixtureNode`, `RootDirichletMixupNode`), bit-exact `CausalKernelCouplingNode`, structurally safe `PostCouplingRolePlanner`, and Phase 6C observation/augmentation views (`aiono/views/v21_views.py`). See `examples/19_v21_roots_coupling_and_views.py`.

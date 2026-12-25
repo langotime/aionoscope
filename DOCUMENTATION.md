@@ -671,3 +671,13 @@ See `examples/18_v21_ciproto_adapter_and_calendar.py` (and matching `.ipynb`):
 *   Separate supervision: call `extract_grouped_supervision(raw_obs, grouped_batch)` (requires `ModelInput.from_observation(...)` so the opaque random UUID `alignment_token` is present; preserved across order-preserving views such as `TargetEncodeCategoricalView`, `FutureCutoffView`, `NormalizeView`, `ClippingView`, `DiscretizationView`, and `MissingnessView`, and invalidated by `VariatePermutationView`, `slice_batch`, and `SamplingAggregationView`; avoid mutating `ModelInput` coordinates via `dataclasses.replace(mi, x=...)`) to extract raw future targets, `loss_mask`, and scalar `num_valid_targets` (avoiding `0 / 0` NaNs when `origin == L` or all targets are missing).
 
 This documentation provides a starting point for using Aionoscope. For more details on specific modules and their parameters, please refer to the in-code docstrings.
+
+
+## Phase 6C Usage: Online Tier-1 Roots, Bit-Exact Causal Coupling, Safe Role Planning & Views
+
+See `examples/19_v21_roots_coupling_and_views.py` (and matching `.ipynb`):
+
+*   Opt-in extended roots: pass `kernels=EXTENDED_GP_KERNELS` / `compositional_prob` to `SpectralGPNode`, `frac_diff_prob` / `real_pole_prob` / `seasonal_ma_prob` to `FFTArmaNode`, `secondary_seasonal_period_range` / `multiplicative_prob` to `AdditiveETSNode`, and `modes=("polyrhythm", "am_fm")` to `NonSinusoidalWaveNode`.
+*   Dedicated roots: `FluidQueueNode`, `IntermittentDemandNode`, `ForecastPFNNode`, `PerChannelRootMixtureNode` (use `schedule_mode="multinomial"` for unconditional row-wise i.i.d. draws; `"deterministic_quota"` gives balanced sampling with conditionally independent innovations), and `RootDirichletMixupNode`.
+*   Bit-exact causal coupling & safe roles: compose `CausalKernelCouplingNode` (or upgraded `CausalLaggedSCMNode`) -> `PostCouplingRolePlanner` -> `HistoryCropNode`. `PostCouplingRolePlanner` must run **before** `HistoryCropNode` and emits full-width `y["channel_roles"]` with `COUPLED_COVARIATE_ROLE_ID = 6` (`-1` for targets/inactive).
+*   Phase 6C views: `LeadingHistoryPadView`, `CovariateDropoutView`, `PatchMaskingView` (note `scope="all"` reduces future supervision), `ObservationLinkView` (mints fresh `alignment_token`; extract supervision from post-link observations), `PrefixCensorAmpModView` (`floor_mode="causal_expanding"` is streaming-safe; `"origin_prefix"` sets `firewall_has_origin_fitted_transform=True`), `CausalTimeWarpView` (recursively strips `calendar_timeline` and mints fresh `alignment_token`), `RandomCausalFilterView`, and `DiscretizationView(duty_mode="jittered_periodic" | "markov_renewal")`.

@@ -32,7 +32,12 @@ from ._tier1_common import (
     validate_tier1_dims,
     validate_unique_names,
 )
-from .graph import ProcessNode, ProcessState
+from .graph import (
+    ProcessNode,
+    ProcessState,
+    _propagate_signal_lineage,
+    _record_required_history_len,
+)
 
 SUPPORTED_SPECTRUM_MODES: tuple[str, ...] = ("dominant", "uniform", "power_law", "dipole")
 SUPPORTED_FUNCTIONAL_MODES: tuple[str, ...] = (
@@ -44,6 +49,14 @@ SUPPORTED_FUNCTIONAL_MODES: tuple[str, ...] = (
     "quantize",
 )
 SUPPORTED_SCM_MECHANISMS: tuple[str, ...] = ("linear", "tanh", "relu", "sin", "gate")
+EXTENDED_SCM_ACTIVATIONS: tuple[str, ...] = (
+    "linear",
+    "tanh",
+    "relu",
+    "sin",
+    "softplus",
+    "quadratic",
+)
 
 
 def _extract_coupling_input(
@@ -406,6 +419,86 @@ class VariableChannelCountNode(ProcessNode):
             (active_counts < avail_count).any().item()
         ):
             utils_invalidate_oracle_meta(state.meta, reason=self.node_name)
+        prev_fq_vc = state.meta.get("fluid_queue_coupled")
+        if isinstance(prev_fq_vc, dict) and (prev_fq_vc.get("out_key") or "latent") == self.in_key:
+            from .graph import compute_fq_row_sha256
+
+            vc_src_map = state.meta.get("_signal_source_id")
+            vc_cur_src = vc_src_map.get(self.in_key) if isinstance(vc_src_map, dict) else None
+            vc_oids = prev_fq_vc.get("observable_ids")
+            vc_names = prev_fq_vc.get("observable_names")
+            vc_dig = prev_fq_vc.get("_fq_row_sha256")
+            if (
+                not prev_fq_vc.get("__stale__")
+                and "source_id" in prev_fq_vc
+                and vc_cur_src is not None
+                and int(prev_fq_vc["source_id"]) == int(vc_cur_src)
+                and isinstance(vc_names, (list, tuple))
+                and isinstance(vc_oids, torch.Tensor)
+                and vc_oids.shape == (batch_size, channels)
+                and isinstance(vc_dig, torch.Tensor)
+                and vc_dig.shape == (batch_size, 32)
+                and torch.equal(
+                    vc_dig.to(device=signal.device),
+                    compute_fq_row_sha256(signal, observable_ids=vc_oids, observable_names=vc_names),
+                )
+            ):
+                fq_vc_cp = dict(prev_fq_vc)
+                fq_vc_cp["observable_ids"] = vc_oids.clone()
+                fq_vc_cp["_fq_row_sha256"] = compute_fq_row_sha256(
+                    out, observable_ids=vc_oids, observable_names=vc_names
+                )
+                state.meta["fluid_queue_coupled"] = fq_vc_cp
+            else:
+                state.meta["fluid_queue_coupled"] = {"__stale__": True, "out_key": self.in_key}
+        prev_dag_vc = state.meta.get("causal_dag")
+        if self.out_key == self.in_key and isinstance(prev_dag_vc, dict) and prev_dag_vc.get("out_key") in (None, self.in_key):
+            from .graph import compute_fq_row_sha256
+
+            dag_dig_vc = prev_dag_vc.get("_dag_row_sha256")
+            if (
+                isinstance(dag_dig_vc, torch.Tensor)
+                and dag_dig_vc.shape == (batch_size, 32)
+                and torch.equal(dag_dig_vc.to(device=signal.device), compute_fq_row_sha256(signal))
+            ):
+                dag_vc_cp = dict(prev_dag_vc)
+                dag_vc_cp["_dag_row_sha256"] = compute_fq_row_sha256(out)
+                state.meta["causal_dag"] = dag_vc_cp
+            elif "_dag_row_sha256" in prev_dag_vc:
+                dag_vc_cp = dict(prev_dag_vc)
+                dag_vc_cp.pop("_dag_row_sha256", None)
+                state.meta["causal_dag"] = dag_vc_cp
+        if self.contract_key is not None:
+            from .graph import refresh_fq_kf_authority
+
+            if isinstance(state.meta.get("post_coupling_roles"), dict):
+                pcr_vc = state.meta["post_coupling_roles"]
+                pcr_kf_vc = pcr_vc.get("known_future_mask")
+                if (
+                    isinstance(pcr_kf_vc, torch.Tensor)
+                    and pcr_kf_vc.shape == out_contract.known_future_mask.shape
+                    and pcr_vc.get("contract_key", self.contract_key) == self.contract_key
+                ):
+                    pcr_vc_cp = dict(pcr_vc)
+                    pcr_vc_cp["known_future_mask"] = out_contract.known_future_mask.clone()
+                    state.meta["post_coupling_roles"] = pcr_vc_cp
+            refresh_fq_kf_authority(
+                state.meta,
+                in_key=self.in_key,
+                out_key=self.out_key,
+                old_signal=signal,
+                new_signal=out,
+                contract_key=self.contract_key,
+            )
+        _propagate_signal_lineage(
+            state.meta,
+            in_key=self.in_key,
+            out_key=self.out_key,
+            carry_forecast_meta=True,
+            data=(state.data if self.out_key != self.in_key else None),
+            contract_out_key=None,
+            incoming_signal=(out if self.out_key != self.in_key else None),
+        )
         return state
 
 
@@ -435,6 +528,15 @@ class IdentityCouplingNode(ProcessNode):
         state.data[self.out_key] = signal
         if contract is not None and self.contract_key is not None:
             state.data[self.contract_key] = contract
+        _propagate_signal_lineage(
+            state.meta,
+            in_key=self.in_key,
+            out_key=self.out_key,
+            carry_forecast_meta=True,
+            data=state.data,
+            contract_out_key=None,
+            incoming_signal=signal,
+        )
         return state
 
 
@@ -493,9 +595,12 @@ class LinearFactorCouplingNode(ProcessNode):
         batch_size, channels, total_len = signal.shape
         device = signal.device
         if channels == 1:
-            state.data[self.out_key] = signal
+            state.data[self.out_key] = (
+                signal if signal.is_floating_point() else signal.to(dtype=torch.float32)
+            )
             if contract is not None and self.contract_key is not None:
                 state.data[self.contract_key] = contract
+            _propagate_signal_lineage(state.meta, in_key=self.in_key, out_key=self.out_key)
             return state
 
         valid_src = (
@@ -663,6 +768,7 @@ class LinearFactorCouplingNode(ProcessNode):
         record_tier1_meta(state, node_key=self.node_name, payload=meta_payload)
         state.meta["linear_coupling"] = dict(meta_payload)
         utils_invalidate_oracle_meta(state.meta, reason=self.node_name)
+        _propagate_signal_lineage(state.meta, in_key=self.in_key, out_key=self.out_key)
         return state
 
 
@@ -744,9 +850,12 @@ class FunctionalCouplingNode(ProcessNode):
         batch_size, channels, total_len = signal.shape
         device = signal.device
         if channels == 1:
-            state.data[self.out_key] = signal
+            state.data[self.out_key] = (
+                signal if signal.is_floating_point() else signal.to(dtype=torch.float32)
+            )
             if contract is not None and self.contract_key is not None:
                 state.data[self.contract_key] = contract
+            _propagate_signal_lineage(state.meta, in_key=self.in_key, out_key=self.out_key)
             return state
 
         valid_src = (
@@ -1033,7 +1142,362 @@ class FunctionalCouplingNode(ProcessNode):
             "effectively_coupled": coupled_row,
             "tail_shock_on": tail_on,
         }
+        if use_prefix_scale:
+            _record_required_history_len(state.meta, self.history_len)
         utils_invalidate_oracle_meta(state.meta, reason=self.node_name)
+        _propagate_signal_lineage(state.meta, in_key=self.in_key, out_key=self.out_key)
+        return state
+
+
+class CausalKernelCouplingNode(ProcessNode):
+    """Bit-exact causal long-lag, adstock, and shared-event-impulse coupling node.
+
+    Avoids full-window FFT convolution on upstream signals so
+    ``assert_causal_operator`` holds bit-identically in both ``float32`` and
+    ``float64``:
+    - ``"arbitrary_lag"``: 1-3 sparse causal integer taps via indexed ``gather``.
+    - ``"adstock"``: exact delayed exponential carryover via
+      ``blelloch_affine_scan`` (infinite support without truncation; a missing
+      or non-finite delayed parent observation masks all subsequent timesteps
+      of the child recurrence).
+    - ``"shared_event_impulse"``: exogenous internally generated causal latent
+      impulse train convolved with per-channel bounded causal FIR kernels via
+      ``unfold`` + ``einsum`` (avoids cuDNN grouped-``conv1d`` 65,535 limit).
+    """
+
+    def __init__(
+        self,
+        *,
+        history_len: int,
+        modes: Sequence[str] = ("arbitrary_lag", "adstock", "shared_event_impulse"),
+        max_lag: int = 256,
+        scale_margin: int = 8,
+        edge_prob: float = 0.55,
+        self_weight: float = 0.65,
+        adstock_lambda_range: tuple[float, float] = (0.3, 0.95),
+        impulse_prob: float = 0.02,
+        impulse_kernel_len: int = 33,
+        validate_history_budget: bool = True,
+        in_key: str = "latent",
+        out_key: str = "latent",
+        contract_key: str | None = "channel_contract",
+        node_name: str = "CausalKernelCouplingNode",
+    ) -> None:
+        super().__init__()
+        allowed_modes = ("arbitrary_lag", "adstock", "shared_event_impulse")
+        mode_tuple = tuple(modes)
+        validate_unique_names(
+            mode_tuple, allowed=allowed_modes, context="CausalKernelCouplingNode"
+        )
+        if isinstance(history_len, bool) or not isinstance(history_len, int) or history_len < 0:
+            raise ValueError(f"history_len must be a non-negative int, got {history_len!r}.")
+        if isinstance(max_lag, bool) or not isinstance(max_lag, int) or max_lag < 1:
+            raise ValueError(f"max_lag must be a positive int, got {max_lag!r}.")
+        if isinstance(scale_margin, bool) or not isinstance(scale_margin, int) or scale_margin < 0:
+            raise ValueError(f"scale_margin must be a non-negative int, got {scale_margin!r}.")
+        if not (0.0 < float(edge_prob) <= 1.0):
+            raise ValueError(f"edge_prob must lie in (0, 1], got {edge_prob}.")
+        if not (0.0 <= float(self_weight) < 1.0):
+            raise ValueError(f"self_weight must lie in [0, 1), got {self_weight}.")
+        lam_lo, lam_hi = validate_range(
+            adstock_lambda_range, name="adstock_lambda_range", positive=True
+        )
+        if lam_hi >= 1.0:
+            raise ValueError(f"adstock_lambda_range high must be < 1.0, got {lam_hi}.")
+        if not (0.0 < float(impulse_prob) <= 1.0):
+            raise ValueError(f"impulse_prob must lie in (0, 1], got {impulse_prob}.")
+        if isinstance(impulse_kernel_len, bool) or not isinstance(impulse_kernel_len, int) or impulse_kernel_len < 1:
+            raise ValueError(
+                f"impulse_kernel_len must be a positive int, got {impulse_kernel_len!r}."
+            )
+        needs_lag_budget = ("arbitrary_lag" in mode_tuple) or ("adstock" in mode_tuple)
+        if validate_history_budget and needs_lag_budget and history_len < max_lag + scale_margin:
+            raise ValueError(
+                f"CausalKernelCouplingNode requires history_len ({history_len}) >= "
+                f"max_lag + scale_margin ({max_lag + scale_margin}) for lag modes {mode_tuple}."
+            )
+        self.history_len = history_len
+        self.modes = mode_tuple
+        self.max_lag = max_lag
+        self.scale_margin = scale_margin
+        self.edge_prob = float(edge_prob)
+        self.self_weight = float(self_weight)
+        self.adstock_lambda_range = (lam_lo, lam_hi)
+        self.impulse_prob = float(impulse_prob)
+        self.impulse_kernel_len = impulse_kernel_len
+        self.validate_history_budget = bool(validate_history_budget)
+        self.in_key = in_key
+        self.out_key = out_key
+        self.contract_key = contract_key
+        self.node_name = node_name
+
+    @_fp32_no_autocast
+    def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+        """Apply bit-exact causal long-lag, adstock, or shared-impulse coupling."""
+        self._record_seed(state, rng)
+        signal, contract = _extract_coupling_input(
+            state,
+            in_key=self.in_key,
+            contract_key=self.contract_key,
+            name=self.node_name,
+        )
+        batch_size, channels, total_len = signal.shape
+        device = signal.device
+        if channels == 1:
+            state.data[self.out_key] = (
+                signal if signal.is_floating_point() else signal.to(dtype=torch.float32)
+            )
+            if contract is not None and self.contract_key is not None:
+                state.data[self.contract_key] = contract
+            _propagate_signal_lineage(state.meta, in_key=self.in_key, out_key=self.out_key)
+            return state
+        if total_len == 0:
+            state.data[self.out_key] = signal
+            if contract is not None and self.contract_key is not None:
+                state.data[self.contract_key] = contract
+            state.meta["kernel_coupling"] = {
+                "modes": list(self.modes),
+                "mode_ids": torch.zeros((batch_size,), dtype=torch.int64, device=device),
+                "edge_mask": torch.zeros(
+                    (batch_size, channels, channels), dtype=torch.bool, device=device
+                ),
+                "effectively_coupled": torch.zeros((batch_size,), dtype=torch.bool, device=device),
+                "max_lag": self.max_lag,
+            }
+            _propagate_signal_lineage(state.meta, in_key=self.in_key, out_key=self.out_key)
+            return state
+
+        valid_ch = (
+            contract.channel_mask
+            if contract is not None
+            else torch.ones((batch_size, channels), dtype=torch.bool, device=device)
+        )  # [B, C]
+        obs_in = (
+            contract.obs_mask
+            if contract is not None
+            else torch.ones((batch_size, channels, total_len), dtype=torch.bool, device=device)
+        )  # [B, C, T]
+        active_count = valid_ch.sum(dim=1)  # [B]
+        coupled_row = active_count >= 2  # [B]
+        finite_obs = obs_in & valid_ch[:, :, None] & torch.isfinite(signal)  # [B, C, T]
+        orig_dtype = signal.dtype
+        out_dtype = orig_dtype if orig_dtype.is_floating_point else torch.float32
+        work_dtype = torch.float64 if out_dtype in (torch.float32, torch.float64) else torch.float32
+        work_sig = signal.to(dtype=work_dtype)
+        safe_signal = torch.where(
+            finite_obs,
+            work_sig,
+            torch.zeros_like(work_sig),
+        )  # [B, C, T]
+
+        mode_ids = torch.randint(
+            0, len(self.modes), (batch_size,), generator=rng, device=device, dtype=torch.int64
+        )  # [B]
+
+        # Random topological ordering so arbitrary_lag and adstock form strict DAGs.
+        topo_scores = torch.rand((batch_size, channels), generator=rng, device=device)
+        topo_perm = torch.argsort(
+            torch.where(valid_ch, topo_scores, torch.full_like(topo_scores, -1.0)),
+            dim=-1,
+            descending=True,
+        )  # [B, C]
+        ch_arange = torch.arange(channels, device=device, dtype=torch.int64)[None, :].expand(
+            batch_size, channels
+        )
+        rank = torch.empty((batch_size, channels), dtype=torch.int64, device=device)
+        rank.scatter_(dim=1, index=topo_perm, src=ch_arange)
+        has_parent_cand = valid_ch & (rank >= 1)  # [B, C]
+        # Candidate parent mask strictly earlier in topological order.
+        earlier = (rank[:, None, :] < rank[:, :, None]) & valid_ch[:, :, None] & valid_ch[:, None, :]  # [B, C, C]
+
+        parent_beta = math.sqrt(1.0 - self.self_weight * self.self_weight)
+        out = safe_signal.clone()
+        out_obs = finite_obs.clone()
+        modified_ch = torch.zeros((batch_size, channels), dtype=torch.bool, device=device)
+        edge_mask = torch.zeros((batch_size, channels, channels), dtype=torch.bool, device=device)
+        t_idx = torch.arange(total_len, device=device, dtype=torch.int64)[None, None, :]  # [1, 1, T]
+        pad_sig = F.pad(safe_signal, (self.max_lag, 0))  # [B, C, T + max_lag]
+        pad_obs = F.pad(finite_obs, (self.max_lag, 0))  # [B, C, T + max_lag]
+
+        def _pick_parent() -> torch.Tensor:
+            scores = torch.where(
+                earlier,
+                torch.rand((batch_size, channels, channels), generator=rng, device=device),
+                torch.full((batch_size, channels, channels), -1.0, device=device),
+            )
+            return scores.argmax(dim=2)  # [B, C]
+
+        if "arbitrary_lag" in self.modes:
+            idx_m = self.modes.index("arbitrary_lag")
+            in_mode = coupled_row & (mode_ids == idx_m)  # [B]
+            tap_sum = torch.zeros_like(safe_signal)
+            tap_miss = torch.zeros((batch_size, channels, total_len), dtype=torch.bool, device=device)
+            mode_edges = torch.zeros_like(edge_mask)
+            max_taps = 3
+            tap_active_cnt = torch.zeros((batch_size, channels), dtype=torch.float32, device=device)
+            for tap_idx in range(max_taps):
+                p_idx = _pick_parent()  # [B, C]
+                t_on = (
+                    in_mode[:, None]
+                    & has_parent_cand
+                    & (
+                        torch.full((batch_size, channels), True, dtype=torch.bool, device=device)
+                        if tap_idx == 0
+                        else (torch.rand((batch_size, channels), generator=rng, device=device) < self.edge_prob)
+                    )
+                )  # [B, C]
+                lags_t = torch.randint(
+                    1, self.max_lag + 1, (batch_size, channels), generator=rng, device=device, dtype=torch.int64
+                )  # [B, C]
+                w_sign = torch.where(
+                    torch.rand((batch_size, channels), generator=rng, device=device) < 0.5,
+                    -torch.ones((1,), device=device),
+                    torch.ones((1,), device=device),
+                )
+                w_mag = sample_uniform_range((0.4, 1.0), (batch_size, channels), rng=rng, device=device)
+                w_t = torch.where(t_on, w_sign * w_mag, torch.zeros_like(w_mag))  # [B, C]
+
+                # Gather source signal & obs at exact causal offset t - lag (bit-exact!).
+                p_exp = p_idx[:, :, None].expand(batch_size, channels, total_len + self.max_lag)
+                src_pad = torch.gather(pad_sig, dim=1, index=p_exp)  # [B, C, T + max_lag]
+                src_obs_pad = torch.gather(pad_obs, dim=1, index=p_exp)  # [B, C, T + max_lag]
+                g_idx = self.max_lag + t_idx - lags_t[:, :, None]  # [B, C, T]
+                lagged_x = torch.gather(src_pad, dim=-1, index=g_idx)  # [B, C, T]
+                lagged_obs = torch.gather(src_obs_pad, dim=-1, index=g_idx)  # [B, C, T]
+                tap_sum = tap_sum + w_t[:, :, None].to(dtype=work_dtype) * lagged_x
+                tap_active_cnt = tap_active_cnt + t_on.to(dtype=torch.float32)
+                in_range = t_idx >= lags_t[:, :, None]
+                tap_miss = tap_miss | (t_on[:, :, None] & in_range & ~lagged_obs)
+                e_oh = F.one_hot(p_idx, num_classes=channels).to(dtype=torch.bool)
+                mode_edges = mode_edges | (e_oh & t_on[:, :, None])
+
+            norm_taps = tap_sum / tap_active_cnt.sqrt().clamp(min=1.0)[:, :, None]
+            cand_out = self.self_weight * safe_signal + parent_beta * norm_taps
+            upd_ch = in_mode[:, None] & (tap_active_cnt > 0)
+            upd_row = upd_ch[:, :, None]
+            out = torch.where(upd_row, cand_out, out)
+            out_obs = torch.where(upd_row, out_obs & ~tap_miss, out_obs)
+            modified_ch = modified_ch | upd_ch
+            edge_mask = torch.where(in_mode[:, None, None], mode_edges, edge_mask)
+
+        if "adstock" in self.modes:
+            idx_m = self.modes.index("adstock")
+            in_mode = coupled_row & (mode_ids == idx_m)  # [B]
+            p_idx = _pick_parent()  # [B, C]
+            d_lag = torch.randint(
+                1, self.max_lag + 1, (batch_size, channels), generator=rng, device=device, dtype=torch.int64
+            )  # [B, C]
+            lam = sample_uniform_range(
+                self.adstock_lambda_range, (batch_size, channels), rng=rng, device=device
+            )  # [B, C]
+            p_exp = p_idx[:, :, None].expand(batch_size, channels, total_len + self.max_lag)
+            src_pad = torch.gather(pad_sig, dim=1, index=p_exp)
+            src_obs_pad = torch.gather(pad_obs, dim=1, index=p_exp)
+            g_idx = self.max_lag + t_idx - d_lag[:, :, None]
+            delayed_x = torch.gather(src_pad, dim=-1, index=g_idx)  # [B, C, T]
+            delayed_obs = torch.gather(src_obs_pad, dim=-1, index=g_idx)  # [B, C, T]
+            a_coeff = lam[:, :, None].expand(batch_size, channels, total_len)
+            b_force = (1.0 - lam[:, :, None]).to(dtype=work_dtype) * delayed_x
+            # Bit-exact causal delayed exponential carryover via parallel affine scan.
+            adstock_resp = blelloch_affine_scan(a_coeff.to(dtype=work_dtype), b_force)  # [B, C, T]
+            # Scale analytically for stationary unit-var input: std = sqrt((1 - lam) / (1 + lam)).
+            ad_gain = torch.sqrt((1.0 + lam) / (1.0 - lam).clamp(min=1e-4))[:, :, None].clamp(max=4.0).to(dtype=work_dtype)
+            cand_out = self.self_weight * safe_signal + parent_beta * (adstock_resp * ad_gain)
+            upd_ch = in_mode[:, None] & has_parent_cand
+            upd = upd_ch[:, :, None]
+            out = torch.where(upd, cand_out, out)
+            # Propagate missingness across the full infinite-support adstock recurrence.
+            in_range = t_idx >= d_lag[:, :, None]
+            miss_any_past = torch.cummax((in_range & ~delayed_obs).to(dtype=torch.int8), dim=-1).values > 0
+            out_obs = torch.where(upd, out_obs & ~miss_any_past, out_obs)
+            modified_ch = modified_ch | upd_ch
+            e_oh = F.one_hot(p_idx, num_classes=channels).to(dtype=torch.bool)
+            edge_mask = torch.where(
+                in_mode[:, None, None], e_oh & has_parent_cand[:, :, None], edge_mask
+            )
+
+        if "shared_event_impulse" in self.modes:
+            idx_m = self.modes.index("shared_event_impulse")
+            in_mode = coupled_row & (mode_ids == idx_m)  # [B]
+            imp_on = (
+                torch.rand((batch_size, total_len), generator=rng, device=device) < self.impulse_prob
+            )
+            imp_sign = torch.where(
+                torch.rand((batch_size, total_len), generator=rng, device=device) < 0.5,
+                -torch.ones((1,), device=device),
+                torch.ones((1,), device=device),
+            )
+            imp_amp = sample_uniform_range((0.8, 2.5), (batch_size, total_len), rng=rng, device=device)
+            z_imp = torch.where(imp_on, imp_sign * imp_amp, torch.zeros_like(imp_amp))  # [B, T]
+            k_len = self.impulse_kernel_len
+            raw_fir = torch.randn((batch_size, channels, k_len), generator=rng, device=device)
+            fir = raw_fir / raw_fir.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+            # Flip kernel for true causal FIR convolution: y[t] = sum_{j=0..K-1} fir[j] * z[t - j].
+            fir_rev = fir.flip(dims=(-1,))  # [B, C, K]
+            z_win = F.pad(z_imp, (k_len - 1, 0)).unfold(-1, k_len, 1)  # [B, T, K]
+            imp_resp = torch.einsum("btk,bck->bct", z_win, fir_rev).to(dtype=work_dtype)  # [B, C, T]
+            cand_out = self.self_weight * safe_signal + parent_beta * imp_resp
+            upd_ch = in_mode[:, None] & valid_ch
+            upd = upd_ch[:, :, None]
+            out = torch.where(upd, cand_out, out)
+            modified_ch = modified_ch | upd_ch
+
+        out_finite = torch.isfinite(out)
+        fmax = float(torch.finfo(out_dtype).max)
+        in_range_fin = out_finite & (out.abs() <= fmax)
+        out_obs = out_obs & in_range_fin
+        out_safe = torch.where(in_range_fin, out, torch.zeros_like(out)).to(dtype=out_dtype)
+        sig_out = signal if orig_dtype == out_dtype else signal.to(dtype=out_dtype)
+        out = torch.where(coupled_row[:, None, None], out_safe, sig_out)
+        state.data[self.out_key] = out
+        if contract is not None and self.contract_key is not None:
+            # arbitrary_lag and adstock read input safe_signal directly (strictly 1-hop).
+            reach = (
+                torch.eye(channels, device=device, dtype=torch.bool)[None, :, :].expand(
+                    batch_size, -1, -1
+                )
+                | edge_mask
+            )
+            out_target = (reach & contract.target_mask[:, None, :]).any(dim=2)
+            all_known = (~reach | contract.known_future_mask[:, None, :]).all(dim=2)
+            out_known = valid_ch & ~out_target & all_known
+            per_src_cutoff = torch.where(
+                reach,
+                contract.future_cutoff[:, None, :],
+                torch.full((batch_size, channels, channels), total_len, device=device, dtype=torch.int64),
+            )
+            out_cutoff = torch.where(
+                valid_ch,
+                per_src_cutoff.amin(dim=2),
+                torch.zeros((batch_size, channels), device=device, dtype=torch.int64),
+            )
+            assert contract.is_categorical is not None
+            state.data[self.contract_key] = contract.replace(
+                target_mask=torch.where(coupled_row[:, None], out_target, contract.target_mask),
+                known_future_mask=torch.where(
+                    coupled_row[:, None], out_known, contract.known_future_mask
+                ),
+                is_binary=contract.is_binary & ~modified_ch,
+                obs_mask=torch.where(
+                    coupled_row[:, None, None],
+                    out_obs & valid_ch[:, :, None],
+                    contract.obs_mask,
+                ),
+                future_cutoff=torch.where(
+                    coupled_row[:, None], out_cutoff, contract.future_cutoff
+                ),
+                is_categorical=contract.is_categorical & ~modified_ch,
+            )
+
+        state.meta["kernel_coupling"] = {
+            "modes": list(self.modes),
+            "mode_ids": mode_ids,
+            "edge_mask": edge_mask,
+            "effectively_coupled": coupled_row,
+            "max_lag": self.max_lag,
+        }
+        utils_invalidate_oracle_meta(state.meta, reason=self.node_name)
+        _propagate_signal_lineage(state.meta, in_key=self.in_key, out_key=self.out_key)
         return state
 
 
@@ -1062,6 +1526,9 @@ class CausalLaggedSCMNode(ProcessNode):
         self_weight: float = 0.65,
         mechanisms: Sequence[str] = SUPPORTED_SCM_MECHANISMS,
         gate_gain: float = 2.0,
+        num_latent_roots: int = 0,
+        per_edge_activations: bool = False,
+        distinct_gating_parent: bool = False,
         in_key: str = "latent",
         out_key: str = "latent",
         contract_key: str | None = "channel_contract",
@@ -1078,6 +1545,18 @@ class CausalLaggedSCMNode(ProcessNode):
             raise ValueError(f"edge_prob must lie in (0, 1], got {edge_prob}.")
         if not (0.0 <= self_weight < 1.0):
             raise ValueError(f"self_weight must lie in [0, 1), got {self_weight}.")
+        if isinstance(num_latent_roots, bool) or not isinstance(num_latent_roots, int) or num_latent_roots < 0:
+            raise ValueError(
+                f"num_latent_roots must be a non-negative int, got {num_latent_roots!r}."
+            )
+        if not isinstance(per_edge_activations, bool):
+            raise TypeError(
+                f"per_edge_activations must be a bool, got {type(per_edge_activations).__name__}."
+            )
+        if not isinstance(distinct_gating_parent, bool):
+            raise TypeError(
+                f"distinct_gating_parent must be a bool, got {type(distinct_gating_parent).__name__}."
+            )
         mech_tuple = tuple(mechanisms)
         validate_unique_names(
             mech_tuple, allowed=SUPPORTED_SCM_MECHANISMS, context="CausalLaggedSCMNode"
@@ -1087,6 +1566,12 @@ class CausalLaggedSCMNode(ProcessNode):
                 f"CausalLaggedSCMNode requires history_len ({history_len}) >= "
                 f"num_hops * max_lag ({num_hops * max_lag}) so visible timestamps have mature history."
             )
+        if num_latent_roots > 0 and history_len < (num_hops + 1) * max_lag:
+            raise ValueError(
+                f"CausalLaggedSCMNode with num_latent_roots={num_latent_roots} requires "
+                f"history_len ({history_len}) >= (num_hops + 1) * max_lag "
+                f"({(num_hops + 1) * max_lag}) so latent roots have mature history."
+            )
         self.history_len = history_len
         self.num_hops = num_hops
         self.min_lag = min_lag
@@ -1095,6 +1580,9 @@ class CausalLaggedSCMNode(ProcessNode):
         self.self_weight = float(self_weight)
         self.mechanisms = mech_tuple
         self.gate_gain = float(gate_gain)
+        self.num_latent_roots = num_latent_roots
+        self.per_edge_activations = per_edge_activations
+        self.distinct_gating_parent = distinct_gating_parent
         self.in_key = in_key
         self.out_key = out_key
         self.contract_key = contract_key
@@ -1113,9 +1601,12 @@ class CausalLaggedSCMNode(ProcessNode):
         batch_size, channels, total_len = signal.shape
         device = signal.device
         if channels == 1:
-            state.data[self.out_key] = signal
+            state.data[self.out_key] = (
+                signal if signal.is_floating_point() else signal.to(dtype=torch.float32)
+            )
             if contract is not None and self.contract_key is not None:
                 state.data[self.contract_key] = contract
+            _propagate_signal_lineage(state.meta, in_key=self.in_key, out_key=self.out_key)
             return state
         if total_len <= self.history_len:
             raise ValueError(
@@ -1132,6 +1623,7 @@ class CausalLaggedSCMNode(ProcessNode):
             if contract is not None
             else torch.ones((batch_size, channels, total_len), dtype=torch.bool, device=device)
         )  # [B, C, H + L]
+        finite_obs = obs_in & valid_ch[:, :, None] & torch.isfinite(signal)  # [B, C, H + L]
 
         # Random per-sample topological order strictly over active channels (0..V_b-1).
         active_count = valid_ch.sum(dim=1)  # [B]
@@ -1194,6 +1686,100 @@ class CausalLaggedSCMNode(ProcessNode):
             0, len(self.mechanisms), (batch_size, channels), generator=rng, device=device, dtype=torch.int64
         )  # [B, C]
 
+        edge_act_ids: torch.Tensor | None = None
+        if self.per_edge_activations:
+            edge_act_ids = torch.randint(
+                0,
+                len(EXTENDED_SCM_ACTIVATIONS),
+                (batch_size, channels, channels),
+                generator=rng,
+                device=device,
+                dtype=torch.int64,
+            )  # [B, C, C]
+
+        gate_edge_mask: torch.Tensor | None = None
+        gate_lags: torch.Tensor | None = None
+        if self.distinct_gating_parent and "gate" in self.mechanisms:
+            # Prefer a distinct valid lower-depth parent not already in edge_mask.
+            alt_allowed = allowed & ~edge_mask
+            alt_scores = torch.where(
+                alt_allowed,
+                torch.rand((batch_size, channels, channels), generator=rng, device=device),
+                torch.full((batch_size, channels, channels), -1.0, device=device),
+            )
+            fallback_scores = torch.where(
+                allowed,
+                torch.rand((batch_size, channels, channels), generator=rng, device=device),
+                torch.full((batch_size, channels, channels), -1.0, device=device),
+            )
+            has_alt = alt_allowed.any(dim=2)  # [B, C]
+            gate_parent = torch.where(
+                has_alt, alt_scores.argmax(dim=2), fallback_scores.argmax(dim=2)
+            )  # [B, C]
+            gate_oh = F.one_hot(gate_parent, num_classes=channels).to(dtype=torch.bool)
+            gate_edge_mask = gate_oh & allowed  # [B, C, C]
+            gate_lags = (
+                torch.randint(
+                    self.min_lag,
+                    self.max_lag + 1,
+                    (batch_size, channels, channels),
+                    generator=rng,
+                    device=device,
+                    dtype=torch.int64,
+                )
+                * gate_edge_mask.to(dtype=torch.int64)
+            )  # [B, C, C]
+
+        latent_signals: torch.Tensor | None = None
+        latent_weights: torch.Tensor | None = None
+        latent_lags: torch.Tensor | None = None
+        latent_edge_mask: torch.Tensor | None = None
+        if self.num_latent_roots > 0:
+            u_cnt = self.num_latent_roots
+            phi_u = sample_uniform_range((0.5, 0.92), (batch_size, u_cnt), rng=rng, device=device)
+            std_u = torch.sqrt((1.0 - phi_u * phi_u).clamp(min=1e-4))
+            eps_u = torch.randn((batch_size, u_cnt, total_len), generator=rng, device=device)
+            latent_signals = blelloch_affine_scan(
+                phi_u[:, :, None].expand(batch_size, u_cnt, total_len),
+                std_u[:, :, None] * eps_u,
+            )  # [B, U, T]
+            # Guarantee >= 2 distinct observed children per latent root whenever V_b >= 2.
+            has_two_deep = ((depths >= 1) & valid_ch).sum(dim=1) >= 2  # [B]
+            child_elig = torch.where(
+                has_two_deep[:, None], (depths >= 1) & valid_ch, valid_ch
+            )  # [B, C]
+            child_scores = torch.where(
+                child_elig[:, :, None].expand(batch_size, channels, u_cnt),
+                torch.rand((batch_size, channels, u_cnt), generator=rng, device=device),
+                torch.full((batch_size, channels, u_cnt), -2.0, device=device),
+            )  # [B, C, U]
+            topk_children = child_scores.topk(k=min(2, channels), dim=1).indices  # [B, k, U]
+            forced_u = torch.zeros((batch_size, channels, u_cnt), dtype=torch.bool, device=device)
+            forced_u.scatter_(dim=1, index=topk_children, src=torch.ones_like(topk_children, dtype=torch.bool))
+            latent_edge_mask = (
+                forced_u
+                & child_elig[:, :, None]
+                & coupled_row[:, None, None]
+            )  # [B, C, U]
+            raw_uw = torch.randn((batch_size, channels, u_cnt), generator=rng, device=device) * latent_edge_mask.to(torch.float32)
+            uw_norm = raw_uw.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+            latent_weights = torch.where(
+                latent_edge_mask.any(dim=-1, keepdim=True),
+                0.5 * raw_uw / uw_norm,
+                torch.zeros_like(raw_uw),
+            )  # [B, C, U]
+            latent_lags = (
+                torch.randint(
+                    self.min_lag,
+                    self.max_lag + 1,
+                    (batch_size, channels, u_cnt),
+                    generator=rng,
+                    device=device,
+                    dtype=torch.int64,
+                )
+                * latent_edge_mask.to(dtype=torch.int64)
+            )  # [B, C, U]
+
         # Prefix-H std target keeps channel scale balanced across DAG depths using only available prefix values.
         avail_in = _contract_available_mask(
             contract,
@@ -1202,17 +1788,42 @@ class CausalLaggedSCMNode(ProcessNode):
             total_len=total_len,
             device=device,
         )  # [B, C, H + L]
-        safe_signal = torch.where(obs_in & valid_ch[:, :, None], signal, torch.zeros_like(signal))
+        orig_dtype = signal.dtype
+        out_dtype = orig_dtype if orig_dtype.is_floating_point else torch.float32
+        work_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
+        work_sig = signal.to(dtype=work_dtype)
+        safe_signal = torch.where(finite_obs, work_sig, torch.zeros_like(work_sig))
         p_in = safe_signal[:, :, : self.history_len]  # [B, C, H]
-        p_in_mask = avail_in[:, :, : self.history_len] & torch.isfinite(p_in)  # [B, C, H]
+        p_in_mask = avail_in[:, :, : self.history_len] & finite_obs[:, :, : self.history_len]  # [B, C, H]
         p_in_cnt = p_in_mask.sum(dim=-1, keepdim=True)  # [B, C, 1]
-        safe_in_cnt = p_in_cnt.clamp(min=1).to(dtype=p_in.dtype)
+        safe_in_cnt = p_in_cnt.clamp(min=1).to(dtype=work_dtype)
         p_in_mean = torch.where(p_in_mask, p_in, torch.zeros_like(p_in)).sum(dim=-1, keepdim=True) / safe_in_cnt
         p_in_diff = torch.where(p_in_mask, p_in - p_in_mean, torch.zeros_like(p_in))
-        in_std = (p_in_diff.square().sum(dim=-1, keepdim=True) / safe_in_cnt).sqrt()  # [B, C, 1]
+        in_std_fast = (p_in_diff.square().sum(dim=-1, keepdim=True) / safe_in_cnt).sqrt()  # [B, C, 1]
+        p_in_f64 = p_in.to(dtype=torch.float64)
+        safe_in_cnt_f64 = p_in_cnt.clamp(min=1).to(dtype=torch.float64)
+        p_in_abs_sc = torch.where(p_in_mask, p_in_f64.abs(), torch.zeros_like(p_in_f64)).amax(dim=-1, keepdim=True).clamp(min=1.0)
+        p_in_sc_vals = p_in_f64 / p_in_abs_sc
+        p_in_mean_sc = torch.where(p_in_mask, p_in_sc_vals, torch.zeros_like(p_in_sc_vals)).sum(dim=-1, keepdim=True) / safe_in_cnt_f64
+        p_in_diff_sc = torch.where(p_in_mask, p_in_sc_vals - p_in_mean_sc, torch.zeros_like(p_in_sc_vals))
+        in_std_stable = (
+            (p_in_diff_sc.square().sum(dim=-1, keepdim=True) / safe_in_cnt_f64).sqrt() * p_in_abs_sc
+        ).to(dtype=work_dtype)
+        in_std = torch.where(p_in_diff.abs().amax(dim=-1, keepdim=True) < 1e15, in_std_fast, in_std_stable)  # [B, C, 1]
 
-        out = safe_signal.clone()  # [B, C, H + L]
-        out_obs = obs_in.clone()  # [B, C, H + L]
+        # Compute latent root contributions separately so depth>=1 child updates preserve them.
+        latent_drive = torch.zeros_like(safe_signal)  # [B, C, H + L]
+        if latent_signals is not None and latent_weights is not None and latent_lags is not None:
+            pad_u = F.pad(latent_signals.to(dtype=work_dtype), (self.max_lag, 0))  # [B, U, T + max_lag]
+            lw_typed = latent_weights.to(dtype=work_dtype)
+            for lag in range(self.min_lag, self.max_lag + 1):
+                ul_mask = (latent_lags == lag) & (latent_weights != 0.0)  # [B, C, U]
+                uw_lag = torch.where(ul_mask, lw_typed, torch.zeros_like(lw_typed))
+                u_slice = pad_u[:, :, self.max_lag - lag : self.max_lag - lag + total_len]  # [B, U, T]
+                latent_drive = latent_drive + torch.bmm(uw_lag, u_slice)
+        out = safe_signal + latent_drive  # [B, C, H + L]
+        out_obs = finite_obs.clone()  # [B, C, H + L]
+        out_fit_valid = (avail_in & finite_obs).clone()  # [B, C, H + L]
         parent_beta = math.sqrt(1.0 - self.self_weight * self.self_weight)
         has_gate = "gate" in self.mechanisms
         track_obs = contract is not None
@@ -1222,15 +1833,29 @@ class CausalLaggedSCMNode(ProcessNode):
 
         for depth in range(1, num_layers):
             in_depth = (depths == depth) & valid_ch  # [B, C]
-            padded_out = F.pad(out, (self.max_lag, 0))  # [B, C, H + L + max_lag]
+            # Isolate non-finite intermediates before lag bmm so zero-weight edges never propagate NaN/Inf.
+            out_finite = torch.isfinite(out)
+            out_obs = out_obs & out_finite
+            out_for_pad = torch.where(out_finite, out, torch.zeros_like(out))
+            padded_out = F.pad(out_for_pad, (self.max_lag, 0))  # [B, C, H + L + max_lag]
             padded_miss = (
-                F.pad((~out_obs).to(dtype=out.dtype), (self.max_lag, 0))
+                F.pad((~out_obs).to(dtype=work_dtype), (self.max_lag, 0))
                 if track_obs
                 else None
             )  # [B, C, H + L + max_lag]
-            weighted_sum = torch.zeros((batch_size, channels, total_len), device=device, dtype=out.dtype)  # [B, C, H + L]
+            padded_unavail_p = (
+                F.pad((~out_fit_valid[:, :, : self.history_len]).to(dtype=work_dtype), (self.max_lag, 0))
+                if track_obs
+                else None
+            )  # [B, C, H + max_lag]
+            edge_unavail_p = (
+                torch.zeros((batch_size, channels, self.history_len), device=device, dtype=torch.bool)
+                if track_obs
+                else None
+            )
+            weighted_sum = torch.zeros((batch_size, channels, total_len), device=device, dtype=work_dtype)  # [B, C, H + L]
             gate_drive = (
-                torch.zeros((batch_size, channels, total_len), device=device, dtype=out.dtype)
+                torch.zeros((batch_size, channels, total_len), device=device, dtype=work_dtype)
                 if has_gate
                 else weighted_sum
             )  # [B, C, H + L]
@@ -1239,25 +1864,101 @@ class CausalLaggedSCMNode(ProcessNode):
                 if track_obs
                 else None
             )  # [B, C, H + L]
+            gate_idx = self.mechanisms.index("gate") if has_gate else -1
+            is_gate_child = (mech_ids == gate_idx) if has_gate else None
 
             # Lag-bucketed batched GEMM over zero-copy slices eliminates per-parent gather traffic.
+            w_typed = weights.to(dtype=out.dtype)
+            src_valid_pad = (
+                F.pad(out_fit_valid[:, :, : self.history_len], (self.max_lag, 0), value=False)
+                if (self.per_edge_activations and edge_act_ids is not None)
+                else None
+            )
             for lag in range(self.min_lag, self.max_lag + 1):
                 lag_mask = edge_mask & (lags == lag)  # [B, C, C]
-                w_lag = torch.where(lag_mask, weights, torch.zeros_like(weights))  # [B, C, C]
+                w_lag = torch.where(lag_mask, w_typed, torch.zeros_like(w_typed))  # [B, C, C]
                 out_slice = padded_out[:, :, self.max_lag - lag : self.max_lag - lag + total_len]  # [B, C, H + L]
-                if has_gate:
+                if self.per_edge_activations and edge_act_ids is not None:
+                    # Evaluate 6 activations on [B, C, T] slices and reduce via 6 masked bmm calls (O(BCT) memory).
+                    # Fit quadratic mean/std strictly on lag-aligned valid/finite parent prefix (excluding padding).
+                    assert src_valid_pad is not None
+                    p_sl = out_slice[:, :, : self.history_len]
+                    q_mask = (
+                        src_valid_pad[:, :, self.max_lag - lag : self.max_lag - lag + self.history_len]
+                        & torch.isfinite(p_sl)
+                    )
+                    q_cnt = q_mask.sum(dim=-1, keepdim=True)
+                    q_safe_cnt = q_cnt.clamp(min=1).to(dtype=work_dtype)
+                    p_mu = torch.where(q_mask, p_sl, torch.zeros_like(p_sl)).sum(dim=-1, keepdim=True) / q_safe_cnt
+                    p_diff = torch.where(q_mask, p_sl - p_mu, torch.zeros_like(p_sl))
+                    p_sd_fast = (p_diff.square().sum(dim=-1, keepdim=True) / q_safe_cnt).sqrt().clamp(min=1e-3)
+                    p_sl_f64 = p_sl.to(dtype=torch.float64)
+                    q_cnt_f64 = q_cnt.clamp(min=1).to(dtype=torch.float64)
+                    q_abs_sc = torch.where(q_mask, p_sl_f64.abs(), torch.zeros_like(p_sl_f64)).amax(dim=-1, keepdim=True).clamp(min=1.0)
+                    p_sl_sc = p_sl_f64 / q_abs_sc
+                    q_mu_sc = torch.where(q_mask, p_sl_sc, torch.zeros_like(p_sl_sc)).sum(dim=-1, keepdim=True) / q_cnt_f64
+                    q_diff_sc = torch.where(q_mask, p_sl_sc - q_mu_sc, torch.zeros_like(p_sl_sc))
+                    q_sd_f64 = (
+                        (q_diff_sc.square().sum(dim=-1, keepdim=True) / q_cnt_f64).sqrt() * q_abs_sc
+                    ).clamp(min=1e-3)
+                    use_fast_q = torch.where(q_mask, p_sl.abs(), torch.zeros_like(p_sl)).amax(dim=-1, keepdim=True) < 1e15
+                    quad_src_fast = ((out_slice - p_mu) / p_sd_fast).clamp(-3.0, 3.0)
+                    q_sd_sc = (q_sd_f64 / q_abs_sc).clamp(min=1e-3 / 1e308)
+                    quad_src_stable = (
+                        ((out_slice.to(dtype=torch.float64) / q_abs_sc) - q_mu_sc) / q_sd_sc
+                    ).clamp(-3.0, 3.0).to(dtype=work_dtype)
+                    quad_src = torch.where(use_fast_q, quad_src_fast, quad_src_stable)
+                    act_slices = (
+                        out_slice,
+                        torch.tanh(out_slice),
+                        F.relu(out_slice),
+                        torch.sin(out_slice),
+                        F.softplus(out_slice.clamp(-20.0, 20.0)),
+                        quad_src * quad_src,
+                    )
+                    for act_id, act_sl in enumerate(act_slices):
+                        w_act = torch.where(
+                            lag_mask & (edge_act_ids == act_id),
+                            w_typed,
+                            torch.zeros_like(w_typed),
+                        )
+                        weighted_sum = weighted_sum + torch.bmm(w_act, act_sl)
+                elif has_gate and gate_edge_mask is None:
                     g_lag = lag_mask.to(dtype=out.dtype)  # [B, C, C]
                     fused = torch.bmm(torch.cat([w_lag, g_lag], dim=1), out_slice)  # [B, 2C, H + L]
                     weighted_sum = weighted_sum + fused[:, :channels, :]
                     gate_drive = gate_drive + fused[:, channels:, :]
                 else:
                     weighted_sum = weighted_sum + torch.bmm(w_lag, out_slice)
+
+                if has_gate and gate_edge_mask is not None and gate_lags is not None:
+                    g_lag_bool = gate_edge_mask & (gate_lags == lag)  # [B, C, C]
+                    gate_drive = gate_drive + torch.bmm(g_lag_bool.to(dtype=out.dtype), out_slice)
+                elif has_gate and self.per_edge_activations:
+                    gate_drive = gate_drive + torch.bmm(lag_mask.to(dtype=out.dtype), out_slice)
+
                 if track_obs and padded_miss is not None and edge_missing is not None:
-                    g_lag_obs = g_lag if has_gate else lag_mask.to(dtype=out.dtype)
+                    obs_edges = lag_mask
+                    if (
+                        has_gate
+                        and gate_edge_mask is not None
+                        and gate_lags is not None
+                        and is_gate_child is not None
+                    ):
+                        obs_edges = obs_edges | (
+                            gate_edge_mask & (gate_lags == lag) & is_gate_child[:, :, None]
+                        )
+                    g_lag_obs = obs_edges.to(dtype=out.dtype)
                     miss_slice = padded_miss[:, :, self.max_lag - lag : self.max_lag - lag + total_len]
                     edge_missing = edge_missing | (torch.bmm(g_lag_obs, miss_slice) > 0.0)
+                    if padded_unavail_p is not None and edge_unavail_p is not None:
+                        ua_slice = padded_unavail_p[:, :, self.max_lag - lag : self.max_lag - lag + self.history_len]
+                        edge_unavail_p = edge_unavail_p | (torch.bmm(g_lag_obs, ua_slice) > 0.0)
 
             contrib_obs = ~edge_missing if edge_missing is not None else out_obs  # [B, C, H + L]
+            contrib_fit_p = (
+                ~edge_unavail_p if edge_unavail_p is not None else out_fit_valid[:, :, : self.history_len]
+            )
 
             transformed = weighted_sum  # [B, C, H + L]
             if "tanh" in self.mechanisms:
@@ -1279,7 +1980,12 @@ class CausalLaggedSCMNode(ProcessNode):
                 idx = self.mechanisms.index("gate")
                 # Threshold strictly computed from available mature prefix H (zero future leakage!).
                 g_prefix = gate_drive[:, :, mature_start : self.history_len]  # [B, C, Hm]
-                g_pmask = avail_in[:, :, mature_start : self.history_len] & torch.isfinite(g_prefix)
+                g_pmask = (
+                    out_fit_valid[:, :, mature_start : self.history_len]
+                    & contrib_obs[:, :, mature_start : self.history_len]
+                    & contrib_fit_p[:, :, mature_start : self.history_len]
+                    & torch.isfinite(g_prefix)
+                )
                 g_clean = torch.where(g_pmask, g_prefix, torch.full_like(g_prefix, float("nan")))
                 g_med = torch.nanmedian(g_clean, dim=-1, keepdim=True).values  # [B, C, 1]
                 gate_thresh = torch.where(torch.isfinite(g_med), g_med, torch.zeros_like(g_med))
@@ -1287,16 +1993,31 @@ class CausalLaggedSCMNode(ProcessNode):
                 gated = weighted_sum * gate_prob  # [B, C, H + L]
                 transformed = torch.where((mech_ids == idx)[:, :, None], gated, transformed)
 
-            raw_child = self.self_weight * safe_signal + parent_beta * transformed  # [B, C, H + L]
+            raw_child = self.self_weight * safe_signal + parent_beta * transformed + latent_drive  # [B, C, H + L]
             # Stabilize variance strictly using available mature prefix H stats, clamped to prevent
             # amplification of constant-prefix channels (e.g. step/plateau roots).
             c_prefix = raw_child[:, :, mature_start : self.history_len]  # [B, C, Hm]
-            c_pmask = avail_in[:, :, mature_start : self.history_len] & torch.isfinite(c_prefix)
+            c_pmask = (
+                out_fit_valid[:, :, mature_start : self.history_len]
+                & contrib_obs[:, :, mature_start : self.history_len]
+                & contrib_fit_p[:, :, mature_start : self.history_len]
+                & torch.isfinite(c_prefix)
+            )
             c_cnt = c_pmask.sum(dim=-1, keepdim=True)  # [B, C, 1]
-            safe_c_cnt = c_cnt.clamp(min=1).to(dtype=c_prefix.dtype)
+            safe_c_cnt = c_cnt.clamp(min=1).to(dtype=work_dtype)
             c_mean = torch.where(c_pmask, c_prefix, torch.zeros_like(c_prefix)).sum(dim=-1, keepdim=True) / safe_c_cnt
             c_diff = torch.where(c_pmask, c_prefix - c_mean, torch.zeros_like(c_prefix))
-            child_p_std = (c_diff.square().sum(dim=-1, keepdim=True) / safe_c_cnt).sqrt()  # [B, C, 1]
+            c_std_fast = (c_diff.square().sum(dim=-1, keepdim=True) / safe_c_cnt).sqrt()  # [B, C, 1]
+            c_f64 = c_prefix.to(dtype=torch.float64)
+            safe_c_cnt_f64 = c_cnt.clamp(min=1).to(dtype=torch.float64)
+            c_abs_sc = torch.where(c_pmask, c_f64.abs(), torch.zeros_like(c_f64)).amax(dim=-1, keepdim=True).clamp(min=1.0)
+            c_sc_vals = c_f64 / c_abs_sc
+            c_mean_sc = torch.where(c_pmask, c_sc_vals, torch.zeros_like(c_sc_vals)).sum(dim=-1, keepdim=True) / safe_c_cnt_f64
+            c_diff_sc = torch.where(c_pmask, c_sc_vals - c_mean_sc, torch.zeros_like(c_sc_vals))
+            c_std_stable = (
+                (c_diff_sc.square().sum(dim=-1, keepdim=True) / safe_c_cnt_f64).sqrt() * c_abs_sc
+            ).to(dtype=work_dtype)
+            child_p_std = torch.where(c_diff.abs().amax(dim=-1, keepdim=True) < 1e15, c_std_fast, c_std_stable)  # [B, C, 1]
             safe_target_std = torch.where(in_std > 1e-4, in_std, torch.ones_like(in_std))
             raw_scale = torch.where(
                 (p_in_cnt >= 2) & (c_cnt >= 2) & (in_std > 1e-4) & (child_p_std > 1e-4),
@@ -1305,19 +2026,38 @@ class CausalLaggedSCMNode(ProcessNode):
             )  # [B, C, 1]
             scale = raw_scale.clamp(min=0.25, max=4.0)  # [B, C, 1]
             stabilized = raw_child * scale  # [B, C, H + L]
+            stab_finite = torch.isfinite(stabilized)
 
             update_mask = (in_depth & has_parent.squeeze(-1))[:, :, None]  # [B, C, 1]
-            out = torch.where(update_mask, stabilized, out)
-            out_obs = torch.where(update_mask, out_obs & contrib_obs, out_obs)
+            out = torch.where(
+                update_mask,
+                torch.where(stab_finite, stabilized, torch.zeros_like(stabilized)),
+                out,
+            )
+            out_obs = torch.where(update_mask, out_obs & contrib_obs & stab_finite, out_obs)
+            new_fit_p = out_fit_valid[:, :, : self.history_len] & contrib_fit_p & stab_finite[:, :, : self.history_len]
+            out_fit_valid = out_fit_valid.clone()
+            out_fit_valid[:, :, : self.history_len] = torch.where(
+                update_mask, new_fit_p, out_fit_valid[:, :, : self.history_len]
+            )
 
-        out = torch.where(coupled_row[:, None, None], out, signal)
+        if out_dtype in (torch.float16, torch.bfloat16):
+            fmax = float(torch.finfo(out_dtype).max)
+            out_cast = out.clamp(min=-fmax, max=fmax).to(dtype=out_dtype)
+        else:
+            out_cast = out.to(dtype=out_dtype)
+        sig_out = signal if orig_dtype == out_dtype else signal.to(dtype=out_dtype)
+        out = torch.where(coupled_row[:, None, None], out_cast, sig_out)
         state.data[self.out_key] = out
         if contract is not None and self.contract_key is not None:
-            # Propagate masks along transitive closure of DAG edges (num_hops <= 4).
+            # Propagate masks along transitive closure of DAG value + gating edges (num_hops <= 4).
             reach = torch.eye(channels, device=device, dtype=torch.bool)[None, :, :].expand(
                 batch_size, -1, -1
             ).clone()  # [B, C, C]
             adj_bool = edge_mask  # [B, C, C]
+            if gate_edge_mask is not None and "gate" in self.mechanisms:
+                gate_child = mech_ids == self.mechanisms.index("gate")  # [B, C]
+                adj_bool = adj_bool | (gate_edge_mask & gate_child[:, :, None])
             for _ in range(num_layers - 1):
                 reach = reach | (torch.bmm(reach.float(), adj_bool.float()) > 0.0)
             out_target = (reach & contract.target_mask[:, None, :]).any(dim=2)  # [B, C]
@@ -1360,7 +2100,25 @@ class CausalLaggedSCMNode(ProcessNode):
             )
 
         # Strictly process-side DAG provenance (never enters ModelInput).
-        state.meta["causal_dag"] = {
+        had_prior_dag = (
+            "causal_dag" in state.meta
+            or "causal_dag" in state.meta.get("_upstream_coupling_keys", [])
+        )
+        prior_dag_dict = state.meta.get("causal_dag") if isinstance(state.meta.get("causal_dag"), dict) else None
+        prev_out_keys: list[str] = []
+        prev_in_keys: list[str] = []
+        if prior_dag_dict is not None:
+            raw_hist_keys = prior_dag_dict.get("all_out_keys")
+            if isinstance(raw_hist_keys, list):
+                prev_out_keys = [str(k) for k in raw_hist_keys]
+            elif prior_dag_dict.get("out_key") is not None:
+                prev_out_keys = [str(prior_dag_dict["out_key"])]
+            raw_hist_in = prior_dag_dict.get("all_in_keys")
+            if isinstance(raw_hist_in, list):
+                prev_in_keys = [str(k) for k in raw_hist_in]
+            elif prior_dag_dict.get("in_key") is not None:
+                prev_in_keys = [str(prior_dag_dict["in_key"])]
+        dag_meta: dict[str, Any] = {
             "adjacency": weights,
             "lags": lags,
             "depths": depths,
@@ -1368,8 +2126,49 @@ class CausalLaggedSCMNode(ProcessNode):
             "mechanism_ids": mech_ids,
             "history_len": self.history_len,
             "num_hops": self.num_hops,
+            "in_key": self.in_key,
+            "out_key": self.out_key,
+            "all_in_keys": [*prev_in_keys, self.in_key],
+            "all_out_keys": [*prev_out_keys, self.out_key],
         }
+        if had_prior_dag:
+            dag_meta["composed_over_prior_dag"] = True
+            uck = state.meta.setdefault("_upstream_coupling_keys", [])
+            if "causal_dag_stacked" not in uck:
+                uck.append("causal_dag_stacked")
+        if latent_weights is not None and latent_lags is not None:
+            dag_meta["latent_adjacency"] = latent_weights
+            dag_meta["latent_lags"] = latent_lags
+        if edge_act_ids is not None:
+            dag_meta["edge_activation_names"] = list(EXTENDED_SCM_ACTIVATIONS)
+            dag_meta["edge_activation_ids"] = edge_act_ids
+        if gate_edge_mask is not None and gate_lags is not None:
+            dag_meta["gate_edge_mask"] = gate_edge_mask
+            dag_meta["gate_lags"] = gate_lags
+        # Carry anticipatory target exclusions forward unchanged (post-effects SCM edges do not
+        # feed back into pre-SCM covariate values that triggered anticipation).
+        prior_ant: torch.Tensor | None = None
+        prior_dag_m = state.meta.get("causal_dag")
+        if isinstance(prior_dag_m, dict) and isinstance(prior_dag_m.get("anticipatory_target_mask"), torch.Tensor):
+            prior_ant = prior_dag_m["anticipatory_target_mask"]
+        else:
+            ce_m = state.meta.get("covariate_effects")
+            if isinstance(ce_m, dict) and isinstance(ce_m.get("anticipatory_target_mask"), torch.Tensor):
+                prior_ant = ce_m["anticipatory_target_mask"]
+        if isinstance(prior_ant, torch.Tensor):
+            if prior_ant.shape != (batch_size, channels):
+                raise ValueError(
+                    f"{self.node_name} anticipatory_target_mask shape {tuple(prior_ant.shape)} "
+                    f"does not match {(batch_size, channels)}."
+                )
+            dag_meta["anticipatory_target_mask"] = prior_ant.to(device=device, dtype=torch.bool)
+        from .graph import compute_fq_row_sha256
+
+        dag_meta["_dag_row_sha256"] = compute_fq_row_sha256(state.data[self.out_key])
+        state.meta["causal_dag"] = dag_meta
+        _record_required_history_len(state.meta, self.history_len)
         utils_invalidate_oracle_meta(state.meta, reason=self.node_name)
+        _propagate_signal_lineage(state.meta, in_key=self.in_key, out_key=self.out_key)
         return state
 
 
@@ -1566,9 +2365,12 @@ class CointegrationCouplingNode(ProcessNode):
         batch_size, channels, total_len = signal.shape
         device = signal.device
         if channels == 1:
-            state.data[self.out_key] = signal
+            state.data[self.out_key] = (
+                signal if signal.is_floating_point() else signal.to(dtype=torch.float32)
+            )
             if contract is not None and self.contract_key is not None:
                 state.data[self.contract_key] = contract
+            _propagate_signal_lineage(state.meta, in_key=self.in_key, out_key=self.out_key)
             return state
 
         rank = self.rank if self.rank is not None else max(1, min(2, channels - 1))
@@ -1764,7 +2566,10 @@ class CointegrationCouplingNode(ProcessNode):
             "spread_ratio": spread_ratio.squeeze(-1).squeeze(-1),
             "spread_phi": phi.squeeze(-1).squeeze(-1),
         }
+        if self.preserve_residuals and self.history_len > 0:
+            _record_required_history_len(state.meta, self.history_len)
         utils_invalidate_oracle_meta(state.meta, reason=self.node_name)
+        _propagate_signal_lineage(state.meta, in_key=self.in_key, out_key=self.out_key)
         return state
 
 
@@ -1813,9 +2618,12 @@ class RegimeCouplingNode(ProcessNode):
         batch_size, channels, total_len = signal.shape
         device = signal.device
         if channels == 1:
-            state.data[self.out_key] = signal
+            state.data[self.out_key] = (
+                signal if signal.is_floating_point() else signal.to(dtype=torch.float32)
+            )
             if contract is not None and self.contract_key is not None:
                 state.data[self.contract_key] = contract
+            _propagate_signal_lineage(state.meta, in_key=self.in_key, out_key=self.out_key)
             return state
 
         valid_src = (
@@ -1918,6 +2726,7 @@ class RegimeCouplingNode(ProcessNode):
             "effectively_coupled": coupled_row,
         }
         utils_invalidate_oracle_meta(state.meta, reason=self.node_name)
+        _propagate_signal_lineage(state.meta, in_key=self.in_key, out_key=self.out_key)
         return state
 
 
@@ -2006,6 +2815,7 @@ class HistoryCropNode(ProcessNode):
         new_meta = _crop_meta_timelines(state.meta)
         if new_meta is not state.meta:
             state.meta.update(new_meta)
+        state.meta["_history_cropped"] = True
         if contract is not None and self.contract_key is not None:
             new_obs = contract.obs_mask[:, :, self.history_len :]  # [B, C, L]
             new_origin = (contract.origin - self.history_len).clamp(min=0, max=cropped_len)  # [B]
@@ -2023,4 +2833,24 @@ class HistoryCropNode(ProcessNode):
                 future_cutoff=new_cutoff,
                 is_categorical=contract.is_categorical,
             )
+        if self.contract_key is not None:
+            from .graph import refresh_fq_kf_authority
+
+            refresh_fq_kf_authority(
+                state.meta,
+                in_key=self.in_key,
+                out_key=self.out_key,
+                old_signal=signal,
+                new_signal=state.data[self.out_key],
+                contract_key=self.contract_key,
+            )
+        _propagate_signal_lineage(
+            state.meta,
+            in_key=self.in_key,
+            out_key=self.out_key,
+            carry_forecast_meta=True,
+            data=(state.data if self.out_key != self.in_key else None),
+            contract_out_key=None,
+            incoming_signal=(state.data[self.out_key] if self.out_key != self.in_key else None),
+        )
         return state
