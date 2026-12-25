@@ -1100,6 +1100,7 @@ _BATCH_LEADING_PROCESS_DICT_KEYS: frozenset[str] = frozenset(
         "_calendar_exempt_cov_mask_by_key",
         "_effects_forecast_meta_by_key",
         "_forecast_noised_mask_by_key",
+        "_forecast_exact_evicted_rows_by_key",
         "enabled",
         "tier1_params",
         "variable_channel_count",

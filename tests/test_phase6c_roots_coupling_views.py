@@ -7153,27 +7153,24 @@ def test_r19_round20_quota_dag_slice_cal_rename_weights_proxy_and_tags() -> None
     from aiono.processes.gp import SpectralGPNode
     from aiono.processes.graph import PackedMixtureNode, ProcessNode, Switch
 
-    # H1 (Codex H1): deterministic-quota Packed slices causal_dag tensors so PostCouplingRolePlanner has 0 leaks
+    # H1 (Codex H1 / R20 L2 / Claude L1): PostCouplingRolePlanner INSIDE deterministic-quota Packed
     st_q = SpectralGPNode(seq_len=64, history_len=32, channels=5)(
         _empty_state(32), rng=torch.Generator().manual_seed(1)
     )
     st_q = CausalLaggedSCMNode(history_len=32, num_hops=1, max_lag=2, edge_prob=1.0)(
         st_q, rng=torch.Generator().manual_seed(2)
     )
-    st_q_pk = PackedMixtureNode(
-        families={"id": IdentityCouplingNode(in_key="latent", out_key="latent", contract_key="channel_contract")},
+    st_q_rp = PackedMixtureNode(
+        families={"rp": PostCouplingRolePlanner(seq_len=64, history_len=32, known_future_prob=1.0)},
         output_keys={"latent", "channel_contract"},
         schedule_mode="deterministic_quota",
         family_key="fqdag",
     )(st_q, rng=torch.Generator().manual_seed(3))
-    st_q_rp = PostCouplingRolePlanner(seq_len=64, history_len=32, known_future_prob=1.0)(
-        st_q_pk, rng=torch.Generator().manual_seed(4)
-    )
-    adj = st_q_pk.meta["causal_dag"]["adjacency"] != 0.0  # [B, C, C]
-    gate = st_q_pk.meta["causal_dag"].get("gate_edge_mask")
+    adj = st_q.meta["causal_dag"]["adjacency"] != 0.0  # [B, C, C]
+    gate = st_q.meta["causal_dag"].get("gate_edge_mask")
     if isinstance(gate, torch.Tensor):
-        m_names = st_q_pk.meta["causal_dag"]["mechanism_names"]
-        m_ids = st_q_pk.meta["causal_dag"]["mechanism_ids"]
+        m_names = st_q.meta["causal_dag"]["mechanism_names"]
+        m_ids = st_q.meta["causal_dag"]["mechanism_ids"]
         if "gate" in m_names:
             adj = adj | (gate.bool() & (m_ids == m_names.index("gate"))[:, :, None])
     cc_rp = st_q_rp.data["channel_contract"]
@@ -7181,6 +7178,7 @@ def test_r19_round20_quota_dag_slice_cal_rename_weights_proxy_and_tags() -> None
     for _ in range(4):
         reach = reach | (torch.bmm(reach.float(), adj.float()) > 0.0)
     desc = (reach & cc_rp.target_mask[:, None, :]).any(dim=2)
+    assert int(cc_rp.known_future_mask.sum().item()) > 0
     assert not bool((cc_rp.known_future_mask & desc).any().item())
 
     # H2 (Codex H2 / Claude H1): direct Identity rename + CalendarMerge with custom link_state_key preserves non-genuine roles
@@ -7425,3 +7423,165 @@ def test_r19_round20_quota_dag_slice_cal_rename_weights_proxy_and_tags() -> None
     )(st_tg, rng=torch.Generator().manual_seed(2226))
     assert any(k.startswith("switch.case_1.") for k in st_tg_sw.meta.get("packed_mixtures", {}))
     assert not any(k.startswith("switch.case_0.") for k in st_tg_sw.meta.get("packed_mixtures", {}))
+
+
+def test_r20_round21_fluid_queue_owner_reevict_scope_standalone_slice_and_bounds() -> None:
+    """Round-21 regression tests for R20 Codex H1/M1-M4/L1-L2, Claude H1/M1/L1, Seat 1 H1/M1-M3."""
+    from aiono.core.types import Observation
+    from aiono.processes.coupling import CausalLaggedSCMNode, IdentityCouplingNode
+    from aiono.processes.covariates import (
+        CovariateDriversNode,
+        CovariateEffectsNode,
+        CovariateForecastNode,
+        LinkedDriversNode,
+        PostCouplingRolePlanner,
+    )
+    from aiono.processes.gp import SpectralGPNode
+    from aiono.processes.graph import PackedMixtureNode, Parallel, ProcessNode, Scope, Switch
+    from aiono.processes.roots_v21 import FluidQueueNode
+
+    # H1 (Codex H1): Packed replacement of coupled fluid queue reassembles observable_ids (0 non-speed leaks)
+    st_fq = FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True)(
+        _empty_state(256), rng=torch.Generator().manual_seed(1)
+    )
+    st_fq = PackedMixtureNode(
+        families={"q": FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True)},
+        output_keys={"latent", "channel_contract"},
+        schedule_mode="deterministic_quota",
+        family_key="fq_rep",
+    )(st_fq, rng=torch.Generator().manual_seed(3))
+    st_fq_rp = PostCouplingRolePlanner(seq_len=64, history_len=32, known_future_prob=1.0)(
+        st_fq, rng=torch.Generator().manual_seed(5)
+    )
+    fq_meta = st_fq.meta["fluid_queue_coupled"]
+    oids = fq_meta["observable_ids"]
+    speed_idx = fq_meta["observable_names"].index("speed")
+    kf_fq = st_fq_rp.data["channel_contract"].known_future_mask
+    assert not bool((kf_fq & (oids != speed_idx)).any().item())
+
+    # Ambiguous replacement (one family coupled queue, one non-queue GP) marks __stale__ -> 0 KF leaks
+    st_fq_mix = PackedMixtureNode(
+        families={
+            "q": FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True),
+            "g": SpectralGPNode(seq_len=64, history_len=32, channels=2),
+        },
+        weights=[0.5, 0.5],
+        output_keys={"latent", "channel_contract"},
+        family_key="fq_mix",
+    )(st_fq, rng=torch.Generator().manual_seed(6))
+    assert st_fq_mix.meta["fluid_queue_coupled"].get("__stale__") is True
+    st_fq_mix_rp = PostCouplingRolePlanner(seq_len=64, history_len=32, known_future_prob=1.0)(
+        st_fq_mix, rng=torch.Generator().manual_seed(7)
+    )
+    assert not bool(st_fq_mix_rp.data["channel_contract"].known_future_mask.any().item())
+
+    # M1 / Claude H1 / Seat 1 H1: full re-eviction (2nd SCM or 2nd Packed) clears stale partial row mask
+    st_ev = SpectralGPNode(seq_len=64, history_len=32, channels=2)(
+        _empty_state(8), rng=torch.Generator().manual_seed(2301)
+    )
+    st_ev.y["sel"] = torch.arange(8) % 2
+    st_ev = CovariateDriversNode(
+        seq_len=64, history_len=32, num_covariates=2, families=("price",), known_future_prob=1.0,
+        out_key="pv", contract_out_key="pv_c",
+    )(st_ev, rng=torch.Generator().manual_seed(2302))
+
+    class _IdPv(ProcessNode):
+        def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+            s = IdentityCouplingNode(in_key="pv", out_key="pvo", contract_key="pv_c")(state, rng=rng)
+            s.data["pvo_c"] = s.data["pv_c"]
+            return s
+
+    class _ScmPv(ProcessNode):
+        def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+            s_in = ProcessState(
+                batch_size=state.batch_size, device=state.device,
+                data={**state.data, "pv_tc": state.data["pv_c"]},
+                y=dict(state.y), meta=dict(state.meta),
+            )
+            s = CausalLaggedSCMNode(
+                history_len=32, num_hops=1, max_lag=2, edge_prob=1.0,
+                in_key="pv", out_key="pvo", contract_key="pv_tc",
+            )(s_in, rng=rng)
+            s.data["pvo_c"] = s.data.pop("pv_tc")
+            return s
+
+    for mode in ("switch", "packed"):
+        if mode == "switch":
+            st_mix = Switch(label_key="sel", cases={0: _IdPv(), 1: _ScmPv()})(
+                st_ev, rng=torch.Generator().manual_seed(2303)
+            )
+            id_rows = st_mix.y["sel"] == 0
+        else:
+            st_mix = PackedMixtureNode(
+                families={"id": _IdPv(), "scm": _ScmPv()}, weights=[0.5, 0.5],
+                output_keys={"pvo", "pvo_c"}, family_key="fev",
+            )(st_ev, rng=torch.Generator().manual_seed(2303))
+            id_rows = st_mix.data["fev"] == 0
+
+        # M3 / Seat 1 M3: standalone Forecast handles partial eviction without crashing
+        pre_st = st_mix.data["pvo"].clone()
+        st_sfc = CovariateForecastNode(in_key="pvo", contract_key="pvo_c", out_key="pvo_fc")(
+            st_mix, rng=torch.Generator().manual_seed(2304)
+        )
+        assert torch.equal(st_sfc.data["pvo_fc"][id_rows, :, 32:], pre_st[id_rows, :, 32:])
+        assert bool((st_sfc.data["pvo_fc"][~id_rows, :, 32:] != pre_st[~id_rows, :, 32:]).any(dim=2).all().item())
+
+        # M4 / Seat 1 M1: Observation.slice_batch slices _forecast_exact_evicted_rows_by_key
+        obs = Observation(
+            x=st_mix.data["pvo"],
+            contract=st_mix.data["pvo_c"],
+            y={},
+            meta={"process": st_mix.meta},
+        )
+        sub_obs = obs.slice_batch(torch.tensor([3, 0, 3]))
+        assert tuple(sub_obs.meta["process"]["_forecast_exact_evicted_rows_by_key"]["pvo"].shape) == (3,)
+
+        # Full re-eviction via second in-place SCM clears partial row mask so ALL rows get noised
+        st_re = CausalLaggedSCMNode(
+            history_len=32, num_hops=1, max_lag=2, edge_prob=1.0,
+            in_key="pvo", out_key="pvo", contract_key="pvo_c",
+        )(st_mix, rng=torch.Generator().manual_seed(2305))
+        assert "pvo" not in st_re.meta.get("_forecast_exact_evicted_rows_by_key", {})
+        st_re_eff = CovariateEffectsNode(
+            history_len=32, max_lag=4, covariate_key="pvo", covariate_contract_key="pvo_c",
+            out_key="ere", contract_out_key="ere_c", enable_lead=False,
+        )(st_re, rng=torch.Generator().manual_seed(2306))
+        pre_re = st_re_eff.data["ere"].clone()
+        st_re_fc = CovariateForecastNode(in_key="ere", contract_key="ere_c", out_key="ere_fc")(
+            st_re_eff, rng=torch.Generator().manual_seed(2307)
+        )
+        assert bool((st_re_fc.data["ere_fc"][:, 2:, 32:] != pre_re[:, 2:, 32:]).any(dim=2).all().item())
+
+    # M2 / Claude M1 / Seat 1 M2: Scope & Parallel preserve per-row eviction masks under namespaced keys
+    st_sc = Scope(
+        prefix="sc",
+        op=Switch(label_key="sel", cases={0: _IdPv(), 1: _ScmPv()}),
+    )(st_ev, rng=torch.Generator().manual_seed(2308))
+    assert "sc.pvo" in st_sc.meta.get("_forecast_exact_evicted_rows_by_key", {})
+    st_sc_eff = CovariateEffectsNode(
+        history_len=32, max_lag=4, covariate_key="sc.pvo", covariate_contract_key="sc.pvo_c",
+        out_key="esc", contract_out_key="esc_c", enable_lead=False,
+    )(st_sc, rng=torch.Generator().manual_seed(2309))
+    pre_sc = st_sc_eff.data["esc"].clone()
+    st_sc_fc = CovariateForecastNode(in_key="esc", contract_key="esc_c", out_key="esc_fc")(
+        st_sc_eff, rng=torch.Generator().manual_seed(2310)
+    )
+    sc_id = st_ev.y["sel"] == 0
+    assert torch.equal(st_sc_fc.data["esc_fc"][sc_id, 2:, 32:], pre_sc[sc_id, 2:, 32:])
+    assert bool((st_sc_fc.data["esc_fc"][~sc_id, 2:, 32:] != pre_sc[~sc_id, 2:, 32:]).any(dim=2).all().item())
+
+    st_pa = Parallel(
+        branches={"pa": Switch(label_key="sel", cases={0: _IdPv(), 1: _ScmPv()})},
+    )(st_ev, rng=torch.Generator().manual_seed(2311))
+    assert "pa.pvo" in st_pa.meta.get("_forecast_exact_evicted_rows_by_key", {})
+
+    # Codex L1: float32 overflow/underflow consequence_weight_range rejected cleanly; tiny span preserved in float64
+    with pytest.raises(ValueError, match="finite and positive in float32"):
+        LinkedDriversNode(seq_len=64, history_len=32, roles=("consequence",), consequence_weight_range=(1e40, 1e40))
+    with pytest.raises(ValueError, match="finite and positive in float32"):
+        LinkedDriversNode(seq_len=64, history_len=32, roles=("consequence",), consequence_weight_range=(1e-50, 1e-50))
+    st_f64 = LinkedDriversNode(
+        seq_len=64, history_len=32, roles=("consequence",), consequence_weight_range=(1.0, 1.00000001),
+        emit_role_label=False,
+    )(_empty_state(4), rng=torch.Generator().manual_seed(2312))
+    assert st_f64.data["_covariate_link_state"]["consequence_weight_bounds"].dtype == torch.float64

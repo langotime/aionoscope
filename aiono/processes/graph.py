@@ -160,6 +160,11 @@ def _evict_forecast_meta(
     ev_keys = set(meta.get("_forecast_exact_evicted_keys", ()))
     ev_keys.add(out_key)
     meta["_forecast_exact_evicted_keys"] = sorted(ev_keys)
+    raw_ev_r = meta.get("_forecast_exact_evicted_rows_by_key")
+    if isinstance(raw_ev_r, dict) and out_key in raw_ev_r:
+        ev_r_map = dict(raw_ev_r)
+        ev_r_map.pop(out_key, None)
+        meta["_forecast_exact_evicted_rows_by_key"] = ev_r_map
     for owner_key in _INTERNAL_MASK_OWNER_KEYS.values():
         if meta.get(owner_key) == out_key:
             meta[owner_key] = "__stale__"
@@ -550,6 +555,18 @@ def _propagate_signal_lineage(
             cm_copy = dict(raw_cm)
             cm_copy[out_key] = tombstone
             meta[cov_map_key] = cm_copy
+    src_fq = meta.get("fluid_queue_coupled")
+    if isinstance(src_fq, dict) and src_fq.get("out_key") in (None, in_key):
+        if carry_forecast_meta:
+            fq_cp = dict(src_fq)
+            fq_cp["out_key"] = out_key
+            if len(merged_out) == 1 and merged_out[0][0] == "id":
+                fq_cp["source_id"] = int(merged_out[0][1])
+            else:
+                fq_cp.pop("source_id", None)
+            meta["fluid_queue_coupled"] = fq_cp
+        else:
+            meta["fluid_queue_coupled"] = {"__stale__": True, "out_key": out_key}
     if carry_forecast_meta:
         ev_in = set(meta.get("_forecast_exact_evicted_keys", ()))
         if in_key in ev_in:
@@ -713,9 +730,25 @@ def _propagate_role_firewall_meta(
     added_ev = src_ev - par_ev
     if added_ev:
         dst_ev = set(dst_meta.get("_forecast_exact_evicted_keys", ()))
+        src_ev_rows = src_meta.get("_forecast_exact_evicted_rows_by_key")
+        dst_ev_rows = (
+            dict(dst_meta["_forecast_exact_evicted_rows_by_key"])
+            if isinstance(dst_meta.get("_forecast_exact_evicted_rows_by_key"), dict)
+            else {}
+        )
+        ev_rows_touched = False
         for ek in added_ev:
-            dst_ev.add(_map_key(ek))
+            mapped_ek = _map_key(ek)
+            dst_ev.add(mapped_ek)
+            if isinstance(src_ev_rows, dict) and ek in src_ev_rows:
+                dst_ev_rows[mapped_ek] = src_ev_rows[ek]
+                ev_rows_touched = True
+            elif mapped_ek in dst_ev_rows:
+                dst_ev_rows.pop(mapped_ek, None)
+                ev_rows_touched = True
         dst_meta["_forecast_exact_evicted_keys"] = sorted(dst_ev)
+        if ev_rows_touched:
+            dst_meta["_forecast_exact_evicted_rows_by_key"] = dst_ev_rows
     if src_meta.get("_has_cross_key_coupling") is True:
         dst_meta["_has_cross_key_coupling"] = True
     src_edges = src_meta.get("_cross_key_edges")
@@ -2880,6 +2913,41 @@ class Switch(ProcessOp):
             if dst_ev_rows_sw:
                 merged_meta["_forecast_exact_evicted_rows_by_key"] = dst_ev_rows_sw
 
+        # Reconcile fluid_queue_coupled ownership across active Switch branches (R20 H1).
+        par_fq_sw = state.meta.get("fluid_queue_coupled")
+        br_fqs_sw = [br.meta.get("fluid_queue_coupled") for br in active_branches]
+        if any(fq is not par_fq_sw for fq in br_fqs_sw):
+            if all(
+                isinstance(fq, dict)
+                and not fq.get("__stale__")
+                and isinstance(fq.get("observable_ids"), torch.Tensor)
+                and fq["observable_ids"].ndim == 2
+                and fq["observable_ids"].shape[0] == state.batch_size
+                for fq in br_fqs_sw
+            ):
+                fq_keys_sw = {fq.get("out_key") or "latent" for fq in br_fqs_sw}
+                fq_names_sw = {tuple(fq.get("observable_names", ())) for fq in br_fqs_sw}
+                fq_ws_sw = {int(fq["observable_ids"].shape[1]) for fq in br_fqs_sw}
+                if len(fq_keys_sw) == 1 and len(fq_names_sw) == 1 and len(fq_ws_sw) == 1:
+                    asm_oids_sw = br_fqs_sw[0]["observable_ids"].clone()
+                    for case_id, candidate in candidates.items():
+                        m_sw = masks[case_id]
+                        if bool(m_sw.any().item()):
+                            cfq = candidate.meta["fluid_queue_coupled"]
+                            asm_oids_sw[m_sw] = cfq["observable_ids"][m_sw]
+                    if self.default is not None and bool((~any_case_mask).any().item()):
+                        bfq = base_state.meta["fluid_queue_coupled"]
+                        asm_oids_sw[~any_case_mask] = bfq["observable_ids"][~any_case_mask]
+                    merged_meta["fluid_queue_coupled"] = {
+                        "out_key": next(iter(fq_keys_sw)),
+                        "observable_names": list(next(iter(fq_names_sw))),
+                        "observable_ids": asm_oids_sw,
+                    }
+                else:
+                    merged_meta["fluid_queue_coupled"] = {"__stale__": True}
+            else:
+                merged_meta["fluid_queue_coupled"] = {"__stale__": True}
+
         merged_y = dict(state.y)
         for key in new_y_keys:
             merged_val = base_state.y[key]
@@ -3560,6 +3628,7 @@ class PackedMixtureNode(ProcessOp):
         }
         collected_evicted_keys: set[str] = set()
         active_ev_records: list[tuple[torch.Tensor, set[str], dict[str, Any]]] = []
+        active_fq_records: list[tuple[torch.Tensor, Any]] = []
         par_ev_pk = set(state.meta.get("_forecast_exact_evicted_keys", ()))
         num_active_families = sum(1 for c in counts_list if int(c) > 0)
         collected_cov_tombstone_counts: dict[str, dict[str, int]] = {
@@ -3690,6 +3759,7 @@ class PackedMixtureNode(ProcessOp):
             )
 
             sub_effects_before = sub_meta.get("covariate_effects")
+            sub_fq_before = sub_meta.get("fluid_queue_coupled")
             candidate = self.families[family_name](sub_state, rng=family_rng)
 
             if self.validate_branch_isolation:
@@ -3765,6 +3835,15 @@ class PackedMixtureNode(ProcessOp):
                 else {}
             )
             active_ev_records.append((row_indices, cand_ev_pk, cand_ev_rows_pk))
+            cand_fq_rec = candidate.meta.get("fluid_queue_coupled")
+            if isinstance(sub_fq_before, dict) and cand_fq_rec is sub_fq_before:
+                bfq_ok = sub_fq_before.get("out_key") or "latent"
+                if (
+                    bfq_ok in self.output_keys
+                    and candidate.data.get(bfq_ok) is not sub_data_before.get(bfq_ok)
+                ):
+                    cand_fq_rec = {"__stale__": True, "out_key": bfq_ok}
+            active_fq_records.append((row_indices, cand_fq_rec))
             collected_evicted_keys |= cand_ev_pk - par_ev_pk
             for out_key in self.output_keys:
                 collected_outputs[out_key].append((row_indices, candidate.data[out_key]))
@@ -4343,6 +4422,51 @@ class PackedMixtureNode(ProcessOp):
             merged_meta["_forecast_exact_evicted_keys"] = sorted(par_ev_out)
         if ev_rows_changed_pk:
             merged_meta["_forecast_exact_evicted_rows_by_key"] = dst_ev_rows_pk
+        # Reconcile fluid_queue_coupled ownership row-wise across packed families (R20 H1).
+        if active_fq_records:
+            par_fq_pk = state.meta.get("fluid_queue_coupled")
+            par_fq_ok = (par_fq_pk.get("out_key") or "latent") if isinstance(par_fq_pk, dict) else None
+            any_fq_present = isinstance(par_fq_pk, dict) or any(
+                isinstance(fq, dict) for _, fq in active_fq_records
+            )
+            if any_fq_present:
+                all_valid_fq = all(
+                    isinstance(fq, dict)
+                    and not fq.get("__stale__")
+                    and isinstance(fq.get("observable_ids"), torch.Tensor)
+                    and fq["observable_ids"].ndim == 2
+                    and int(fq["observable_ids"].shape[0]) == int(r_idx.shape[0])
+                    for r_idx, fq in active_fq_records
+                )
+                if all_valid_fq:
+                    fq_keys_pk = {fq.get("out_key") or "latent" for _, fq in active_fq_records}
+                    fq_names_pk = {tuple(fq.get("observable_names", ())) for _, fq in active_fq_records}
+                    fq_ws_pk = {int(fq["observable_ids"].shape[1]) for _, fq in active_fq_records}
+                    if len(fq_keys_pk) == 1 and len(fq_names_pk) == 1 and len(fq_ws_pk) == 1:
+                        fq_ok_merged = next(iter(fq_keys_pk))
+                        asm_fq_ids = _assemble_packed_values(
+                            f"_fq_obs:{fq_ok_merged}",
+                            [(r_idx, fq["observable_ids"]) for r_idx, fq in active_fq_records],
+                            batch_size=batch_size,
+                            device=device,
+                            tensor_only=True,
+                            inv_perm=active_inv_perm,
+                        )
+                        merged_meta["fluid_queue_coupled"] = {
+                            "out_key": fq_ok_merged,
+                            "observable_names": list(next(iter(fq_names_pk))),
+                            "observable_ids": asm_fq_ids,
+                        }
+                    else:
+                        merged_meta["fluid_queue_coupled"] = {"__stale__": True}
+                else:
+                    touches_fq_out = (par_fq_ok in self.output_keys) or any(
+                        (fq.get("out_key") or "latent") in self.output_keys
+                        for _, fq in active_fq_records
+                        if isinstance(fq, dict)
+                    )
+                    if touches_fq_out:
+                        merged_meta["fluid_queue_coupled"] = {"__stale__": True}
         for out_key, fn_entries in collected_fn.items():
             present_fn = [t for _, t in fn_entries if t is not None]
             if not present_fn:

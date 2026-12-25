@@ -1752,6 +1752,11 @@ class LinkedDriversNode(ProcessNode):
         self.consequence_weight_range = validate_range(
             consequence_weight_range, name="consequence_weight_range", positive=True
         )
+        cw_f32 = torch.tensor(self.consequence_weight_range, dtype=torch.float32)
+        if not bool(torch.isfinite(cw_f32).all().item()) or bool((cw_f32 <= 0.0).any().item()):
+            raise ValueError(
+                f"consequence_weight_range must be finite and positive in float32, got {consequence_weight_range!r}."
+            )
         self.emit_role_label = bool(emit_role_label)
         self.target_key = target_key
         self.target_contract_key = target_contract_key
@@ -2397,7 +2402,7 @@ class LinkedDriversNode(ProcessNode):
             "consequence_weight_bounds": (
                 torch.tensor(
                     [self.consequence_weight_range[0], self.consequence_weight_range[1]],
-                    dtype=torch.float32,
+                    dtype=torch.float64,
                     device=device,
                 )[None, :].expand(batch_size, 2).clone()
                 if self.consequence_indices
@@ -3671,8 +3676,9 @@ class CovariateEffectsNode(ProcessNode):
                 )
             c_w_bounds = link_state.get("consequence_weight_bounds") if isinstance(link_state, dict) else None
             if isinstance(c_w_bounds, torch.Tensor) and c_w_bounds.shape == (batch_size, 2):
-                w_lo = c_w_bounds[:, 0].to(device=device, dtype=torch.float32)
-                w_hi = c_w_bounds[:, 1].to(device=device, dtype=torch.float32)
+                w_lo = c_w_bounds[:, 0].to(device=device, dtype=torch.float64)
+                w_hi = c_w_bounds[:, 1].to(device=device, dtype=torch.float64)
+                # Homogeneous fixed bounds follow sample_uniform_range constant semantics (no RNG draw).
                 if bool((w_lo == w_lo[0]).all().item() and (w_hi == w_hi[0]).all().item()):
                     c_mag = sample_uniform_range(
                         (float(w_lo[0].item()), float(w_hi[0].item())),
@@ -3685,9 +3691,9 @@ class CovariateEffectsNode(ProcessNode):
                         (batch_size, n_conseq, num_targets),
                         generator=rng,
                         device=device,
-                        dtype=torch.float32,
+                        dtype=torch.float64,
                     )
-                    c_mag = w_lo[:, None, None] + u_w * (w_hi - w_lo)[:, None, None]
+                    c_mag = (w_lo[:, None, None] + u_w * (w_hi - w_lo)[:, None, None]).to(dtype=torch.float32)
             else:
                 c_mag = sample_uniform_range(
                     (0.5, 1.0), (batch_size, n_conseq, num_targets), rng=rng, device=device
@@ -4870,10 +4876,19 @@ class PostCouplingRolePlanner(ProcessNode):
             and isinstance(state.meta.get("fluid_queue_coupled"), dict)
         ):
             fq = state.meta["fluid_queue_coupled"]
+            fq_src_map = state.meta.get("_signal_source_id")
+            cur_fq_src = fq_src_map.get(self.in_key) if isinstance(fq_src_map, dict) else None
             obs_names = fq.get("observable_names", [])
             obs_ids = fq.get("observable_ids")
             if (
-                isinstance(obs_ids, torch.Tensor)
+                not fq.get("__stale__")
+                and fq.get("out_key") in (None, self.in_key)
+                and (
+                    "source_id" not in fq
+                    or cur_fq_src is None
+                    or int(fq["source_id"]) == int(cur_fq_src)
+                )
+                and isinstance(obs_ids, torch.Tensor)
                 and obs_ids.shape == (batch_size, channels)
                 and "speed" in obs_names
                 and "served" in obs_names
@@ -5099,6 +5114,7 @@ class CovariateForecastNode(ProcessNode):
                 fx_meta = None
 
         fx_non_raw_mask: torch.Tensor | None = None
+        partial_ev_rows_fc: torch.Tensor | None = None
         if fx_meta is not None:
             link_state: dict[str, Any] | None = fx_meta.get("link_state")
             raw_nr = fx_meta.get("non_raw_role_mask")
@@ -5118,8 +5134,26 @@ class CovariateForecastNode(ProcessNode):
             raw_exact: torch.Tensor | None = fx_meta.get("full_exact_mask")
             drv_meta: dict[str, Any] | None = None
         else:
-            # 2. Standalone / legacy path: validate owning key, eviction status, and source_id (M34, H3, M3).
-            if self.in_key in state.meta.get("_forecast_exact_evicted_keys", ()):
+            # 2. Standalone / legacy path: validate owning key, eviction status, and source_id (M34, H3, M3, R20 M3).
+            is_evicted_fc = self.in_key in state.meta.get("_forecast_exact_evicted_keys", ())
+            ev_rows_fc_map = state.meta.get("_forecast_exact_evicted_rows_by_key")
+            raw_ev_rows_fc = (
+                ev_rows_fc_map.get(self.in_key)
+                if (is_evicted_fc and isinstance(ev_rows_fc_map, dict))
+                else None
+            )
+            partial_ev_rows_fc = (
+                raw_ev_rows_fc.to(device=device, dtype=torch.bool)
+                if (
+                    is_evicted_fc
+                    and isinstance(raw_ev_rows_fc, torch.Tensor)
+                    and raw_ev_rows_fc.ndim == 1
+                    and raw_ev_rows_fc.shape == (batch_size,)
+                    and not bool(raw_ev_rows_fc.all().item())
+                )
+                else None
+            )
+            if is_evicted_fc and partial_ev_rows_fc is None:
                 link_state = None
                 drv_meta = None
                 raw_exact = None
@@ -5230,6 +5264,8 @@ class CovariateForecastNode(ProcessNode):
                     _clear_non_raw_roles(out_mask, int(fam_ids.shape[1]))
                 if noised_prev is not None and noised_prev.shape == (batch_size, channels):
                     out_mask = out_mask & ~noised_prev.to(device=device, dtype=torch.bool)
+                if partial_ev_rows_fc is not None:
+                    out_mask = out_mask & ~partial_ev_rows_fc[:, None]
                 return out_mask
             if fam_ids is None:
                 raise ValueError(
@@ -5245,6 +5281,8 @@ class CovariateForecastNode(ProcessNode):
             _clear_non_raw_roles(exempt, num_cov)
             if noised_prev is not None and noised_prev.shape == (batch_size, channels):
                 exempt = exempt & ~noised_prev.to(device=device, dtype=torch.bool)
+            if partial_ev_rows_fc is not None:
+                exempt = exempt & ~partial_ev_rows_fc[:, None]
             return exempt
 
         if fam_ids is not None and fam_ids.shape[1] <= channels:
@@ -5265,6 +5303,8 @@ class CovariateForecastNode(ProcessNode):
             _clear_non_raw_roles(exempt, num_cov)
             if standalone_noised is not None:
                 exempt = exempt & ~standalone_noised
+            if partial_ev_rows_fc is not None:
+                exempt = exempt & ~partial_ev_rows_fc[:, None]
             return exempt
 
         raise ValueError(

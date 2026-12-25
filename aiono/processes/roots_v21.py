@@ -322,10 +322,15 @@ class FluidQueueNode(ProcessNode):
         }
         state.meta["fluid_queue"] = queue_payload
         if self.coupled_observables and self.channels >= 2:
-            state.meta["fluid_queue_coupled"] = {
+            fq_coupled: dict[str, Any] = {
+                "out_key": self.out_key,
                 "observable_names": list(QUEUE_OBSERVABLES),
                 "observable_ids": obs_ids,
             }
+            fq_src_map = state.meta.get("_signal_source_id")
+            if isinstance(fq_src_map, dict) and self.out_key in fq_src_map:
+                fq_coupled["source_id"] = int(fq_src_map[self.out_key])
+            state.meta["fluid_queue_coupled"] = fq_coupled
         record_tier1_meta(state, node_key=self.node_name, payload=queue_payload)
         return state
 
