@@ -212,3 +212,173 @@ def parallel_markov_chain(
         )  # [..., T, 1]
         states = torch.gather(map_cur, dim=-1, index=init_idx).squeeze(-1).to(dtype=torch.int64)  # [..., T]
         return states
+
+
+def blelloch_lindley_scan(
+    delta: torch.Tensor,
+    y0: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Solve the Lindley queue recurrence ``Q_t = max(0, Q_{t-1} + delta_t)`` in parallel.
+
+    Executes a Hillis-Steele inclusive prefix scan in ``ceil(log2(T))`` parallel
+    depth and ``O(T log T)`` work using the exact associative tropical ``(max, +)``
+    composition ``(a1, b1) o (a2, b2) = (a1 + a2, max(b1 + a2, b2))`` in
+    ``float64`` with ``torch.amp.autocast`` disabled.
+
+    Args:
+        delta: Net queue increments ``[..., T]`` (e.g. ``arrivals - service``).
+        y0: Optional initial backlog ``[...]`` matching ``delta.shape[:-1]``
+            (typically ``y0 >= 0``; defaults to zero).
+
+    Returns:
+        Tensor ``Q`` of shape ``[..., T]`` cast back to the promoted input dtype.
+    """
+    if not isinstance(delta, torch.Tensor):
+        raise TypeError(
+            f"blelloch_lindley_scan expects a torch.Tensor delta, got {type(delta).__name__}."
+        )
+    if delta.ndim < 1:
+        raise ValueError(f"delta must have at least 1 dimension [..., T], got {tuple(delta.shape)}.")
+    if not delta.is_floating_point():
+        raise TypeError(f"delta must be a floating-point tensor, got {delta.dtype}.")
+    out_dtype = delta.dtype
+    if y0 is not None:
+        if not isinstance(y0, torch.Tensor):
+            raise TypeError(f"y0 must be a torch.Tensor or None, got {type(y0).__name__}.")
+        if y0.shape != delta.shape[:-1]:
+            raise ValueError(
+                f"y0 must have shape {tuple(delta.shape[:-1])} matching delta.shape[:-1], "
+                f"got {tuple(y0.shape)}."
+            )
+        if y0.device != delta.device:
+            raise ValueError(f"y0 device {y0.device} does not match delta device {delta.device}.")
+        if not y0.is_floating_point():
+            raise TypeError(f"y0 must be a floating-point tensor, got {y0.dtype}.")
+        out_dtype = torch.promote_types(out_dtype, y0.dtype)
+
+    seq_len = int(delta.shape[-1])
+    if seq_len == 0:
+        return torch.empty(delta.shape, dtype=out_dtype, device=delta.device)
+
+    with torch.amp.autocast(device_type=_autocast_device_type(delta.device), enabled=False):
+        a_cur = delta.to(dtype=torch.float64).contiguous().clone()  # [..., T]
+        b_cur = torch.zeros_like(a_cur)  # [..., T]
+
+        if seq_len > 1:
+            num_steps = math.ceil(math.log2(seq_len))
+            a_next = torch.empty_like(a_cur)
+            b_next = torch.empty_like(b_cur)
+            for step in range(num_steps):
+                stride = 1 << step
+                a_next[..., :stride].copy_(a_cur[..., :stride])
+                b_next[..., :stride].copy_(b_cur[..., :stride])
+
+                prev_a = a_cur[..., :-stride]
+                prev_b = b_cur[..., :-stride]
+                curr_a = a_cur[..., stride:]
+                curr_b = b_cur[..., stride:]
+
+                torch.add(prev_a, curr_a, out=a_next[..., stride:])
+                torch.maximum(prev_b + curr_a, curr_b, out=b_next[..., stride:])
+                a_cur, a_next = a_next, a_cur
+                b_cur, b_next = b_next, b_cur
+
+        q0 = (
+            torch.zeros((*delta.shape[:-1], 1), dtype=torch.float64, device=delta.device)
+            if y0 is None
+            else y0.to(dtype=torch.float64)[..., None]
+        )
+        return torch.maximum(q0 + a_cur, b_cur).to(dtype=out_dtype)
+
+
+def blelloch_reflected_affine_scan(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    y0: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Solve ``Q_t = max(0, a_t * Q_{t-1} + b_t)`` (``a_t >= 0``) in parallel.
+
+    Uses Hillis-Steele ``O(log T)`` parallel depth / ``O(T log T)`` work in
+    ``float64`` (autocast disabled) with the exact associative 3-tuple map
+    composition ``(a1, b1, c1) o (a2, b2, c2) = (a2*a1, a2*b1 + b2, max(a2*c1 + b2, c2))``.
+
+    Args:
+        a: Non-negative multiplicative retention factors ``[..., T]``.
+        b: Additive forcing increments ``[..., T]`` matching ``a``'s shape/device.
+        y0: Optional initial state ``[...]`` matching ``a.shape[:-1]`` (default zero).
+
+    Returns:
+        Tensor ``Q`` of shape ``[..., T]`` cast back to the promoted input dtype.
+    """
+    if not isinstance(a, torch.Tensor) or not isinstance(b, torch.Tensor):
+        raise TypeError(
+            "blelloch_reflected_affine_scan expects torch.Tensor inputs for a and b, "
+            f"got {type(a).__name__} and {type(b).__name__}."
+        )
+    if a.ndim < 1:
+        raise ValueError(f"a must have at least 1 dimension [..., T], got {tuple(a.shape)}.")
+    if a.shape != b.shape:
+        raise ValueError(
+            f"a and b must have identical shapes, got {tuple(a.shape)} and {tuple(b.shape)}."
+        )
+    if a.device != b.device:
+        raise ValueError(f"a device {a.device} does not match b device {b.device}.")
+    if not a.is_floating_point() or not b.is_floating_point():
+        raise TypeError(
+            f"a and b must be floating-point tensors, got {a.dtype} and {b.dtype}."
+        )
+    out_dtype = torch.result_type(a, b)
+    if y0 is not None:
+        if not isinstance(y0, torch.Tensor):
+            raise TypeError(f"y0 must be a torch.Tensor or None, got {type(y0).__name__}.")
+        if y0.shape != a.shape[:-1]:
+            raise ValueError(
+                f"y0 must have shape {tuple(a.shape[:-1])} matching a.shape[:-1], "
+                f"got {tuple(y0.shape)}."
+            )
+        if y0.device != a.device:
+            raise ValueError(f"y0 device {y0.device} does not match a device {a.device}.")
+        if not y0.is_floating_point():
+            raise TypeError(f"y0 must be a floating-point tensor, got {y0.dtype}.")
+        out_dtype = torch.promote_types(out_dtype, y0.dtype)
+
+    seq_len = int(a.shape[-1])
+    if seq_len == 0:
+        return torch.empty(a.shape, dtype=out_dtype, device=a.device)
+
+    with torch.amp.autocast(device_type=_autocast_device_type(a.device), enabled=False):
+        a_cur = a.to(dtype=torch.float64).contiguous().clone()  # [..., T]
+        b_cur = b.to(dtype=torch.float64).contiguous().clone()  # [..., T]
+        c_cur = torch.zeros_like(a_cur)  # [..., T]
+
+        if seq_len > 1:
+            num_steps = math.ceil(math.log2(seq_len))
+            a_next = torch.empty_like(a_cur)
+            b_next = torch.empty_like(b_cur)
+            c_next = torch.empty_like(c_cur)
+            for step in range(num_steps):
+                stride = 1 << step
+                a_next[..., :stride].copy_(a_cur[..., :stride])
+                b_next[..., :stride].copy_(b_cur[..., :stride])
+                c_next[..., :stride].copy_(c_cur[..., :stride])
+
+                prev_a = a_cur[..., :-stride]
+                prev_b = b_cur[..., :-stride]
+                prev_c = c_cur[..., :-stride]
+                curr_a = a_cur[..., stride:]
+                curr_b = b_cur[..., stride:]
+                curr_c = c_cur[..., stride:]
+
+                torch.mul(curr_a, prev_a, out=a_next[..., stride:])
+                torch.addcmul(curr_b, curr_a, prev_b, out=b_next[..., stride:])
+                torch.maximum(curr_a * prev_c + curr_b, curr_c, out=c_next[..., stride:])
+                a_cur, a_next = a_next, a_cur
+                b_cur, b_next = b_next, b_cur
+                c_cur, c_next = c_next, c_cur
+
+        q0 = (
+            torch.zeros((*a.shape[:-1], 1), dtype=torch.float64, device=a.device)
+            if y0 is None
+            else y0.to(dtype=torch.float64)[..., None]
+        )
+        return torch.maximum(a_cur * q0 + b_cur, c_cur).to(dtype=out_dtype)

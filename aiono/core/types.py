@@ -1076,6 +1076,17 @@ _BATCH_SCALAR_SAMPLE_KEYS: frozenset[str] = frozenset(
     }
 )
 _STATIC_VIEW_TENSOR_KEYS: frozenset[str] = frozenset({"A0"})
+UPSTREAM_TARGET_COUPLING_KEYS: tuple[str, ...] = (
+    "causal_dag",
+    "functional_coupling",
+    "linear_coupling",
+    "regime_coupling",
+    "cointegration",
+    "cointegration_root",
+    "kernel_coupling",
+    "fluid_queue_coupled",
+)
+
 _BATCH_LEADING_PROCESS_DICT_KEYS: frozenset[str] = frozenset(
     {
         "calendar_timeline",
@@ -1092,6 +1103,14 @@ _BATCH_LEADING_PROCESS_DICT_KEYS: frozenset[str] = frozenset(
         "functional_coupling",
         "linear_coupling",
         "regime_coupling",
+        "kernel_coupling",
+        "per_channel_root_mixture",
+        "root_dirichlet_mixup",
+        "fluid_queue",
+        "fluid_queue_coupled",
+        "intermittent_demand",
+        "forecast_pfn",
+        "post_coupling_roles",
     }
 )
 

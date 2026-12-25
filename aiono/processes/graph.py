@@ -17,6 +17,7 @@ from ..core.types import (
     InterventionSet,
     InterventionSpec,
     LatentState,
+    UPSTREAM_TARGET_COUPLING_KEYS,
     validate_interventions,
 )
 from ..core.utils import SAMPLES_PREFIX
@@ -1435,14 +1436,7 @@ class Switch(ProcessOp):
                 target_uck = merged_meta.setdefault("_upstream_coupling_keys", [])
                 if ck_key not in target_uck:
                     target_uck.append(ck_key)
-            for ck_key in (
-                "causal_dag",
-                "functional_coupling",
-                "linear_coupling",
-                "regime_coupling",
-                "cointegration",
-                "cointegration_root",
-            ):
+            for ck_key in UPSTREAM_TARGET_COUPLING_KEYS:
                 if ck_key in branch.meta and ck_key not in state.meta:
                     target_uck = merged_meta.setdefault("_upstream_coupling_keys", [])
                     if ck_key not in target_uck:
@@ -1648,14 +1642,7 @@ class Parallel(ProcessOp):
                 target_uck = merged_meta.setdefault("_upstream_coupling_keys", [])
                 if ck_key not in target_uck:
                     target_uck.append(ck_key)
-            for ck_key in (
-                "causal_dag",
-                "functional_coupling",
-                "linear_coupling",
-                "regime_coupling",
-                "cointegration",
-                "cointegration_root",
-            ):
+            for ck_key in UPSTREAM_TARGET_COUPLING_KEYS:
                 if ck_key in candidate.meta and ck_key not in state.meta:
                     target_uck = merged_meta.setdefault("_upstream_coupling_keys", [])
                     if ck_key not in target_uck:
@@ -1778,14 +1765,7 @@ class Scope(ProcessOp):
             target_uck = merged_meta.setdefault("_upstream_coupling_keys", [])
             if ck_key not in target_uck:
                 target_uck.append(ck_key)
-        for ck_key in (
-            "causal_dag",
-            "functional_coupling",
-            "linear_coupling",
-            "regime_coupling",
-            "cointegration",
-            "cointegration_root",
-        ):
+        for ck_key in UPSTREAM_TARGET_COUPLING_KEYS:
             if ck_key in candidate.meta and ck_key not in state.meta:
                 target_uck = merged_meta.setdefault("_upstream_coupling_keys", [])
                 if ck_key not in target_uck:
@@ -2343,12 +2323,8 @@ class PackedMixtureNode(ProcessOp):
             provenance_payload: dict[str, Any] = {}
             for prov_key in (
                 "calendar_timeline",
-                "causal_dag",
-                "cointegration",
-                "cointegration_root",
-                "functional_coupling",
-                "linear_coupling",
-                "regime_coupling",
+                *UPSTREAM_TARGET_COUPLING_KEYS,
+                "_upstream_coupling_keys",
                 "packed_mixtures",
                 "tier1_params",
                 "covariate_drivers",
@@ -2359,11 +2335,24 @@ class PackedMixtureNode(ProcessOp):
                 "has_oracle",
                 "oracle_valid",
                 "oracle_invalidated_by",
+                "per_channel_root_mixture",
+                "root_dirichlet_mixup",
+                "fluid_queue",
+                "intermittent_demand",
+                "forecast_pfn",
+                "post_coupling_roles",
             ):
                 if prov_key not in candidate.meta:
                     continue
                 if prov_key not in state.meta:
                     provenance_payload[prov_key] = _clone_meta_value(candidate.meta[prov_key])
+                elif prov_key == "_upstream_coupling_keys":
+                    parent_uck = set(state.meta.get("_upstream_coupling_keys", []))
+                    added_uck = [
+                        k for k in candidate.meta["_upstream_coupling_keys"] if k not in parent_uck
+                    ]
+                    if added_uck:
+                        provenance_payload[prov_key] = added_uck
                 elif (
                     prov_key in ("packed_mixtures", "shard_provenance", "tier1_params")
                     and isinstance(candidate.meta[prov_key], dict)

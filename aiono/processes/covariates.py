@@ -33,6 +33,7 @@ from ..core.types import (
     ChannelContract,
     InterventionSet,
     InterventionSpec,
+    UPSTREAM_TARGET_COUPLING_KEYS,
     apply_channel_intervention,
     sanitize_category_codes,
 )
@@ -2386,14 +2387,7 @@ def _compute_prefix_driver_stats(
     return thresh, std
 
 
-_UPSTREAM_TARGET_COUPLING_KEYS: tuple[str, ...] = (
-    "causal_dag",
-    "functional_coupling",
-    "linear_coupling",
-    "regime_coupling",
-    "cointegration",
-    "cointegration_root",
-)
+_UPSTREAM_TARGET_COUPLING_KEYS: tuple[str, ...] = UPSTREAM_TARGET_COUPLING_KEYS
 
 
 def _upstream_target_coupling_keys(meta: dict[str, Any]) -> list[str]:

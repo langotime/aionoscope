@@ -261,3 +261,320 @@ def test_non_sinusoidal_wave_polyrhythm_and_am_fm() -> None:
     assert x.abs().max().item() < 3.0
     # Verify non-trivial energy across all channels
     assert (x.std(dim=-1) > 0.2).all()
+
+
+# ---------------------------------------------------------------------------
+# Commit 2: Tropical/Reflected Scans, Registry & Dedicated Tier-1 Roots
+# ---------------------------------------------------------------------------
+
+
+def test_lindley_and_reflected_affine_scans_parity_and_causality() -> None:
+    from aiono.processes._scan import (
+        blelloch_lindley_scan,
+        blelloch_reflected_affine_scan,
+    )
+
+    # Empty and singleton edge cases
+    empty = torch.empty((2, 3, 0), dtype=torch.float64)
+    assert blelloch_lindley_scan(empty).shape == (2, 3, 0)
+    assert blelloch_reflected_affine_scan(empty, empty).shape == (2, 3, 0)
+
+    gen = torch.Generator().manual_seed(41)
+    delta = torch.randn((4, 3, 128), generator=gen, dtype=torch.float64)
+    y0 = torch.rand((4, 3), generator=gen, dtype=torch.float64) * 2.0
+    out_l = blelloch_lindley_scan(delta, y0=y0)
+    ref_l = torch.empty_like(out_l)
+    cur = y0.clone()
+    for t in range(delta.shape[-1]):
+        cur = torch.maximum(cur + delta[..., t], torch.zeros_like(cur))
+        ref_l[..., t] = cur
+    assert torch.allclose(out_l, ref_l, atol=1e-11, rtol=1e-11)
+
+    # Singleton
+    one_d = delta[..., :1]
+    assert torch.allclose(blelloch_lindley_scan(one_d, y0=y0), ref_l[..., :1], atol=1e-12)
+
+    # Bit-exact future-perturbation invariance
+    delta_pert = delta.clone()
+    delta_pert[..., 64:] += 100.0
+    out_l_pert = blelloch_lindley_scan(delta_pert, y0=y0)
+    assert torch.equal(out_l[..., :64], out_l_pert[..., :64])
+
+    # Reflected affine scan: Q_t = max(0, a_t Q_{t-1} + b_t), a_t >= 0
+    a = torch.rand((4, 3, 128), generator=gen, dtype=torch.float64) * 0.98
+    b = torch.randn((4, 3, 128), generator=gen, dtype=torch.float64)
+    out_r = blelloch_reflected_affine_scan(a, b, y0=y0)
+    ref_r = torch.empty_like(out_r)
+    cur_r = y0.clone()
+    for t in range(a.shape[-1]):
+        cur_r = torch.maximum(a[..., t] * cur_r + b[..., t], torch.zeros_like(cur_r))
+        ref_r[..., t] = cur_r
+    assert torch.allclose(out_r, ref_r, atol=1e-11, rtol=1e-11)
+    b_pert = b.clone()
+    b_pert[..., 64:] -= 500.0
+    assert torch.equal(
+        out_r[..., :64], blelloch_reflected_affine_scan(a, b_pert, y0=y0)[..., :64]
+    )
+
+
+def test_fluid_queue_conservation_latency_and_guard() -> None:
+    from aiono.core.types import InterventionSpec
+    from aiono.processes.covariates import CovariateDriversNode, CovariateEffectsNode
+    from aiono.processes.graph import PackedMixtureNode, Parallel, ProcessGraph, Scope, Switch
+    from aiono.processes.roots_v21 import FluidQueueNode, QUEUE_OBSERVABLES
+
+    # Check exact physical conservation + no double-counted latency on simulated queue
+    fq = FluidQueueNode(seq_len=128, history_len=32, channels=5, coupled_observables=True)
+    obs_dict = fq._simulate_queues(4, 1, rng=torch.Generator().manual_seed(55), device=torch.device("cpu"))
+    b_t = obs_dict["backlog"].to(torch.float64)
+    srv = obs_dict["served"].to(torch.float64)
+    util = obs_dict["utilization"].to(torch.float64)
+    lat = obs_dict["latency"].to(torch.float64)
+    spd = obs_dict["speed"].to(torch.float64)
+    assert (b_t >= 0.0).all()
+    assert (util >= 0.0).all() and (util <= 1.0).all()
+    assert (spd >= fq.service_floor - 1e-6).all()
+    assert (srv <= spd + 1e-5).all()
+    assert torch.allclose(util, (srv / (spd + 1e-8)).clamp(0.0, 1.0), atol=1e-5)
+    # Workload implied by latency is Q_{t-1} + A_t; must equal Q_t + served_t
+    workload_from_lat = lat * (spd + 1e-8)
+    assert torch.allclose(workload_from_lat, b_t + srv, atol=1e-4, rtol=1e-4)
+
+    # C < 5 and C > 5
+    for c in (3, 7):
+        st_c = FluidQueueNode(seq_len=64, channels=c, coupled_observables=True)(
+            _empty_state(4), rng=torch.Generator().manual_seed(56)
+        )
+        ids = st_c.meta["fluid_queue_coupled"]["observable_ids"]
+        assert ids.shape == (4, c)
+        if c <= 5:
+            assert all(len(set(row.tolist())) == c for row in ids)
+        else:
+            assert all(set(row.tolist()) == set(range(len(QUEUE_OBSERVABLES))) for row in ids)
+
+    # Independent mode does NOT mark upstream coupled -> do(target) allowed
+    g_indep = ProcessGraph(
+        name="fq_indep",
+        outputs={"latent", "channel_contract"},
+        graph=[
+            FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=False),
+            CovariateDriversNode(seq_len=64, history_len=32, num_covariates=3),
+            CovariateEffectsNode(history_len=32, max_lag=8),
+        ],
+    )
+    iv = (InterventionSpec(target_channel=0, mode="zero"),)
+    ls_ok = g_indep(batch_size=2, device=torch.device("cpu"), rng=torch.Generator().manual_seed(57), interventions=iv)
+    assert torch.isfinite(ls_ok.latent).all()
+
+    # Coupled mode blocks do(target) directly and through Switch, Parallel, Scope, PackedMixtureNode
+    def _coupled_effects_graph(wrapped_root):
+        return ProcessGraph(
+            name="fq_coupled",
+            outputs={"latent", "channel_contract"},
+            graph=[
+                wrapped_root,
+                CovariateDriversNode(seq_len=64, history_len=32, num_covariates=3),
+                CovariateEffectsNode(history_len=32, max_lag=8),
+            ],
+        )
+
+    fq_direct = FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True)
+    with pytest.raises(ValueError, match="fluid_queue_coupled"):
+        _coupled_effects_graph(fq_direct)(
+            batch_size=2, device=torch.device("cpu"), rng=torch.Generator().manual_seed(58), interventions=iv
+        )
+
+    from aiono.processes.graph import Seq
+
+    # Switch / Scope / Parallel / PackedMixtureNode
+    st_sw = Switch(
+        label_key="sel",
+        cases={1: FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True)},
+        default=SpectralGPNode(seq_len=64, history_len=32, channels=2),
+    )
+    sw_seq = Seq(
+        [
+            st_sw,
+            CovariateDriversNode(seq_len=64, history_len=32, num_covariates=3),
+            CovariateEffectsNode(history_len=32, max_lag=8),
+        ]
+    )
+    with pytest.raises(ValueError, match="fluid_queue_coupled"):
+        sw_seq(
+            ProcessState(
+                batch_size=2,
+                device=torch.device("cpu"),
+                data={},
+                y={"sel": torch.tensor([0, 1], dtype=torch.int64)},
+                meta={},
+                interventions=iv,
+            ),
+            rng=torch.Generator().manual_seed(58),
+        )
+
+    sc_op = Scope(
+        prefix="inner",
+        op=FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True),
+    )
+    sc_st = sc_op(_empty_state(2), rng=torch.Generator().manual_seed(58))
+    assert "fluid_queue_coupled" in sc_st.meta["_upstream_coupling_keys"]
+
+    par_op = Parallel(
+        branches={"a": FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True)}
+    )
+    par_st = par_op(_empty_state(2), rng=torch.Generator().manual_seed(58))
+    assert "fluid_queue_coupled" in par_st.meta["_upstream_coupling_keys"]
+
+    pm_root = PackedMixtureNode(
+        families={
+            "q": FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True),
+            "gp": SpectralGPNode(seq_len=64, history_len=32, channels=2),
+        },
+        output_keys={"latent", "channel_contract"},
+        history_len=32,
+    )
+    with pytest.raises(ValueError, match="fluid_queue_coupled"):
+        _coupled_effects_graph(pm_root)(
+            batch_size=4, device=torch.device("cpu"), rng=torch.Generator().manual_seed(59), interventions=iv
+        )
+
+
+def test_intermittent_demand_and_forecast_pfn_roots() -> None:
+    from aiono.processes.roots_v21 import ForecastPFNNode, IntermittentDemandNode
+
+    imd = IntermittentDemandNode(seq_len=128, history_len=32, channels=6)
+    st_i = imd(_empty_state(8), rng=torch.Generator().manual_seed(61))
+    x_i = st_i.data["latent"]
+    assert torch.isfinite(x_i).all()
+    assert (x_i >= 0.0).all()
+    assert (x_i == 0.0).any()
+
+    fpfn = ForecastPFNNode(seq_len=128, history_len=32, channels=4, weibull_prob=0.5)
+    st_f = fpfn(_empty_state(8), rng=torch.Generator().manual_seed(62))
+    x_f = st_f.data["latent"]
+    assert torch.isfinite(x_f).all()
+    assert (x_f > 0.0).all()
+
+
+def test_per_channel_root_mixture_and_permutation_and_mixup() -> None:
+    from aiono.core.types import LatentState
+    from aiono.processes.calendar import CalendarProfileNode
+    from aiono.processes.covariates import CovariateDriversNode, CovariateEffectsNode
+    from aiono.processes.graph import PackedMixtureNode, ProcessGraph
+    from aiono.processes.roots_v21 import (
+        FluidQueueNode,
+        ForecastPFNNode,
+        PerChannelRootMixtureNode,
+        RootDirichletMixupNode,
+    )
+    from aiono.views.artifacts import VariatePermutationView
+    from aiono.views.dense import DenseLatentView
+
+    # Rejects calendar_timeline child
+    with pytest.raises(ValueError, match="calendar_timeline"):
+        bad = PerChannelRootMixtureNode(
+            families={"cal": CalendarProfileNode(seq_len=64, history_len=16, channels=1)},
+            channels=2,
+        )
+        bad(_empty_state(2), rng=torch.Generator().manual_seed(63))
+
+    # Rejects channels != 1
+    with pytest.raises(ValueError, match="channels=1"):
+        PerChannelRootMixtureNode(
+            families={"gp": SpectralGPNode(seq_len=64, channels=2)},
+            channels=2,
+        )
+
+    # Default emit_family_label=False works seamlessly inside PackedMixtureNode
+    mix = PerChannelRootMixtureNode(
+        families={
+            "gp": lambda: SpectralGPNode(seq_len=64, history_len=16, channels=1),
+            "pfn": lambda: ForecastPFNNode(seq_len=64, history_len=16, channels=1),
+        },
+        channels=4,
+        schedule_mode="deterministic_quota",
+        emit_family_label=False,
+    )
+    outer_pm = PackedMixtureNode(
+        families={
+            "mixed": mix,
+            "gp": SpectralGPNode(seq_len=64, history_len=16, channels=4),
+        },
+        output_keys={"latent", "channel_contract"},
+        history_len=16,
+    )
+    st_pm = outer_pm(_empty_state(6), rng=torch.Generator().manual_seed(64))
+    assert st_pm.data["latent"].shape == (6, 4, 80)
+    assert "channel_root_family" not in st_pm.y
+
+    # emit_family_label=True permutes cleanly with VariatePermutationView (including partial root width)
+    mix_lbl = PerChannelRootMixtureNode(
+        families={
+            "gp": SpectralGPNode(seq_len=64, history_len=16, channels=1),
+            "pfn": ForecastPFNNode(seq_len=64, history_len=16, channels=1),
+        },
+        channels=3,
+        emit_family_label=True,
+    )
+    st_lbl = mix_lbl(_empty_state(4), rng=torch.Generator().manual_seed(65))
+    orig_rf = st_lbl.y["channel_root_family"].clone()
+    ls = LatentState(
+        centers=torch.zeros(4, 1),
+        latent=st_lbl.data["latent"],
+        events=None,
+        y=st_lbl.y,
+        meta=st_lbl.meta,
+        contract=st_lbl.data["channel_contract"],
+    )
+    obs = DenseLatentView()(ls)
+    perm_view = VariatePermutationView()
+    obs_p = perm_view(obs, rng=torch.Generator().manual_seed(66))
+    perm = obs_p.meta["perm"]
+    assert torch.equal(obs_p.y["channel_root_family"], torch.gather(orig_rf, dim=1, index=perm))
+
+    # Observation.slice_batch handles per_channel_root_mixture cleanly
+    obs_sl = obs.slice_batch(torch.tensor([3, 1], dtype=torch.int64))
+    assert obs_sl.meta["process"]["per_channel_root_mixture"]["channel_root_family"].shape == (2, 3)
+
+    # RootDirichletMixupNode preserves unit-ish variance and upstream coupling guard
+    mixup_gp = RootDirichletMixupNode(
+        base_root=SpectralGPNode(
+            seq_len=128,
+            history_len=0,
+            channels=2,
+            kernels=("rbf",),
+            linear_trend_prob=0.0,
+            quad_trend_prob=0.0,
+            white_noise_std_range=(0.0, 0.0),
+        ),
+        max_components=4,
+        alpha=1.0,
+        crossfade_prob=0.5,
+    )
+    st_mu = mixup_gp(_empty_state(32), rng=torch.Generator().manual_seed(67))
+    var_mu = st_mu.data["latent"].var(unbiased=False).item()
+    assert 0.75 < var_mu < 1.25, f"Expected variance preserved ~1.0, got {var_mu:.3f}"
+    assert st_mu.meta["root_dirichlet_mixup"]["weights_start"].shape == (32, 4)
+
+    # Nested coupled root guard preserved through RootDirichletMixupNode
+    from aiono.core.types import InterventionSpec
+
+    g_mu_q = ProcessGraph(
+        name="mu_q",
+        outputs={"latent", "channel_contract"},
+        graph=[
+            RootDirichletMixupNode(
+                base_root=FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True),
+                max_components=2,
+            ),
+            CovariateDriversNode(seq_len=64, history_len=32, num_covariates=3),
+            CovariateEffectsNode(history_len=32, max_lag=8),
+        ],
+    )
+    with pytest.raises(ValueError, match="fluid_queue_coupled"):
+        g_mu_q(
+            batch_size=2,
+            device=torch.device("cpu"),
+            rng=torch.Generator().manual_seed(68),
+            interventions=(InterventionSpec(target_channel=0, mode="zero"),),
+        )

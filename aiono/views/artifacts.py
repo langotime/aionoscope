@@ -1086,6 +1086,38 @@ class VariatePermutationView(View):
                 y_out["channel_roles"] = torch.gather(
                     prev_roles, dim=1, index=perm.to(device=prev_roles.device)
                 )  # [B, C]
+        if "channel_root_family" in y_out:
+            root_fam = y_out["channel_root_family"]
+            if (
+                not isinstance(root_fam, torch.Tensor)
+                or root_fam.ndim != 2
+                or root_fam.shape[0] != batch_size
+            ):
+                raise ValueError(
+                    "y['channel_root_family'] must be a 2-D Tensor [B, C_root], "
+                    f"got {type(root_fam).__name__} with shape {getattr(root_fam, 'shape', None)}."
+                )
+            num_root = int(root_fam.shape[1])
+            if num_root == channels:
+                full_rf = root_fam
+            elif num_root < channels:
+                full_rf = torch.full(
+                    (batch_size, channels), -1, dtype=root_fam.dtype, device=root_fam.device
+                )
+                full_rf[:, :num_root] = root_fam
+            else:
+                raise ValueError(
+                    f"y['channel_root_family'] width {num_root} exceeds C={channels}."
+                )
+            if contract is not None:
+                full_rf = torch.where(
+                    contract.channel_mask.to(device=full_rf.device),
+                    full_rf,
+                    torch.full_like(full_rf, -1),
+                )
+            y_out["channel_root_family"] = torch.gather(
+                full_rf, dim=1, index=perm.to(device=full_rf.device)
+            )  # [B, C]
 
         prev_views = input_state.meta.get("views")
         prior_perm_count = 0
