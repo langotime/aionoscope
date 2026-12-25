@@ -848,19 +848,31 @@ class PerChannelRootMixtureNode(ProcessNode):
                     f"PerChannelRootMixtureNode family '{fam_name}' must emit [N_k, 1, T], "
                     f"got {getattr(fam_x, 'shape', None)}."
                 )
+            if int(fam_x.shape[0]) != len(slots):
+                raise ValueError(
+                    f"PerChannelRootMixtureNode family '{fam_name}' emitted batch size "
+                    f"{int(fam_x.shape[0])}, expected {len(slots)}."
+                )
+            fam_dtype = fam_x.dtype if fam_x.is_floating_point() else torch.float32
             if total_len is None:
                 total_len = int(fam_x.shape[2])
                 out_flat = torch.zeros(
-                    (total_slots, total_len), device=device, dtype=fam_x.dtype
+                    (total_slots, total_len), device=device, dtype=fam_dtype
                 )
-            elif int(fam_x.shape[2]) != total_len:
-                raise ValueError(
-                    f"PerChannelRootMixtureNode family '{fam_name}' length {fam_x.shape[2]} "
-                    f"does not match {total_len}."
-                )
+            else:
+                if int(fam_x.shape[2]) != total_len:
+                    raise ValueError(
+                        f"PerChannelRootMixtureNode family '{fam_name}' length {fam_x.shape[2]} "
+                        f"does not match {total_len}."
+                    )
+                assert out_flat is not None
+                promoted = torch.promote_types(out_flat.dtype, fam_dtype)
+                if promoted != out_flat.dtype:
+                    out_flat = out_flat.to(dtype=promoted)
             slot_idx = torch.tensor(slots, device=device, dtype=torch.int64)  # [N_k]
             assert out_flat is not None
-            out_flat[slot_idx] = fam_x.squeeze(1).to(dtype=out_flat.dtype)
+            fam_cast = fam_x.squeeze(1).to(dtype=out_flat.dtype)
+            out_flat[slot_idx] = fam_cast
 
             fam_contract = (
                 cand.data.get(self.contract_out_key) if self.contract_out_key is not None else None
@@ -1172,7 +1184,6 @@ class RootDirichletMixupNode(ProcessNode):
             mixed_acc = (w_norm.to(dtype=acc_dtype)[:, :, None, :] * safe_comp_x.to(dtype=acc_dtype)).sum(dim=1)  # [B, C, T]
             out_dtype = comp_x.dtype if comp_x.is_floating_point() else torch.float32
             fmax = float(torch.finfo(out_dtype).max)
-            in_range_fin = torch.isfinite(mixed_acc) & (mixed_acc.abs() <= fmax)
             mixed = torch.where(
                 torch.isfinite(mixed_acc),
                 mixed_acc.clamp(min=-fmax, max=fmax),

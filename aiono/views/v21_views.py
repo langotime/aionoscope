@@ -269,9 +269,15 @@ class CovariateDropoutView(View):
                 )
         if "channel_root_family" in y_out:
             root_fam = y_out["channel_root_family"]
-            if isinstance(root_fam, torch.Tensor) and root_fam.shape == (batch_size, channels):
+            if (
+                isinstance(root_fam, torch.Tensor)
+                and root_fam.ndim == 2
+                and root_fam.shape[0] == batch_size
+                and 0 < root_fam.shape[1] <= channels
+            ):
+                rf_w = int(root_fam.shape[1])
                 y_out["channel_root_family"] = torch.where(
-                    drop_ch.to(device=root_fam.device),
+                    drop_ch[:, :rf_w].to(device=root_fam.device),
                     torch.full_like(root_fam, -1),
                     root_fam,
                 )
@@ -636,9 +642,6 @@ class ObservationLinkView(View):
 
             finfo_max = min(float(torch.finfo(out_dtype).max), float(torch.finfo(cur.dtype).max))
             cur_finite = torch.isfinite(cur)
-            out_obs = torch.where(
-                valid_pt & any_applied[:, :, None], obs_mask & cur_finite, obs_mask
-            )
             cur_safe = torch.where(cur_finite, cur, torch.zeros_like(cur)).clamp(
                 min=-finfo_max, max=finfo_max
             )
@@ -646,6 +649,11 @@ class ObservationLinkView(View):
                 valid_pt & any_applied[:, :, None] & cur_finite,
                 cur_safe.to(dtype=out_dtype),
                 signal,
+            )
+            out_obs = torch.where(
+                eligible[:, :, None] & any_applied[:, :, None],
+                obs_mask & torch.isfinite(out_x),
+                obs_mask,
             )
 
         out_contract = contract.replace(obs_mask=out_obs) if contract is not None else None
@@ -829,12 +837,16 @@ class PrefixCensorAmpModView(View):
             finfo_max = min(float(torch.finfo(out_dtype).max), float(torch.finfo(cur.dtype).max))
             cur_finite = torch.isfinite(cur)
             applied_any = (censor_on | amp_on)[:, :, None]
-            out_obs = torch.where(valid_pt & applied_any, obs_mask & cur_finite, obs_mask)
             cur_safe = torch.where(cur_finite, cur, torch.zeros_like(cur)).clamp(
                 min=-finfo_max, max=finfo_max
             )
             out_x = torch.where(
                 valid_pt & applied_any & cur_finite, cur_safe.to(dtype=out_dtype), signal
+            )
+            out_obs = torch.where(
+                eligible[:, :, None] & applied_any,
+                obs_mask & torch.isfinite(out_x),
+                obs_mask,
             )
 
         out_contract = contract.replace(obs_mask=out_obs) if contract is not None else None

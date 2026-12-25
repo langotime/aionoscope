@@ -1679,7 +1679,8 @@ class CausalLaggedSCMNode(ProcessNode):
             device=device,
         )  # [B, C, H + L]
         orig_dtype = signal.dtype
-        work_dtype = torch.float64 if orig_dtype == torch.float64 else torch.float32
+        out_dtype = orig_dtype if orig_dtype.is_floating_point else torch.float32
+        work_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
         work_sig = signal.to(dtype=work_dtype)
         safe_signal = torch.where(finite_obs, work_sig, torch.zeros_like(work_sig))
         p_in = safe_signal[:, :, : self.history_len]  # [B, C, H]
@@ -1895,12 +1896,13 @@ class CausalLaggedSCMNode(ProcessNode):
                 update_mask, new_fit_p, out_fit_valid[:, :, : self.history_len]
             )
 
-        if orig_dtype in (torch.float16, torch.bfloat16):
-            fmax = float(torch.finfo(orig_dtype).max)
-            out_cast = out.clamp(min=-fmax, max=fmax).to(dtype=orig_dtype)
+        if out_dtype in (torch.float16, torch.bfloat16):
+            fmax = float(torch.finfo(out_dtype).max)
+            out_cast = out.clamp(min=-fmax, max=fmax).to(dtype=out_dtype)
         else:
-            out_cast = out.to(dtype=orig_dtype)
-        out = torch.where(coupled_row[:, None, None], out_cast, signal)
+            out_cast = out.to(dtype=out_dtype)
+        sig_out = signal if orig_dtype == out_dtype else signal.to(dtype=out_dtype)
+        out = torch.where(coupled_row[:, None, None], out_cast, sig_out)
         state.data[self.out_key] = out
         if contract is not None and self.contract_key is not None:
             # Propagate masks along transitive closure of DAG value + gating edges (num_hops <= 4).
@@ -1965,6 +1967,8 @@ class CausalLaggedSCMNode(ProcessNode):
             "mechanism_ids": mech_ids,
             "history_len": self.history_len,
             "num_hops": self.num_hops,
+            "in_key": self.in_key,
+            "out_key": self.out_key,
         }
         if had_prior_dag:
             dag_meta["composed_over_prior_dag"] = True
