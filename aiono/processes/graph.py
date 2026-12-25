@@ -2076,6 +2076,7 @@ class PackedMixtureNode(ProcessOp):
             "_covariate_exempt_always_mask": [],
             "_calendar_exempt_cov_mask": [],
         }
+        all_families_ran_effects = True
         collected_y: dict[str, list[tuple[torch.Tensor, Any]]] = {}
         expected_new_y_keys: set[str] | None = None
 
@@ -2259,6 +2260,9 @@ class PackedMixtureNode(ProcessOp):
                             f"{contract_out.obs_mask.shape[2]} must exceed history_len={self.history_len}."
                         )
 
+            family_ran_effects = "covariate_effects" in candidate.meta
+            if not family_ran_effects:
+                all_families_ran_effects = False
             for out_key in self.output_keys:
                 collected_outputs[out_key].append((row_indices, candidate.data[out_key]))
             for ex_key in ("_covariate_exempt_always_mask", "_calendar_exempt_cov_mask"):
@@ -2266,14 +2270,18 @@ class PackedMixtureNode(ProcessOp):
                 if isinstance(raw_ex, torch.Tensor) and raw_ex.dtype == torch.bool:
                     if (
                         ex_key == "_calendar_exempt_cov_mask"
-                        and "covariates" in self.output_keys
-                        and "covariate_effects" not in candidate.meta
-                        and isinstance(candidate.data.get("_covariate_link_state"), dict)
+                        and not family_ran_effects
+                        and bool(self.output_keys - {"channel_contract", "latent"})
+                        and any(
+                            isinstance(v, dict) and "calendar_indices" in v
+                            for v in candidate.data.values()
+                        )
                     ):
                         raise ValueError(
                             f"PackedMixtureNode family '{family_name}' emitted calendar covariates "
-                            "before CovariateEffectsNode, which would drop '_covariate_link_state' "
-                            "across packing. Place CovariateEffectsNode inside each packed family."
+                            "before CovariateEffectsNode, which would drop the link state dict "
+                            "across packing (even for custom covariate_key/link_state_key). "
+                            "Place CovariateEffectsNode inside each packed family."
                         )
                     collected_exempt_masks[ex_key].append((row_indices, raw_ex))
                 else:
@@ -2398,14 +2406,17 @@ class PackedMixtureNode(ProcessOp):
                 inv_perm=active_inv_perm,
             )
         # Preserve mandatory calendar forecast exemption masks even when not listed in output_keys.
-        # Infer width from the masks themselves (independent of the literal 'latent' key) and
-        # verify '_calendar_exempt_cov_mask' against 'covariates' when present.
+        # Infer width from the masks themselves (independent of the literal 'latent' key). When all
+        # families already ran CovariateEffectsNode, skip the superseded pre-effect covariate mask
+        # if sibling target/covariate splits differ or 'covariates' holds a combined [target+cov] tensor.
         for ex_key, ex_entries in collected_exempt_masks.items():
             present_ex = [t for _, t in ex_entries if t is not None]
             if not present_ex:
                 continue
             widths = {int(t.shape[1]) for t in present_ex if t.ndim == 2}
             if len(widths) != 1 or any(t.ndim != 2 for t in present_ex):
+                if ex_key == "_calendar_exempt_cov_mask" and all_families_ran_effects:
+                    continue
                 raise ValueError(
                     f"PackedMixtureNode '{ex_key}' masks must be 2-D with matching width across "
                     f"families, got {[tuple(t.shape) for t in present_ex]}."
@@ -2418,6 +2429,8 @@ class PackedMixtureNode(ProcessOp):
                     and ref_cov.ndim == 3
                     and int(ref_cov.shape[1]) != target_width
                 ):
+                    if all_families_ran_effects:
+                        continue
                     raise ValueError(
                         f"PackedMixtureNode '{ex_key}' width {target_width} does not match "
                         f"merged 'covariates' width {int(ref_cov.shape[1])}."

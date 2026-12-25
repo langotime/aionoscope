@@ -1029,6 +1029,7 @@ class CalendarCovariateMergeNode(ProcessNode):
                 synth_link["cat_max_classes"] = int(drv_meta["cat_max_classes"])
             state.data[self.link_state_key] = synth_link
 
+        resolved_link = state.data[self.link_state_key]
         roles_meta = dict(state.meta.get("covariate_roles", {}))
         if roles_meta:
             roles_meta["role_vocab"] = list(ALL_COVARIATE_ROLES)
@@ -1081,8 +1082,8 @@ class CalendarCovariateMergeNode(ProcessNode):
                 "role_names": [*["genuine_driver"] * num_cov, *([CALENDAR_KNOWN_FUTURE_ROLE] * num_cal)],
                 "role_vocab": list(ALL_COVARIATE_ROLES),
                 "role_ids": synth_roles_ids,
-                "driver_family_names": list(synth_link["driver_family_names"]),
-                "driver_family_ids": synth_link["driver_family_ids"],
+                "driver_family_names": list(resolved_link["driver_family_names"]),
+                "driver_family_ids": resolved_link["driver_family_ids"],
                 "calendar_indices": cal_indices,
                 "calendar_covariate_names": cal_names,
             }

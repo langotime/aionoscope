@@ -1594,7 +1594,7 @@ def test_round2_review_regressions_tokens_packed_keys_roles_and_stability() -> N
             CalendarCovariateMergeNode(),
         ]
     )
-    with pytest.raises(ValueError, match="_covariate_link_state"):
+    with pytest.raises(ValueError, match="link state"):
         PackedMixtureNode(
             families={"a": fam_pre},
             output_keys={"latent", "channel_contract", "covariates", "covariate_contract"},
@@ -1762,6 +1762,95 @@ def test_round2_review_regressions_tokens_packed_keys_roles_and_stability() -> N
         ModelInput.from_observation(obs_v21, unavailable_fill="nan"), context_len=16, horizon=8
     )
     assert int(extract_grouped_supervision(obs_v21, gb_v21).num_valid_targets.item()) > 0
+
+
+def test_round3_review_regressions_custom_keys_mixed_splits_and_missing_roles_meta() -> None:
+    from aiono import CalendarCovariateMergeNode, CalendarProfileNode, Seq
+
+    # 1. Codex R3 M1 / Claude R3 L1: CovariateEffectsNode(out_key="covariates") AND heterogeneous
+    #    target/covariate splits summing to equal combined width (1+5 == 2+4 == 6).
+    fam_ow = Seq(
+        [
+            CalendarProfileNode(seq_len=16, history_len=24, channels=1, freq="D", pad_to_max_channels=True),
+            LinkedDriversNode(seq_len=16, history_len=24, roles=("genuine_driver",)),
+            CalendarCovariateMergeNode(),
+            CovariateEffectsNode(history_len=24, out_key="covariates"),
+        ]
+    )
+    st_ow = PackedMixtureNode(
+        families={"ow": fam_ow},
+        output_keys={"covariates", "channel_contract"},
+        history_len=24,
+    )(
+        ProcessState(batch_size=4, device=torch.device("cpu"), data={}, y={}, meta={"_rng_owned_by_graph": True}),
+        rng=torch.Generator().manual_seed(201),
+    )
+    assert st_ow.data["covariates"].shape[1] == 6
+    assert st_ow.data["_covariate_exempt_always_mask"].shape[1] == 6
+
+    fam_1_5 = Seq(
+        [
+            CalendarProfileNode(seq_len=16, history_len=24, channels=1, freq="D", pad_to_max_channels=True),
+            LinkedDriversNode(
+                seq_len=16, history_len=24, roles=("genuine_driver", "genuine_driver"), emit_role_label=False
+            ),
+            CalendarCovariateMergeNode(),
+            CovariateEffectsNode(history_len=24, out_key="combined"),
+        ]
+    )
+    fam_2_4 = Seq(
+        [
+            CalendarProfileNode(seq_len=16, history_len=24, channels=2, freq="D", pad_to_max_channels=True),
+            LinkedDriversNode(seq_len=16, history_len=24, roles=("genuine_driver",), emit_role_label=False),
+            CalendarCovariateMergeNode(),
+            CovariateEffectsNode(history_len=24, out_key="combined"),
+        ]
+    )
+    st_het = PackedMixtureNode(
+        families={"a": fam_1_5, "b": fam_2_4},
+        output_keys={"combined", "channel_contract"},
+        history_len=24,
+    )(
+        ProcessState(batch_size=4, device=torch.device("cpu"), data={}, y={}, meta={"_rng_owned_by_graph": True}),
+        rng=torch.Generator().manual_seed(202),
+    )
+    assert st_het.data["combined"].shape[1] == 7
+    assert st_het.data["_covariate_exempt_always_mask"].shape[1] == 7
+
+    # 2. Codex R3 (Claude M1) / Claude R3 L2: custom covariate_key / link_state_key before effects still rejected.
+    fam_custom = Seq(
+        [
+            CalendarProfileNode(seq_len=16, history_len=24, channels=2, freq="D"),
+            LinkedDriversNode(
+                seq_len=16, history_len=24, roles=("genuine_driver",), out_key="drivers", link_state_key="links"
+            ),
+            CalendarCovariateMergeNode(covariate_key="drivers", link_state_key="links"),
+        ]
+    )
+    with pytest.raises(ValueError, match="custom covariate_key"):
+        PackedMixtureNode(
+            families={"c": fam_custom},
+            output_keys={"latent", "channel_contract", "drivers", "covariate_contract"},
+            history_len=24,
+        )(
+            ProcessState(batch_size=4, device=torch.device("cpu"), data={}, y={}, meta={"_rng_owned_by_graph": True}),
+            rng=torch.Generator().manual_seed(203),
+        )
+
+    # 3. Codex R3 M2 / Claude R3 L3: raw_link present with absent covariate_roles meta works cleanly.
+    st_mid = Seq(
+        [
+            CalendarProfileNode(seq_len=16, history_len=24, channels=1, freq="D"),
+            LinkedDriversNode(seq_len=16, history_len=24, roles=("genuine_driver",)),
+        ]
+    )(
+        ProcessState(batch_size=4, device=torch.device("cpu"), data={}, y={}, meta={"_rng_owned_by_graph": True}),
+        rng=torch.Generator().manual_seed(204),
+    )
+    st_mid.meta.pop("covariate_roles", None)
+    st_merged = CalendarCovariateMergeNode()(st_mid, rng=torch.Generator().manual_seed(205))
+    assert "driver_family_names" in st_merged.meta["covariate_roles"]
+    assert "driver_family_ids" in st_merged.meta["covariate_roles"]
 
 
 
