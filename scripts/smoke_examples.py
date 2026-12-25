@@ -335,6 +335,31 @@ def _ptbxl_smoke(device: torch.device) -> SmokeResult:
     )
 
 
+def _phase7b_long_range_smoke(device: torch.device) -> SmokeResult:
+    from examples import __path__ as _examples_pkg  # noqa: F401
+    import importlib.util
+    from pathlib import Path
+
+    script_path = Path(__file__).resolve().parent.parent / "examples" / "21_v21_long_range_precedent_and_summary.py"
+    spec = importlib.util.spec_from_file_location("example_21_phase7b", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    summary = mod.run_demo(
+        seq_len=2048,
+        horizon=256,
+        batch_size=4,
+        chunk_size=512,
+        dtype=torch.float32,
+        device=device,
+    )
+    return SmokeResult(
+        name="phase7b_long_range_precedent",
+        shape=tuple(summary["shape"]),
+        labels=list(summary["labels"]),
+    )
+
+
 def run_smoke_examples() -> list[SmokeResult]:
     device = _resolve_device()
     return [
@@ -342,6 +367,7 @@ def run_smoke_examples() -> list[SmokeResult]:
         _server_metrics_smoke(device),
         _basic_components_smoke(device),
         _ptbxl_smoke(device),
+        _phase7b_long_range_smoke(device),
     ]
 
 
