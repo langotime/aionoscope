@@ -7,3 +7,4 @@ public import Aiono.Scan.Tropical
 public import Aiono.Scan.Markov
 public import Aiono.Causal.Contract
 public import Aiono.Causal.Interventions
+public import Aiono.GP.Kernels
