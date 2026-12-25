@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from typing import Any
 
 import torch
 
@@ -30,7 +31,14 @@ from ._tier1_common import (
     validate_tier1_dims,
     validate_unique_names,
 )
-from .graph import ProcessNode, ProcessState
+from .graph import (
+    ProcessNode,
+    ProcessState,
+    _HostProbsCache,
+    _derive_host_seed_from_rng,
+    _normalize_host_probs,
+    _stable_name_salt,
+)
 
 SUPPORTED_GP_KERNELS: tuple[str, ...] = (
     "rbf",
@@ -75,6 +83,7 @@ class SpectralGPNode(ProcessNode):
         quad_trend_prob: float = 0.15,
         quad_trend_std: float = 0.3,
         white_noise_std_range: tuple[float, float] = (0.0, 0.1),
+        pack_kernels: bool = False,
         out_key: str = "latent",
         contract_out_key: str | None = "channel_contract",
         node_name: str = "SpectralGPNode",
@@ -172,14 +181,22 @@ class SpectralGPNode(ProcessNode):
         self.white_noise_std_range = validate_range(
             white_noise_std_range, name="white_noise_std_range", positive=False
         )
+        if not isinstance(pack_kernels, bool):
+            raise TypeError(
+                f"pack_kernels must be a bool, got {type(pack_kernels).__name__}."
+            )
+        self.pack_kernels = pack_kernels
         self.out_key = out_key
         self.contract_out_key = contract_out_key
         self.node_name = node_name
+        self._pack_salt = _stable_name_salt(f"spectral_gp_pack:{node_name}")
 
         probs = sample_normalized_probs(
             kernel_weights, len(self.kernels), name="SpectralGPNode"
         )
         self.register_buffer("kernel_probs", probs)
+        host_probs = _normalize_host_probs(self.kernel_probs, name="SpectralGPNode")
+        self._probs_cache = _HostProbsCache(host_probs, self.kernel_probs)
         omega = 2.0 * math.pi * torch.fft.rfftfreq(self.fft_len, d=1.0)  # [fft_len // 2 + 1]
         self.register_buffer("omega", omega.to(dtype=torch.float32))
         t_idx = torch.arange(total_len, dtype=torch.int64)  # [H + L]
@@ -188,6 +205,58 @@ class SpectralGPNode(ProcessNode):
         self.register_buffer("time_rel", t_rel)
         dh_lags = torch.arange(self.dh_pad_len + 1, dtype=torch.int64)  # [pad + 1]
         self.register_buffer("dh_lags", dh_lags)
+
+    def _get_host_kernel_probs(self) -> tuple[float, ...]:
+        return self._probs_cache.get(self.kernel_probs, name="SpectralGPNode")
+
+    def _apply(self, fn: Any, recurse: bool = True) -> Any:
+        if hasattr(self, "_probs_cache") and isinstance(self.kernel_probs, torch.Tensor):
+            self._probs_cache.flush_for_pickle(self.kernel_probs, name="SpectralGPNode")
+        result = super()._apply(fn, recurse=recurse)
+        if hasattr(self, "_probs_cache") and isinstance(self.kernel_probs, torch.Tensor):
+            self._probs_cache.rebind_after_apply(self.kernel_probs)
+        return result
+
+    def __getstate__(self) -> dict[str, Any]:
+        if hasattr(self, "_probs_cache") and isinstance(self.kernel_probs, torch.Tensor):
+            self._probs_cache.flush_for_pickle(self.kernel_probs, name="SpectralGPNode")
+        return dict(self.__dict__)
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        if hasattr(self, "kernel_probs") and isinstance(self.kernel_probs, torch.Tensor):
+            if hasattr(self, "_probs_cache"):
+                self._probs_cache.rebind_after_apply(self.kernel_probs)
+            else:
+                self._probs_cache = _HostProbsCache(
+                    _normalize_host_probs(self.kernel_probs, name="SpectralGPNode"),
+                    self.kernel_probs,
+                )
+
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        local_metadata: dict[str, Any],
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        raw_probs = state_dict.get(prefix + "kernel_probs")
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
+        if hasattr(self, "_probs_cache") and isinstance(self.kernel_probs, torch.Tensor):
+            self._probs_cache.on_load_state_dict(
+                raw_probs, self.kernel_probs, name="SpectralGPNode"
+            )
 
     def _sample_stationary_spectral(
         self,
@@ -242,7 +311,9 @@ class SpectralGPNode(ProcessNode):
         *,
         rng: torch.Generator,
         device: torch.device,
+        channels: int | None = None,
     ) -> torch.Tensor:
+        num_channels = self.channels if channels is None else channels
         harmonics = torch.arange(
             1, self.num_harmonics + 1, device=device, dtype=torch.float32
         )  # [Nh]
@@ -253,13 +324,13 @@ class SpectralGPNode(ProcessNode):
         stds = torch.sqrt(weights)  # [B, C, Nh]
 
         cos_coeffs = torch.randn(
-            (batch_size, self.channels, self.num_harmonics),
+            (batch_size, num_channels, self.num_harmonics),
             generator=rng,
             device=device,
             dtype=torch.float32,
         ) * stds  # [B, C, Nh]
         sin_coeffs = torch.randn(
-            (batch_size, self.channels, self.num_harmonics),
+            (batch_size, num_channels, self.num_harmonics),
             generator=rng,
             device=device,
             dtype=torch.float32,
@@ -317,60 +388,155 @@ class SpectralGPNode(ProcessNode):
         shape_bc = (batch_size, self.channels)
 
         with torch.amp.autocast(device_type=_autocast_device_type(device), enabled=False):
-            kernel_ids = torch.multinomial(
-                self.kernel_probs.to(device=device, dtype=torch.float32),
-                num_samples=batch_size * self.channels,
-                replacement=True,
-                generator=rng,
-            ).reshape(shape_bc)  # [B, C]
+            if self.pack_kernels:
+                # Derive host seed BEFORE any RNG consumption for zero-sync graph execution.
+                host_seed = _derive_host_seed_from_rng(
+                    rng, state, salt=self._pack_salt, device=device
+                )
+                lengthscales = sample_log_uniform_range(
+                    self.lengthscale_range, shape_bc, rng=rng, device=device
+                )  # [B, C]
+                periods = sample_log_uniform_range(
+                    self.period_range, shape_bc, rng=rng, device=device
+                )  # [B, C]
+                smoothness = sample_uniform_range(
+                    self.periodic_smoothness_range, shape_bc, rng=rng, device=device
+                )  # [B, C]
+                hurst = sample_uniform_range(
+                    self.hurst_range, shape_bc, rng=rng, device=device
+                )  # [B, C]
+                cpu_gen = torch.Generator(device="cpu").manual_seed(host_seed)
+                host_probs = torch.tensor(self._get_host_kernel_probs(), dtype=torch.float64)
+                kernel_ids_cpu = torch.multinomial(
+                    host_probs,
+                    num_samples=batch_size * self.channels,
+                    replacement=True,
+                    generator=cpu_gen,
+                )  # cpu int64[B * C]
+                kernel_ids_list = kernel_ids_cpu.tolist()
+                kernel_ids = (
+                    kernel_ids_cpu.reshape(shape_bc)
+                    if device.type == "cpu"
+                    else kernel_ids_cpu.reshape(shape_bc).to(device=device)
+                )  # [B, C]
 
-            lengthscales = sample_log_uniform_range(
-                self.lengthscale_range, shape_bc, rng=rng, device=device
-            )  # [B, C]
-            periods = sample_log_uniform_range(
-                self.period_range, shape_bc, rng=rng, device=device
-            )  # [B, C]
-            smoothness = sample_uniform_range(
-                self.periodic_smoothness_range, shape_bc, rng=rng, device=device
-            )  # [B, C]
-            hurst = sample_uniform_range(
-                self.hurst_range, shape_bc, rng=rng, device=device
-            )  # [B, C]
+                stat_slots: list[int] = []
+                stat_kids: list[int] = []
+                per_slots: list[int] = []
+                frac_slots: list[int] = []
+                fbm_local_positions: list[int] = []
+                for flat_pos, kid in enumerate(kernel_ids_list):
+                    kname = self.kernels[kid]
+                    if kname in _STATIONARY_SPECTRAL_KERNELS:
+                        stat_slots.append(flat_pos)
+                        stat_kids.append(kid)
+                    elif kname == "periodic":
+                        per_slots.append(flat_pos)
+                    else:
+                        if kname == "fbm":
+                            fbm_local_positions.append(len(frac_slots))
+                        frac_slots.append(flat_pos)
 
-            signal = torch.zeros(
-                (batch_size, self.channels, self.total_len),
-                device=device,
-                dtype=torch.float32,
-            )  # [B, C, H + L]
+                total_slots = batch_size * self.channels
+                signal_flat = torch.zeros(
+                    (total_slots, self.total_len),
+                    device=device,
+                    dtype=torch.float32,
+                )  # [B*C, H + L]
 
-            has_stationary = any(name in _STATIONARY_SPECTRAL_KERNELS for name in self.kernels)
-            if has_stationary:
-                stat_signal = self._sample_stationary_spectral(
-                    kernel_ids, lengthscales, rng=rng, device=device
+                if stat_slots:
+                    s_idx = torch.tensor(stat_slots, device=device, dtype=torch.int64)  # [M_stat]
+                    s_k = torch.tensor(stat_kids, device=device, dtype=torch.int64)[:, None]  # [M_stat, 1]
+                    s_ls = lengthscales.reshape(-1)[s_idx][:, None]  # [M_stat, 1]
+                    stat_out = self._sample_stationary_spectral(
+                        s_k, s_ls, rng=rng, device=device
+                    ).squeeze(1)  # [M_stat, H + L]
+                    signal_flat[s_idx] = stat_out
+
+                if per_slots:
+                    p_idx = torch.tensor(per_slots, device=device, dtype=torch.int64)  # [M_per]
+                    p_per = periods.reshape(-1)[p_idx][:, None]  # [M_per, 1]
+                    p_sm = smoothness.reshape(-1)[p_idx][:, None]  # [M_per, 1]
+                    per_out = self._sample_periodic_harmonics(
+                        len(per_slots),
+                        p_per,
+                        p_sm,
+                        rng=rng,
+                        device=device,
+                        channels=1,
+                    ).squeeze(1)  # [M_per, H + L]
+                    signal_flat[p_idx] = per_out
+
+                if frac_slots:
+                    f_idx = torch.tensor(frac_slots, device=device, dtype=torch.int64)  # [M_frac]
+                    f_h = hurst.reshape(-1)[f_idx][:, None]  # [M_frac, 1]
+                    fgn_out = self._sample_fgn_davies_harte(
+                        f_h, rng=rng, device=device
+                    ).squeeze(1)  # [M_frac, H + L]
+                    if fbm_local_positions:
+                        fbm_pos = torch.tensor(
+                            fbm_local_positions, device=device, dtype=torch.int64
+                        )  # [M_fbm]
+                        fbm_scale = float(max(self.seq_len, 1)) ** (-f_h[fbm_pos, 0:1])  # [M_fbm, 1]
+                        fgn_out[fbm_pos] = torch.cumsum(fgn_out[fbm_pos], dim=-1) * fbm_scale
+                    signal_flat[f_idx] = fgn_out
+
+                signal = signal_flat.reshape(batch_size, self.channels, self.total_len)  # [B, C, H + L]
+            else:
+                # Exact v1 draw order: kernel_ids FIRST, then lengthscales/periods/smoothness/hurst.
+                kernel_ids = torch.multinomial(
+                    self.kernel_probs.to(device=device, dtype=torch.float32),
+                    num_samples=batch_size * self.channels,
+                    replacement=True,
+                    generator=rng,
+                ).reshape(shape_bc)  # [B, C]
+                lengthscales = sample_log_uniform_range(
+                    self.lengthscale_range, shape_bc, rng=rng, device=device
+                )  # [B, C]
+                periods = sample_log_uniform_range(
+                    self.period_range, shape_bc, rng=rng, device=device
+                )  # [B, C]
+                smoothness = sample_uniform_range(
+                    self.periodic_smoothness_range, shape_bc, rng=rng, device=device
+                )  # [B, C]
+                hurst = sample_uniform_range(
+                    self.hurst_range, shape_bc, rng=rng, device=device
+                )  # [B, C]
+
+                signal = torch.zeros(
+                    (batch_size, self.channels, self.total_len),
+                    device=device,
+                    dtype=torch.float32,
                 )  # [B, C, H + L]
-                stat_mask = torch.zeros(shape_bc, dtype=torch.bool, device=device)  # [B, C]
-                for idx, name in enumerate(self.kernels):
-                    if name in _STATIONARY_SPECTRAL_KERNELS:
-                        stat_mask = stat_mask | (kernel_ids == idx)
-                signal = torch.where(stat_mask[:, :, None], stat_signal, signal)
 
-            if "periodic" in self.kernels:
-                per_idx = self.kernels.index("periodic")
-                per_signal = self._sample_periodic_harmonics(
-                    batch_size, periods, smoothness, rng=rng, device=device
-                )  # [B, C, H + L]
-                signal = torch.where((kernel_ids == per_idx)[:, :, None], per_signal, signal)
+                has_stationary = any(name in _STATIONARY_SPECTRAL_KERNELS for name in self.kernels)
+                if has_stationary:
+                    stat_signal = self._sample_stationary_spectral(
+                        kernel_ids, lengthscales, rng=rng, device=device
+                    )  # [B, C, H + L]
+                    stat_mask = torch.zeros(shape_bc, dtype=torch.bool, device=device)  # [B, C]
+                    for idx, name in enumerate(self.kernels):
+                        if name in _STATIONARY_SPECTRAL_KERNELS:
+                            stat_mask = stat_mask | (kernel_ids == idx)
+                    signal = torch.where(stat_mask[:, :, None], stat_signal, signal)
 
-            if "fgn" in self.kernels or "fbm" in self.kernels:
-                fgn_signal = self._sample_fgn_davies_harte(hurst, rng=rng, device=device)  # [B, C, H + L]
-                if "fgn" in self.kernels:
-                    fgn_idx = self.kernels.index("fgn")
-                    signal = torch.where((kernel_ids == fgn_idx)[:, :, None], fgn_signal, signal)
-                if "fbm" in self.kernels:
-                    fbm_idx = self.kernels.index("fbm")
-                    fbm_scale = float(max(self.seq_len, 1)) ** (-hurst[:, :, None])  # [B, C, 1]
-                    fbm_signal = torch.cumsum(fgn_signal, dim=-1) * fbm_scale  # [B, C, H + L]
-                    signal = torch.where((kernel_ids == fbm_idx)[:, :, None], fbm_signal, signal)
+                if "periodic" in self.kernels:
+                    per_idx = self.kernels.index("periodic")
+                    per_signal = self._sample_periodic_harmonics(
+                        batch_size, periods, smoothness, rng=rng, device=device
+                    )  # [B, C, H + L]
+                    signal = torch.where((kernel_ids == per_idx)[:, :, None], per_signal, signal)
+
+                if "fgn" in self.kernels or "fbm" in self.kernels:
+                    fgn_signal = self._sample_fgn_davies_harte(hurst, rng=rng, device=device)  # [B, C, H + L]
+                    if "fgn" in self.kernels:
+                        fgn_idx = self.kernels.index("fgn")
+                        signal = torch.where((kernel_ids == fgn_idx)[:, :, None], fgn_signal, signal)
+                    if "fbm" in self.kernels:
+                        fbm_idx = self.kernels.index("fbm")
+                        fbm_scale = float(max(self.seq_len, 1)) ** (-hurst[:, :, None])  # [B, C, 1]
+                        fbm_signal = torch.cumsum(fgn_signal, dim=-1) * fbm_scale  # [B, C, H + L]
+                        signal = torch.where((kernel_ids == fbm_idx)[:, :, None], fbm_signal, signal)
 
             t_rel = self.time_rel.to(device=device, dtype=torch.float32)[None, None, :]  # [1, 1, H + L]
             if self.linear_trend_prob > 0.0 and self.linear_trend_std > 0.0:

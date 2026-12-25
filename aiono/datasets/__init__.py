@@ -8,6 +8,7 @@ from .hybrid import (
     make_hybrid_dataloader,
 )
 from .iterable import SynthBatchIterableDataset
+from .pool import SuperBatchPool
 
 __all__ = [
     "HybridBatchPlan",
@@ -15,6 +16,7 @@ __all__ = [
     "HybridShardPrefetchDataset",
     "PrefetchedShardBatch",
     "PrefetchedShardTensor",
+    "SuperBatchPool",
     "SynthBatchIterableDataset",
     "compute_plan_digest",
     "make_hybrid_dataloader",

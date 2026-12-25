@@ -49,6 +49,7 @@ from .datasets.hybrid import (
     compute_plan_digest,
     make_hybrid_dataloader,
 )
+from .datasets.pool import SuperBatchPool
 from .kernels.pqrst import make_pqrst_kernel_bank, pqrst_kernel_size
 from .kernels.ptbxl import make_ptbxl_kernel_bank, ptbxl_kernel_size
 from .processes.coupling import (
@@ -76,6 +77,7 @@ from .processes.covariates import (
     SUPPORTED_EFFECT_MODES,
     build_tier1_covariate_pipeline,
     build_v21_covariate_pipeline,
+    build_v21_fast_pipeline,
 )
 from .processes.curriculum import CurriculumProcess
 from .processes.constant import ConstantLatentNode, ConstantProcess
@@ -294,6 +296,7 @@ __all__ = [
     "SingleEventNode",
     "StepChangepointNode",
     "StochasticVolNode",
+    "SuperBatchPool",
     "SynthPipeline",
     "Switch",
     "TSINode",
@@ -322,6 +325,7 @@ __all__ = [
     "build_tier1_covariate_pipeline",
     "build_tier1_root_mixture",
     "build_v21_covariate_pipeline",
+    "build_v21_fast_pipeline",
     "compute_plan_digest",
     "make_hybrid_dataloader",
     "make_ptbxl_kernel_bank",

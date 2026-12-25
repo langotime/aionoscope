@@ -8,15 +8,15 @@ Version 2.0 (see LICENSE).
 Third-Party Notices
 -------------------
 No third-party source code is vendored verbatim in v0.1, Phase 0, Phase 1,
-Phase 2, Phase 3, or Phase 5.
+Phase 2, Phase 3, Phase 5, or Phase 6A.
 
 Phase 1 (Tier-1 Online GPU Core), Phase 2 (Covariates, Causal Roles &
 Interventions), Phase 3 (Tier-2 Offline Shard Banks & Hybrid Prefetch
-Pipeline), and Phase 5 (Aionoscope v2.1 Wave P0 Correctness, Contract
-Semantics & Hygiene Fixes) consist of clean-room PyTorch implementations
-informed by algorithms and designs from the following permissively licensed
-projects (strictly excluding NX-AI/tirex, continuousintelligence/ci, and
-CauKerV2):
+Pipeline), Phase 5 (Aionoscope v2.1 Wave P0 Correctness, Contract
+Semantics & Hygiene Fixes), and Phase 6A (Wave P1-A GPU Speedups & Super-Batch
+Pooling) consist of clean-room PyTorch implementations informed by algorithms
+and designs from the following permissively licensed projects (strictly
+excluding NX-AI/tirex, continuousintelligence/ci, and CauKerV2):
 
 - Abel-ai-lab/Simons (pinned commit 6e90b7ed)
   URL: https://github.com/Abel-ai-lab/Simons
@@ -25,7 +25,9 @@ CauKerV2):
   formulations in aiono/processes/gp.py and aiono/processes/stochastic.py;
   recoverable Fourier calendar harmonic structure (enforcing period <= L / 2)
   inspired by calendar.py in aiono/processes/covariates.py; chaotic/physical
-  ODE bank design inspired by mech.py in aiono/offline/ode_bank.py.
+  ODE bank design inspired by mech.py in aiono/offline/ode_bank.py; super-batch
+  pooling and quota-scheduling concepts in aiono/datasets/pool.py and
+  aiono/processes/graph.py.
   (Chunked exp/log OU scans are replaced with clean-room parallel affine scans
   in aiono/processes/_scan.py.)
 

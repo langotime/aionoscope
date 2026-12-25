@@ -20,10 +20,13 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import torch
 import torch.nn.functional as F
+
+if TYPE_CHECKING:
+    from ..core.pipeline import SynthPipeline
 
 from ..core.rng import rng_derive_seed
 from ..core.types import (
@@ -42,7 +45,14 @@ from ._tier1_common import (
     validate_tier1_dims,
     validate_unique_names,
 )
-from .graph import ProcessNode, ProcessState
+from .graph import (
+    ProcessNode,
+    ProcessState,
+    _HostProbsCache,
+    _derive_host_seed_from_rng,
+    _normalize_host_probs,
+    _stable_name_salt,
+)
 
 SUPPORTED_DRIVER_FAMILIES: tuple[str, ...] = (
     "step",
@@ -375,10 +385,15 @@ def _gen_schedule_driver(
     total_len: int,
     *,
     periods: tuple[int, ...],
+    period_table_buf: torch.Tensor | None = None,
     rng: torch.Generator,
     device: torch.device,
 ) -> torch.Tensor:
-    period_table = torch.tensor(periods, device=device, dtype=torch.int64)  # [P]
+    period_table = (
+        period_table_buf.to(device=device, dtype=torch.int64)
+        if period_table_buf is not None
+        else torch.tensor(periods, device=device, dtype=torch.int64)
+    )  # [P]
     p_idx = torch.randint(
         0, len(periods), (batch_size, channels), generator=rng, device=device
     )  # [B, C]
@@ -402,10 +417,15 @@ def _gen_setpoint_driver(
     total_len: int,
     *,
     num_steps_range: tuple[int, int],
+    levels_vocab_buf: torch.Tensor | None = None,
     rng: torch.Generator,
     device: torch.device,
 ) -> torch.Tensor:
-    levels_vocab = torch.tensor([-1.5, -0.75, 0.0, 0.75, 1.5], device=device, dtype=torch.float32)
+    levels_vocab = (
+        levels_vocab_buf.to(device=device, dtype=torch.float32)
+        if levels_vocab_buf is not None
+        else torch.tensor([-1.5, -0.75, 0.0, 0.75, 1.5], device=device, dtype=torch.float32)
+    )
     max_jumps = num_steps_range[1]
     time_idx = torch.arange(total_len, device=device, dtype=torch.int64)[None, None, :]
     jump_pos = torch.randint(
@@ -509,11 +529,16 @@ def _gen_calendar_driver(
     total_len: int,
     *,
     periods: tuple[int, ...],
+    period_table_buf: torch.Tensor | None = None,
     rng: torch.Generator,
     device: torch.device,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Emit recoverable unit-RMS Fourier calendar harmonics (``period <= L / 2``)."""
-    period_table = torch.tensor(periods, device=device, dtype=torch.int64)  # [P]
+    period_table = (
+        period_table_buf.to(device=device, dtype=torch.int64)
+        if period_table_buf is not None
+        else torch.tensor(periods, device=device, dtype=torch.int64)
+    )  # [P]
     p_idx = torch.randint(
         0, len(periods), (batch_size, channels), generator=rng, device=device
     )  # [B, C]
@@ -542,52 +567,54 @@ def _gen_calendar_driver(
     return signal, chosen_p
 
 
-def _generate_drivers_by_family_ids(
-    family_ids: torch.Tensor,
-    *,
-    families: tuple[str, ...],
+def _sample_single_driver_family(
+    fam_name: str,
+    batch_size: int,
+    channels: int,
     total_len: int,
+    *,
     history_len: int,
     origin: torch.Tensor,
     calendar_periods: tuple[int, ...] | None,
+    period_table_buf: torch.Tensor | None,
+    setpoint_levels_buf: torch.Tensor | None,
     rare_count_range: tuple[int, int],
     rare_width_range: tuple[int, int],
     rare_post_prob: float,
     rng: torch.Generator,
     device: torch.device,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Vectorized generation of all requested driver families selected by ``family_ids [B, C]``.
-
-    Returns:
-        ``(drivers [B, C, T], is_binary [B, C], exact_mask [B, C], cal_periods [B, C], scales [B, C])``.
-    """
-    batch_size, channels = family_ids.shape
-    out = torch.zeros((batch_size, channels, total_len), device=device, dtype=torch.float32)  # [B, C, T]
-    is_binary = torch.zeros((batch_size, channels), device=device, dtype=torch.bool)  # [B, C]
-    exact_mask = torch.zeros((batch_size, channels), device=device, dtype=torch.bool)  # [B, C]
-    cal_periods_out = torch.zeros((batch_size, channels), device=device, dtype=torch.int64)  # [B, C]
-    scales_out = torch.ones((batch_size, channels), device=device, dtype=torch.float32)  # [B, C]
-
-    for fam_idx, fam_name in enumerate(families):
-        mask = family_ids == fam_idx  # [B, C]
-        if fam_name == "step":
-            cand = _gen_step_driver(
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    if fam_name == "step":
+        return (
+            _gen_step_driver(
                 batch_size, channels, total_len, num_steps_range=(1, 4), rng=rng, device=device
-            )
-        elif fam_name == "gauss":
-            cand = _gen_gauss_driver(
+            ),
+            None,
+        )
+    if fam_name == "gauss":
+        return (
+            _gen_gauss_driver(
                 batch_size, channels, total_len, num_events=3, rng=rng, device=device
-            )
-        elif fam_name == "piecewise":
-            cand = _gen_piecewise_driver(
+            ),
+            None,
+        )
+    if fam_name == "piecewise":
+        return (
+            _gen_piecewise_driver(
                 batch_size, channels, total_len, num_segments=4, rng=rng, device=device
-            )
-        elif fam_name == "promo":
-            cand = _gen_promo_driver(
+            ),
+            None,
+        )
+    if fam_name == "promo":
+        return (
+            _gen_promo_driver(
                 batch_size, channels, total_len, num_pulses=3, max_width=8, rng=rng, device=device
-            )
-        elif fam_name == "price":
-            cand = _gen_price_driver(
+            ),
+            None,
+        )
+    if fam_name == "price":
+        return (
+            _gen_price_driver(
                 batch_size,
                 channels,
                 total_len,
@@ -595,18 +622,39 @@ def _generate_drivers_by_family_ids(
                 price_range=(0.6, 1.4),
                 rng=rng,
                 device=device,
-            )
-        elif fam_name == "schedule":
-            assert calendar_periods is not None
-            cand = _gen_schedule_driver(
-                batch_size, channels, total_len, periods=calendar_periods, rng=rng, device=device
-            )
-        elif fam_name == "setpoint":
-            cand = _gen_setpoint_driver(
-                batch_size, channels, total_len, num_steps_range=(1, 3), rng=rng, device=device
-            )
-        elif fam_name == "rare_precedent":
-            cand = _gen_rare_precedent_driver(
+            ),
+            None,
+        )
+    if fam_name == "schedule":
+        assert calendar_periods is not None
+        return (
+            _gen_schedule_driver(
+                batch_size,
+                channels,
+                total_len,
+                periods=calendar_periods,
+                period_table_buf=period_table_buf,
+                rng=rng,
+                device=device,
+            ),
+            None,
+        )
+    if fam_name == "setpoint":
+        return (
+            _gen_setpoint_driver(
+                batch_size,
+                channels,
+                total_len,
+                num_steps_range=(1, 3),
+                levels_vocab_buf=setpoint_levels_buf,
+                rng=rng,
+                device=device,
+            ),
+            None,
+        )
+    if fam_name == "rare_precedent":
+        return (
+            _gen_rare_precedent_driver(
                 batch_size,
                 channels,
                 total_len,
@@ -617,14 +665,149 @@ def _generate_drivers_by_family_ids(
                 post_prob=rare_post_prob,
                 rng=rng,
                 device=device,
-            )
-        else:
-            assert calendar_periods is not None
-            cand, chosen_p = _gen_calendar_driver(
-                batch_size, channels, total_len, periods=calendar_periods, rng=rng, device=device
-            )
-            cal_periods_out = torch.where(mask, chosen_p, cal_periods_out)
+            ),
+            None,
+        )
+    assert calendar_periods is not None
+    return _gen_calendar_driver(
+        batch_size,
+        channels,
+        total_len,
+        periods=calendar_periods,
+        period_table_buf=period_table_buf,
+        rng=rng,
+        device=device,
+    )
 
+
+def _generate_drivers_by_family_ids(
+    family_ids: torch.Tensor,
+    *,
+    families: tuple[str, ...],
+    total_len: int,
+    history_len: int,
+    origin: torch.Tensor,
+    calendar_periods: tuple[int, ...] | None,
+    period_table_buf: torch.Tensor | None = None,
+    setpoint_levels_buf: torch.Tensor | None = None,
+    rare_count_range: tuple[int, int],
+    rare_width_range: tuple[int, int],
+    rare_post_prob: float,
+    pack_families: bool = False,
+    host_family_ids_cpu: torch.Tensor | None = None,
+    rng: torch.Generator,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Vectorized or packed generation of driver families selected by ``family_ids [B, C]``.
+
+    Returns:
+        ``(drivers [B, C, T], is_binary [B, C], exact_mask [B, C], cal_periods [B, C], scales [B, C])``.
+    """
+    batch_size, channels = family_ids.shape
+    num_families = len(families)
+
+    if pack_families and channels > 1 and num_families > 1:
+        total_slots = batch_size * channels
+        if host_family_ids_cpu is not None:
+            flat_cpu_list = host_family_ids_cpu.reshape(-1).tolist()
+            slots_by_fam: list[list[int]] = [[] for _ in range(num_families)]
+            for flat_pos, fid in enumerate(flat_cpu_list):
+                slots_by_fam[fid].append(flat_pos)
+            slot_indices_by_fam: list[torch.Tensor | None] = [
+                (
+                    torch.tensor(slots, device=device, dtype=torch.int64)
+                    if slots
+                    else None
+                )
+                for slots in slots_by_fam
+            ]
+        else:
+            # At most one batched bincount sync + argsort (never per-family nonzero).
+            flat_ids = family_ids.reshape(-1)  # [B * C]
+            counts_list = torch.bincount(flat_ids, minlength=num_families).tolist()
+            order = torch.argsort(flat_ids, stable=True)  # [B * C]
+            slot_indices_by_fam = []
+            offset = 0
+            for count in counts_list:
+                cnt = int(count)
+                slot_indices_by_fam.append(order[offset : offset + cnt] if cnt > 0 else None)
+                offset += cnt
+
+        out_flat = torch.zeros((total_slots, total_len), device=device, dtype=torch.float32)
+        is_binary_flat = torch.zeros((total_slots,), device=device, dtype=torch.bool)
+        exact_mask_flat = torch.zeros((total_slots,), device=device, dtype=torch.bool)
+        cal_periods_flat = torch.zeros((total_slots,), device=device, dtype=torch.int64)
+        scales_flat = torch.ones((total_slots,), device=device, dtype=torch.float32)
+
+        for fam_idx, fam_name in enumerate(families):
+            f_idx = slot_indices_by_fam[fam_idx]
+            if f_idx is None:
+                continue
+            m_count = int(f_idx.shape[0])
+            origin_slots = (
+                origin.index_select(0, torch.div(f_idx, channels, rounding_mode="floor"))
+                if fam_name == "rare_precedent"
+                else origin
+            )
+            cand, chosen_p = _sample_single_driver_family(
+                fam_name,
+                m_count,
+                1,
+                total_len,
+                history_len=history_len,
+                origin=origin_slots,
+                calendar_periods=calendar_periods,
+                period_table_buf=period_table_buf,
+                setpoint_levels_buf=setpoint_levels_buf,
+                rare_count_range=rare_count_range,
+                rare_width_range=rare_width_range,
+                rare_post_prob=rare_post_prob,
+                rng=rng,
+                device=device,
+            )
+            out_flat[f_idx] = cand.squeeze(1)
+            if chosen_p is not None:
+                cal_periods_flat[f_idx] = chosen_p.squeeze(1)
+            scales_flat[f_idx] = _DRIVER_ANALYTICAL_SCALES[fam_name]
+            if fam_name in BINARY_DRIVER_FAMILIES:
+                is_binary_flat[f_idx] = True
+            if fam_name in EXACT_FORECAST_FAMILIES:
+                exact_mask_flat[f_idx] = True
+
+        return (
+            out_flat.reshape(batch_size, channels, total_len),
+            is_binary_flat.reshape(batch_size, channels),
+            exact_mask_flat.reshape(batch_size, channels),
+            cal_periods_flat.reshape(batch_size, channels),
+            scales_flat.reshape(batch_size, channels),
+        )
+
+    out = torch.zeros((batch_size, channels, total_len), device=device, dtype=torch.float32)  # [B, C, T]
+    is_binary = torch.zeros((batch_size, channels), device=device, dtype=torch.bool)  # [B, C]
+    exact_mask = torch.zeros((batch_size, channels), device=device, dtype=torch.bool)  # [B, C]
+    cal_periods_out = torch.zeros((batch_size, channels), device=device, dtype=torch.int64)  # [B, C]
+    scales_out = torch.ones((batch_size, channels), device=device, dtype=torch.float32)  # [B, C]
+
+    for fam_idx, fam_name in enumerate(families):
+        mask = family_ids == fam_idx  # [B, C]
+        cand, chosen_p = _sample_single_driver_family(
+            fam_name,
+            batch_size,
+            channels,
+            total_len,
+            history_len=history_len,
+            origin=origin,
+            calendar_periods=calendar_periods,
+            period_table_buf=period_table_buf,
+            setpoint_levels_buf=setpoint_levels_buf,
+            rare_count_range=rare_count_range,
+            rare_width_range=rare_width_range,
+            rare_post_prob=rare_post_prob,
+            rng=rng,
+            device=device,
+        )
+        if chosen_p is not None:
+            cal_periods_out = torch.where(mask, chosen_p, cal_periods_out)
         out = torch.where(mask[:, :, None], cand, out)
         scales_out = torch.where(
             mask,
@@ -766,6 +949,7 @@ class CovariateDriversNode(ProcessNode):
         rare_post_prob: float = 0.5,
         origin_frac_range: tuple[float, float] = (0.35, 0.75),
         sample_origin: bool = True,
+        pack_families: bool = False,
         target_contract_key: str | None = "channel_contract",
         out_key: str = "covariates",
         contract_out_key: str = "covariate_contract",
@@ -800,6 +984,14 @@ class CovariateDriversNode(ProcessNode):
 
         probs = sample_normalized_probs(weights, len(fam_tuple), name="CovariateDriversNode")
         self.register_buffer("family_probs", probs)
+        host_probs = _normalize_host_probs(self.family_probs, name="CovariateDriversNode")
+        self._probs_cache = _HostProbsCache(host_probs, self.family_probs)
+        if not isinstance(pack_families, bool):
+            raise TypeError(
+                f"pack_families must be a bool, got {type(pack_families).__name__}."
+            )
+        self.pack_families = pack_families
+        self._pack_salt = _stable_name_salt(f"cov_drivers_pack:{node_name}")
 
         if not (0.0 <= float(known_future_prob) <= 1.0):
             raise ValueError(f"known_future_prob must lie in [0, 1], got {known_future_prob}.")
@@ -838,6 +1030,97 @@ class CovariateDriversNode(ProcessNode):
         self.out_key = out_key
         self.contract_out_key = contract_out_key
         self.node_name = node_name
+        # Non-persistent static caches preserve strict legacy state_dict compatibility.
+        self.register_buffer(
+            "setpoint_levels_buf",
+            torch.tensor([-1.5, -0.75, 0.0, 0.75, 1.5], dtype=torch.float32),
+            persistent=False,
+        )
+        if self.calendar_periods is not None:
+            self.register_buffer(
+                "calendar_periods_buf",
+                torch.tensor(self.calendar_periods, dtype=torch.int64),
+                persistent=False,
+            )
+        else:
+            self.calendar_periods_buf: torch.Tensor | None = None
+        if self.channel_families is not None:
+            self._fixed_family_ids_host: tuple[int, ...] | None = tuple(
+                self.families.index(name) for name in self.channel_families
+            )
+            self.register_buffer(
+                "fixed_family_ids_buf",
+                torch.tensor(self._fixed_family_ids_host, dtype=torch.int64),
+                persistent=False,
+            )
+        else:
+            self._fixed_family_ids_host = None
+            self.fixed_family_ids_buf: torch.Tensor | None = None
+        if self.fixed_known_future is not None:
+            self.register_buffer(
+                "fixed_known_future_buf",
+                torch.tensor(self.fixed_known_future, dtype=torch.bool),
+                persistent=False,
+            )
+        else:
+            self.fixed_known_future_buf: torch.Tensor | None = None
+
+    def _apply(self, fn: Any, recurse: bool = True) -> Any:
+        if hasattr(self, "_probs_cache") and isinstance(self.family_probs, torch.Tensor):
+            self._probs_cache.flush_for_pickle(self.family_probs, name="CovariateDriversNode")
+        res = super()._apply(fn, recurse=recurse)
+        if hasattr(self, "_probs_cache") and isinstance(self.family_probs, torch.Tensor):
+            self._probs_cache.rebind_after_apply(self.family_probs)
+        return res
+
+    def _get_host_family_probs(self) -> tuple[float, ...]:
+        return self._probs_cache.get(self.family_probs, name="CovariateDriversNode")
+
+    def __getstate__(self) -> dict[str, Any]:
+        if hasattr(self, "_probs_cache") and isinstance(self.family_probs, torch.Tensor):
+            self._probs_cache.flush_for_pickle(self.family_probs, name="CovariateDriversNode")
+        return dict(self.__dict__)
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        if not hasattr(self, "_probs_cache") and isinstance(
+            getattr(self, "family_probs", None), torch.Tensor
+        ):
+            legacy_probs = state.get("_host_family_probs")
+            host_probs = (
+                tuple(float(v) for v in legacy_probs)
+                if isinstance(legacy_probs, (tuple, list))
+                else _normalize_host_probs(self.family_probs, name="CovariateDriversNode")
+            )
+            self._probs_cache = _HostProbsCache(host_probs, self.family_probs)
+        elif hasattr(self, "_probs_cache") and isinstance(
+            getattr(self, "family_probs", None), torch.Tensor
+        ):
+            self._probs_cache.rebind_after_apply(self.family_probs)
+
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        local_metadata: dict[str, Any],
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        raw_probs = state_dict.get(prefix + "family_probs")
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
+        self._probs_cache.on_load_state_dict(
+            raw_probs, self.family_probs, name="CovariateDriversNode"
+        )
 
     @_fp32_no_autocast
     def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
@@ -845,6 +1128,12 @@ class CovariateDriversNode(ProcessNode):
         self._record_seed(state, rng)
         batch_size = state.batch_size
         device = state.device
+        # Derive host seed BEFORE _resolve_shared_origin can advance rng (avoids GPU sync).
+        host_seed: int | None = None
+        if self.fixed_family_ids_buf is None and self.pack_families:
+            host_seed = _derive_host_seed_from_rng(
+                rng, state, salt=self._pack_salt, device=device
+            )
         origin = _resolve_shared_origin(
             state,
             batch_size=batch_size,
@@ -857,12 +1146,28 @@ class CovariateDriversNode(ProcessNode):
             device=device,
         )  # [B]
 
-        if self.channel_families is not None:
-            ids = torch.tensor(
-                [self.families.index(name) for name in self.channel_families],
-                device=device,
-                dtype=torch.int64,
-            )[None, :].expand(batch_size, self.num_covariates).contiguous()  # [B, C_cov]
+        host_ids_cpu: torch.Tensor | None = None
+        if self.fixed_family_ids_buf is not None:
+            ids = (
+                self.fixed_family_ids_buf.to(device=device, dtype=torch.int64)[None, :]
+                .expand(batch_size, self.num_covariates)
+                .clone()
+            )  # [B, C_cov]
+            if self.pack_families and self._fixed_family_ids_host is not None:
+                host_ids_cpu = torch.tensor(
+                    self._fixed_family_ids_host, dtype=torch.int64
+                )[None, :].expand(batch_size, self.num_covariates)
+        elif self.pack_families:
+            assert host_seed is not None
+            cpu_gen = torch.Generator(device="cpu").manual_seed(host_seed)
+            host_probs = torch.tensor(self._get_host_family_probs(), dtype=torch.float64)
+            host_ids_cpu = torch.multinomial(
+                host_probs,
+                num_samples=batch_size * self.num_covariates,
+                replacement=True,
+                generator=cpu_gen,
+            ).view(batch_size, self.num_covariates)  # cpu int64[B, C_cov]
+            ids = host_ids_cpu if device.type == "cpu" else host_ids_cpu.to(device=device)
         else:
             probs = self.family_probs.to(device=device, dtype=torch.float32)  # [F]
             sampled = torch.multinomial(
@@ -880,17 +1185,23 @@ class CovariateDriversNode(ProcessNode):
             history_len=self.history_len,
             origin=origin,
             calendar_periods=self.calendar_periods,
+            period_table_buf=self.calendar_periods_buf,
+            setpoint_levels_buf=self.setpoint_levels_buf,
             rare_count_range=self.rare_count_range,
             rare_width_range=self.rare_width_range,
             rare_post_prob=self.rare_post_prob,
+            pack_families=self.pack_families,
+            host_family_ids_cpu=host_ids_cpu,
             rng=rng,
             device=device,
         )
 
-        if self.fixed_known_future is not None:
-            known_future = torch.tensor(
-                self.fixed_known_future, device=device, dtype=torch.bool
-            )[None, :].expand(batch_size, self.num_covariates).contiguous()  # [B, C_cov]
+        if self.fixed_known_future_buf is not None:
+            known_future = (
+                self.fixed_known_future_buf.to(device=device, dtype=torch.bool)[None, :]
+                .expand(batch_size, self.num_covariates)
+                .clone()
+            )  # [B, C_cov]
         else:
             known_future = (
                 torch.rand((batch_size, self.num_covariates), generator=rng, device=device)
@@ -987,6 +1298,7 @@ class LinkedDriversNode(ProcessNode):
         consequence_lag_range: tuple[int, int] = (1, 8),
         consequence_weight_range: tuple[float, float] = (0.5, 1.0),
         emit_role_label: bool = True,
+        pack_families: bool = False,
         target_key: str = "latent",
         target_contract_key: str | None = "channel_contract",
         out_key: str = "covariates",
@@ -1066,6 +1378,14 @@ class LinkedDriversNode(ProcessNode):
 
         probs = sample_normalized_probs(weights, len(fam_tuple), name="LinkedDriversNode")
         self.register_buffer("family_probs", probs)
+        host_probs = _normalize_host_probs(self.family_probs, name="LinkedDriversNode")
+        self._probs_cache = _HostProbsCache(host_probs, self.family_probs)
+        if not isinstance(pack_families, bool):
+            raise TypeError(
+                f"pack_families must be a bool, got {type(pack_families).__name__}."
+            )
+        self.pack_families = pack_families
+        self._pack_salt = _stable_name_salt(f"linked_drivers_pack:{node_name}")
 
         if not (0.0 <= float(known_future_prob) <= 1.0):
             raise ValueError(f"known_future_prob must lie in [0, 1], got {known_future_prob}.")
@@ -1137,6 +1457,134 @@ class LinkedDriversNode(ProcessNode):
         self.contract_out_key = contract_out_key
         self.link_state_key = link_state_key
         self.node_name = node_name
+        # Non-persistent static caches preserve strict legacy state_dict compatibility.
+        self.register_buffer(
+            "setpoint_levels_buf",
+            torch.tensor([-1.5, -0.75, 0.0, 0.75, 1.5], dtype=torch.float32),
+            persistent=False,
+        )
+        self.register_buffer(
+            "role_ids_template_buf",
+            torch.tensor([COVARIATE_ROLE_TO_ID[role] for role in self.roles], dtype=torch.int64),
+            persistent=False,
+        )
+        self.register_buffer(
+            "genuine_indices_buf",
+            torch.tensor(self.genuine_indices, dtype=torch.int64),
+            persistent=False,
+        )
+        if self.calendar_periods is not None:
+            self.register_buffer(
+                "calendar_periods_buf",
+                torch.tensor(self.calendar_periods, dtype=torch.int64),
+                persistent=False,
+            )
+        else:
+            self.calendar_periods_buf: torch.Tensor | None = None
+        if self.channel_families is not None:
+            self._fixed_family_ids_host: tuple[int, ...] | None = tuple(
+                self.families.index(name) for name in self.channel_families
+            )
+            self.register_buffer(
+                "fixed_family_ids_buf",
+                torch.tensor(self._fixed_family_ids_host, dtype=torch.int64),
+                persistent=False,
+            )
+        else:
+            self._fixed_family_ids_host = None
+            self.fixed_family_ids_buf: torch.Tensor | None = None
+        if self.known_future_override is not None:
+            self.register_buffer(
+                "fixed_known_future_buf",
+                torch.tensor(self.known_future_override, dtype=torch.bool),
+                persistent=False,
+            )
+        else:
+            self.fixed_known_future_buf: torch.Tensor | None = None
+        cont_indices = [self.families.index(f) for f in self.continuous_families]
+        self._cont_indices_tuple: tuple[int, ...] = tuple(cont_indices)
+        self.register_buffer(
+            "cont_table_buf",
+            torch.tensor(cont_indices, dtype=torch.int64),
+            persistent=False,
+        )
+        indirect_dst_set = {
+            self.genuine_indices[k % len(self.genuine_indices)]
+            for k in range(len(self.indirect_indices))
+        }
+        self.register_buffer(
+            "raw_cal_allowed_buf",
+            torch.tensor(
+                [
+                    (role == "genuine_driver" and c_idx not in indirect_dst_set)
+                    or role == "independent_decoy"
+                    for c_idx, role in enumerate(self.roles)
+                ],
+                dtype=torch.bool,
+            ),
+            persistent=False,
+        )
+        dec_mask_init = torch.zeros((self.num_covariates,), dtype=torch.bool)
+        if self.decoy_indices:
+            dec_mask_init[list(self.decoy_indices)] = True
+        self.register_buffer("decoy_mask_buf", dec_mask_init, persistent=False)
+
+    def _apply(self, fn: Any, recurse: bool = True) -> Any:
+        if hasattr(self, "_probs_cache") and isinstance(self.family_probs, torch.Tensor):
+            self._probs_cache.flush_for_pickle(self.family_probs, name="LinkedDriversNode")
+        res = super()._apply(fn, recurse=recurse)
+        if hasattr(self, "_probs_cache") and isinstance(self.family_probs, torch.Tensor):
+            self._probs_cache.rebind_after_apply(self.family_probs)
+        return res
+
+    def _get_host_family_probs(self) -> tuple[float, ...]:
+        return self._probs_cache.get(self.family_probs, name="LinkedDriversNode")
+
+    def __getstate__(self) -> dict[str, Any]:
+        if hasattr(self, "_probs_cache") and isinstance(self.family_probs, torch.Tensor):
+            self._probs_cache.flush_for_pickle(self.family_probs, name="LinkedDriversNode")
+        return dict(self.__dict__)
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        if not hasattr(self, "_probs_cache") and isinstance(
+            getattr(self, "family_probs", None), torch.Tensor
+        ):
+            legacy_probs = state.get("_host_family_probs")
+            host_probs = (
+                tuple(float(v) for v in legacy_probs)
+                if isinstance(legacy_probs, (tuple, list))
+                else _normalize_host_probs(self.family_probs, name="LinkedDriversNode")
+            )
+            self._probs_cache = _HostProbsCache(host_probs, self.family_probs)
+        elif hasattr(self, "_probs_cache") and isinstance(
+            getattr(self, "family_probs", None), torch.Tensor
+        ):
+            self._probs_cache.rebind_after_apply(self.family_probs)
+
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        local_metadata: dict[str, Any],
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        raw_probs = state_dict.get(prefix + "family_probs")
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
+        self._probs_cache.on_load_state_dict(
+            raw_probs, self.family_probs, name="LinkedDriversNode"
+        )
 
     @_fp32_no_autocast
     def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
@@ -1144,6 +1592,12 @@ class LinkedDriversNode(ProcessNode):
         self._record_seed(state, rng)
         batch_size = state.batch_size
         device = state.device
+        # Derive host seed BEFORE _resolve_shared_origin can advance rng (avoids GPU sync).
+        host_seed: int | None = None
+        if self.channel_families is None and self.pack_families:
+            host_seed = _derive_host_seed_from_rng(
+                rng, state, salt=self._pack_salt, device=device
+            )
         origin = _resolve_shared_origin(
             state,
             batch_size=batch_size,
@@ -1184,12 +1638,7 @@ class LinkedDriversNode(ProcessNode):
                     matched_decoy_pairs[dec_idx] = gen_idx
 
         fam_probs = self.family_probs.to(device=device, dtype=torch.float32)  # [F]
-        cont_indices = [self.families.index(f) for f in self.continuous_families]
-        cont_probs = fam_probs[cont_indices]
-        cont_probs = cont_probs / cont_probs.sum().clamp(min=1e-12)
-        cont_table = torch.tensor(cont_indices, device=device, dtype=torch.int64)
-
-        ids = torch.empty((batch_size, self.num_covariates), device=device, dtype=torch.int64)  # [B, C_cov]
+        host_ids_cpu: torch.Tensor | None = None
         if self.channel_families is not None:
             for c_idx, fam_name in enumerate(self.channel_families):
                 if c_idx in intermediate_set and fam_name in BINARY_DRIVER_FAMILIES:
@@ -1197,8 +1646,44 @@ class LinkedDriversNode(ProcessNode):
                         f"Intermediate genuine_driver channel {c_idx} driven by 'indirect_cause' "
                         f"must use a continuous family, got '{fam_name}'."
                     )
-                ids[:, c_idx] = self.families.index(fam_name)
+            assert self.fixed_family_ids_buf is not None
+            ids = (
+                self.fixed_family_ids_buf.to(device=device, dtype=torch.int64)[None, :]
+                .expand(batch_size, self.num_covariates)
+                .clone()
+            )  # [B, C_cov]
+            if self.pack_families and self._fixed_family_ids_host is not None:
+                host_ids_cpu = torch.tensor(
+                    self._fixed_family_ids_host, dtype=torch.int64
+                )[None, :].expand(batch_size, self.num_covariates)
+        elif self.pack_families:
+            assert host_seed is not None
+            cpu_gen = torch.Generator(device="cpu").manual_seed(host_seed)
+            host_probs_t = torch.tensor(self._get_host_family_probs(), dtype=torch.float64)
+            cont_table_cpu = torch.tensor(self._cont_indices_tuple, dtype=torch.int64)
+            cont_probs_cpu = host_probs_t[cont_table_cpu]
+            cont_probs_cpu = cont_probs_cpu / cont_probs_cpu.sum().clamp(min=1e-12)
+            host_ids_cpu = torch.empty((batch_size, self.num_covariates), dtype=torch.int64)
+            for c_idx, role in enumerate(self.roles):
+                if role == "independent_decoy" and c_idx in matched_decoy_pairs:
+                    continue
+                if role in ("confounded_proxy", "consequence") or c_idx in intermediate_set:
+                    drawn = torch.multinomial(
+                        cont_probs_cpu, num_samples=batch_size, replacement=True, generator=cpu_gen
+                    )
+                    host_ids_cpu[:, c_idx] = cont_table_cpu[drawn]
+                else:
+                    host_ids_cpu[:, c_idx] = torch.multinomial(
+                        host_probs_t, num_samples=batch_size, replacement=True, generator=cpu_gen
+                    )
+            for dec_idx, gen_idx in matched_decoy_pairs.items():
+                host_ids_cpu[:, dec_idx] = host_ids_cpu[:, gen_idx]
+            ids = host_ids_cpu if device.type == "cpu" else host_ids_cpu.to(device=device)
         else:
+            cont_table = self.cont_table_buf.to(device=device, dtype=torch.int64)
+            cont_probs = fam_probs[cont_table]
+            cont_probs = cont_probs / cont_probs.sum().clamp(min=1e-12)
+            ids = torch.empty((batch_size, self.num_covariates), device=device, dtype=torch.int64)  # [B, C_cov]
             for c_idx, role in enumerate(self.roles):
                 if role == "independent_decoy" and c_idx in matched_decoy_pairs:
                     continue
@@ -1222,9 +1707,13 @@ class LinkedDriversNode(ProcessNode):
             history_len=self.history_len,
             origin=origin,
             calendar_periods=self.calendar_periods,
+            period_table_buf=self.calendar_periods_buf,
+            setpoint_levels_buf=self.setpoint_levels_buf,
             rare_count_range=self.rare_count_range,
             rare_width_range=self.rare_width_range,
             rare_post_prob=self.rare_post_prob,
+            pack_families=self.pack_families,
+            host_family_ids_cpu=host_ids_cpu,
             rng=rng,
             device=device,
         )
@@ -1234,10 +1723,12 @@ class LinkedDriversNode(ProcessNode):
             exact_mask[:, role_idx] = False
 
         # Availability mask: matched between genuine_driver & paired decoy; HARD BAN on consequence.
-        if self.known_future_override is not None:
-            known_future = torch.tensor(
-                self.known_future_override, device=device, dtype=torch.bool
-            )[None, :].expand(batch_size, self.num_covariates).clone()  # [B, C_cov]
+        if self.fixed_known_future_buf is not None:
+            known_future = (
+                self.fixed_known_future_buf.to(device=device, dtype=torch.bool)[None, :]
+                .expand(batch_size, self.num_covariates)
+                .clone()
+            )  # [B, C_cov]
         else:
             known_future = (
                 torch.rand((batch_size, self.num_covariates), generator=rng, device=device)
@@ -1246,15 +1737,7 @@ class LinkedDriversNode(ProcessNode):
             if "calendar" in self.families:
                 cal_idx = self.families.index("calendar")
                 # Force known_future=True ONLY for raw unmodified calendar roles (never proxy/consequence/intermediate).
-                raw_cal_allowed = torch.tensor(
-                    [
-                        (role == "genuine_driver" and c_idx not in intermediate_set)
-                        or role == "independent_decoy"
-                        for c_idx, role in enumerate(self.roles)
-                    ],
-                    dtype=torch.bool,
-                    device=device,
-                )  # [C_cov]
+                raw_cal_allowed = self.raw_cal_allowed_buf.to(device=device, dtype=torch.bool)  # [C_cov]
                 known_future = known_future | ((ids == cal_idx) & raw_cal_allowed[None, :])
         for conseq_idx in self.consequence_indices:
             known_future[:, conseq_idx] = False
@@ -1397,9 +1880,12 @@ class LinkedDriversNode(ProcessNode):
                             history_len=self.history_len,
                             origin=origin,
                             calendar_periods=self.calendar_periods,
+                            period_table_buf=self.calendar_periods_buf,
+                            setpoint_levels_buf=self.setpoint_levels_buf,
                             rare_count_range=self.rare_count_range,
                             rare_width_range=self.rare_width_range,
                             rare_post_prob=self.rare_post_prob,
+                            pack_families=False,
                             rng=rng,
                             device=device,
                         )
@@ -1468,8 +1954,7 @@ class LinkedDriversNode(ProcessNode):
         uncoupled_cal_mask = torch.zeros((batch_size, self.num_covariates), dtype=torch.bool, device=device)
         if "calendar" in self.families and self.decoy_indices:
             cal_idx = self.families.index("calendar")
-            dec_mask = torch.zeros((self.num_covariates,), dtype=torch.bool, device=device)
-            dec_mask[list(self.decoy_indices)] = True
+            dec_mask = self.decoy_mask_buf.to(device=device, dtype=torch.bool)
             uncoupled_cal_mask = (ids == cal_idx) & dec_mask[None, :]
         uncoupled_calendar = [
             c_idx
@@ -1477,11 +1962,11 @@ class LinkedDriversNode(ProcessNode):
             if flag
         ]
 
-        role_ids = torch.tensor(
-            [COVARIATE_ROLE_TO_ID[role] for role in self.roles],
-            device=device,
-            dtype=torch.int64,
-        )[None, :].expand(batch_size, self.num_covariates).contiguous()  # [B, C_cov]
+        role_ids = (
+            self.role_ids_template_buf.to(device=device, dtype=torch.int64)[None, :]
+            .expand(batch_size, self.num_covariates)
+            .clone()
+        )  # [B, C_cov]
 
         channel_mask = torch.ones((batch_size, self.num_covariates), dtype=torch.bool, device=device)
         target_mask = torch.zeros((batch_size, self.num_covariates), dtype=torch.bool, device=device)
@@ -1648,6 +2133,9 @@ def _upstream_target_coupling_keys(meta: dict[str, Any]) -> list[str]:
         for key in _UPSTREAM_TARGET_COUPLING_KEYS:
             if key in node_meta and key not in found:
                 found.append(key)
+        for key in node_meta.get("_upstream_coupling_keys", []):
+            if key not in found:
+                found.append(key)
         packed = node_meta.get("packed_mixtures")
         if isinstance(packed, dict):
             for entry in packed.values():
@@ -1682,6 +2170,7 @@ def _evaluate_covariate_targets_vectorized(
     tgt_cap_base: torch.Tensor,
     tgt_safe_std: torch.Tensor,
     genuine_indices: list[int],
+    genuine_indices_tensor: torch.Tensor | None = None,
     edge_mask: torch.Tensor,
     mode_ids: torch.Tensor,
     modes: tuple[str, ...],
@@ -1695,8 +2184,9 @@ def _evaluate_covariate_targets_vectorized(
     rebound_rho: torch.Tensor,
     rebound_frac: torch.Tensor,
     partner_positions: torch.Tensor,
+    edge_chunk_size: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Fully vectorized ``[B, C_tgt, G, T]`` structural target evaluation with zero host syncs.
+    """Vectorized (optionally ``G``-chunked) structural target evaluation with zero host syncs.
 
     Returns:
         ``(targets_out [B, C_tgt, T], affected_tgt [B, C_tgt], effective_edge_mask [B, C_tgt, G])``.
@@ -1711,7 +2201,16 @@ def _evaluate_covariate_targets_vectorized(
         eff_mask = torch.zeros((batch_size, num_targets, 0), dtype=torch.bool, device=device)
         return out, affected, eff_mask
 
-    g_idx_t = torch.tensor(genuine_indices, device=device, dtype=torch.int64)  # [G]
+    if (
+        genuine_indices_tensor is not None
+        and genuine_indices_tensor.device == device
+        and genuine_indices_tensor.dtype == torch.int64
+        and genuine_indices_tensor.shape == (num_genuine,)
+    ):
+        g_idx_t = genuine_indices_tensor
+    else:
+        g_idx_t = torch.tensor(genuine_indices, device=device, dtype=torch.int64)  # [G]
+    # Keep full-G driver/stat views for cross-chunk pairwise_gate partner lookup.
     g_drivers = drivers[:, g_idx_t, :]  # [B, G, T]
     g_valid = cov_valid[:, g_idx_t]  # [B, G]
     g_bin = is_binary[:, g_idx_t]  # [B, G]
@@ -1721,149 +2220,204 @@ def _evaluate_covariate_targets_vectorized(
     g_std = drv_std[:, g_idx_t]  # [B, G]
 
     # Mask structural edges by valid target & covariate channels.
-    active = edge_mask & tgt_valid[:, :, None] & g_valid[:, None, :]  # [B, C_tgt, G]
-    active_4d = active[:, :, :, None]  # [B, C_tgt, G, 1]
-
-    # Vectorized causal lag gather: [B, C_tgt, G, T].
+    active_all = edge_mask & tgt_valid[:, :, None] & g_valid[:, None, :]  # [B, C_tgt, G]
     t = torch.arange(total_len, device=device, dtype=torch.int64)[None, None, None, :]  # [1, 1, 1, T]
-    padded = F.pad(g_drivers, (max_lag, 0))  # [B, G, T + max_lag]
-    lag_idx = max_lag + t - edge_lags[:, :, :, None]  # [B, C_tgt, G, T]
-    padded_exp = padded[:, None, :, :].expand(batch_size, num_targets, num_genuine, total_len + max_lag)
-    lagged = torch.gather(padded_exp, dim=-1, index=lag_idx)  # [B, C_tgt, G, T]
-    lag_valid = (t - edge_lags[:, :, :, None]) >= 0  # [B, C_tgt, G, T]
-
-    if max_lead > 0:
-        future_idx = t + edge_leads[:, :, :, None]  # [B, C_tgt, G, T]
-        lead_valid = (
-            use_lead[:, :, :, None]
-            & g_kf[:, None, :, None]
-            & (future_idx < g_fc[:, None, :, None])
-            & (future_idx < total_len)
-        )  # [B, C_tgt, G, T]
-        safe_fidx = future_idx.clamp(min=0, max=total_len - 1)
-        g_drv_exp = g_drivers[:, None, :, :].expand(batch_size, num_targets, num_genuine, total_len)
-        lead_val = torch.gather(g_drv_exp, dim=-1, index=safe_fidx)  # [B, C_tgt, G, T]
-        eff_d = torch.where(use_lead[:, :, :, None], lead_val, lagged)  # [B, C_tgt, G, T]
-        eff_valid = torch.where(use_lead[:, :, :, None], lead_valid, lag_valid)  # [B, C_tgt, G, T]
-    else:
-        eff_d = lagged
-        eff_valid = lag_valid
-
-    raw_norm = torch.where(
-        g_bin[:, None, :, None],
-        eff_d,
-        (eff_d - g_thresh[:, None, :, None]) / g_std[:, None, :, None],
-    )  # [B, C_tgt, G, T]
-    # Mechanism-neutral zero at invalid lead/lag positions avoids artificial endpoint spikes.
-    norm_d = torch.where(eff_valid, raw_norm, torch.zeros_like(raw_norm))  # [B, C_tgt, G, T]
     t_std = tgt_safe_std[:, :, None, None]  # [B, C_tgt, 1, 1]
     t_base = tgt_cap_base[:, :, None, None]  # [B, C_tgt, 1, 1]
-    w_4d = edge_weights[:, :, :, None]  # [B, C_tgt, G, 1]
 
-    delta_add = torch.zeros_like(base_targets)  # [B, C_tgt, T]
+    has_add = "additive_shift" in modes
+    idx_add = modes.index("additive_shift") if has_add else -1
+    has_closure = "multiplicative_closure" in modes
+    idx_closure = modes.index("multiplicative_closure") if has_closure else -1
+    has_rebound = "rebound" in modes
+    idx_rebound = modes.index("rebound") if has_rebound else -1
+    has_pairwise = "pairwise_gate" in modes
+    idx_pairwise = modes.index("pairwise_gate") if has_pairwise else -1
+    has_cap = "capacity_clip" in modes
+    idx_cap = modes.index("capacity_clip") if has_cap else -1
+
+    chunk_size = num_genuine if edge_chunk_size is None else min(edge_chunk_size, num_genuine)
+
+    delta_additive = torch.zeros_like(base_targets)  # [B, C_tgt, T]
+    delta_rebound = torch.zeros_like(base_targets)  # [B, C_tgt, T]
+    delta_pairwise = torch.zeros_like(base_targets)  # [B, C_tgt, T]
     closure_mult = torch.ones_like(base_targets)  # [B, C_tgt, T]
-    effective_edge_mask = active.clone()  # [B, C_tgt, G]
+    pos_ceil = torch.full_like(base_targets, float("inf")) if has_cap else None  # [B, C_tgt, T]
+    neg_floor = torch.full_like(base_targets, float("-inf")) if has_cap else None  # [B, C_tgt, T]
+    base_eff_mask = torch.zeros((batch_size, num_targets, num_genuine), dtype=torch.bool, device=device)
+    partner_eff_counts = (
+        torch.zeros((batch_size, num_targets, num_genuine), dtype=torch.int32, device=device)
+        if has_pairwise
+        else None
+    )
 
-    if "additive_shift" in modes:
-        m_idx = modes.index("additive_shift")
-        sel = active_4d & (mode_ids[:, :, :, None] == m_idx)  # [B, C_tgt, G, 1]
-        contrib = torch.where(sel & eff_valid, w_4d * t_std * norm_d, torch.zeros_like(norm_d))
-        delta_add = delta_add + contrib.sum(dim=2)
+    for g_start in range(0, num_genuine, chunk_size):
+        g_end = min(g_start + chunk_size, num_genuine)
+        g_c = g_end - g_start
+        g_sl = slice(g_start, g_end)
 
-    if "multiplicative_closure" in modes:
-        m_idx = modes.index("multiplicative_closure")
-        sel = active_4d & (mode_ids[:, :, :, None] == m_idx)
-        gate_raw = torch.where(
-            g_bin[:, None, :, None],
-            eff_d.clamp(0.0, 1.0),
-            torch.sigmoid(2.0 * norm_d),
-        )
-        gate = torch.where(eff_valid, gate_raw, torch.zeros_like(gate_raw))
-        factor = torch.where(sel, 1.0 - closure_alpha[:, :, :, None] * gate, torch.ones_like(gate))
-        closure_mult = closure_mult * factor.prod(dim=2)
+        active_c = active_all[:, :, g_sl]  # [B, C_tgt, g_c]
+        active_4d = active_c[:, :, :, None]  # [B, C_tgt, g_c, 1]
+        mode_ids_c = mode_ids[:, :, g_sl]  # [B, C_tgt, g_c]
+        w_4d = edge_weights[:, :, g_sl, None]  # [B, C_tgt, g_c, 1]
+        lags_c = edge_lags[:, :, g_sl]  # [B, C_tgt, g_c]
+        drv_c = g_drivers[:, g_sl, :]  # [B, g_c, T]
+        bin_c = g_bin[:, g_sl]  # [B, g_c]
+        kf_c = g_kf[:, g_sl]  # [B, g_c]
+        fc_c = g_fc[:, g_sl]  # [B, g_c]
+        thresh_c = g_thresh[:, g_sl]  # [B, g_c]
+        std_c = g_std[:, g_sl]  # [B, g_c]
 
-    if "rebound" in modes:
-        m_idx = modes.index("rebound")
-        sel = active_4d & (mode_ids[:, :, :, None] == m_idx)
-        pulse_raw = torch.where(g_bin[:, None, :, None], eff_d.clamp(min=0.0), F.relu(norm_d))
-        # Zero pulse at invalid positions while preserving prior valid decay memory.
-        pulse = torch.where(sel & eff_valid, pulse_raw, torch.zeros_like(pulse_raw))
-        rho_4d = rebound_rho[:, :, :, None]  # [B, C_tgt, G, 1]
-        rf_4d = rebound_frac[:, :, :, None]  # [B, C_tgt, G, 1]
-        rec = blelloch_affine_scan(
-            rho_4d.expand(batch_size, num_targets, num_genuine, total_len),
-            pulse,
-        )  # [B, C_tgt, G, T]
-        rec_prev = _causal_shift_const(rec, 1)  # [B, C_tgt, G, T]
-        # Normalized decay kernel: total recovery dip equals -rf * pulse_area (no 1/(1-rho) blowup).
-        contrib = torch.where(
-            sel,
-            w_4d * t_std * (pulse - rf_4d * (1.0 - rho_4d) * rec_prev),
-            torch.zeros_like(pulse),
-        )
-        delta_add = delta_add + contrib.sum(dim=2)
+        # Vectorized causal lag gather scoped to chunk width g_c: [B, C_tgt, g_c, T].
+        padded_c = F.pad(drv_c, (max_lag, 0))  # [B, g_c, T + max_lag]
+        lag_idx = max_lag + t - lags_c[:, :, :, None]  # [B, C_tgt, g_c, T]
+        padded_exp = padded_c[:, None, :, :].expand(batch_size, num_targets, g_c, total_len + max_lag)
+        lagged = torch.gather(padded_exp, dim=-1, index=lag_idx)  # [B, C_tgt, g_c, T]
+        lag_valid = (t - lags_c[:, :, :, None]) >= 0  # [B, C_tgt, g_c, T]
 
-    if "pairwise_gate" in modes:
-        m_idx = modes.index("pairwise_gate")
-        is_pair_mode = mode_ids == m_idx  # [B, C_tgt, G]
-        p_valid = torch.gather(g_valid, dim=1, index=partner_positions)  # [B, G]
-        g_ids = torch.arange(num_genuine, device=device, dtype=torch.int64)[None, :]  # [1, G]
-        not_self = partner_positions != g_ids  # [B, G]
-        pair_active_3d = active & is_pair_mode & p_valid[:, None, :] & not_self[:, None, :]  # [B, C_tgt, G]
-        sel = pair_active_3d[:, :, :, None]
+        if max_lead > 0:
+            leads_c = edge_leads[:, :, g_sl]  # [B, C_tgt, g_c]
+            use_lead_c = use_lead[:, :, g_sl]  # [B, C_tgt, g_c]
+            future_idx = t + leads_c[:, :, :, None]  # [B, C_tgt, g_c, T]
+            lead_valid = (
+                use_lead_c[:, :, :, None]
+                & kf_c[:, None, :, None]
+                & (future_idx < fc_c[:, None, :, None])
+                & (future_idx < total_len)
+            )  # [B, C_tgt, g_c, T]
+            safe_fidx = future_idx.clamp(min=0, max=total_len - 1)
+            drv_exp = drv_c[:, None, :, :].expand(batch_size, num_targets, g_c, total_len)
+            lead_val = torch.gather(drv_exp, dim=-1, index=safe_fidx)  # [B, C_tgt, g_c, T]
+            eff_d = torch.where(use_lead_c[:, :, :, None], lead_val, lagged)  # [B, C_tgt, g_c, T]
+            eff_valid = torch.where(use_lead_c[:, :, :, None], lead_valid, lag_valid)  # [B, C_tgt, g_c, T]
+        else:
+            eff_d = lagged
+            eff_valid = lag_valid
 
-        # Exclude unexecuted pairwise_gate edges, then union in active partner edges.
-        effective_edge_mask = torch.where(is_pair_mode, pair_active_3d, effective_edge_mask)
-        partner_exp = partner_positions[:, None, :].expand(batch_size, num_targets, num_genuine)
-        effective_edge_mask = effective_edge_mask | torch.zeros_like(effective_edge_mask).scatter_(
-            dim=2, index=partner_exp, src=pair_active_3d
-        )
+        raw_norm = torch.where(
+            bin_c[:, None, :, None],
+            eff_d,
+            (eff_d - thresh_c[:, None, :, None]) / std_c[:, None, :, None],
+        )  # [B, C_tgt, g_c, T]
+        # Mechanism-neutral zero at invalid lead/lag positions avoids artificial endpoint spikes.
+        norm_d = torch.where(eff_valid, raw_norm, torch.zeros_like(raw_norm))  # [B, C_tgt, g_c, T]
 
-        gate_a_raw = torch.where(
-            g_bin[:, None, :, None],
-            eff_d.clamp(0.0, 1.0),
-            torch.sigmoid(2.0 * norm_d),
-        )
-        gate_a = torch.where(eff_valid, gate_a_raw, torch.zeros_like(gate_a_raw))
+        if has_add:
+            sel = active_4d & (mode_ids_c[:, :, :, None] == idx_add)  # [B, C_tgt, g_c, 1]
+            contrib = torch.where(sel & eff_valid, w_4d * t_std * norm_d, torch.zeros_like(norm_d))
+            delta_additive = delta_additive + contrib.sum(dim=2)
 
-        p_idx_3d = partner_positions[:, :, None].expand(batch_size, num_genuine, total_len)  # [B, G, T]
-        p_drivers = torch.gather(g_drivers, dim=1, index=p_idx_3d)  # [B, G, T]
-        p_bin = torch.gather(g_bin, dim=1, index=partner_positions)  # [B, G]
-        p_thresh = torch.gather(g_thresh, dim=1, index=partner_positions)  # [B, G]
-        p_std = torch.gather(g_std, dim=1, index=partner_positions)  # [B, G]
-        p_padded = F.pad(p_drivers, (max_lag, 0))  # [B, G, T + max_lag]
-        p_exp = p_padded[:, None, :, :].expand(batch_size, num_targets, num_genuine, total_len + max_lag)
-        eff_p = torch.gather(p_exp, dim=-1, index=lag_idx)  # [B, C_tgt, G, T]
-        norm_p = torch.where(
-            p_bin[:, None, :, None],
-            eff_p,
-            (eff_p - p_thresh[:, None, :, None]) / p_std[:, None, :, None],
-        )
-        gate_b_raw = torch.where(
-            p_bin[:, None, :, None],
-            eff_p.clamp(0.0, 1.0),
-            torch.sigmoid(2.0 * norm_p),
-        )
-        gate_b = torch.where(lag_valid, gate_b_raw, torch.zeros_like(gate_b_raw))
-        contrib = torch.where(sel, w_4d * t_std * (gate_a * gate_b), torch.zeros_like(gate_a))
-        delta_add = delta_add + contrib.sum(dim=2)
+        if has_closure:
+            sel = active_4d & (mode_ids_c[:, :, :, None] == idx_closure)
+            gate_raw = torch.where(
+                bin_c[:, None, :, None],
+                eff_d.clamp(0.0, 1.0),
+                torch.sigmoid(2.0 * norm_d),
+            )
+            gate = torch.where(eff_valid, gate_raw, torch.zeros_like(gate_raw))
+            factor = torch.where(
+                sel,
+                1.0 - closure_alpha[:, :, g_sl, None] * gate,
+                torch.ones_like(gate),
+            )
+            closure_mult = closure_mult * factor.prod(dim=2)
 
+        if has_rebound:
+            sel = active_4d & (mode_ids_c[:, :, :, None] == idx_rebound)
+            pulse_raw = torch.where(bin_c[:, None, :, None], eff_d.clamp(min=0.0), F.relu(norm_d))
+            pulse = torch.where(sel & eff_valid, pulse_raw, torch.zeros_like(pulse_raw))
+            rho_4d = rebound_rho[:, :, g_sl, None]  # [B, C_tgt, g_c, 1]
+            rf_4d = rebound_frac[:, :, g_sl, None]  # [B, C_tgt, g_c, 1]
+            rec = blelloch_affine_scan(
+                rho_4d.expand(batch_size, num_targets, g_c, total_len),
+                pulse,
+            )  # [B, C_tgt, g_c, T]
+            rec_prev = _causal_shift_const(rec, 1)  # [B, C_tgt, g_c, T]
+            contrib = torch.where(
+                sel,
+                w_4d * t_std * (pulse - rf_4d * (1.0 - rho_4d) * rec_prev),
+                torch.zeros_like(pulse),
+            )
+            delta_rebound = delta_rebound + contrib.sum(dim=2)
+
+        if has_pairwise:
+            assert partner_eff_counts is not None
+            is_pair_mode = mode_ids_c == idx_pairwise  # [B, C_tgt, g_c]
+            p_pos_c = partner_positions[:, g_sl]  # [B, g_c] global indices in [0, G)
+            p_valid = torch.gather(g_valid, dim=1, index=p_pos_c)  # [B, g_c]
+            g_ids = torch.arange(g_start, g_end, device=device, dtype=torch.int64)[None, :]  # [1, g_c]
+            not_self = p_pos_c != g_ids  # [B, g_c]
+            pair_active_3d = active_c & is_pair_mode & p_valid[:, None, :] & not_self[:, None, :]  # [B, C_tgt, g_c]
+            sel = pair_active_3d[:, :, :, None]
+
+            base_eff_mask[:, :, g_sl] = torch.where(is_pair_mode, pair_active_3d, active_c)
+            partner_exp = p_pos_c[:, None, :].expand(batch_size, num_targets, g_c)
+            partner_eff_counts.scatter_add_(
+                dim=2, index=partner_exp, src=pair_active_3d.to(dtype=torch.int32)
+            )
+
+            gate_a_raw = torch.where(
+                bin_c[:, None, :, None],
+                eff_d.clamp(0.0, 1.0),
+                torch.sigmoid(2.0 * norm_d),
+            )
+            gate_a = torch.where(eff_valid, gate_a_raw, torch.zeros_like(gate_a_raw))
+
+            # Gather partner rows BEFORE padding/expanding so memory stays O(B * C_tgt * g_c * T).
+            p_idx_3d = p_pos_c[:, :, None].expand(batch_size, g_c, total_len)  # [B, g_c, T]
+            p_drivers = torch.gather(g_drivers, dim=1, index=p_idx_3d)  # [B, g_c, T]
+            p_bin = torch.gather(g_bin, dim=1, index=p_pos_c)  # [B, g_c]
+            p_thresh = torch.gather(g_thresh, dim=1, index=p_pos_c)  # [B, g_c]
+            p_std = torch.gather(g_std, dim=1, index=p_pos_c)  # [B, g_c]
+            p_padded = F.pad(p_drivers, (max_lag, 0))  # [B, g_c, T + max_lag]
+            p_exp = p_padded[:, None, :, :].expand(batch_size, num_targets, g_c, total_len + max_lag)
+            eff_p = torch.gather(p_exp, dim=-1, index=lag_idx)  # [B, C_tgt, g_c, T]
+            norm_p = torch.where(
+                p_bin[:, None, :, None],
+                eff_p,
+                (eff_p - p_thresh[:, None, :, None]) / p_std[:, None, :, None],
+            )
+            gate_b_raw = torch.where(
+                p_bin[:, None, :, None],
+                eff_p.clamp(0.0, 1.0),
+                torch.sigmoid(2.0 * norm_p),
+            )
+            gate_b = torch.where(lag_valid, gate_b_raw, torch.zeros_like(gate_b_raw))
+            contrib = torch.where(sel, w_4d * t_std * (gate_a * gate_b), torch.zeros_like(gate_a))
+            delta_pairwise = delta_pairwise + contrib.sum(dim=2)
+        else:
+            base_eff_mask[:, :, g_sl] = active_c
+
+        if has_cap:
+            assert pos_ceil is not None and neg_floor is not None
+            sel = active_4d & (mode_ids_c[:, :, :, None] == idx_cap) & eff_valid
+            pos_sel = sel & (w_4d >= 0.0)
+            neg_sel = sel & (w_4d < 0.0)
+            cap_hi = t_base + t_std * (0.25 + 1.25 * torch.sigmoid(norm_d))
+            cap_lo = t_base - t_std * (0.25 + 1.25 * torch.sigmoid(-norm_d))
+            pos_ceil_c = torch.where(
+                pos_sel, cap_hi, torch.full_like(cap_hi, float("inf"))
+            ).amin(dim=2)
+            neg_floor_c = torch.where(
+                neg_sel, cap_lo, torch.full_like(cap_lo, float("-inf"))
+            ).amax(dim=2)
+            pos_ceil = torch.minimum(pos_ceil, pos_ceil_c)
+            neg_floor = torch.maximum(neg_floor, neg_floor_c)
+
+    delta_add = delta_additive + delta_rebound + delta_pairwise
     out = (base_targets + confound_term + delta_add) * closure_mult  # [B, C_tgt, T]
-
-    if "capacity_clip" in modes:
-        m_idx = modes.index("capacity_clip")
-        sel = active_4d & (mode_ids[:, :, :, None] == m_idx) & eff_valid
-        pos_sel = sel & (w_4d >= 0.0)
-        neg_sel = sel & (w_4d < 0.0)
-        cap_hi = t_base + t_std * (0.25 + 1.25 * torch.sigmoid(norm_d))
-        cap_lo = t_base - t_std * (0.25 + 1.25 * torch.sigmoid(-norm_d))
-        pos_ceil = torch.where(pos_sel, cap_hi, torch.full_like(cap_hi, float("inf"))).amin(dim=2)
-        neg_floor = torch.where(neg_sel, cap_lo, torch.full_like(cap_lo, float("-inf"))).amax(dim=2)
+    if has_cap:
+        assert pos_ceil is not None and neg_floor is not None
         out = torch.minimum(out, pos_ceil)
         out = torch.maximum(out, neg_floor)
 
     out = torch.where(tgt_valid[:, :, None], out, torch.zeros_like(out))
-    affected_tgt = active.any(dim=2)  # [B, C_tgt]
+    effective_edge_mask = (
+        base_eff_mask | (partner_eff_counts > 0)
+        if partner_eff_counts is not None
+        else base_eff_mask
+    )  # [B, C_tgt, G]
+    affected_tgt = active_all.any(dim=2)  # [B, C_tgt]
     return out, affected_tgt, effective_edge_mask
 
 
@@ -1885,7 +2439,10 @@ class CovariateEffectsNode(ProcessNode):
       preserving non-descendants bit-identically (``0.0`` diff under
       ``do(independent_decoy)``). Note: ``t_start``/``t_end`` use pre-crop
       ``[0, H + L)`` coordinates; ``do(target)`` fails fast if an upstream
-      ``CausalLaggedSCMNode`` already coupled targets.
+      ``CausalLaggedSCMNode`` already coupled targets. When multiple
+      ``pairwise_gate`` edges reference the same partner driver,
+      ``effective_edge_mask`` accumulates partner activity via OR (rather than
+      overwriting with the last edge).
     """
 
     def __init__(
@@ -1904,6 +2461,7 @@ class CovariateEffectsNode(ProcessNode):
         closure_alpha_range: tuple[float, float] = (0.25, 0.8),
         rebound_rho_range: tuple[float, float] = (0.55, 0.92),
         rebound_frac_range: tuple[float, float] = (0.35, 0.85),
+        edge_chunk_size: int | None = None,
         validate_history_budget: bool = True,
         target_key: str = "latent",
         target_contract_key: str | None = "channel_contract",
@@ -1936,6 +2494,13 @@ class CovariateEffectsNode(ProcessNode):
         if r_hi >= 1.0:
             raise ValueError(f"rebound_rho_range high must be < 1.0, got {r_hi}.")
         rf_lo, rf_hi = validate_range(rebound_frac_range, name="rebound_frac_range", positive=True)
+        if edge_chunk_size is not None:
+            if isinstance(edge_chunk_size, bool) or not isinstance(edge_chunk_size, int):
+                raise TypeError(
+                    f"edge_chunk_size must be a positive int or None, got {type(edge_chunk_size).__name__}."
+                )
+            if edge_chunk_size < 1:
+                raise ValueError(f"edge_chunk_size must be >= 1, got {edge_chunk_size}.")
 
         self.history_len = history_len
         self.modes = mode_tuple
@@ -1950,6 +2515,7 @@ class CovariateEffectsNode(ProcessNode):
         self.closure_alpha_range = (c_lo, c_hi)
         self.rebound_rho_range = (r_lo, r_hi)
         self.rebound_frac_range = (rf_lo, rf_hi)
+        self.edge_chunk_size = edge_chunk_size
         self.validate_history_budget = bool(validate_history_budget)
         self.target_key = target_key
         self.target_contract_key = target_contract_key
@@ -1959,6 +2525,32 @@ class CovariateEffectsNode(ProcessNode):
         self.out_key = out_key
         self.contract_out_key = contract_out_key
         self.node_name = node_name
+        # Internal device-local cache keeps static [G] indices outside batch-sliced state.
+        self._genuine_idx_cache: dict[tuple[tuple[int, ...], str, int | None], torch.Tensor] = {}
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = dict(self.__dict__)
+        state["_genuine_idx_cache"] = {}
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        if not hasattr(self, "_genuine_idx_cache") or not isinstance(
+            self._genuine_idx_cache, dict
+        ):
+            self._genuine_idx_cache = {}
+
+    def _get_genuine_indices_tensor(
+        self, genuine_indices: list[int], device: torch.device
+    ) -> torch.Tensor:
+        if not hasattr(self, "_genuine_idx_cache"):
+            self._genuine_idx_cache = {}
+        key = (tuple(genuine_indices), device.type, device.index)
+        cached = self._genuine_idx_cache.get(key)
+        if cached is None:
+            cached = torch.tensor(genuine_indices, device=device, dtype=torch.int64)
+            self._genuine_idx_cache[key] = cached
+        return cached
 
     @_fp32_no_autocast
     def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
@@ -2222,8 +2814,9 @@ class CovariateEffectsNode(ProcessNode):
                 cyclic_partner,
                 g_arange,
             )  # [B, G]
+            partner_row0 = partner_positions[0].tolist()
             partner_indices = {
-                genuine_indices[g_pos]: genuine_indices[int(partner_positions[0, g_pos].item())]
+                genuine_indices[g_pos]: genuine_indices[partner_row0[g_pos]]
                 for g_pos in range(num_genuine)
             }
         else:
@@ -2374,6 +2967,11 @@ class CovariateEffectsNode(ProcessNode):
                             batch_perm=batch_perm,
                         )
 
+        genuine_indices_tensor = (
+            self._get_genuine_indices_tensor(genuine_indices, device)
+            if genuine_indices
+            else None
+        )
         # Step 3: Vectorized target evaluation using FROZEN factual stats, then do(target).
         targets_out, affected_tgt, effective_edge_mask = _evaluate_covariate_targets_vectorized(
             base_targets=base_targets,
@@ -2389,6 +2987,7 @@ class CovariateEffectsNode(ProcessNode):
             tgt_cap_base=tgt_cap_base,
             tgt_safe_std=tgt_safe_std,
             genuine_indices=genuine_indices,
+            genuine_indices_tensor=genuine_indices_tensor,
             edge_mask=edge_mask,
             mode_ids=mode_ids,
             modes=self.modes,
@@ -2402,6 +3001,7 @@ class CovariateEffectsNode(ProcessNode):
             rebound_rho=rebound_rho,
             rebound_frac=rebound_frac,
             partner_positions=partner_positions,
+            edge_chunk_size=self.edge_chunk_size,
         )
         tgt_is_binary_out = tgt_is_binary_out & ~affected_tgt
         for spec in tgt_specs:
@@ -2885,36 +3485,29 @@ def build_tier1_covariate_pipeline(
     return SynthPipeline(process=process, views=views)
 
 
-def build_v21_covariate_pipeline(
+def _build_v21_pipeline_impl(
     *,
-    seq_len: int = 256,
-    history_len: int = 128,
-    num_targets: int = 4,
-    roles: Sequence[str] = (
-        "genuine_driver",
-        "genuine_driver",
-        "confounded_proxy",
-        "consequence",
-        "indirect_cause",
-        "independent_decoy",
-    ),
-    driver_families: Sequence[str] = SUPPORTED_DRIVER_FAMILIES,
-    effect_modes: Sequence[str] = SUPPORTED_EFFECT_MODES,
-    origin_frac_range: tuple[float, float] = (0.35, 0.75),
-    enable_lead: bool = True,
-    with_coupling: bool = True,
-    active_channels_range: tuple[int, int] | None = None,
-    permute_channels: bool = True,
-    p_future_cut: float = 0.0,
-) -> Any:
-    """Build the Aionoscope v2.1 covariate ``SynthPipeline`` preset.
-
-    Uses 6 covariates by default (2 ``genuine_driver`` channels so direct binary
-    drivers work alongside ``indirect_cause``), variable active target width,
-    updated Phase 5 couplings (shared-source ``FunctionalCouplingNode`` and
-    root-preserving ``CointegrationCouplingNode``), and optional shared
-    ``VariatePermutationView`` across ``clean`` and ``cutoff`` views.
-    """
+    process_name: str,
+    seq_len: int,
+    history_len: int,
+    num_targets: int,
+    roles: Sequence[str],
+    driver_families: Sequence[str],
+    effect_modes: Sequence[str],
+    origin_frac_range: tuple[float, float],
+    enable_lead: bool,
+    with_coupling: bool,
+    active_channels_range: tuple[int, int] | None,
+    permute_channels: bool,
+    p_future_cut: float,
+    schedule_mode: Literal["multinomial", "deterministic_quota"],
+    validate_branch_isolation: bool,
+    pack_kernels: bool,
+    pack_distributions: bool,
+    pack_families: bool,
+    edge_chunk_size: int | None,
+    record_opt_meta: bool,
+) -> SynthPipeline:
     from ..core.pipeline import SynthPipeline
     from ..views.artifacts import FutureCutoffView, VariatePermutationView
     from ..views.base import ViewChain
@@ -2943,6 +3536,10 @@ def build_v21_covariate_pipeline(
             seq_len=seq_len,
             history_len=history_len,
             channels=num_targets,
+            schedule_mode=schedule_mode,
+            validate_branch_isolation=validate_branch_isolation,
+            pack_kernels=pack_kernels,
+            pack_distributions=pack_distributions,
         ),
         VariableChannelCountNode(
             min_channels=eff_active_range[0],
@@ -2967,6 +3564,8 @@ def build_v21_covariate_pipeline(
                 output_keys={"latent", "channel_contract"},
                 family_key="coupling_family_id",
                 history_len=history_len,
+                schedule_mode=schedule_mode,
+                validate_branch_isolation=validate_branch_isolation,
             )
         )
     ops.extend(
@@ -2977,27 +3576,41 @@ def build_v21_covariate_pipeline(
                 roles=roles,
                 families=driver_families,
                 origin_frac_range=origin_frac_range,
+                pack_families=pack_families,
             ),
             CovariateEffectsNode(
                 history_len=history_len,
                 modes=effect_modes,
                 enable_lead=enable_lead,
+                edge_chunk_size=edge_chunk_size,
             ),
             HistoryCropNode(history_len=history_len),
             CovariateForecastNode(),
         ]
     )
+    base_meta: dict[str, Any] = {
+        "seq_len": seq_len,
+        "history_len": history_len,
+        "num_targets": num_targets,
+        "num_covariates": len(roles),
+        "active_channels_range": list(eff_active_range),
+        "permute_channels": bool(permute_channels),
+    }
+    if record_opt_meta:
+        base_meta.update(
+            {
+                "schedule_mode": schedule_mode,
+                "validate_branch_isolation": validate_branch_isolation,
+                "pack_kernels": pack_kernels,
+                "pack_distributions": pack_distributions,
+                "pack_families": pack_families,
+                "edge_chunk_size": edge_chunk_size,
+            }
+        )
     process = ProcessGraph(
-        name="V21CovariateProcess",
+        name=process_name,
         outputs={"latent", "channel_contract"},
-        base_meta={
-            "seq_len": seq_len,
-            "history_len": history_len,
-            "num_targets": num_targets,
-            "num_covariates": len(roles),
-            "active_channels_range": list(eff_active_range),
-            "permute_channels": bool(permute_channels),
-        },
+        base_meta=base_meta,
         graph=ops,
     )
     if permute_channels:
@@ -3017,3 +3630,125 @@ def build_v21_covariate_pipeline(
             cutoff_steps.append(VariatePermutationView(share_across_views=True))
         views["cutoff"] = ViewChain(*cutoff_steps)
     return SynthPipeline(process=process, views=views)
+
+
+def build_v21_covariate_pipeline(
+    *,
+    seq_len: int = 256,
+    history_len: int = 128,
+    num_targets: int = 4,
+    roles: Sequence[str] = (
+        "genuine_driver",
+        "genuine_driver",
+        "confounded_proxy",
+        "consequence",
+        "indirect_cause",
+        "independent_decoy",
+    ),
+    driver_families: Sequence[str] = SUPPORTED_DRIVER_FAMILIES,
+    effect_modes: Sequence[str] = SUPPORTED_EFFECT_MODES,
+    origin_frac_range: tuple[float, float] = (0.35, 0.75),
+    enable_lead: bool = True,
+    with_coupling: bool = True,
+    active_channels_range: tuple[int, int] | None = None,
+    permute_channels: bool = True,
+    p_future_cut: float = 0.0,
+) -> SynthPipeline:
+    """Build the Aionoscope v2.1 covariate ``SynthPipeline`` preset.
+
+    Uses 6 covariates by default (2 ``genuine_driver`` channels so direct binary
+    drivers work alongside ``indirect_cause``), variable active target width,
+    updated Phase 5 couplings (shared-source ``FunctionalCouplingNode`` and
+    root-preserving ``CointegrationCouplingNode``), and optional shared
+    ``VariatePermutationView`` across ``clean`` and ``cutoff`` views.
+    """
+    return _build_v21_pipeline_impl(
+        process_name="V21CovariateProcess",
+        seq_len=seq_len,
+        history_len=history_len,
+        num_targets=num_targets,
+        roles=roles,
+        driver_families=driver_families,
+        effect_modes=effect_modes,
+        origin_frac_range=origin_frac_range,
+        enable_lead=enable_lead,
+        with_coupling=with_coupling,
+        active_channels_range=active_channels_range,
+        permute_channels=permute_channels,
+        p_future_cut=p_future_cut,
+        schedule_mode="multinomial",
+        validate_branch_isolation=True,
+        pack_kernels=False,
+        pack_distributions=False,
+        pack_families=False,
+        edge_chunk_size=None,
+        record_opt_meta=False,
+    )
+
+
+def build_v21_fast_pipeline(
+    *,
+    seq_len: int = 256,
+    history_len: int = 128,
+    num_targets: int = 4,
+    roles: Sequence[str] = (
+        "genuine_driver",
+        "genuine_driver",
+        "confounded_proxy",
+        "consequence",
+        "indirect_cause",
+        "independent_decoy",
+    ),
+    driver_families: Sequence[str] = SUPPORTED_DRIVER_FAMILIES,
+    effect_modes: Sequence[str] = SUPPORTED_EFFECT_MODES,
+    origin_frac_range: tuple[float, float] = (0.35, 0.75),
+    enable_lead: bool = True,
+    with_coupling: bool = True,
+    active_channels_range: tuple[int, int] | None = None,
+    permute_channels: bool = True,
+    p_future_cut: float = 0.0,
+    schedule_mode: Literal["multinomial", "deterministic_quota"] = "deterministic_quota",
+    validate_branch_isolation: bool = False,
+    pack_kernels: bool = False,
+    pack_distributions: bool = False,
+    pack_families: bool = False,
+    edge_chunk_size: int | None = None,
+) -> SynthPipeline:
+    """Build the Phase 6A GPU-optimized Aionoscope v2.1 ``SynthPipeline``.
+
+    Returns a plain ``SynthPipeline``; configure super-batch pooling separately
+    via ``SuperBatchPool`` (or ``SynthBatchIterableDataset(..., pool_steps=...)``).
+    Default optimization flags are grounded in Nebius H200 Spot and H100 Spot
+    ablation benchmarks (`scripts/bench_phase6a_speedup.py`).
+
+    Note:
+        Combining ``validate_branch_isolation=False`` with
+        ``schedule_mode="deterministic_quota"`` lowers unpooled latency on
+        large batches (e.g. ``B=256``). On its own (``step1a -> step1b``),
+        ``deterministic_quota`` is roughly neutral for ``B >= 64`` (``-3.2%``
+        to ``+2.0%``) and slower on small unpooled batches (e.g. ``+22%`` at
+        ``B=16``) because systematic apportionment spreads rows across more
+        distinct active families.
+    """
+    return _build_v21_pipeline_impl(
+        process_name="V21FastCovariateProcess",
+        seq_len=seq_len,
+        history_len=history_len,
+        num_targets=num_targets,
+        roles=roles,
+        driver_families=driver_families,
+        effect_modes=effect_modes,
+        origin_frac_range=origin_frac_range,
+        enable_lead=enable_lead,
+        with_coupling=with_coupling,
+        active_channels_range=active_channels_range,
+        permute_channels=permute_channels,
+        p_future_cut=p_future_cut,
+        schedule_mode=schedule_mode,
+        validate_branch_isolation=validate_branch_isolation,
+        pack_kernels=pack_kernels,
+        pack_distributions=pack_distributions,
+        pack_families=pack_families,
+        edge_chunk_size=edge_chunk_size,
+        record_opt_meta=True,
+    )

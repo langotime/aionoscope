@@ -104,6 +104,7 @@ Recommended reading order:
 *   `examples/14_covariates_and_interventions.py`: Phase 2 covariates, 5 hidden causal roles, `CovariateForecastNode`, `FutureCutoffView`, structural `do(channel)` interventions, and matched shuffle null controls.
 *   `examples/15_hybrid_online_offline.py`: Phase 3 Tier-2 ODE/GP shard banks, allowlist guards, 3-stage hybrid online+offline prefetch pipeline, and automatic `oracle_valid` invalidation.
 *   `examples/16_v21_correctness_and_variable_width.py`: Phase 5 (Wave P0) `build_v21_covariate_pipeline`, `VariableChannelCountNode`, shared `VariatePermutationView`, `ModelInput.available_mask` / `unavailable_fill="nan"`, `NormalizeView(use_arcsinh=True)`, dyadic `causal_quantile`, oversampled `ColoredNoiseView`, `CointegrationRootNode`, `CointegrationCouplingNode(preserve_residuals=True)`, relative-lengthscale `SpectralGPNode`, and variable-period `AdditiveETSNode`.
+*   `examples/17_v21_gpu_speedup_and_pooling.py`: Phase 6A (Wave P1-A) `build_v21_fast_pipeline`, `SuperBatchPool` with exact mid-pool `start_batch_idx` resume, and `CovariateEffectsNode(edge_chunk_size=...)`.
 
 ### Component selection examples (06–08)
 
@@ -524,6 +525,63 @@ Notes: `offline_only` is **1.69–1.89× faster** than `online_only`, while `hyb
 *   MLP AUROC: mean **`0.495`** (range `0.481–0.504`, split 0 95% CI `[0.446, 0.517]`).
 *   Positive control (`+10%` scale shift): linear AUROC **`0.651`**, MLP AUROC **`0.601`**.
 
+## GPU Speedups & Super-Batch Pooling (v2.1 Phase 6A / Wave P1-A)
+
+Phase 6A cuts GPU dispatch and synchronization overhead on v2.1 pipelines while keeping `tests/test_v1_golden_regression.py` and frozen `8d72ef0` RNG parity fixtures exact:
+
+*   **Fast preset (`build_v21_fast_pipeline`)**: Defaults to `schedule_mode="deterministic_quota"`, `validate_branch_isolation=False`, `pack_kernels=False`, `pack_distributions=False`, `pack_families=False`, and `edge_chunk_size=None` (shares `_build_v21_pipeline_impl` with `build_v21_covariate_pipeline`). All `pack_*` options remain opt-in, backed by `_HostProbsCache` (initialized from the authoritative fp32 buffer so strict fp32 reload matches exactly; saving after `.bfloat16()` rounds the saved buffer) and non-persistent static buffers for strict legacy `state_dict` compatibility.
+*   **Super-batch pooling (`SuperBatchPool` / `SynthBatchIterableDataset(..., pool_steps=...)`)**: Runs `pool_steps * B` once and yields sliced `B`-row `Observation`s via `Observation.slice_batch` (preserving contracts, `VariatePermutationView` permutations, `EventStreamView.mask`, `MissingnessView` mask replay metadata, recursive `packed_mixtures`, leaf-first `shard_provenance` `plan_digest`s, and synced `samples[node]["plan_digest"]`). Supports exact mid-pool resume (`start_batch_idx`), rank-local DDP indexing, and hybrid `BalancedHybridRouter(offline_fraction=...)` pre-sliced shards; rejects `CurriculumProcess`, `permute_batch`, and `num_workers > 1`. Note: with `clone_slices=False`, yielded slices are views of the super-batch, and batch-level view scalar draws (`block_length`, `gap_length`, `num_levels`, `outage_length`, `staircase_stride`, `freeze_length`) are shared across all slices of a pool.
+*   **Edge chunking (`CovariateEffectsNode(edge_chunk_size=...)`)**: Chunks the `G` genuine-driver dimension to bound 4D `[B, C_tgt, g_c, T]` peak VRAM with full-`G` cross-chunk `pairwise_gate` partner lookup and single final clipping/masking. Duplicate `pairwise_gate` partners now accumulate `effective_edge_mask` via OR instead of overwriting with the last edge.
+
+Benchmark command: `uv run python -m scripts.bench_phase6a_speedup --device cuda:0 --json-output bench_phase6a.json`. See `examples/17_v21_gpu_speedup_and_pooling.py` and matching notebook `examples/17_v21_gpu_speedup_and_pooling.ipynb`.
+
+### Nebius H200 Spot & H100 Spot Benchmarks (v5 final, PyTorch `2.9.1+cu128`, CUDA `12.8`)
+
+Both pools ran with `--preemptible --follows-spot-price` (`236/236` CUDA pytest passing, `0` failures, `repo_checks` and `examples.17` passing):
+*   **H200 Spot (`NVIDIA H200`, 139.8 GiB):** `aijob-e00q46txnnmvyk7th9` (`aiono-p6a-v5-h200-spot-20261225-073212-2f0e16b`, `pytest_wall_s=44`, `bench_wall_s=41`)
+*   **H100 Spot (`NVIDIA H100 80GB HBM3`, 79.18 GiB):** `aijob-e00xs5bd574zpmvchs` (`aiono-p6a-v5-h100-spot-20261225-073212-2f0e16b`, `pytest_wall_s=45`, `bench_wall_s=42`)
+
+**Unpooled ablation (representative 6-shape subset of `B in {16, 32, 64, 256} × C in {4, 12} × L in {512, 2048}`; mean ms/batch; `baseline` = this branch with flags off, not a separate `8d72ef0` checkout):**
+
+| Config (`B=256, C=12, L=512`) | H200 mean (p95) ms | H200 VRAM MiB | H100 mean (p95) ms | H100 VRAM MiB |
+| --- | ---: | ---: | ---: | ---: |
+| `baseline` (flags off) | 52.725 (54.232) | 316.1 | 53.042 (54.761) | 316.1 |
+| `step1a_narrow_isolation` | 49.509 (51.714) | 316.1 | 49.612 (49.914) | 316.1 |
+| `step1b_quota` *(default)* | **48.804** (50.635) | 316.1 | **48.817** (49.253) | 316.1 |
+| `step2_pack_kernels` | 51.125 (52.972) | 316.1 | 50.803 (52.308) | 316.1 |
+| `step2_pack_distributions` | 48.811 (49.554) | 316.1 | 49.725 (50.655) | 316.1 |
+| `step2_pack_families` | 49.243 (49.789) | 317.1 | 49.955 (51.424) | 317.1 |
+| `step2_pack_all` | 49.756 (50.395) | 317.1 | 49.850 (50.290) | 317.1 |
+
+Other measured shapes (`baseline → step1b_quota` combined, mean ms/batch; quota-alone `step1a → step1b` delta in brackets):
+*   `B=256, C=12, L=512`: quota alone `step1a → step1b` is `-1.4%` (H200) / `-1.6%` (H100) — most of the `-7.4%` / `-8.0%` combined gain comes from `validate_branch_isolation=False`.
+*   `B=256, C=4, L=512`: H200 `45.711 → 42.872` (`-6.2%`, `[quota -0.5%]`), H100 `46.472 → 43.625` (`-6.1%`, `[quota -1.8%]`).
+*   `B=64, C=12, L=2048`: H200 `51.205 → 50.035` (`-2.3%`, `[quota +2.0%]`), H100 `53.492 → 49.833` (`-6.8%`, `[quota -3.2%]`).
+*   `B=64, C=12, L=512`: H200 `50.631 → 48.623` (`-4.0%`, `[quota -0.8%]`), H100 `50.856 → 48.982` (`-3.7%`, `[quota +0.3%]`).
+*   `B=32, C=12, L=512`: H200 `47.191 → 48.144` (`+2.0%`, `[quota +4.4%]`), H100 `47.482 → 49.199` (`+3.6%`, `[quota +4.7%]`).
+*   `B=16, C=12, L=512` *(small-`B` regression)*: H200 `40.450 → 47.817` (`+18.2%`, `[quota +21.9%]`), H100 `41.594 → 48.638` (`+16.9%`, `[quota +21.6%]`). Systematic apportionment spreads small batches over more active families than multinomial; use `schedule_mode="multinomial"` for small unpooled batches or pair with `SuperBatchPool`.
+
+**`SuperBatchPool` (default `pack_*=False` flags; amortized ms/batch, refill `p50`/`p95` ms, peak VRAM):**
+
+| Shape | `k` | H200 amort (refill p50/p95) ms | H200 series/s | H200 MiB | H100 amort (refill p50/p95) ms | H100 series/s | H100 MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `B=256, C=12, L=512` | 4 | 16.503 (54.088 / 55.047) | 186,151 | 1167.8 | 17.129 (56.247 / 57.306) | 179,348 | 1167.8 |
+| `B=256, C=12, L=512` | 6 | 12.748 (56.077 / 57.308) | 240,980 | 1756.5 | 13.039 (57.708 / 58.302) | 235,598 | 1756.5 |
+| `B=256, C=12, L=512` | 8 | **10.997** (57.714 / 60.169) | **279,359** | 2297.1 | **11.409** (60.529 / 61.911) | **269,271** | 2297.1 |
+| `B=64, C=12, L=2048` | 4 | 15.634 (53.690 / 54.559) | 49,123 | 1010.2 | 15.940 (54.618 / 55.410) | 48,181 | 1010.2 |
+| `B=64, C=12, L=2048` | 6 | 12.057 (56.948 / 58.367) | 63,699 | 1479.2 | 12.092 (56.821 / 57.880) | 63,512 | 1479.2 |
+| `B=64, C=12, L=2048` | 8 | **9.935** (57.569 / 58.739) | **77,306** | 1983.2 | **10.194** (59.271 / 60.490) | **75,340** | 1983.2 |
+
+Speedups at `k=8` vs `baseline`: **`4.79×`** (H200) / **`4.65×`** (H100) at `B=256, C=12, L=512`, and **`5.15×`** (H200) / **`5.25×`** (H100) at `B=64, C=12, L=2048`. Refill steps remain `54–61 ms` at p50, and slice steps average `2.8–4.2 ms`.
+
+**Edge chunking (`B=64, C_tgt=4, G=8, L=2048`) & hybrid balanced pool (`B=64, k=4, C=4, L=512`):**
+*   `edge_chunk_size=None`: H200 `3.555 ms / 619.2 MiB`, H100 `3.629 ms / 619.2 MiB` (diff `0.0`).
+*   `edge_chunk_size=4`: H200 `5.177 ms / 362.2 MiB` (`-41.5%` VRAM), H100 `5.292 ms / 362.2 MiB` (max diff `4.77e-7`).
+*   `edge_chunk_size=2`: H200 `8.572 ms / 215.4 MiB` (`-65.2%` VRAM), H100 `8.788 ms / 215.4 MiB` (max diff `4.77e-7`).
+*   Hybrid balanced pool (`pool_steps=4` vs unpooled `pool_steps=1`): H200 **`46.359 → 14.916 ms/batch`** (**`3.11×`**, refill `p50=50.252 / p95=50.832 ms`, slice `2.963 ms`, `150.5 MiB` vs `61.7 MiB` unpooled); H100 **`47.178 → 15.187 ms/batch`** (**`3.11×`**, refill `p50=50.953 / p95=51.157 ms`, slice `3.081 ms`, `150.5 MiB` vs `61.7 MiB` unpooled); exact replay `resume_max_abs_diff = 0.0` at starts `0`, `3`, and `5` across all views, labels, contracts, and `shard_provenance` `plan_digest`s (note `build_hybrid_multivariate_pipeline` omits `VariatePermutationView`, whose slicing is verified separately in `tests/test_phase6a_gpu_speedups.py`).
+
+Benchmark limitations: arms ran sequentially with 10 timed steps (ablation) / 4 timed pools (pooling) / 2 timed pools (hybrid) and no confidence intervals, so differences of ~1–2% across `pack_*` flags are weak evidence; hybrid banks were small and freshly written (OS page-cache assisted).
+
 ## PTB-XL SCP Labels (ECGProcess)
 
 `ECGProcess` emits ECG-like event streams labeled with the full PTB-XL SCP code set (71 labels). It produces `LatentState.events` and a multi-label `y["scp"]` (bool [B, 71]). The process meta includes `label_groups` to slice rhythm/diagnostic/form codes, so those heads stay slices over one target tensor rather than separate public label APIs.
@@ -598,7 +656,7 @@ For the stable design rules, rendering paths, and metadata contracts, see `ARCHI
 *   `aiono.views`: Observation transforms (e.g., `ECGLeadsView`, `UnitsAbsoluteView`, `SamplingAggregationView`, `MissingnessView`).
 *   `aiono.kernels`: Signal morphology kernels used by some processes.
 *   `aiono.ptbxl`: SCP taxonomy helpers, phenotype tables, and label samplers.
-*   `aiono.datasets`: Iterable datasets for online (`SynthBatchIterableDataset`) and 3-stage hybrid (`HybridBatchPlanner`, `HybridShardPrefetchDataset`, `make_hybrid_dataloader`) `torch.utils.data.DataLoader` integration.
+*   `aiono.datasets`: Iterable datasets for online (`SynthBatchIterableDataset`, `SuperBatchPool`) and 3-stage hybrid (`HybridBatchPlanner`, `HybridShardPrefetchDataset`, `make_hybrid_dataloader`) `torch.utils.data.DataLoader` integration.
 *   `aiono.offline`: Tier-2 offline shard bank manifests, NVMe staging, built-in PyTorch ODE/GP builders, optional lazy adapters (`aiono[offline]`), and `build_shards` CLI.
 *   `examples/`: Top-level example scripts and notebooks.
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import torch
 
@@ -16,6 +16,7 @@ from ._tier1_common import emit_root_outputs, validate_tier1_dims
 from .graph import ProcessNode, ProcessOp, ProcessState, _resolve_device
 
 if TYPE_CHECKING:
+    from ..core.pipeline import SynthPipeline
     from ..datasets.hybrid import PrefetchedShardTensor
 
 
@@ -60,37 +61,63 @@ def apply_prefix_h_normalization(
 
 
 class BalancedHybridRouter(ProcessOp):
-    """Deterministically route exactly ``offline_count`` rows to family 1 and the rest to 0.
+    """Deterministically route exact offline row counts or fractions to family 1.
 
-    Enables zero-waste pre-sliced ``50/50`` hybrid batches where Stage-2 NVMe
-    prefetch reads strictly ``offline_count`` rows per batch without multinomial
-    size mismatches.
+    Enables zero-waste pre-sliced hybrid batches where Stage-2 NVMe prefetch
+    reads strictly ``offline_count`` (or ``round(offline_fraction * batch_size)``
+    for ``SuperBatchPool`` super-batches) rows without multinomial mismatches.
     """
 
-    def __init__(self, *, offline_count: int, family_key: str = "hybrid_source_id") -> None:
+    def __init__(
+        self,
+        *,
+        offline_count: int | None = None,
+        offline_fraction: float | None = None,
+        family_key: str = "hybrid_source_id",
+    ) -> None:
         super().__init__()
-        if isinstance(offline_count, bool) or not isinstance(offline_count, int) or offline_count < 0:
+        if (offline_count is None) == (offline_fraction is None):
             raise ValueError(
-                f"offline_count must be a non-negative int, got {offline_count!r}."
+                "BalancedHybridRouter requires exactly one of offline_count or offline_fraction."
             )
+        if offline_count is not None:
+            if isinstance(offline_count, bool) or not isinstance(offline_count, int) or offline_count < 0:
+                raise ValueError(
+                    f"offline_count must be a non-negative int, got {offline_count!r}."
+                )
+        if offline_fraction is not None:
+            if (
+                isinstance(offline_fraction, bool)
+                or not isinstance(offline_fraction, (int, float))
+                or not (0.0 <= float(offline_fraction) <= 1.0)
+            ):
+                raise ValueError(
+                    f"offline_fraction must lie in [0, 1], got {offline_fraction!r}."
+                )
         if not isinstance(family_key, str) or not family_key:
             raise ValueError(f"family_key must be a non-empty string, got {family_key!r}.")
         self.offline_count = offline_count
+        self.offline_fraction = float(offline_fraction) if offline_fraction is not None else None
         self.family_key = family_key
 
     def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
-        """Assign a deterministic shuffled permutation with exactly ``offline_count`` ones."""
+        """Assign a deterministic shuffled permutation with exact offline row count."""
         self._record_seed(state, rng)
         batch_size = state.batch_size
-        if self.offline_count > batch_size:
+        if self.offline_fraction is not None:
+            resolved_count = max(0, min(batch_size, int(round(self.offline_fraction * batch_size))))
+        else:
+            assert self.offline_count is not None
+            resolved_count = self.offline_count
+        if resolved_count > batch_size:
             raise ValueError(
-                f"BalancedHybridRouter offline_count ({self.offline_count}) exceeds "
+                f"BalancedHybridRouter offline_count ({resolved_count}) exceeds "
                 f"batch_size ({batch_size})."
             )
         base = torch.cat(
             [
-                torch.zeros(batch_size - self.offline_count, dtype=torch.int64, device=state.device),
-                torch.ones(self.offline_count, dtype=torch.int64, device=state.device),
+                torch.zeros(batch_size - resolved_count, dtype=torch.int64, device=state.device),
+                torch.ones(resolved_count, dtype=torch.int64, device=state.device),
             ]
         )  # [B]
         perm = torch.randperm(batch_size, generator=rng, device=state.device)
@@ -358,6 +385,7 @@ def build_hybrid_multivariate_pipeline(
     online_weight: float = 0.5,
     offline_weight: float = 0.5,
     balanced_offline_count: int | None = None,
+    balanced_offline_fraction: float | None = None,
     with_coupling: bool = True,
     active_channels_range: tuple[int, int] | None = None,
     with_covariates: bool = False,
@@ -369,7 +397,13 @@ def build_hybrid_multivariate_pipeline(
     allowed_splits: tuple[str, ...] = ("train",),
     allow_saw_text: bool = False,
     forbid_benchmark: bool = True,
-) -> Any:
+    schedule_mode: Literal["multinomial", "deterministic_quota"] = "multinomial",
+    validate_branch_isolation: bool = True,
+    pack_kernels: bool = False,
+    pack_distributions: bool = False,
+    pack_families: bool = False,
+    edge_chunk_size: int | None = None,
+) -> SynthPipeline:
     """Build a Stage-3 hybrid ``SynthPipeline`` mixing Tier-1 GPU + offline shards online.
 
     Composes:
@@ -415,6 +449,10 @@ def build_hybrid_multivariate_pipeline(
                 history_len=history_len,
                 channels=channels,
                 family_key="online_root_family_id",
+                schedule_mode=schedule_mode,
+                validate_branch_isolation=validate_branch_isolation,
+                pack_kernels=pack_kernels,
+                pack_distributions=pack_distributions,
             )
         )
     elif online_weight == 0.0:
@@ -432,10 +470,11 @@ def build_hybrid_multivariate_pipeline(
             )
         )
     else:
-        if balanced_offline_count is not None:
+        if balanced_offline_count is not None or balanced_offline_fraction is not None:
             ops.append(
                 BalancedHybridRouter(
                     offline_count=balanced_offline_count,
+                    offline_fraction=balanced_offline_fraction,
                     family_key=family_key,
                 )
             )
@@ -447,6 +486,10 @@ def build_hybrid_multivariate_pipeline(
                         history_len=history_len,
                         channels=channels,
                         family_key="online_root_family_id",
+                        schedule_mode=schedule_mode,
+                        validate_branch_isolation=validate_branch_isolation,
+                        pack_kernels=pack_kernels,
+                        pack_distributions=pack_distributions,
                     ),
                     offline_node_path: ShardPoolProcessNode(
                         node_path=offline_node_path,
@@ -464,6 +507,8 @@ def build_hybrid_multivariate_pipeline(
                 output_keys={"latent", "channel_contract"},
                 family_key=family_key,
                 history_len=history_len,
+                schedule_mode=schedule_mode,
+                validate_branch_isolation=validate_branch_isolation,
             )
         )
 
@@ -489,6 +534,8 @@ def build_hybrid_multivariate_pipeline(
                 output_keys={"latent", "channel_contract"},
                 family_key="coupling_family_id",
                 history_len=history_len,
+                schedule_mode=schedule_mode,
+                validate_branch_isolation=validate_branch_isolation,
             )
         )
 
@@ -501,8 +548,12 @@ def build_hybrid_multivariate_pipeline(
                     roles=covariate_roles,
                     num_covariates=num_covariates,
                     origin_frac_range=origin_frac_range,
+                    pack_families=pack_families,
                 ),
-                CovariateEffectsNode(history_len=history_len),
+                CovariateEffectsNode(
+                    history_len=history_len,
+                    edge_chunk_size=edge_chunk_size,
+                ),
                 HistoryCropNode(history_len=history_len),
                 CovariateForecastNode(),
             ]
