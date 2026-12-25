@@ -1014,10 +1014,11 @@ def test_phase_l2_scm_prefix_warp_grouped_dip_and_chunk_regressions() -> None:
     x_early[0, 1, 1] = 5.0
     x_late = x_base.clone()
     x_late[0, 1, 2] = 9.0
-    out_base = scm(ProcessState(data={"latent": x_base}, y={}, meta={}, device=torch.device("cpu"), batch_size=1), rng=_make_gen(1)).data["latent"]
-    out_early = scm(ProcessState(data={"latent": x_early}, y={}, meta={}, device=torch.device("cpu"), batch_size=1), rng=_make_gen(1)).data["latent"]
-    out_late = scm(ProcessState(data={"latent": x_late}, y={}, meta={}, device=torch.device("cpu"), batch_size=1), rng=_make_gen(1)).data["latent"]
-    assert not torch.allclose(out_base[0, :, 0], out_early[0, :, 0])
+    out_base = scm(ProcessState(data={"latent": x_base}, y={}, meta={}, device=torch.device("cpu"), batch_size=1), rng=_make_gen(4)).data["latent"]
+    out_early = scm(ProcessState(data={"latent": x_early}, y={}, meta={}, device=torch.device("cpu"), batch_size=1), rng=_make_gen(4)).data["latent"]
+    out_late = scm(ProcessState(data={"latent": x_late}, y={}, meta={}, device=torch.device("cpu"), batch_size=1), rng=_make_gen(4)).data["latent"]
+    assert math.isclose(float(out_base[0, 1, 0].item()), 0.6, rel_tol=1e-5, abs_tol=1e-5)
+    assert math.isclose(float(out_early[0, 1, 0].item()), 0.375, rel_tol=1e-5, abs_tol=1e-5)
     assert torch.equal(out_base[0, :, :2], out_late[0, :, :2])
 
     # 2. Compositional is_binary flip under future-only do(channel) affects CausalTimeWarpView
@@ -1042,25 +1043,20 @@ def test_phase_l2_scm_prefix_warp_grouped_dip_and_chunk_regressions() -> None:
         lr_node,
         batch_size=1,
         seed=21,
-        interventions=(InterventionSpec(target_channel=1, mode="constant", value=2.0, t_start=12, t_end=16),),
+        interventions=(InterventionSpec(target_channel=1, mode="constant", value=2.0, t_start=24, t_end=28),),
     )
     assert bool(st_f.data["channel_contract"].is_binary[0, 1].item()) is True
     assert bool(st_cf.data["channel_contract"].is_binary[0, 1].item()) is False
-    # Make a pulse boundary visible before t_start=12 so floor vs linear interpolation differs.
+    # Origin is seq_len - horizon = 24, so raw history [0, 24) is strictly identical.
+    assert torch.equal(st_f.data["latent"][:, :, :24], st_cf.data["latent"][:, :, :24])
+    # Place a binary transition inside [0, 12) so floor vs linear warp differs on the untouched prefix.
     x_f = st_f.data["latent"].clone()
     x_cf = st_cf.data["latent"].clone()
     x_f[0, 1, :12] = torch.tensor([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0])
     x_cf[0, 1, :12] = x_f[0, 1, :12]
+    assert torch.equal(x_f[:, :, :24], x_cf[:, :, :24])
     obs_f = DenseLatentView()(
-        ProcessState(
-            data={"latent": x_f, "channel_contract": st_f.data["channel_contract"]},
-            y={},
-            meta={},
-            device=torch.device("cpu"),
-            batch_size=1,
-        ).to_latent_state()
-        if hasattr(st_f, "to_latent_state")
-        else aiono.core.types.LatentState(
+        aiono.core.types.LatentState(
             centers=torch.empty((1, 0)),
             latent=x_f,
             events=None,
@@ -1127,22 +1123,22 @@ def test_phase_l2_scm_prefix_warp_grouped_dip_and_chunk_regressions() -> None:
     st_dip_base = _run_node(
         dip_node,
         batch_size=1,
-        seed=5,
+        seed=1,
         interventions=(InterventionSpec(target_channel=1, mode="zero", t_start=0, t_end=32),),
     )
     st_dip_sat = _run_node(
         dip_node,
         batch_size=1,
-        seed=5,
+        seed=1,
         interventions=(
             InterventionSpec(target_channel=1, mode="constant", value=2.0, t_start=10, t_end=11),
         ),
     )
     sign_val = float(st_dip_base.meta["long_range_precedent"]["effect_signs"][0, 0].item())
+    assert sign_val == -1.0
     base_y10 = float(st_dip_base.data["latent"][0, 0, 10].item())
     sat_y10 = float(st_dip_sat.data["latent"][0, 0, 10].item())
-    expected_factor = 1.0 + max(-0.7, min(1.5, sign_val * 0.55 * 2.0))
-    assert math.isclose(sat_y10, base_y10 * expected_factor, rel_tol=1e-5, abs_tol=1e-5)
+    assert math.isclose(sat_y10, base_y10 * 0.3, rel_tol=1e-5, abs_tol=1e-5)
 
     # 4. IEEE-754 float64 parallel-scan reassociation across chunk sizes on 1e16 cancellation (Codex M1).
     reassoc_node_1 = LongRangePrecedentNode(

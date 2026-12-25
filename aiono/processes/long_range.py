@@ -4,7 +4,9 @@ Clean-room PyTorch implementation (zero third-party donors, zero 4D allocations,
 zero CUDA ``scatter_add_`` calls). Streams stationary AR(1) + smooth seasonal +
 normalized drift backgrounds in bounded 3D chunks ``[B, C_tgt, chunk_size]``
 using a stateless SplitMix64 Box-Muller innovation stream in ``float64`` so
-outputs, events, and contracts are invariant across arbitrary ``chunk_size >= 1``.
+outputs, events, and contracts are invariant across arbitrary ``chunk_size >= 1``
+over exact ``ℝ`` (in IEEE-754 ``float64``, parallel affine scans can reassociate
+across chunk boundaries under extreme cancellation such as ``1e16`` inputs).
 
 Visible-coordinate contract:
     Unlike Tier-1 ``H + L`` roots paired with ``HistoryCropNode``,

@@ -774,8 +774,8 @@ theorem longRange_prefix_parity {G : ℕ}
 /-- `CausalKernelCouplingNode` prefix parity across all 3 modes with **independent** child (`x`),
 parent (`p`, `pAd`), and exogenous impulse (`zImp`) streams (note: observation/missingness masks
 are not modeled here):
-1. multi-tap sparse causal integer taps (`numTaps` weighted parents with `lag k ≥ 1`, normalized
-   by `√tapNorm`),
+1. multi-tap sparse causal integer taps (`numTaps` weighted parents with `lag k ≥ 1`, divided
+   by `tapNorm`),
 2. infinite-support exponential `adstock` via `blelloch_affine_scan` (distinct parent `pAd`,
    delay `d ≥ 1`),
 3. causal exogenous FIR (`unfold` + `einsum`, tap `j ∈ [0, K)`, distinct `zImp₁`, `zImp₂`). -/
