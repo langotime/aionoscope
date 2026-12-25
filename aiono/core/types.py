@@ -1073,6 +1073,7 @@ _BATCH_SCALAR_SAMPLE_KEYS: frozenset[str] = frozenset(
 _STATIC_VIEW_TENSOR_KEYS: frozenset[str] = frozenset({"A0"})
 _BATCH_LEADING_PROCESS_DICT_KEYS: frozenset[str] = frozenset(
     {
+        "calendar_timeline",
         "covariate_roles",
         "covariate_effects",
         "covariate_forecast",

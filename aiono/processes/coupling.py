@@ -1956,6 +1956,20 @@ class HistoryCropNode(ProcessNode):
             )
         cropped_len = total_len - self.history_len
         state.data[self.out_key] = signal[:, :, self.history_len :]  # [B, C, L]
+        cal_tl = state.meta.get("calendar_timeline")
+        if isinstance(cal_tl, dict):
+            cropped_tl: dict[str, object] = {}
+            for tl_key, tl_val in cal_tl.items():
+                if (
+                    tl_key in ("days_since_epoch", "seconds_of_day", "timestamps_ns")
+                    and isinstance(tl_val, torch.Tensor)
+                    and tl_val.ndim == 2
+                    and tl_val.shape[1] == total_len
+                ):
+                    cropped_tl[tl_key] = tl_val[:, self.history_len :]  # [B, L]
+                else:
+                    cropped_tl[tl_key] = tl_val
+            state.meta["calendar_timeline"] = cropped_tl
         if contract is not None and self.contract_key is not None:
             new_obs = contract.obs_mask[:, :, self.history_len :]  # [B, C, L]
             new_origin = (contract.origin - self.history_len).clamp(min=0, max=cropped_len)  # [B]

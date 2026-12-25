@@ -638,3 +638,287 @@ def test_target_encode_categorical_view_exact_causality_and_streaming() -> None:
     enc_then_perm = ViewChain(TargetEncodeCategoricalView(prior_weight=2.0, mode="history_only"), perm_view)(obs_mt)
     perm_then_enc = ViewChain(perm_view, TargetEncodeCategoricalView(prior_weight=2.0, mode="history_only"))(obs_mt)
     torch.testing.assert_close(enc_then_perm.x, perm_then_enc.x, rtol=1e-6, atol=1e-6)
+
+
+def test_gregorian_calendar_math_known_dates_and_overflow_guard() -> None:
+    import datetime as dt
+
+    from aiono import (
+        build_calendar_features,
+        civil_from_days,
+        days_from_civil,
+        days_seconds_to_timestamps_ns,
+        easter_sunday_days,
+        sample_calendar_timeline,
+        us_thanksgiving_days,
+    )
+
+    epoch = dt.date(1970, 1, 1)
+    test_dates = [
+        dt.date(1969, 12, 31),
+        dt.date(1970, 1, 1),
+        dt.date(1900, 2, 28),
+        dt.date(2000, 2, 29),
+        dt.date(2020, 12, 31),  # ISO week 53 -> 52
+        dt.date(2021, 1, 1),  # ISO week 53 -> 52
+        dt.date(2024, 2, 29),
+        dt.date(2024, 12, 30),  # ISO week 1 -> 0
+        dt.date(2100, 2, 28),  # non-leap century year
+    ]
+    days_t = torch.tensor([(d - epoch).days for d in test_dates], dtype=torch.int64)
+    y, m, d = civil_from_days(days_t)
+    assert y.tolist() == [dt_obj.year for dt_obj in test_dates]
+    assert m.tolist() == [dt_obj.month for dt_obj in test_dates]
+    assert d.tolist() == [dt_obj.day for dt_obj in test_dates]
+    assert torch.equal(days_from_civil(y, m, d), days_t)
+
+    # Known Easter Sundays & US Thanksgivings (2020..2026).
+    expected_easter = {
+        2020: dt.date(2020, 4, 12),
+        2021: dt.date(2021, 4, 4),
+        2022: dt.date(2022, 4, 17),
+        2023: dt.date(2023, 4, 9),
+        2024: dt.date(2024, 3, 31),
+        2025: dt.date(2025, 4, 20),
+        2026: dt.date(2026, 4, 5),
+    }
+    expected_tg = {
+        2020: dt.date(2020, 11, 26),
+        2021: dt.date(2021, 11, 25),
+        2022: dt.date(2022, 11, 24),
+        2023: dt.date(2023, 11, 23),
+        2024: dt.date(2024, 11, 28),
+        2025: dt.date(2025, 11, 27),
+        2026: dt.date(2026, 11, 26),
+    }
+    years_t = torch.tensor(list(expected_easter.keys()), dtype=torch.int64)
+    assert easter_sunday_days(years_t).tolist() == [
+        (d_obj - epoch).days for d_obj in expected_easter.values()
+    ]
+    assert us_thanksgiving_days(years_t).tolist() == [
+        (d_obj - epoch).days for d_obj in expected_tg.values()
+    ]
+
+    # ISO week 53 and day_of_year float32 exactness (> 256).
+    d_2d = days_t[None, :]
+    s_2d = torch.zeros_like(d_2d)
+    w_feats, w_bin, w_names = build_calendar_features(d_2d, s_2d, "W")
+    assert w_names == ("week_of_year", "holiday_within_3d")
+    assert w_feats.dtype == torch.float32
+    assert w_bin.tolist() == [[False, True]]
+    assert int(w_feats[0, 0, 4].item()) == 52  # 2020-12-31 -> ISO week 53 (0-indexed 52)
+    assert int(w_feats[0, 0, 5].item()) == 52  # 2021-01-01 -> ISO week 53
+    assert int(w_feats[0, 0, 7].item()) == 0  # 2024-12-30 -> ISO week 1
+    assert int(w_feats[0, 1, 5].item()) == 1  # New Year holiday within 3d
+
+    d_feats, d_bin, _ = build_calendar_features(d_2d, s_2d, "D")
+    assert d_feats.dtype == torch.float32
+    assert d_bin.tolist() == [[False, False, True]]
+    assert int(d_feats[0, 1, 4].item()) == 365  # 2020 leap year Dec 31 -> 0-indexed 365
+
+    # Exact ME and QE month-end dates and business_days vs brute-force Python datetime.
+    def _py_holidays(yr: int) -> set[dt.date]:
+        e_d = epoch + dt.timedelta(days=int(easter_sunday_days(torch.tensor(yr)).item()))
+        t_d = epoch + dt.timedelta(days=int(us_thanksgiving_days(torch.tensor(yr)).item()))
+        return {dt.date(yr, 1, 1), e_d - dt.timedelta(days=2), e_d, dt.date(yr, 7, 4), t_d, dt.date(yr, 12, 25)}
+
+    for freq in ("ME", "QE"):
+        days_s, secs_s, ts_ns, _ = sample_calendar_timeline(
+            4,
+            seq_len=16,
+            history_len=4,
+            freq=freq,
+            start_year_range=(2020, 2024),
+            rng=torch.Generator().manual_seed(3),
+            device=torch.device("cpu"),
+        )
+        assert days_s.dtype == torch.int64 and ts_ns.dtype == torch.int64
+        feats, _, _ = build_calendar_features(days_s, secs_s, freq)
+        for col in range(days_s.shape[1]):
+            cur_d = epoch + dt.timedelta(days=int(days_s[0, col].item()))
+            next_d = cur_d + dt.timedelta(days=1)
+            assert next_d.day == 1, f"{freq} must land on month-end, got {cur_d}"
+            if freq == "QE":
+                assert cur_d.month in (3, 6, 9, 12)
+            hols = _py_holidays(cur_d.year)
+            if freq == "ME":
+                s_d = dt.date(cur_d.year, cur_d.month, 1)
+            else:
+                qm = ((cur_d.month - 1) // 3) * 3 + 1
+                s_d = dt.date(cur_d.year, qm, 1)
+            expected_bd = sum(
+                1
+                for off in range((cur_d - s_d).days + 1)
+                if (s_d + dt.timedelta(days=off)).weekday() < 5
+                and (s_d + dt.timedelta(days=off)) not in hols
+            )
+            assert int(feats[0, 1, col].item()) == expected_bd
+
+    # int64 nanosecond overflow guard rejects dates past ~2261 or before ~1678.
+    with pytest.raises(ValueError, match="safe int64 nanosecond"):
+        days_seconds_to_timestamps_ns(
+            torch.tensor([[120_000]], dtype=torch.int64),
+            torch.tensor([[0]], dtype=torch.int64),
+        )
+    with pytest.raises(ValueError, match="safe int64 nanosecond"):
+        days_seconds_to_timestamps_ns(
+            torch.tensor([[-120_000]], dtype=torch.int64),
+            torch.tensor([[0]], dtype=torch.int64),
+        )
+
+
+def test_calendar_profile_node_coupling_merge_crop_pool_and_guards() -> None:
+    from aiono import (
+        CALENDAR_ROLE_ID,
+        CalendarCovariateMergeNode,
+        CalendarProfileNode,
+        DenseLatentView,
+        HistoryCropNode,
+        ProcessGraph,
+        SuperBatchPool,
+        SynthPipeline,
+        build_calendar_features,
+    )
+
+    # 1. Verify statistically significant target coupling across ALL 5 frequency regimes.
+    coupling_checks = {
+        "h": (256, 48, 0),  # hour_of_day vs target variance explained across workday hours
+        "D": (128, 32, 0),  # day_of_week vs target
+        "W": (104, 24, 1),  # holiday_within_3d vs target
+        "ME": (48, 12, 1),  # business_days vs target
+        "QE": (24, 8, 1),  # business_days vs target
+    }
+    for freq, (seq_len, hist_len, feat_idx) in coupling_checks.items():
+        node = CalendarProfileNode(
+            seq_len=seq_len,
+            history_len=hist_len,
+            channels=2,
+            freq=freq,
+            start_year_range=(2010, 2020),
+            emit_calendar_covariates=True,
+        )
+        st = node(
+            ProcessState(batch_size=32, device=torch.device("cpu"), data={}, y={}, meta={}),
+            rng=torch.Generator().manual_seed(101),
+        )
+        tgt = st.data["latent"][:, 0, hist_len:].double()  # [B, L]
+        cal = st.data["calendar_covariates"][:, feat_idx, hist_len:].double()  # [B, L]
+        assert st.data["calendar_covariates"].dtype == torch.float32
+        assert torch.isfinite(tgt).all() and torch.isfinite(cal).all()
+        # Check strong non-trivial correlation/ANOVA between calendar feature and target.
+        if freq in ("h", "D"):
+            # Compare group means (e.g. peak vs trough buckets) within each row!
+            n_buckets = 24 if freq == "h" else 7
+            f_scores: list[float] = []
+            for b in range(32):
+                overall = tgt[b].mean()
+                ss_between = 0.0
+                ss_total = float((tgt[b] - overall).square().sum().item())
+                for g in range(n_buckets):
+                    mask_g = cal[b].round().to(torch.int64) == g
+                    if bool(mask_g.any().item()):
+                        cnt = float(mask_g.sum().item())
+                        ss_between += cnt * float((tgt[b, mask_g].mean() - overall).square().item())
+                f_scores.append(ss_between / max(ss_total, 1e-8))
+            assert sum(f_scores) / len(f_scores) > 0.25, f"{freq} R^2 too weak: {f_scores[:5]}"
+        else:
+            # Weekly holiday spike or monthly/quarterly business_days slope.
+            corrs = []
+            for b in range(32):
+                x_c = cal[b] - cal[b].mean()
+                y_c = tgt[b] - tgt[b].mean()
+                denom = float((x_c.square().sum().sqrt() * y_c.square().sum().sqrt()).item())
+                if denom > 1e-8:
+                    corrs.append(abs(float((x_c * y_c).sum().item()) / denom))
+            assert len(corrs) >= 8
+            assert sum(corrs) / len(corrs) > 0.20, f"{freq} |corr| too weak: {corrs[:5]}"
+
+    # 2. Full graph wiring: CalendarProfileNode + LinkedDriversNode + CalendarCovariateMergeNode
+    #    + CovariateEffectsNode + HistoryCropNode + CovariateForecastNode(keep_exact_families=())
+    #    + VariatePermutationView + SuperBatchPool timeline slicing parity.
+    seq_len, hist_len, num_tgt = 64, 32, 2
+    roles = ("genuine_driver", "independent_decoy")
+    proc = ProcessGraph(
+        name="CalMergeTest",
+        outputs={"latent", "channel_contract"},
+        graph=[
+            CalendarProfileNode(
+                seq_len=seq_len, history_len=hist_len, channels=num_tgt, freq="h"
+            ),
+            LinkedDriversNode(
+                seq_len=seq_len,
+                history_len=hist_len,
+                roles=roles,
+                families=("step", "categorical"),
+                origin_frac_range=(0.5, 0.5),
+            ),
+            CalendarCovariateMergeNode(),
+            CovariateEffectsNode(history_len=hist_len),
+            HistoryCropNode(history_len=hist_len),
+            CovariateForecastNode(keep_exact_families=()),
+        ],
+    )
+    pipe = SynthPipeline(
+        process=proc,
+        views={"clean": ViewChain(DenseLatentView(), VariatePermutationView(share_across_views=True))},
+    )
+    obs = pipe(batch_size=8, device=torch.device("cpu"), batch_seed=17)["clean"]
+    # Total channels = 2 targets + 2 regular covariates + 4 hourly calendar covariates = 8
+    assert obs.x.shape == (8, 8, seq_len)
+    assert obs.y["channel_roles"].shape == (8, 8)
+    assert int((obs.y["channel_roles"] == CALENDAR_ROLE_ID).sum().item()) == 8 * 4
+    tl = obs.meta["process"]["calendar_timeline"]
+    assert tl["days_since_epoch"].shape == (8, seq_len)
+    assert tl["timestamps_ns"].shape == (8, seq_len)
+    assert tl["freq_id"].shape == (8,)
+
+    # Zero double-application through CovariateEffectsNode (calendar indices excluded from genuine_indices).
+    gen_idx = obs.meta["process"]["covariate_effects"]["genuine_indices"]
+    assert gen_idx == [0]
+
+    # do(calendar_channel) fails fast.
+    with pytest.raises(ValueError, match="do\\(calendar_channel="):
+        pipe(
+            batch_size=8,
+            device=torch.device("cpu"),
+            batch_seed=17,
+            interventions=(InterventionSpec(target_channel=4, mode="constant", value=12.0),),
+        )
+
+    # Periodic boundary leak check on CalendarProfileNode hourly output (causal AR(1) + real calendar -> no wrap).
+    from tests.test_causality_harness import assert_no_periodic_boundary_leak
+
+    h_node = CalendarProfileNode(
+        seq_len=128, history_len=48, channels=2, freq="h", start_year_range=(2005, 2020)
+    )
+    h_st = h_node(
+        ProcessState(batch_size=128, device=torch.device("cpu"), data={}, y={}, meta={}),
+        rng=torch.Generator().manual_seed(303),
+    )
+    assert_no_periodic_boundary_leak(h_st.data["latent"][:, :, 48:], max_expected_corr=0.35)
+
+    # SuperBatchPool slice parity: rebuilding features from sliced calendar_timeline matches unpermuted channels bit-for-bit!
+    pool = SuperBatchPool(
+        pipeline=pipe, batch_size=4, pool_steps=2, device=torch.device("cpu"), seed=55, max_batches=2
+    )
+    for batch in pool:
+        s_obs = batch["clean"]
+        s_tl = s_obs.meta["process"]["calendar_timeline"]
+        assert s_tl["days_since_epoch"].shape == (4, seq_len)
+        rebuilt, _, _ = build_calendar_features(
+            s_tl["days_since_epoch"], s_tl["seconds_of_day"], "h"
+        )
+        inv_perm = s_obs.view_meta("VariatePermutationView")["inv_perm"]
+        unpermuted = torch.gather(
+            s_obs.x, dim=1, index=inv_perm[:, :, None].expand_as(s_obs.x)
+        )
+        torch.testing.assert_close(unpermuted[:, 4:8, :], rebuilt, rtol=0.0, atol=0.0)
+
+    # Confirm CovariateForecastNode(keep_exact_families=()) left all 4 calendar channels untouched!
+    rebuilt_full, _, _ = build_calendar_features(
+        tl["days_since_epoch"], tl["seconds_of_day"], "h"
+    )
+    inv_full = obs.view_meta("VariatePermutationView")["inv_perm"]
+    unperm_full = torch.gather(obs.x, dim=1, index=inv_full[:, :, None].expand_as(obs.x))
+    torch.testing.assert_close(unperm_full[:, 4:8, :], rebuilt_full, rtol=0.0, atol=0.0)
+

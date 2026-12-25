@@ -2309,6 +2309,7 @@ class PackedMixtureNode(ProcessOp):
             trace_entries.extend(_new_trace_entries(state.meta, candidate.meta))
             provenance_payload: dict[str, Any] = {}
             for prov_key in (
+                "calendar_timeline",
                 "causal_dag",
                 "cointegration",
                 "cointegration_root",

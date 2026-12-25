@@ -2926,6 +2926,7 @@ class CovariateEffectsNode(ProcessNode):
             )
             proxy_indices = list(link_state.get("proxy_indices", []))
             indirect_indices = list(link_state.get("indirect_indices", []))
+            calendar_indices = list(link_state.get("calendar_indices", []))
         else:
             genuine_indices = list(range(num_cov))
             conseq_indices = []
@@ -2951,6 +2952,7 @@ class CovariateEffectsNode(ProcessNode):
             )
             proxy_indices = []
             indirect_indices = []
+            calendar_indices = []
 
         if self.validate_history_budget:
             req_hist = indirect_max_lag + self.max_lag + conseq_max_lag
@@ -3232,6 +3234,14 @@ class CovariateEffectsNode(ProcessNode):
 
         intermediate_set = {int(spec["dst"]) for spec in indirect_specs}
         conseq_set = set(conseq_indices)
+        calendar_set = set(calendar_indices)
+        for spec in cov_specs:
+            if spec.target_channel in calendar_set:
+                raise ValueError(
+                    f"do(calendar_channel={spec.target_channel}) is not supported because "
+                    "CalendarProfileNode targets were already causally generated from the "
+                    "calendar timeline."
+                )
         intervened_cov_channels = {spec.target_channel for spec in cov_specs}
 
         cov_is_binary_out = cov_contract.is_binary.clone()  # [B, C_cov]
@@ -3437,7 +3447,7 @@ class CovariateEffectsNode(ProcessNode):
         coupled_cov_mask = torch.zeros((batch_size, num_cov), dtype=torch.bool, device=device)
         if num_genuine > 0:
             coupled_cov_mask[:, genuine_indices] = effective_edge_mask.any(dim=1)
-        for role_idx in (*proxy_indices, *indirect_indices, *conseq_indices):
+        for role_idx in (*proxy_indices, *indirect_indices, *conseq_indices, *calendar_indices):
             coupled_cov_mask[:, role_idx] = True
 
         uncoupled_cal_mask = torch.zeros((batch_size, num_cov), dtype=torch.bool, device=device)
@@ -3489,6 +3499,15 @@ class CovariateEffectsNode(ProcessNode):
             ],
             dim=1,
         )
+        cal_exempt_cov = state.data.get("_calendar_exempt_cov_mask")
+        if isinstance(cal_exempt_cov, torch.Tensor) and cal_exempt_cov.shape == (batch_size, num_cov):
+            state.data["_covariate_exempt_always_mask"] = torch.cat(
+                [
+                    torch.zeros((batch_size, num_targets), dtype=torch.bool, device=device),
+                    cal_exempt_cov.to(device=device, dtype=torch.bool),
+                ],
+                dim=1,
+            )
         utils_invalidate_oracle_meta(state.meta, reason=self.node_name)
         return state
 
@@ -3668,6 +3687,13 @@ class CovariateForecastNode(ProcessNode):
         exempt = self._resolve_exact_exempt_mask(
             state, batch_size=batch_size, channels=channels, device=device
         )
+        always_exempt = state.data.get("_covariate_exempt_always_mask")
+        if isinstance(always_exempt, torch.Tensor) and always_exempt.shape == (batch_size, channels):
+            exempt = exempt | always_exempt.to(device=device, dtype=torch.bool)
+        else:
+            cal_only_exempt = state.data.get("_calendar_exempt_cov_mask")
+            if isinstance(cal_only_exempt, torch.Tensor) and cal_only_exempt.shape == (batch_size, channels):
+                exempt = exempt | cal_only_exempt.to(device=device, dtype=torch.bool)
 
         assert contract.is_categorical is not None
         eligible = (
