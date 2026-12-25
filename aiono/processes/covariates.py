@@ -3198,6 +3198,14 @@ class CovariateEffectsNode(ProcessNode):
                 f"{self.node_name} expects '{self.covariate_contract_key}' to be a ChannelContract."
             )
         cov_contract.validate_for_signal(cov_fact, name=self.node_name)
+        from .graph import resolve_contract_with_fq_authority
+
+        cov_contract = resolve_contract_with_fq_authority(
+            cov_contract,
+            contract_key=self.covariate_contract_key,
+            meta=state.meta,
+            data=state.data,
+        )
 
         batch_size, num_targets, total_len = base_targets.shape
         num_cov = int(cov_fact.shape[1])
@@ -3219,6 +3227,12 @@ class CovariateEffectsNode(ProcessNode):
                     f"{self.node_name} expects '{self.target_contract_key}' to be a ChannelContract."
                 )
             tgt_contract.validate_for_signal(base_targets, name=self.node_name)
+            tgt_contract = resolve_contract_with_fq_authority(
+                tgt_contract,
+                contract_key=self.target_contract_key,
+                meta=state.meta,
+                data=state.data,
+            )
         else:
             tgt_contract = ChannelContract._construct_unchecked(
                 channel_mask=torch.ones((batch_size, num_targets), dtype=torch.bool, device=device),
@@ -4799,6 +4813,14 @@ class PostCouplingRolePlanner(ProcessNode):
             )
 
         assert contract.is_categorical is not None
+        from .graph import resolve_contract_with_fq_authority
+
+        contract = resolve_contract_with_fq_authority(
+            contract,
+            contract_key=self.contract_key,
+            meta=state.meta,
+            data=state.data,
+        )
         active_ch = contract.channel_mask  # [B, C]
         eligible_target = active_ch & ~contract.is_categorical  # [B, C]
         if state.meta.get("_has_anticipatory_effects") is True:
@@ -4877,7 +4899,17 @@ class PostCouplingRolePlanner(ProcessNode):
         ):
             dag = state.meta["causal_dag"]
             adj = dag.get("adjacency")
-            if isinstance(adj, torch.Tensor) and adj.shape == (batch_size, channels, channels):
+            dag_dig = dag.get("_dag_row_sha256")
+            from .graph import compute_fq_row_sha256
+
+            if (
+                dag.get("out_key") in (None, self.in_key)
+                and isinstance(dag_dig, torch.Tensor)
+                and dag_dig.shape == (batch_size, 32)
+                and torch.equal(dag_dig.to(device=device), compute_fq_row_sha256(signal))
+                and isinstance(adj, torch.Tensor)
+                and adj.shape == (batch_size, channels, channels)
+            ):
                 adj_bool = adj.to(device=device) != 0.0
                 gate_e = dag.get("gate_edge_mask")
                 mech_names = dag.get("mechanism_names", [])

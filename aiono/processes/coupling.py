@@ -451,6 +451,23 @@ class VariableChannelCountNode(ProcessNode):
                 state.meta["fluid_queue_coupled"] = fq_vc_cp
             else:
                 state.meta["fluid_queue_coupled"] = {"__stale__": True, "out_key": self.in_key}
+        prev_dag_vc = state.meta.get("causal_dag")
+        if isinstance(prev_dag_vc, dict) and prev_dag_vc.get("out_key") in (None, self.in_key):
+            from .graph import compute_fq_row_sha256
+
+            dag_dig_vc = prev_dag_vc.get("_dag_row_sha256")
+            if (
+                isinstance(dag_dig_vc, torch.Tensor)
+                and dag_dig_vc.shape == (batch_size, 32)
+                and torch.equal(dag_dig_vc.to(device=signal.device), compute_fq_row_sha256(signal))
+            ):
+                dag_vc_cp = dict(prev_dag_vc)
+                dag_vc_cp["_dag_row_sha256"] = compute_fq_row_sha256(out)
+                state.meta["causal_dag"] = dag_vc_cp
+            elif "_dag_row_sha256" in prev_dag_vc:
+                dag_vc_cp = dict(prev_dag_vc)
+                dag_vc_cp.pop("_dag_row_sha256", None)
+                state.meta["causal_dag"] = dag_vc_cp
         if self.contract_key is not None:
             from .graph import refresh_fq_kf_authority
 
@@ -2145,6 +2162,9 @@ class CausalLaggedSCMNode(ProcessNode):
                     f"does not match {(batch_size, channels)}."
                 )
             dag_meta["anticipatory_target_mask"] = prior_ant.to(device=device, dtype=torch.bool)
+        from .graph import compute_fq_row_sha256
+
+        dag_meta["_dag_row_sha256"] = compute_fq_row_sha256(state.data[self.out_key])
         state.meta["causal_dag"] = dag_meta
         _record_required_history_len(state.meta, self.history_len)
         utils_invalidate_oracle_meta(state.meta, reason=self.node_name)

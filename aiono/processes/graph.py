@@ -1134,7 +1134,7 @@ def record_fq_kf_authority(
     signal_key: str,
     signal: torch.Tensor,
 ) -> None:
-    """Register per-contract signal digest authority for queue-granted known-future masks."""
+    """Register per-contract signal digest authority for planner-granted known-future masks."""
     raw_auth = meta.get("_fq_kf_authority_by_contract")
     auth_map = dict(raw_auth) if isinstance(raw_auth, dict) else {}
     ones = torch.ones((int(signal.shape[0]),), dtype=torch.bool, device=signal.device)
@@ -1148,7 +1148,7 @@ def record_fq_kf_authority(
 
 
 def retire_fq_kf_authority(meta: dict[str, Any], contract_key: str) -> None:
-    """Retire queue-owned KF authority when a non-queue node replaces ``contract_key``."""
+    """Retire planner-owned KF authority when a non-planner node replaces ``contract_key``."""
     raw_auth = meta.get("_fq_kf_authority_by_contract")
     if not isinstance(raw_auth, dict) or contract_key not in raw_auth:
         return
@@ -1310,6 +1310,54 @@ def invalidate_fq_if_owner(
                 auth_map.pop(ck, None)
         if auth_map is not None:
             meta["_fq_kf_authority_by_contract"] = auth_map
+
+
+def resolve_contract_with_fq_authority(
+    contract: ChannelContract,
+    *,
+    contract_key: str,
+    meta: dict[str, Any],
+    data: dict[str, Any],
+) -> ChannelContract:
+    """Return ``contract`` with pending/stale planner-managed KF rows revoked without mutating ``data``."""
+    raw_auth = meta.get("_fq_kf_authority_by_contract")
+    if not isinstance(raw_auth, dict):
+        return contract
+    entry = raw_auth.get(contract_key)
+    if not isinstance(entry, dict):
+        return contract
+    r_dig = entry.get("row_digests")
+    act = entry.get("active_rows")
+    sig_key = entry.get("signal_key")
+    if not isinstance(r_dig, torch.Tensor) or not isinstance(act, torch.Tensor) or not isinstance(sig_key, str):
+        return contract
+    act_b = act.to(device=contract.known_future_mask.device, dtype=torch.bool)
+    if act_b.shape != (int(contract.known_future_mask.shape[0]),):
+        return contract
+    managed = _auth_managed_rows(entry, act_b)
+    if not bool(managed.any().item()):
+        return contract
+    if sig_key in data and isinstance(data[sig_key], torch.Tensor) and int(data[sig_key].shape[0]) == int(act_b.shape[0]):
+        if bool((managed & act_b).any().item()):
+            cur_dig = compute_fq_row_sha256(data[sig_key]).to(device=act_b.device)
+            still_ok = act_b & torch.all(cur_dig == r_dig.to(device=act_b.device), dim=1)
+        else:
+            still_ok = torch.zeros_like(act_b)
+    else:
+        still_ok = torch.zeros_like(act_b)
+    rev = managed & ~still_ok
+    if not bool(rev.any().item()):
+        return contract
+    rm2 = rev[:, None]
+    new_kf = torch.where(rm2, torch.zeros_like(contract.known_future_mask), contract.known_future_mask)
+    origin_exp = contract.origin[:, None].expand_as(contract.future_cutoff)
+    clamped_fc = torch.where(
+        contract.channel_mask,
+        torch.minimum(contract.future_cutoff, origin_exp),
+        torch.zeros_like(contract.future_cutoff),
+    )
+    new_fc = torch.where(rm2, clamped_fc, contract.future_cutoff)
+    return contract.replace(known_future_mask=new_kf, future_cutoff=new_fc)
 
 
 def _enforce_fq_kf_authority_keys(

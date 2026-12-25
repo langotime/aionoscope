@@ -8812,3 +8812,92 @@ def test_r26_round27_scm_authority_nested_packed_and_scoped_diag() -> None:
     assert not bool(
         st_scl1.meta["packed_mixtures"]["sc.fr27_sc"]["family_meta"]["qp"]["post_coupling_roles"]["known_future_mask"].any().item()
     )
+
+
+def test_r27_round28_deferred_effects_and_scm_digest() -> None:
+    """Round-28 regression tests for R27 Codex H1 (deferred revocation -> Effects) and H2 (SCM digest)."""
+    from aiono.core.types import ModelInput
+    from aiono.processes.coupling import CausalLaggedSCMNode, IdentityCouplingNode, VariableChannelCountNode
+    from aiono.processes.covariates import CovariateEffectsNode, PostCouplingRolePlanner
+    from aiono.processes.gp import SpectralGPNode
+    from aiono.processes.graph import PackedMixtureNode, ProcessGraph, ProcessNode, Seq
+    from aiono.processes.roots_v21 import FluidQueueNode
+    from aiono.views.dense import DenseLatentView
+
+    class _CopyCh0ToCh1(ProcessNode):
+        def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+            x = state.data["latent"]
+            x[:, 1, :] = x[:, 0, :]
+            return state
+
+    # Codex H1: deferred contract revocation inside nested Packed must NOT propagate into CovariateEffectsNode
+    for label, src_node in (
+        ("q", FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True)),
+        (
+            "scm",
+            Seq([
+                SpectralGPNode(seq_len=64, history_len=32, channels=2),
+                CausalLaggedSCMNode(history_len=32, edge_prob=0.5, min_lag=1, max_lag=4),
+            ]),
+        ),
+    ):
+        class _OuterFam(ProcessNode):
+            def __init__(self, sn: ProcessNode = src_node) -> None:
+                super().__init__()
+                self.sn = sn
+
+            def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+                s = self.sn(state, rng=rng)
+                s = PostCouplingRolePlanner(seq_len=64, history_len=32, known_future_prob=1.0)(s, rng=rng)
+                s = SpectralGPNode(
+                    seq_len=64, history_len=32, channels=2, out_key="orig", contract_out_key="orig_c"
+                )(s, rng=rng)
+                # Force matching origin=32 on orig_c before CovariateEffectsNode
+                oc = s.data["orig_c"]
+                s.data["orig_c"] = oc.replace(
+                    origin=s.data["channel_contract"].origin.clone(),
+                    future_cutoff=s.data["channel_contract"].origin[:, None].expand_as(oc.future_cutoff).clone(),
+                )
+                s = PackedMixtureNode(
+                    families={"rep": IdentityCouplingNode(in_key="orig", out_key="latent", contract_key="orig_c")},
+                    output_keys={"latent"}, family_key=f"fr28_in_{label}",
+                )(s, rng=rng)
+                return CovariateEffectsNode(
+                    history_len=32, target_key="orig", covariate_key="latent",
+                    target_contract_key="orig_c", covariate_contract_key="channel_contract",
+                    out_key="latent", contract_out_key="channel_contract",
+                    edge_prob=0.1, ensure_genuine_connected=False, enable_lead=False,
+                )(s, rng=rng)
+
+        st_h1 = ProcessGraph(
+            name=f"r28_h1_{label}", outputs={"latent", "channel_contract"},
+            graph=[PackedMixtureNode(families={"o": _OuterFam()}, output_keys={"latent", "channel_contract"}, family_key=f"fr28_out_{label}")],
+        )(batch_size=256, device=torch.device("cpu"), rng=torch.Generator().manual_seed(10))
+        mi_h1 = ModelInput.from_observation(DenseLatentView()(st_h1))
+        assert not bool(mi_h1.contract.known_future_mask.any().item())
+        assert bool((mi_h1.contract.future_cutoff <= mi_h1.contract.origin[:, None]).all().item())
+
+    # Codex H2: pre-planner signal mutation invalidates causal_dag eligibility; VCC refresh preserves valid SCM KF
+    for seed in (10, 11, 12):
+        st_h2 = ProcessGraph(
+            name="r28_h2", outputs={"latent", "channel_contract"},
+            graph=[
+                SpectralGPNode(seq_len=64, history_len=32, channels=2),
+                CausalLaggedSCMNode(history_len=32, edge_prob=0.5, min_lag=1, max_lag=4),
+                PackedMixtureNode(families={"m": _CopyCh0ToCh1()}, output_keys={"latent"}, family_key="fr28_h2"),
+                PostCouplingRolePlanner(seq_len=64, history_len=32, known_future_prob=1.0),
+            ],
+        )(batch_size=256, device=torch.device("cpu"), rng=torch.Generator().manual_seed(seed))
+        mi_h2 = ModelInput.from_observation(DenseLatentView()(st_h2))
+        assert not bool(mi_h2.contract.known_future_mask.any().item())
+
+    st_vcc_scm = ProcessGraph(
+        name="r28_scm_vcc", outputs={"latent", "channel_contract"},
+        graph=[
+            SpectralGPNode(seq_len=64, history_len=32, channels=4),
+            CausalLaggedSCMNode(history_len=32, edge_prob=0.5, min_lag=1, max_lag=4),
+            VariableChannelCountNode(min_channels=2, max_channels=4),
+            PostCouplingRolePlanner(seq_len=64, history_len=32, known_future_prob=1.0),
+        ],
+    )(batch_size=128, device=torch.device("cpu"), rng=torch.Generator().manual_seed(10))
+    assert int(st_vcc_scm.contract.known_future_mask.sum().item()) > 0
