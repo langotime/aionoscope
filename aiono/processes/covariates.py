@@ -2378,18 +2378,39 @@ def _compute_prefix_driver_stats(
     is_categorical: torch.Tensor | None = None,
     history_len: int,
     analytical_scales: torch.Tensor | None = None,
+    avail_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute prefix-``H`` median and safe scale (analytical when family scales are known).
 
     Never divides by near-zero constant-prefix standard deviations.
     """
     prefix = drivers[:, :, :history_len]  # [B, C_cov, H]
-    cont_thresh = torch.median(prefix, dim=-1).values  # [B, C_cov]
-    if analytical_scales is not None:
-        cont_scale = analytical_scales.clamp(min=0.1)  # [B, C_cov]
+    if avail_mask is not None:
+        p_valid = avail_mask[:, :, :history_len] & torch.isfinite(prefix)
+        all_valid = p_valid.all(dim=-1)
+        p_clean = torch.where(p_valid, prefix, torch.full_like(prefix, float("nan")))
+        raw_med = torch.nanmedian(p_clean, dim=-1).values
+        masked_thresh = torch.where(torch.isfinite(raw_med), raw_med, torch.zeros_like(raw_med))
+        legacy_thresh = torch.median(prefix, dim=-1).values
+        cont_thresh = torch.where(all_valid, legacy_thresh, masked_thresh)
+        if analytical_scales is not None:
+            cont_scale = analytical_scales.clamp(min=0.1)
+        else:
+            p_cnt = p_valid.sum(dim=-1)
+            safe_cnt = p_cnt.clamp(min=1).to(dtype=prefix.dtype)
+            p_mean = torch.where(p_valid, prefix, torch.zeros_like(prefix)).sum(dim=-1) / safe_cnt
+            p_diff = torch.where(p_valid, prefix - p_mean[:, :, None], torch.zeros_like(prefix))
+            raw_std = (p_diff.square().sum(dim=-1) / safe_cnt).sqrt()
+            legacy_std = prefix.std(dim=-1, unbiased=False)
+            eff_std = torch.where(all_valid, legacy_std, raw_std)
+            cont_scale = torch.where((p_cnt >= 2) & (eff_std > 0.1), eff_std, torch.ones_like(eff_std))
     else:
-        raw_std = prefix.std(dim=-1, unbiased=False)  # [B, C_cov]
-        cont_scale = torch.where(raw_std > 0.1, raw_std, torch.ones_like(raw_std))  # [B, C_cov]
+        cont_thresh = torch.median(prefix, dim=-1).values  # [B, C_cov]
+        if analytical_scales is not None:
+            cont_scale = analytical_scales.clamp(min=0.1)  # [B, C_cov]
+        else:
+            raw_std = prefix.std(dim=-1, unbiased=False)  # [B, C_cov]
+            cont_scale = torch.where(raw_std > 0.1, raw_std, torch.ones_like(raw_std))  # [B, C_cov]
     thresh = torch.where(is_binary, torch.full_like(cont_thresh, 0.5), cont_thresh)
     std = torch.where(is_binary, torch.ones_like(cont_scale), cont_scale)
     if is_categorical is not None:
@@ -3355,19 +3376,54 @@ class CovariateEffectsNode(ProcessNode):
             cov_is_cat_base = cov_is_cat_base.clone()
             cov_is_cat_base[:, p_slot] = cov_is_cat_base[:, p_slot] & ~tfp_on
 
-        # Step 0: Freeze factual prefix-H / analytical statistics (ZERO whole-window stats, ZERO drift under do()).
+        # Step 0: Freeze factual prefix-H / analytical statistics respecting obs_mask, finiteness, and cutoffs.
+        t_idx_h = torch.arange(self.history_len, device=device, dtype=torch.int64)[None, None, :]
+        cov_eff_end = torch.where(
+            cov_contract.known_future_mask,
+            cov_contract.future_cutoff,
+            torch.minimum(cov_contract.future_cutoff, cov_contract.origin[:, None]),
+        )
+        cov_avail_h = (
+            cov_contract.channel_mask[:, :, None]
+            & cov_contract.obs_mask[:, :, : self.history_len]
+            & (t_idx_h < cov_eff_end[:, :, None])
+        )
         drv_thresh, drv_std = _compute_prefix_driver_stats(
             cov_fact,
             is_binary=cov_contract.is_binary,
             is_categorical=cov_contract.is_categorical,
             history_len=self.history_len,
             analytical_scales=analytical_scales,
+            avail_mask=cov_avail_h,
         )
         prefix_tgt = base_targets[:, :, : self.history_len]  # [B, C_tgt, H]
-        tgt_cap_base = torch.median(prefix_tgt, dim=-1).values  # [B, C_tgt]
-        tgt_std = prefix_tgt.std(dim=-1, unbiased=False)  # [B, C_tgt]
+        if tgt_contract is not None:
+            tgt_eff_end = torch.where(
+                tgt_contract.known_future_mask,
+                tgt_contract.future_cutoff,
+                torch.minimum(tgt_contract.future_cutoff, tgt_contract.origin[:, None]),
+            )
+            tgt_valid_p = (
+                tgt_contract.channel_mask[:, :, None]
+                & tgt_contract.obs_mask[:, :, : self.history_len]
+                & (t_idx_h < tgt_eff_end[:, :, None])
+                & torch.isfinite(prefix_tgt)
+            )
+        else:
+            tgt_valid_p = torch.isfinite(prefix_tgt)
+        tgt_all_valid = tgt_valid_p.all(dim=-1)
+        tgt_clean_p = torch.where(tgt_valid_p, prefix_tgt, torch.full_like(prefix_tgt, float("nan")))
+        raw_tgt_med = torch.nanmedian(tgt_clean_p, dim=-1).values
+        masked_tgt_med = torch.where(torch.isfinite(raw_tgt_med), raw_tgt_med, torch.zeros_like(raw_tgt_med))
+        tgt_cap_base = torch.where(tgt_all_valid, torch.median(prefix_tgt, dim=-1).values, masked_tgt_med)
+        tgt_cnt_p = tgt_valid_p.sum(dim=-1)
+        safe_tgt_cnt = tgt_cnt_p.clamp(min=1).to(dtype=prefix_tgt.dtype)
+        tgt_mean_p = torch.where(tgt_valid_p, prefix_tgt, torch.zeros_like(prefix_tgt)).sum(dim=-1) / safe_tgt_cnt
+        tgt_diff_p = torch.where(tgt_valid_p, prefix_tgt - tgt_mean_p[:, :, None], torch.zeros_like(prefix_tgt))
+        masked_tgt_std = (tgt_diff_p.square().sum(dim=-1) / safe_tgt_cnt).sqrt()  # [B, C_tgt]
+        tgt_std = torch.where(tgt_all_valid, prefix_tgt.std(dim=-1, unbiased=False), masked_tgt_std)
         tgt_safe_std = torch.where(
-            tgt_std > 0.05,
+            (tgt_cnt_p >= 2) & (tgt_std > 0.05),
             tgt_std.clamp(max=10.0),
             torch.ones_like(tgt_std),
         )  # [B, C_tgt]
@@ -3725,23 +3781,86 @@ class CovariateEffectsNode(ProcessNode):
         if tfp_on is not None and tfp_channel is not None:
             effects_meta["target_forecast_proxy_active"] = tfp_on
             effects_meta["target_forecast_proxy_channel"] = tfp_channel
+        # Build cumulative anticipatory target exclusion mask (genuine + primary/secondary pairwise
+        # partners + indirect_cause ancestors + pre-effects causal_dag ancestors + earlier effects masks).
+        total_out_ch = num_targets + num_cov
+        ant_mask = torch.zeros((batch_size, total_out_ch), dtype=torch.bool, device=device)
+        has_ant_source = False
         if self.enable_lead and self.max_lead > 0 and num_genuine > 0:
+            has_ant_source = True
             lead_gen_edges = use_lead & effective_edge_mask  # [B, C_tgt, G]
             lead_gen_any = lead_gen_edges.any(dim=1)  # [B, G]
-            ant_mask = torch.zeros(
-                (batch_size, num_targets + num_cov), dtype=torch.bool, device=device
-            )
             gen_idx_t = torch.tensor(genuine_indices, device=device, dtype=torch.int64)
             ant_mask[:, num_targets + gen_idx_t] = lead_gen_any
             if "pairwise_gate" in self.modes:
                 pg_id = self.modes.index("pairwise_gate")
-                pg_lead = (lead_gen_edges & (mode_ids == pg_id)).any(dim=1)  # [B, G]
+                is_pg = mode_ids == pg_id
+                if multi_effect_mask is not None and mode2_ids is not None:
+                    is_pg = is_pg | (multi_effect_mask & (mode2_ids == pg_id))
+                pg_lead = (lead_gen_edges & is_pg).any(dim=1)  # [B, G]
                 p_forb = (
                     F.one_hot(partner_positions, num_classes=num_genuine).to(dtype=torch.bool)
                     & pg_lead[:, :, None]
                 ).any(dim=1)  # [B, G]
                 ant_mask[:, num_targets + gen_idx_t] = ant_mask[:, num_targets + gen_idx_t] | p_forb
+            # Propagate backward through multi-hop indirect_cause chains (indirect -> genuine -> target).
+            for _ in range(len(indirect_specs)):
+                for sp in indirect_specs:
+                    src_i, dst_i = int(sp["src"]), int(sp["dst"])
+                    ant_mask[:, num_targets + src_i] = (
+                        ant_mask[:, num_targets + src_i] | ant_mask[:, num_targets + dst_i]
+                    )
+
+        # Propagate backward across any pre-effects causal_dag (e.g. SCM on covariates/latent before effects).
+        prior_dag_eff = state.meta.get("causal_dag")
+        if has_ant_source and isinstance(prior_dag_eff, dict):
+            p_adj = prior_dag_eff.get("adjacency")
+            if isinstance(p_adj, torch.Tensor) and p_adj.ndim == 3 and p_adj.shape[0] == batch_size:
+                p_ch = int(p_adj.shape[1])
+                if p_adj.shape[2] == p_ch and p_ch <= total_out_ch:
+                    adj_b = p_adj.to(device=device) != 0.0
+                    p_gate = prior_dag_eff.get("gate_edge_mask")
+                    p_mnames = prior_dag_eff.get("mechanism_names", [])
+                    p_mids = prior_dag_eff.get("mechanism_ids")
+                    if (
+                        isinstance(p_gate, torch.Tensor)
+                        and p_gate.shape == adj_b.shape
+                        and isinstance(p_mids, torch.Tensor)
+                        and "gate" in p_mnames
+                    ):
+                        g_ch = p_mids.to(device=device) == p_mnames.index("gate")
+                        adj_b = adj_b | (p_gate.to(device=device, dtype=torch.bool) & g_ch[:, :, None])
+                    anc_r = torch.eye(p_ch, device=device, dtype=torch.bool)[None].expand(
+                        batch_size, -1, -1
+                    ).clone()
+                    for _ in range(max(p_ch - 1, 0)):
+                        nxt = anc_r | (torch.bmm(anc_r.float(), adj_b.float()) > 0.0)
+                        if torch.equal(nxt, anc_r):
+                            break
+                        anc_r = nxt
+                    sub_a = ant_mask[:, :p_ch]
+                    ant_mask[:, :p_ch] = sub_a | (anc_r.transpose(1, 2) & sub_a[:, None, :]).any(dim=2)
+
+        # Merge any earlier anticipatory_target_mask from repeated CovariateEffectsNode / intervening SCM.
+        for prev_src in (state.meta.get("covariate_effects"), state.meta.get("causal_dag")):
+            if isinstance(prev_src, dict) and isinstance(prev_src.get("anticipatory_target_mask"), torch.Tensor):
+                pm = prev_src["anticipatory_target_mask"]
+                if pm.ndim != 2 or pm.shape[0] != batch_size or pm.shape[1] > total_out_ch:
+                    raise ValueError(
+                        f"{self.node_name} incompatible prior anticipatory_target_mask shape "
+                        f"{tuple(pm.shape)} for output shape {(batch_size, total_out_ch)}."
+                    )
+                ant_mask[:, : pm.shape[1]] = ant_mask[:, : pm.shape[1]] | pm.to(
+                    device=device, dtype=torch.bool
+                )
+                has_ant_source = True
+        if has_ant_source:
             effects_meta["anticipatory_target_mask"] = ant_mask
+            # Retire superseded narrower mask from any prior causal_dag so covariate_effects owns the latest width.
+            if isinstance(prior_dag_eff, dict) and "anticipatory_target_mask" in prior_dag_eff:
+                state.meta["causal_dag"] = {
+                    k: v for k, v in prior_dag_eff.items() if k != "anticipatory_target_mask"
+                }
         state.meta["covariate_effects"] = effects_meta
         _record_required_history_len(state.meta, self.history_len)
         state.data[self.out_key] = out_x
@@ -3906,13 +4025,18 @@ class PostCouplingRolePlanner(ProcessNode):
                 ce_for_ant.get("anticipatory_target_mask"), torch.Tensor
             ):
                 ant_mask = ce_for_ant["anticipatory_target_mask"]
-                other_post_eff = set(_upstream_target_coupling_keys(state.meta)) - {"causal_dag"}
-                if other_post_eff and bool(ant_mask.any().item()):
-                    raise ValueError(
-                        f"{self.node_name} cannot guarantee leak-free target selection after "
-                        f"anticipatory covariate effects followed by {sorted(other_post_eff)}."
-                    )
-        if isinstance(ant_mask, torch.Tensor) and ant_mask.shape == (batch_size, channels):
+        if isinstance(ant_mask, torch.Tensor):
+            if ant_mask.shape != (batch_size, channels):
+                raise ValueError(
+                    f"{self.node_name} anticipatory_target_mask shape {tuple(ant_mask.shape)} "
+                    f"does not match {(batch_size, channels)}."
+                )
+            other_post_eff = set(_upstream_target_coupling_keys(state.meta)) - {"causal_dag"}
+            if other_post_eff and bool(ant_mask.any().item()):
+                raise ValueError(
+                    f"{self.node_name} cannot guarantee leak-free target selection after "
+                    f"anticipatory covariate effects followed by {sorted(other_post_eff)}."
+                )
             eligible_target = eligible_target & ~ant_mask.to(device=device, dtype=torch.bool)
         if bool((active_ch.any(dim=1) & ~eligible_target.any(dim=1)).any().item()):
             raise ValueError(

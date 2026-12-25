@@ -1140,10 +1140,3 @@ def test_phase6c_cuda_smoke_and_causality() -> None:
         assert obs.x.device == device
         assert obs.y["channel_roles"].shape == (8, 4)
         assert obs.y["channel_root_family"].shape == (8, 4)
-
-
-
-
-
-
-

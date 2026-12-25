@@ -94,15 +94,17 @@ def _has_disqualifying_role_meta(meta: dict[str, Any]) -> bool:
 
 
 def _has_anticipatory_effects_meta(meta: dict[str, Any]) -> bool:
-    """Return True if ``meta`` records upstream anticipatory covariate edges."""
+    """Return True if ``meta`` records any active upstream anticipatory covariate edge."""
     if meta.get("_has_anticipatory_effects") is True:
         return True
     ce = meta.get("covariate_effects")
     if isinstance(ce, dict) and isinstance(ce.get("anticipatory_target_mask"), torch.Tensor):
-        return True
+        if bool(ce["anticipatory_target_mask"].any().item()):
+            return True
     cd = meta.get("causal_dag")
     if isinstance(cd, dict) and isinstance(cd.get("anticipatory_target_mask"), torch.Tensor):
-        return True
+        if bool(cd["anticipatory_target_mask"].any().item()):
+            return True
     packed = meta.get("packed_mixtures")
     if isinstance(packed, dict):
         for entry in packed.values():
@@ -116,16 +118,103 @@ def _has_anticipatory_effects_meta(meta: dict[str, Any]) -> bool:
     return False
 
 
-def _propagate_role_firewall_meta(dst_meta: dict[str, Any], src_meta: dict[str, Any]) -> None:
-    """Propagate scalar crop, history, disqualifying role, and anticipation flags."""
-    if src_meta.get("_history_cropped") is True:
+def _propagate_role_firewall_meta(
+    dst_meta: dict[str, Any],
+    src_meta: dict[str, Any],
+    *,
+    parent_meta: dict[str, Any] | None = None,
+) -> None:
+    """Propagate scalar crop, history, disqualifying role, and anticipation flags added by ``src_meta``."""
+    if src_meta.get("_history_cropped") is True and (
+        parent_meta is None or parent_meta.get("_history_cropped") is not True
+    ):
         dst_meta["_history_cropped"] = True
     src_req = _collect_required_history_len(src_meta)
-    if src_req > 0:
+    parent_req = _collect_required_history_len(parent_meta) if parent_meta is not None else 0
+    if src_req > parent_req:
         _record_required_history_len(dst_meta, src_req)
-    if _has_disqualifying_role_meta(src_meta):
+
+    if parent_meta is None:
+        if _has_disqualifying_role_meta(src_meta):
+            dst_meta["_has_disqualifying_role_meta"] = True
+        if _has_anticipatory_effects_meta(src_meta):
+            dst_meta["_has_anticipatory_effects"] = True
+        return
+
+    disq_keys = (
+        *UPSTREAM_TARGET_COUPLING_KEYS,
+        "covariate_effects",
+        "covariate_roles",
+        "shard_provenance",
+    )
+    added_disq = (
+        (
+            src_meta.get("_has_disqualifying_role_meta") is True
+            and parent_meta.get("_has_disqualifying_role_meta") is not True
+        )
+        or any(k in src_meta and k not in parent_meta for k in disq_keys)
+        or any(
+            k not in set(parent_meta.get("_upstream_coupling_keys", []))
+            for k in src_meta.get("_upstream_coupling_keys", [])
+        )
+    )
+    if not added_disq:
+        src_cd = src_meta.get("causal_dag")
+        par_cd = parent_meta.get("causal_dag")
+        if (
+            isinstance(src_cd, dict)
+            and src_cd.get("composed_over_prior_dag") is True
+            and not (isinstance(par_cd, dict) and par_cd.get("composed_over_prior_dag") is True)
+        ):
+            added_disq = True
+    if not added_disq:
+        src_pm = src_meta.get("packed_mixtures")
+        par_pm = parent_meta.get("packed_mixtures")
+        par_pm_keys = set(par_pm.keys()) if isinstance(par_pm, dict) else set()
+        if isinstance(src_pm, dict):
+            new_pm = {k: v for k, v in src_pm.items() if k not in par_pm_keys}
+            if new_pm and _has_disqualifying_role_meta({"packed_mixtures": new_pm}):
+                added_disq = True
+    if added_disq:
         dst_meta["_has_disqualifying_role_meta"] = True
-    if _has_anticipatory_effects_meta(src_meta):
+
+    added_ant = (
+        src_meta.get("_has_anticipatory_effects") is True
+        and parent_meta.get("_has_anticipatory_effects") is not True
+    )
+    if not added_ant:
+        src_ce = src_meta.get("covariate_effects")
+        par_ce = parent_meta.get("covariate_effects")
+        if isinstance(src_ce, dict) and src_ce is not par_ce:
+            sm = src_ce.get("anticipatory_target_mask")
+            pm = par_ce.get("anticipatory_target_mask") if isinstance(par_ce, dict) else None
+            if (
+                isinstance(sm, torch.Tensor)
+                and bool(sm.any().item())
+                and not (isinstance(pm, torch.Tensor) and torch.equal(sm, pm))
+            ):
+                added_ant = True
+    if not added_ant:
+        src_cd = src_meta.get("causal_dag")
+        par_cd = parent_meta.get("causal_dag")
+        if isinstance(src_cd, dict) and src_cd is not par_cd:
+            sm = src_cd.get("anticipatory_target_mask")
+            pm = par_cd.get("anticipatory_target_mask") if isinstance(par_cd, dict) else None
+            if (
+                isinstance(sm, torch.Tensor)
+                and bool(sm.any().item())
+                and not (isinstance(pm, torch.Tensor) and torch.equal(sm, pm))
+            ):
+                added_ant = True
+    if not added_ant:
+        src_pm = src_meta.get("packed_mixtures")
+        par_pm = parent_meta.get("packed_mixtures")
+        par_pm_keys = set(par_pm.keys()) if isinstance(par_pm, dict) else set()
+        if isinstance(src_pm, dict):
+            new_pm = {k: v for k, v in src_pm.items() if k not in par_pm_keys}
+            if new_pm and _has_anticipatory_effects_meta({"packed_mixtures": new_pm}):
+                added_ant = True
+    if added_ant:
         dst_meta["_has_anticipatory_effects"] = True
 
 
@@ -1551,7 +1640,7 @@ class Switch(ProcessOp):
                 target_ck = merged_meta.setdefault("_consumed_preloaded_shards", [])
                 if ck not in target_ck:
                     target_ck.append(ck)
-            _propagate_role_firewall_meta(merged_meta, branch.meta)
+            _propagate_role_firewall_meta(merged_meta, branch.meta, parent_meta=state.meta)
         _merge_oracle_and_shard_meta(
             merged_meta=merged_meta,
             parent_meta=state.meta,
@@ -1758,7 +1847,7 @@ class Parallel(ProcessOp):
                 prefix=name,
                 context=f"Parallel branch '{name}'",
             )
-            _propagate_role_firewall_meta(merged_meta, candidate.meta)
+            _propagate_role_firewall_meta(merged_meta, candidate.meta, parent_meta=state.meta)
             branch_metas.append(candidate.meta)
             trace_entries.extend(_new_trace_entries(state.meta, candidate.meta))
 
@@ -1882,7 +1971,7 @@ class Scope(ProcessOp):
             prefix=self.prefix,
             context=f"Scope '{self.prefix}'",
         )
-        _propagate_role_firewall_meta(merged_meta, candidate.meta)
+        _propagate_role_firewall_meta(merged_meta, candidate.meta, parent_meta=state.meta)
         _merge_oracle_and_shard_meta(
             merged_meta=merged_meta,
             parent_meta=state.meta,
@@ -2472,7 +2561,7 @@ class PackedMixtureNode(ProcessOp):
                     if added_sub:
                         provenance_payload[prov_key] = added_sub
             active_family_metas.append(candidate.meta)
-            _propagate_role_firewall_meta(merged_meta, candidate.meta)
+            _propagate_role_firewall_meta(merged_meta, candidate.meta, parent_meta=state.meta)
             # Propagate matched node_name & consumed preloaded shard tracking.
             for matched_name in candidate.meta.get("_matched_intervention_nodes", []):
                 target_nodes = merged_meta.setdefault("_matched_intervention_nodes", [])

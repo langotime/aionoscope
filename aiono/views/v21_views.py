@@ -142,7 +142,12 @@ class LeadingHistoryPadView(View):
         if self.require_observed and self.min_history_len > 0 and seq_len > 0:
             eff_hist_end = torch.minimum(origin[:, None], contract.future_cutoff)  # [B, C]
             in_hist = time_idx < eff_hist_end[:, :, None]  # [B, C, L]
-            valid_hist = contract.obs_mask & contract.channel_mask[:, :, None] & in_hist  # [B, C, L]
+            valid_hist = (
+                contract.obs_mask
+                & contract.channel_mask[:, :, None]
+                & in_hist
+                & torch.isfinite(signal)
+            )  # [B, C, L]
             suffix_obs = torch.flip(
                 torch.cumsum(torch.flip(valid_hist.to(dtype=torch.int64), dims=(-1,)), dim=-1),
                 dims=(-1,),
@@ -522,7 +527,8 @@ class ObservationLinkView(View):
         shape_bcl = (batch_size, channels, seq_len)
 
         with torch.amp.autocast(device_type=_autocast_device_type(device), enabled=False):
-            work = signal.to(dtype=torch.float32)
+            work_dtype = torch.float64 if signal.dtype == torch.float64 else torch.float32
+            work = signal.to(dtype=work_dtype)
             valid_pt = obs_mask & eligible[:, :, None] & torch.isfinite(work)
             cur = torch.where(valid_pt, work, torch.zeros_like(work))  # [B, C, L]
             any_applied = torch.zeros(shape_bc, dtype=torch.bool, device=device)
@@ -537,7 +543,7 @@ class ObservationLinkView(View):
             if self.boxcox_prob > 0.0:
                 lam = sample_uniform_range(
                     self.boxcox_lambda_range, shape_bc, rng=generator, device=device
-                )[:, :, None]  # [B, C, 1]
+                ).to(dtype=work_dtype)[:, :, None]  # [B, C, 1]
                 is_zero_lam = lam < 1e-4
                 safe_lam = torch.where(is_zero_lam, torch.ones_like(lam), lam)
                 arg = (safe_lam * cur).clamp(min=-1.0 + 1e-4)
@@ -557,8 +563,8 @@ class ObservationLinkView(View):
             if self.mult_noise_prob > 0.0:
                 sigma = sample_uniform_range(
                     self.mult_noise_sigma_range, shape_bc, rng=generator, device=device
-                )[:, :, None]
-                eps = torch.randn(shape_bcl, generator=generator, device=device)
+                ).to(dtype=work_dtype)[:, :, None]
+                eps = torch.randn(shape_bcl, generator=generator, device=device).to(dtype=work_dtype)
                 mult = torch.exp((sigma * eps - 0.5 * sigma * sigma).clamp(-10.0, 10.0))
                 cur = torch.where(mn_on[:, :, None], cur * mult, cur)
                 any_applied = any_applied | mn_on
@@ -571,9 +577,10 @@ class ObservationLinkView(View):
                 else torch.zeros(shape_bc, dtype=torch.bool, device=device)
             )
             if self.unit_scale_prob > 0.0:
+                max_log10 = math.log10(torch.finfo(work_dtype).max) - 2.0
                 log10_u = sample_uniform_range(
                     self.unit_scale_log10_range, shape_bc, rng=generator, device=device
-                )[:, :, None]
+                ).to(dtype=work_dtype)[:, :, None].clamp(-max_log10, max_log10)
                 scale_u = torch.pow(10.0, log10_u)
                 cur = torch.where(us_on[:, :, None], cur * scale_u, cur)
                 any_applied = any_applied | us_on
@@ -624,16 +631,24 @@ class ObservationLinkView(View):
                     counts_f64 = counts_f64 + (u_f64 > cdf).to(dtype=torch.float64)
                     p_k = p_k * (eff_rate_f64 / float(k_val))
                     cdf = cdf + p_k
-                cur = torch.where(cnt_on[:, :, None], counts_f64.to(dtype=torch.float32), cur)
+                cur = torch.where(cnt_on[:, :, None], counts_f64.to(dtype=work_dtype), cur)
                 any_applied = any_applied | cnt_on
 
             finfo_max = min(float(torch.finfo(out_dtype).max), float(torch.finfo(cur.dtype).max))
-            cur_safe = cur.clamp(min=-finfo_max, max=finfo_max)
+            cur_finite = torch.isfinite(cur)
+            out_obs = torch.where(
+                valid_pt & any_applied[:, :, None], obs_mask & cur_finite, obs_mask
+            )
+            cur_safe = torch.where(cur_finite, cur, torch.zeros_like(cur)).clamp(
+                min=-finfo_max, max=finfo_max
+            )
             out_x = torch.where(
-                valid_pt & any_applied[:, :, None],
+                valid_pt & any_applied[:, :, None] & cur_finite,
                 cur_safe.to(dtype=out_dtype),
                 signal,
             )
+
+        out_contract = contract.replace(obs_mask=out_obs) if contract is not None else None
 
         updated_process_meta = dict(process_meta)
         invalidated = utils_invalidate_oracle_meta(
@@ -659,7 +674,7 @@ class ObservationLinkView(View):
         return input_state.with_updates(
             x=out_x,
             meta=meta,
-            contract=contract,
+            contract=out_contract,
             preserve_alignment=False,
         )
 
@@ -741,7 +756,8 @@ class PrefixCensorAmpModView(View):
             obs_mask = torch.ones((batch_size, channels, seq_len), dtype=torch.bool, device=device)
 
         with torch.amp.autocast(device_type=_autocast_device_type(device), enabled=False):
-            work = signal.to(dtype=torch.float32)
+            work_dtype = torch.float64 if signal.dtype == torch.float64 else torch.float32
+            work = signal.to(dtype=work_dtype)
             valid_pt = obs_mask & eligible[:, :, None] & torch.isfinite(work)
             cur = work.clone()
 
@@ -811,9 +827,17 @@ class PrefixCensorAmpModView(View):
 
             out_dtype = signal.dtype if signal.is_floating_point() else torch.float32
             finfo_max = min(float(torch.finfo(out_dtype).max), float(torch.finfo(cur.dtype).max))
-            cur_safe = cur.clamp(min=-finfo_max, max=finfo_max)
+            cur_finite = torch.isfinite(cur)
             applied_any = (censor_on | amp_on)[:, :, None]
-            out_x = torch.where(valid_pt & applied_any, cur_safe.to(dtype=out_dtype), signal)
+            out_obs = torch.where(valid_pt & applied_any, obs_mask & cur_finite, obs_mask)
+            cur_safe = torch.where(cur_finite, cur, torch.zeros_like(cur)).clamp(
+                min=-finfo_max, max=finfo_max
+            )
+            out_x = torch.where(
+                valid_pt & applied_any & cur_finite, cur_safe.to(dtype=out_dtype), signal
+            )
+
+        out_contract = contract.replace(obs_mask=out_obs) if contract is not None else None
 
         updated_process_meta = dict(process_meta)
         invalidated = utils_invalidate_oracle_meta(
@@ -836,7 +860,7 @@ class PrefixCensorAmpModView(View):
         return input_state.with_updates(
             x=out_x,
             meta=meta,
-            contract=contract,
+            contract=out_contract,
             preserve_alignment=False,
         )
 

@@ -2636,3 +2636,296 @@ def test_r4_round5_anticipation_effects_history_wrappers_extremes_quad_and_cutof
         pad_prob=1.0, min_history_len=8, require_observed=True
     )(obs_ca, rng=torch.Generator().manual_seed(717))
     assert bool(out_lp.contract.obs_mask[:, 0, :8].all().item())
+
+
+# ---------------------------------------------------------------------------
+# Round-5 / Round-6 Review Regression Tests (Seats 1, 2, 3)
+# ---------------------------------------------------------------------------
+
+
+def test_r5_round6_indirect_repeated_noop_cutoffs_mixup_int_fp64() -> None:
+    from aiono.core.types import ChannelContract, InterventionSpec, LatentState, ModelInput
+    from aiono.processes.coupling import CausalKernelCouplingNode, CausalLaggedSCMNode
+    from aiono.processes.covariates import (
+        CovariateEffectsNode,
+        LinkedDriversNode,
+        PostCouplingRolePlanner,
+    )
+    from aiono.processes.graph import ProcessGraph, ProcessNode, Scope, Seq
+    from aiono.processes.roots_v21 import RootDirichletMixupNode
+    from aiono.views import (
+        DenseLatentView,
+        LeadingHistoryPadView,
+        ObservationLinkView,
+        PrefixCensorAmpModView,
+    )
+
+    # Codex H12 / Seat 1 H1 / Claude High 1: indirect_cause ancestors excluded from target selection
+    g_ind = ProcessGraph(
+        name="h12_ind",
+        outputs={"latent", "channel_contract"},
+        graph=[
+            SpectralGPNode(seq_len=64, history_len=32, channels=1),
+            LinkedDriversNode(
+                seq_len=64,
+                history_len=32,
+                roles=("indirect_cause", "genuine_driver", "independent_decoy"),
+                known_future_override=(True, True, False),
+                indirect_lag_range=(1, 1),
+                origin_frac_range=(0.5, 0.5),
+            ),
+            CovariateEffectsNode(
+                history_len=32, max_lag=8, edge_prob=1.0, enable_lead=True, lead_prob=1.0, max_lead=4
+            ),
+            PostCouplingRolePlanner(
+                seq_len=64, history_len=32, target_prob=0.5, known_future_prob=0.0, sample_origin=False
+            ),
+        ],
+    )
+    ls_ind0 = g_ind(batch_size=32, device=torch.device("cpu"), rng=torch.Generator().manual_seed(801))
+    ant_ind = ls_ind0.meta["covariate_effects"]["anticipatory_target_mask"]
+    assert bool(ant_ind[:, 1].all().item())
+    assert not bool(ls_ind0.contract.target_mask[:, 1].any().item())
+    # Perturb post-origin values ONLY on covariate channels actually selected as targets (cols 1..3).
+    t_ind = ls_ind0.contract.target_mask
+    repl_ind = torch.zeros((32, 96), dtype=torch.float32)
+    repl_ind[:, 64:] = 50.0
+    specs_ind = tuple(
+        InterventionSpec(
+            target_channel=col,
+            mode="replace_tensor",
+            replacement=torch.where(
+                t_ind[:, col : col + 1] & (torch.arange(96)[None, :] >= 64),
+                repl_ind,
+                torch.zeros_like(repl_ind),
+            ),
+            t_start=64,
+        )
+        for col in (1, 2, 3)
+        if bool(t_ind[:, col].any().item())
+    )
+    if specs_ind:
+        ls_ind_p = g_ind(
+            batch_size=32,
+            device=torch.device("cpu"),
+            rng=torch.Generator().manual_seed(801),
+            interventions=specs_ind,
+        )
+        assert torch.equal(ls_ind0.latent[:, :, :64], ls_ind_p.latent[:, :, :64])
+
+    # Codex H13: repeated CovariateEffectsNode merges first-stage anticipatory mask
+    g_rep = ProcessGraph(
+        name="h13_rep",
+        outputs={"latent", "channel_contract"},
+        graph=[
+            SpectralGPNode(seq_len=64, history_len=32, channels=2),
+            LinkedDriversNode(
+                seq_len=64,
+                history_len=32,
+                roles=("genuine_driver", "independent_decoy"),
+                known_future_override=(True, False),
+            ),
+            CovariateEffectsNode(history_len=32, max_lag=8, enable_lead=True, lead_prob=1.0),
+            CausalLaggedSCMNode(history_len=32, num_hops=1, max_lag=8),
+            LinkedDriversNode(
+                seq_len=64,
+                history_len=32,
+                roles=("genuine_driver", "independent_decoy"),
+            ),
+            CovariateEffectsNode(history_len=32, max_lag=8, enable_lead=False),
+            PostCouplingRolePlanner(seq_len=64, history_len=32, known_future_prob=0.0, sample_origin=False),
+        ],
+    )
+    ls_rep = g_rep(batch_size=16, device=torch.device("cpu"), rng=torch.Generator().manual_seed(802))
+    rep_ant = ls_rep.meta["covariate_effects"]["anticipatory_target_mask"]
+    assert rep_ant.shape == (16, 6)
+    assert bool(rep_ant[:, 2].any().item())
+    assert not bool((ls_rep.contract.target_mask & rep_ant).any().item())
+
+    # Codex M17 / Seat 1 M1: SCM -> KernelCoupling AND KernelCoupling -> SCM both rejected
+    for order in ("scm_first", "kc_first"):
+        ops = [
+            SpectralGPNode(seq_len=64, history_len=32, channels=2),
+            LinkedDriversNode(
+                seq_len=64,
+                history_len=32,
+                roles=("genuine_driver", "independent_decoy"),
+                known_future_override=(True, False),
+            ),
+            CovariateEffectsNode(history_len=32, max_lag=8, enable_lead=True, lead_prob=1.0),
+        ]
+        if order == "scm_first":
+            ops += [
+                CausalLaggedSCMNode(history_len=32, num_hops=1, max_lag=8),
+                CausalKernelCouplingNode(history_len=32, max_lag=8, scale_margin=4),
+            ]
+        else:
+            ops += [
+                CausalKernelCouplingNode(history_len=32, max_lag=8, scale_margin=4),
+                CausalLaggedSCMNode(history_len=32, num_hops=1, max_lag=8),
+            ]
+        ops.append(PostCouplingRolePlanner(seq_len=64, history_len=32))
+        with pytest.raises(ValueError, match="kernel_coupling"):
+            ProcessGraph(name=f"m17_{order}", outputs={"latent", "channel_contract"}, graph=ops)(
+                batch_size=8, device=torch.device("cpu"), rng=torch.Generator().manual_seed(803)
+            )
+
+    # Claude Medium 2 & Codex L15: no-op Scope after SCM retains known_future; lead_prob=0 passes
+    class _Noop(ProcessNode):
+        def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+            return state
+
+    st_noop = Seq(
+        [
+            SpectralGPNode(seq_len=64, history_len=32, channels=5),
+            CausalLaggedSCMNode(history_len=32, num_hops=1, max_lag=8, edge_prob=0.2),
+            Scope(prefix="noop", op=_Noop()),
+            PostCouplingRolePlanner(seq_len=64, history_len=32, known_future_prob=1.0, sample_origin=False),
+        ]
+    )(_empty_state(32), rng=torch.Generator().manual_seed(804))
+    assert bool(st_noop.data["channel_contract"].known_future_mask.any().item())
+
+    st_lp0 = Seq(
+        [
+            SpectralGPNode(seq_len=64, history_len=32, channels=2),
+            LinkedDriversNode(seq_len=64, history_len=32, roles=("genuine_driver", "independent_decoy")),
+            CovariateEffectsNode(history_len=32, max_lag=8, enable_lead=True, lead_prob=0.0),
+            Scope(prefix="s", op=_Noop()),
+            PostCouplingRolePlanner(seq_len=64, history_len=32, known_future_prob=0.0),
+        ]
+    )(_empty_state(8), rng=torch.Generator().manual_seed(805))
+    assert st_lp0.data["latent"].shape == (8, 4, 96)
+
+    # Codex M18 & Claude Low 1: SCM quadratic & variance fits ignore parent future_cutoff < history_len
+    x_p1 = torch.ones((64, 2, 64), dtype=torch.float32)
+    x_p2 = x_p1.clone()
+    x_p2[:, :, 16:32] = 100.0
+    c_p = ChannelContract._construct_unchecked(
+        channel_mask=torch.ones((64, 2), dtype=torch.bool),
+        target_mask=torch.tensor([[True, False]]).expand(64, 2).clone(),
+        known_future_mask=torch.zeros((64, 2), dtype=torch.bool),
+        is_binary=torch.zeros((64, 2), dtype=torch.bool),
+        obs_mask=torch.ones((64, 2, 64), dtype=torch.bool),
+        origin=torch.full((64,), 48, dtype=torch.int64),
+        future_cutoff=torch.full((64, 2), 16, dtype=torch.int64),
+        is_categorical=torch.zeros((64, 2), dtype=torch.bool),
+    )
+    scm_c = CausalLaggedSCMNode(
+        history_len=32, num_hops=1, max_lag=1, self_weight=0.0, per_edge_activations=True, edge_prob=1.0
+    )
+    s_p1 = scm_c(
+        ProcessState(batch_size=64, device=torch.device("cpu"), data={"latent": x_p1, "channel_contract": c_p}, y={}, meta={}),
+        rng=torch.Generator().manual_seed(806),
+    )
+    s_p2 = scm_c(
+        ProcessState(batch_size=64, device=torch.device("cpu"), data={"latent": x_p2, "channel_contract": c_p}, y={}, meta={}),
+        rng=torch.Generator().manual_seed(806),
+    )
+    assert torch.equal(s_p1.data["latent"][:, :, :16], s_p2.data["latent"][:, :, :16])
+
+    # Codex M19: CovariateEffectsNode factual stats ignore unavailable target cutoff < history_len
+    t_a = torch.randn((16, 2, 96), generator=torch.Generator().manual_seed(807))
+    t_b = t_a.clone()
+    t_b[:, :, 16:32] = t_b[:, :, 16:32] + 50.0
+    tc_m19 = ChannelContract._construct_unchecked(
+        channel_mask=torch.ones((16, 2), dtype=torch.bool),
+        target_mask=torch.ones((16, 2), dtype=torch.bool),
+        known_future_mask=torch.zeros((16, 2), dtype=torch.bool),
+        is_binary=torch.zeros((16, 2), dtype=torch.bool),
+        obs_mask=torch.ones((16, 2, 96), dtype=torch.bool),
+        origin=torch.full((16,), 64, dtype=torch.int64),
+        future_cutoff=torch.full((16, 2), 16, dtype=torch.int64),
+        is_categorical=torch.zeros((16, 2), dtype=torch.bool),
+    )
+    cov_x = torch.randn((16, 2, 96), generator=torch.Generator().manual_seed(808))
+    cov_c = ChannelContract.default_univariate(batch_size=16, channels=2, seq_len=96, device=torch.device("cpu")).replace(
+        origin=torch.full((16,), 64, dtype=torch.int64),
+        future_cutoff=torch.full((16, 2), 64, dtype=torch.int64),
+    )
+    eff_m19 = CovariateEffectsNode(history_len=32, max_lag=8, enable_lead=False)
+    e_a = eff_m19(
+        ProcessState(batch_size=16, device=torch.device("cpu"), data={"latent": t_a, "channel_contract": tc_m19, "covariates": cov_x.clone(), "covariate_contract": cov_c}, y={}, meta={}),
+        rng=torch.Generator().manual_seed(809),
+    )
+    e_b = eff_m19(
+        ProcessState(batch_size=16, device=torch.device("cpu"), data={"latent": t_b, "channel_contract": tc_m19, "covariates": cov_x.clone(), "covariate_contract": cov_c}, y={}, meta={}),
+        rng=torch.Generator().manual_seed(809),
+    )
+    assert torch.equal(e_a.data["latent"][:, :2, :16], e_b.data["latent"][:, :2, :16])
+
+    # Codex M20: RootDirichletMixupNode masks overflowed weighted sums (3e38 fp32)
+    class _HugeRoot(ProcessNode):
+        def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+            state.data["latent"] = torch.full((state.batch_size, 2, 16), 3e38, dtype=torch.float32)
+            state.data["channel_contract"] = ChannelContract.default_univariate(
+                batch_size=state.batch_size, channels=2, seq_len=16, device=state.device
+            )
+            return state
+
+    st_hm = RootDirichletMixupNode(base_root=_HugeRoot(), max_components=2)(
+        _empty_state(16), rng=torch.Generator().manual_seed(810)
+    )
+    assert torch.isfinite(st_hm.data["latent"][st_hm.data["channel_contract"].obs_mask]).all()
+
+    # Codex M21: CausalKernelCouplingNode preserves float32 outputs for int64 inputs
+    for kc_m in ("arbitrary_lag", "adstock", "shared_event_impulse"):
+        c_i = ChannelContract.default_univariate(batch_size=4, channels=3, seq_len=64, device=torch.device("cpu"))
+        st_i = CausalKernelCouplingNode(history_len=32, modes=(kc_m,), max_lag=8, scale_margin=4)(
+            ProcessState(batch_size=4, device=torch.device("cpu"), data={"latent": torch.ones((4, 3, 64), dtype=torch.int64), "channel_contract": c_i}, y={}, meta={}),
+            rng=torch.Generator().manual_seed(811),
+        )
+        assert st_i.data["latent"].dtype == torch.float32
+
+    # Codex M22: fp64 -1e100 & unit_scale_log10_range=(40, 40) on 0.0
+    obs_n100 = _make_dense_obs(batch_size=2, channels=2, seq_len=32, origin=16)
+    obs_n100 = obs_n100.with_updates(x=torch.full((2, 2, 32), -1e100, dtype=torch.float64))
+    out_cnt = ObservationLinkView(count_obs_prob=1.0, max_rate=8.0)(
+        obs_n100, rng=torch.Generator().manual_seed(812)
+    )
+    assert bool((out_cnt.x == 0.0).all().item())
+    out_cen = PrefixCensorAmpModView(censor_prob=1.0, floor_mode="fixed", fixed_floor=1.0)(
+        obs_n100, rng=torch.Generator().manual_seed(813)
+    )
+    assert bool((out_cen.x == 1.0).all().item())
+    obs_z = _make_dense_obs(batch_size=2, channels=2, seq_len=32, origin=16)
+    out_z = ObservationLinkView(unit_scale_prob=1.0, unit_scale_log10_range=(40.0, 40.0))(
+        obs_z.with_updates(x=torch.zeros((2, 2, 32), dtype=torch.float32)),
+        rng=torch.Generator().manual_seed(814),
+    )
+    assert torch.isfinite(out_z.x[out_z.contract.obs_mask]).all()
+
+    # Codex L13: LeadingHistoryPadView(require_observed=True) ignores NaNs when counting min_history_len
+    obs_l13 = _make_dense_obs(batch_size=4, channels=2, seq_len=32, origin=16)
+    x_l13 = torch.ones((4, 2, 32), dtype=torch.float32)
+    x_l13[:, :, 8:16] = float("nan")
+    out_l13 = LeadingHistoryPadView(pad_prob=1.0, min_history_len=8, require_observed=True)(
+        obs_l13.with_updates(x=x_l13), rng=torch.Generator().manual_seed(815)
+    )
+    assert bool((out_l13.contract.obs_mask[:, :, :8]).all().item())
+
+    # Codex L14: secondary pairwise_gate partner marked in anticipatory_target_mask
+    g_l14 = ProcessGraph(
+        name="l14_pg2",
+        outputs={"latent", "channel_contract"},
+        graph=[
+            SpectralGPNode(seq_len=64, history_len=32, channels=1),
+            LinkedDriversNode(
+                seq_len=64,
+                history_len=32,
+                roles=("genuine_driver", "genuine_driver"),
+                known_future_override=(True, False),
+            ),
+            CovariateEffectsNode(
+                history_len=32,
+                max_lag=8,
+                modes=("additive_shift", "pairwise_gate"),
+                edge_prob=1.0,
+                multi_effect_prob=1.0,
+                enable_lead=True,
+                lead_prob=1.0,
+            ),
+        ],
+    )
+    ls_l14 = g_l14(batch_size=32, device=torch.device("cpu"), rng=torch.Generator().manual_seed(816))
+    em14 = ls_l14.meta["covariate_effects"]
+    assert bool(em14["anticipatory_target_mask"][:, 2].all().item())

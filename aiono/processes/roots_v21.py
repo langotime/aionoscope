@@ -1108,7 +1108,12 @@ class RootDirichletMixupNode(ProcessNode):
                 comp_x,
                 torch.zeros_like(comp_x),
             )
-            mixed = (w_norm[:, :, None, :] * safe_comp_x).sum(dim=1)  # [B, C, T]
+            acc_dtype = torch.float64 if comp_x.is_floating_point() else torch.float32
+            mixed_acc = (w_norm.to(dtype=acc_dtype)[:, :, None, :] * safe_comp_x.to(dtype=acc_dtype)).sum(dim=1)  # [B, C, T]
+            out_dtype = comp_x.dtype if comp_x.is_floating_point() else torch.float32
+            fmax = float(torch.finfo(out_dtype).max)
+            in_range_fin = torch.isfinite(mixed_acc) & (mixed_acc.abs() <= fmax)
+            mixed = torch.where(in_range_fin, mixed_acc, torch.zeros_like(mixed_acc)).to(dtype=out_dtype)
 
             out_cm = torch.where(
                 slot_active[:, :, None], cm_k, torch.ones_like(cm_k)
@@ -1118,6 +1123,7 @@ class RootDirichletMixupNode(ProcessNode):
                     slot_active[:, :, None, None], obs_k & finite_k, torch.ones_like(obs_k)
                 ).all(dim=1)
                 & out_cm[:, :, None]
+                & in_range_fin
             )
             out_tm = (
                 torch.where(slot_active[:, :, None], tm_k, torch.zeros_like(tm_k)).any(dim=1)
@@ -1162,7 +1168,16 @@ class RootDirichletMixupNode(ProcessNode):
             safe_comp_x = torch.where(
                 slot_active[:, :, None, None], comp_x, torch.zeros_like(comp_x)
             )
-            mixed = (w_norm[:, :, None, :] * safe_comp_x).sum(dim=1)  # [B, C, T]
+            acc_dtype = torch.float64 if comp_x.is_floating_point() else torch.float32
+            mixed_acc = (w_norm.to(dtype=acc_dtype)[:, :, None, :] * safe_comp_x.to(dtype=acc_dtype)).sum(dim=1)  # [B, C, T]
+            out_dtype = comp_x.dtype if comp_x.is_floating_point() else torch.float32
+            fmax = float(torch.finfo(out_dtype).max)
+            in_range_fin = torch.isfinite(mixed_acc) & (mixed_acc.abs() <= fmax)
+            mixed = torch.where(
+                torch.isfinite(mixed_acc),
+                mixed_acc.clamp(min=-fmax, max=fmax),
+                mixed_acc,
+            ).to(dtype=out_dtype)
 
         # Preserve scalar history/crop/role-firewall provenance independently of discarded k*B-leading metadata.
         _propagate_role_firewall_meta(state.meta, cand.meta)
