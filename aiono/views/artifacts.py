@@ -25,7 +25,7 @@ from ..core.samplers import (
 )
 from ..core.types import ChannelContract, LatentState, Observation, sanitize_category_codes
 from ..core.utils import utils_extract_process_meta, utils_invalidate_oracle_meta
-from ..processes._scan import _autocast_device_type
+from ..processes._scan import _autocast_device_type, parallel_markov_chain
 from ._signal import views_propagate_firewall_meta
 from .base import View
 
@@ -475,6 +475,8 @@ class DiscretizationView(View):
         freeze_length: SamplerLike[int] = 0,
         duty_period: int = 0,
         duty_cycle: float = 1.0,
+        duty_mode: Literal["periodic", "jittered_periodic", "markov_renewal"] = "periodic",
+        duty_jitter_frac: float = 0.25,
     ) -> None:
         super().__init__()
         if mode not in SUPPORTED_QUANT_MODES:
@@ -491,6 +493,13 @@ class DiscretizationView(View):
             raise ValueError(f"duty_period must be non-negative, got {duty_period}.")
         if not (0.0 < duty_cycle <= 1.0):
             raise ValueError(f"duty_cycle must lie in (0, 1], got {duty_cycle}.")
+        if duty_mode not in ("periodic", "jittered_periodic", "markov_renewal"):
+            raise ValueError(
+                f"Unsupported duty_mode {duty_mode!r}; "
+                "allowed=('periodic', 'jittered_periodic', 'markov_renewal')."
+            )
+        if not (0.0 <= float(duty_jitter_frac) < 1.0):
+            raise ValueError(f"duty_jitter_frac must lie in [0, 1), got {duty_jitter_frac}.")
 
         self.num_levels_sampler = sampler_from_value(num_levels, name="num_levels")
         self.staircase_stride_sampler = sampler_from_value(staircase_stride, name="staircase_stride")
@@ -507,6 +516,8 @@ class DiscretizationView(View):
         self.quantile_scale = float(quantile_scale)
         self.duty_period = duty_period
         self.duty_cycle = float(duty_cycle)
+        self.duty_mode = duty_mode
+        self.duty_jitter_frac = float(duty_jitter_frac)
 
     def _quantize_values(
         self,
@@ -757,10 +768,50 @@ class DiscretizationView(View):
                     else freeze_obs
                 )
 
-        # Causal periodic duty-cycle gating (exempt categorical channels so zeroing never creates code 0).
+        # Causal duty-cycle gating (exempt categorical channels so zeroing never creates code 0).
         if self.duty_period > 0:
-            on_len = max(1, int(round(self.duty_cycle * self.duty_period)))
-            active = (time_idx % self.duty_period) < on_len  # [1, 1, L]
+            if self.duty_cycle >= 1.0:
+                active = torch.ones((batch_size, channels, seq_len), dtype=torch.bool, device=device)
+            elif self.duty_mode == "periodic":
+                on_len = max(1, int(round(self.duty_cycle * self.duty_period)))
+                active = (time_idx % self.duty_period) < on_len  # [1, 1, L]
+            elif self.duty_mode == "jittered_periodic":
+                min_cycle = max(2, int(math.floor(self.duty_period * (1.0 - self.duty_jitter_frac))))
+                max_cycle = max(min_cycle, int(math.ceil(self.duty_period * (1.0 + self.duty_jitter_frac))))
+                num_cycles = math.ceil(seq_len / min_cycle) + 2
+                c_lens = torch.randint(
+                    min_cycle,
+                    max_cycle + 1,
+                    (batch_size, channels, num_cycles),
+                    generator=generator,
+                    device=device,
+                    dtype=torch.int64,
+                )  # [B, C, Nc]
+                c_ends = torch.cumsum(c_lens, dim=-1)  # [B, C, Nc]
+                c_starts = c_ends - c_lens  # [B, C, Nc]
+                c_on = torch.round(self.duty_cycle * c_lens.to(dtype=torch.float32)).to(
+                    dtype=torch.int64
+                ).clamp(min=1)
+                t_exp = time_idx.expand(batch_size, channels, seq_len).contiguous()
+                c_id = torch.searchsorted(c_ends, t_exp, right=True).clamp(max=num_cycles - 1)
+                my_start = torch.gather(c_starts, dim=-1, index=c_id)
+                my_on = torch.gather(c_on, dim=-1, index=c_id)
+                active = (t_exp - my_start) < my_on  # [B, C, L]
+            else:
+                mean_on = max(1.0, self.duty_cycle * float(self.duty_period))
+                mean_off = max(1.0, (1.0 - self.duty_cycle) * float(self.duty_period))
+                stay_on = max(0.0, min(1.0, 1.0 - 1.0 / mean_on))
+                stay_off = max(0.0, min(1.0, 1.0 - 1.0 / mean_off))
+                trans = torch.tensor(
+                    [[stay_off, 1.0 - stay_off], [1.0 - stay_on, stay_on]],
+                    dtype=torch.float32,
+                    device=device,
+                )[None, None, :, :].expand(batch_size, channels, 2, 2)
+                init_s = (
+                    torch.rand((batch_size, channels), generator=generator, device=device)
+                    < self.duty_cycle
+                ).to(dtype=torch.int64)
+                active = parallel_markov_chain(trans, init_s, seq_len, rng=generator) == 1  # [B, C, L]
             if cat_exempt is not None:
                 active = active | cat_exempt
             if out_obs is not None:

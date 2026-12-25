@@ -219,6 +219,15 @@ from .views.trend import (
     SigmoidTrendView,
 )
 from .views.units import ClippingView, NormalizeView, UnitsAbsoluteView, UnitsPercentOfCapacityView
+from .views.v21_views import (
+    CausalTimeWarpView,
+    CovariateDropoutView,
+    LeadingHistoryPadView,
+    ObservationLinkView,
+    PatchMaskingView,
+    PrefixCensorAmpModView,
+    RandomCausalFilterView,
+)
 from .views.sampling import SamplingAggregationView
 from .views.missingness import MissingnessView
 from .views.base import View, ViewChain
@@ -250,6 +259,7 @@ __all__ = [
     "CategoricalSampler",
     "CausalKernelCouplingNode",
     "CausalLaggedSCMNode",
+    "CausalTimeWarpView",
     "ChannelContract",
     "ChirpView",
     "ChoiceSampler",
@@ -263,6 +273,7 @@ __all__ = [
     "CorrelatedDropoutView",
     "CounterResetNode",
     "CovariateDriversNode",
+    "CovariateDropoutView",
     "CovariateEffectsNode",
     "CovariateForecastNode",
     "CurriculumProcess",
@@ -312,6 +323,7 @@ __all__ = [
     "JumpDiffusionNode",
     "KernelConvView",
     "LaplaceNoiseView",
+    "LeadingHistoryPadView",
     "LinearFactorCouplingNode",
     "LinearTrendView",
     "LinkedDriversNode",
@@ -330,10 +342,13 @@ __all__ = [
     "PostCouplingRolePlanner",
     "NormalizeView",
     "Observation",
+    "ObservationLinkView",
+    "PatchMaskingView",
     "PrefetchedShardBatch",
     "PrefetchedShardTensor",
     "PersistentSampleHoldView",
     "PiecewiseLinearTrendView",
+    "PrefixCensorAmpModView",
     "Process",
     "ProcessChain",
     "ProcessGraph",
@@ -343,6 +358,7 @@ __all__ = [
     "QuadraticTrendView",
     "QUEUE_OBSERVABLES",
     "RandIntSampler",
+    "RandomCausalFilterView",
     "RandomWalkNoiseView",
     "RegimeCouplingNode",
     "RegimeOUNode",

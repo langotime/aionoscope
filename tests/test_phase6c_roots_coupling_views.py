@@ -929,3 +929,260 @@ def test_covariate_effects_multi_effect_and_target_forecast_proxy() -> None:
                 CovariateEffectsNode(history_len=32, max_lag=8, target_forecast_proxy_prob=1.0),
             ],
         )(batch_size=2, device=torch.device("cpu"), rng=torch.Generator().manual_seed(113))
+
+
+# ---------------------------------------------------------------------------
+# Commit 4: Observation, Missingness, Link & Causal Augmentation Views
+# ---------------------------------------------------------------------------
+
+
+def _make_dense_obs(batch_size: int = 4, channels: int = 3, seq_len: int = 128, *, origin: int = 64, seed: int = 201):
+    from aiono.core.types import ChannelContract, Observation
+
+    gen = torch.Generator().manual_seed(seed)
+    x = torch.randn((batch_size, channels, seq_len), generator=gen)
+    tgt_m = torch.zeros((batch_size, channels), dtype=torch.bool)
+    tgt_m[:, 0] = True
+    contract = ChannelContract._construct_unchecked(
+        channel_mask=torch.ones((batch_size, channels), dtype=torch.bool),
+        target_mask=tgt_m,
+        known_future_mask=torch.zeros((batch_size, channels), dtype=torch.bool),
+        is_binary=torch.zeros((batch_size, channels), dtype=torch.bool),
+        obs_mask=torch.ones((batch_size, channels, seq_len), dtype=torch.bool),
+        origin=torch.full((batch_size,), origin, dtype=torch.int64),
+        future_cutoff=torch.full((batch_size, channels), origin, dtype=torch.int64),
+        is_categorical=torch.zeros((batch_size, channels), dtype=torch.bool),
+    )
+    return Observation(
+        x=x,
+        y={"channel_roles": torch.tensor([[-1, 0, 4]] * batch_size, dtype=torch.int64)},
+        meta={"process": {"calendar_timeline": {"days_since_epoch": torch.zeros((batch_size, seq_len), dtype=torch.int64)}}},
+        contract=contract,
+    )
+
+
+def test_commit4_discretization_legacy_golden_and_new_duty_modes() -> None:
+    from aiono.core.types import LatentState
+    from aiono.views import DenseLatentView, DiscretizationView
+    from tests.test_causality_harness import assert_causal_operator
+
+    st_gp = SpectralGPNode(seq_len=128, history_len=0, channels=3)(
+        _empty_state(4), rng=torch.Generator().manual_seed(107)
+    )
+    ls = LatentState(
+        centers=torch.zeros(4, 1),
+        latent=st_gp.data["latent"],
+        events=None,
+        y={},
+        meta={},
+        contract=st_gp.data["channel_contract"],
+    )
+    obs = DenseLatentView()(ls)
+    obs_d = DiscretizationView(
+        duty_period=16, duty_cycle=0.5, freeze_prob=0.5, freeze_length=4, staircase_stride=2
+    )(obs, rng=torch.Generator().manual_seed(108))
+    assert _tensor_digest(obs_d.x) == "70ec2c2f48fffe67"
+
+    # Categorical exemption & causality across new duty modes
+    cat_mask = torch.zeros((4, 3), dtype=torch.bool)
+    cat_mask[:, 2] = True
+    tgt_mask = obs.contract.target_mask.clone()
+    tgt_mask[:, 2] = False
+    obs_cat = obs.with_updates(
+        contract=obs.contract.replace(is_categorical=cat_mask, target_mask=tgt_mask)
+    )
+    for dmode in ("jittered_periodic", "markov_renewal"):
+        dv = DiscretizationView(duty_period=12, duty_cycle=0.5, duty_mode=dmode)
+        out = dv(obs_cat, rng=torch.Generator().manual_seed(202))
+        assert torch.equal(out.x[:, 2, :], obs_cat.x[:, 2, :])
+        assert bool(out.contract.obs_mask[:, :2, :].all().item())  # off-periods are observed zeros
+        assert (out.x[:, :2, :] == 0.0).any()
+        assert_causal_operator(
+            lambda x, r, _dv=dv: _dv(
+                obs_cat.with_updates(x=x), rng=r
+            ).x,
+            obs_cat.x,
+            origins=(48, 80),
+            seed=203,
+        )
+
+    # duty_cycle == 1.0 leaves values untouched by duty gating
+    dv_full = DiscretizationView(duty_period=12, duty_cycle=1.0, duty_mode="markov_renewal")
+    dv_none = DiscretizationView(duty_period=0, duty_cycle=1.0, duty_mode="periodic")
+    assert torch.equal(
+        dv_full(obs, rng=torch.Generator().manual_seed(204)).x,
+        dv_none(obs, rng=torch.Generator().manual_seed(204)).x,
+    )
+
+
+def test_commit4_views_bit_exact_causality() -> None:
+    from aiono.views import (
+        CausalTimeWarpView,
+        ObservationLinkView,
+        PrefixCensorAmpModView,
+        RandomCausalFilterView,
+    )
+    from tests.test_causality_harness import assert_causal_operator
+
+    obs = _make_dense_obs(batch_size=3, channels=4, seq_len=128, origin=64)
+
+    # 1. ObservationLinkView multi-row/multi-channel Poisson + NegBin (ZERO RNG-mediated future leak!)
+    olv = ObservationLinkView(
+        boxcox_prob=1.0,
+        boxcox_lambda_range=(0.0, 0.5),
+        mult_noise_prob=0.0,
+        unit_scale_prob=0.0,
+        count_obs_prob=1.0,
+        negbin_prob=0.5,
+        max_rate=32.0,
+    )
+    out_olv = olv(obs, rng=torch.Generator().manual_seed(210))
+    assert out_olv.alignment_token != obs.alignment_token
+    assert torch.equal(out_olv.x, torch.round(out_olv.x))  # exact integer counts
+    assert (out_olv.x >= 0.0).all()
+    assert_causal_operator(
+        lambda x, r: olv(obs.with_updates(x=x), rng=r).x,
+        obs.x,
+        origins=(32, 64, 96),
+        seed=211,
+    )
+
+    # Also test boxcox near lambda=0
+    olv_bc = ObservationLinkView(boxcox_prob=1.0, boxcox_lambda_range=(0.0, 0.0))
+    out_bc = olv_bc(obs.with_updates(x=torch.full_like(obs.x, 2.0)), rng=torch.Generator().manual_seed(212))
+    assert torch.allclose(out_bc.x, torch.full_like(out_bc.x, math.exp(2.0)), atol=1e-4)
+
+    # 2. CausalTimeWarpView: exact identity at min_speed=1.0, zero leak at t=0, recursive calendar strip
+    ctw_id = CausalTimeWarpView(warp_prob=1.0, min_speed=1.0, max_lag=16.0)
+    out_id = ctw_id(obs, rng=torch.Generator().manual_seed(213))
+    assert torch.equal(out_id.x, obs.x)
+
+    ctw = CausalTimeWarpView(warp_prob=1.0, min_speed=0.5, max_lag=24.0)
+    out_ctw = ctw(obs, rng=torch.Generator().manual_seed(214))
+    assert out_ctw.alignment_token != obs.alignment_token
+    assert "calendar_timeline" not in out_ctw.meta["process"]
+    assert "calendar_timeline" in obs.meta["process"]  # input never mutated in place
+    assert torch.equal(out_ctw.x[:, :, 0], obs.x[:, :, 0])  # tau[0] == 0.0 exact!
+    assert_causal_operator(
+        lambda x, r: ctw(obs.with_updates(x=x), rng=r).x,
+        obs.x,
+        origins=(32, 64, 96),
+        seed=215,
+    )
+
+    # 3. PrefixCensorAmpModView causal_expanding vs origin_prefix firewall flag
+    pc_causal = PrefixCensorAmpModView(
+        censor_prob=1.0, floor_mode="causal_expanding", amp_mod_prob=1.0
+    )
+    out_pc = pc_causal(obs, rng=torch.Generator().manual_seed(216))
+    assert out_pc.meta.get("firewall_has_origin_fitted_transform") is not True
+    assert_causal_operator(
+        lambda x, r: pc_causal(obs.with_updates(x=x), rng=r).x,
+        obs.x,
+        origins=(32, 64, 96),
+        seed=217,
+    )
+    pc_ori = PrefixCensorAmpModView(censor_prob=1.0, floor_mode="origin_prefix")
+    out_ori = pc_ori(obs, rng=torch.Generator().manual_seed(218))
+    assert out_ori.meta.get("firewall_has_origin_fitted_transform") is True
+
+    # 4. RandomCausalFilterView
+    rcf = RandomCausalFilterView(filter_prob=1.0, max_taps=16)
+    out_rcf = rcf(obs, rng=torch.Generator().manual_seed(219))
+    assert out_rcf.alignment_token != obs.alignment_token
+    assert_causal_operator(
+        lambda x, r: rcf(obs.with_updates(x=x), rng=r).x,
+        obs.x,
+        origins=(32, 64, 96),
+        seed=220,
+    )
+    # Single NaN inside damped_cumsum does not poison future obs_mask or values
+    obs_nan = obs.with_updates(
+        x=obs.x.clone(),
+        contract=obs.contract.replace(obs_mask=obs.contract.obs_mask.clone()),
+    )
+    obs_nan.x[:, :, 20] = float("nan")
+    obs_nan.contract.obs_mask[:, :, 20] = False
+    out_dcs = RandomCausalFilterView(filter_prob=1.0, modes=("damped_cumsum",))(
+        obs_nan, rng=torch.Generator().manual_seed(221)
+    )
+    assert torch.isfinite(out_dcs.x[:, :, 21:]).all()
+    assert bool(out_dcs.contract.obs_mask[:, :, 21:].all().item())
+
+
+def test_commit4_pad_dropout_patch_and_firewall_propagation() -> None:
+    from aiono.core.grouped_adapter import extract_grouped_supervision, to_grouped_forecast_batch
+    from aiono.core.types import ModelInput
+    from aiono.views import (
+        CovariateDropoutView,
+        LeadingHistoryPadView,
+        PatchMaskingView,
+        PrefixCensorAmpModView,
+    )
+
+    obs = _make_dense_obs(batch_size=4, channels=3, seq_len=128, origin=64)
+
+    # LeadingHistoryPadView guarantees min_history_len observed steps remain before origin
+    pad_v = LeadingHistoryPadView(pad_prob=1.0, max_pad_frac=0.8, min_history_len=16, fill_mode="nan")
+    out_pad = pad_v(obs, rng=torch.Generator().manual_seed(230))
+    assert out_pad.alignment_token == obs.alignment_token
+    for b in range(4):
+        pl = int(out_pad.meta["samples"]["pad_len"][b].item())
+        assert pl <= 48
+        assert int(out_pad.contract.obs_mask[b, 0, :64].sum().item()) >= 16
+
+    # PatchMaskingView anchored at origin[b], scope='history' leaves future supervision untouched
+    pm_v = PatchMaskingView(mask_prob=1.0, patch_size=32, scope="history", fill_mode="nan")
+    out_pm = pm_v(obs, rng=torch.Generator().manual_seed(231))
+    assert out_pm.alignment_token == obs.alignment_token
+    assert bool(out_pm.contract.obs_mask[:, :, 64:].all().item())
+    assert not bool(out_pm.contract.obs_mask[:, :, :64].any().item())
+
+    # CovariateDropoutView never drops active targets, zeroes cutoff/roles, propagates sticky firewall
+    obs_nf = PrefixCensorAmpModView(censor_prob=1.0, floor_mode="origin_prefix")(
+        obs, rng=torch.Generator().manual_seed(232)
+    )
+    cd_v = CovariateDropoutView(p_drop_all=1.0)
+    out_cd = cd_v(obs_nf, rng=torch.Generator().manual_seed(233))
+    assert out_cd.alignment_token != obs_nf.alignment_token
+    assert bool(out_cd.contract.channel_mask[:, 0].all().item())
+    assert not bool(out_cd.contract.channel_mask[:, 1:].any().item())
+    assert bool((out_cd.contract.future_cutoff[:, 1:] == 0).all().item())
+    assert bool((out_cd.y["channel_roles"][:, 1:] == -1).all().item())
+    assert out_cd.meta.get("firewall_has_origin_fitted_transform") is True
+    with pytest.raises(ValueError, match="require_streaming=True"):
+        ModelInput.from_observation(out_cd, mask_unavailable=True, require_streaming=True)
+
+    # Grouped forecast batch + supervision round-trip with streaming=True on causal views
+    obs_clean = _make_dense_obs(batch_size=4, channels=3, seq_len=128, origin=64)
+    out_stream = PatchMaskingView(mask_prob=0.5, patch_size=32, scope="history")(
+        LeadingHistoryPadView(pad_prob=0.5, min_history_len=8)(
+            obs_clean, rng=torch.Generator().manual_seed(234)
+        ),
+        rng=torch.Generator().manual_seed(235),
+    )
+    mi_stream = ModelInput.from_observation(
+        out_stream, mask_unavailable=True, require_streaming=True
+    )
+    gfb = to_grouped_forecast_batch(
+        mi_stream, context_len=64, horizon=32, norm_scope="none", streaming=True
+    )
+    sup = extract_grouped_supervision(out_stream, gfb)
+    assert sup.target_future.shape[0] == int(gfb.target_mask.sum().item())
+    assert sup.target_future.shape[1] == 32
+
+    # EventStreamView input rejected consistently across all Commit 4 views
+    from aiono.views import ObservationLinkView, RandomCausalFilterView, CausalTimeWarpView
+
+    ev_obs = obs.with_updates(meta={"view": "EventStreamView", "mask": torch.ones((4, 3), dtype=torch.bool)})
+    for v in (
+        LeadingHistoryPadView(),
+        CovariateDropoutView(),
+        PatchMaskingView(),
+        ObservationLinkView(),
+        PrefixCensorAmpModView(),
+        CausalTimeWarpView(),
+        RandomCausalFilterView(),
+    ):
+        with pytest.raises(TypeError, match="EventStreamView"):
+            v(ev_obs, rng=torch.Generator().manual_seed(236))
