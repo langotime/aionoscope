@@ -464,3 +464,44 @@ def test_optional_adapters_import_errors_and_mocks(
     eval_data = json.loads(eval_path.read_text(encoding="utf-8"))
     assert eval_data["saw_text"] is True
     assert len(eval_data["expressions"]) == 4
+
+
+def test_gp_bank_clipped_frac_exact_on_tiny_and_zero_scale() -> None:
+    import math
+
+    from aiono.offline.gp_bank import _adaptive_circulant_eigvals
+
+    # Matches Lean non_psd_circulant_counterexample r(k) = (4/5)^(k^2) scaled by 1e-18 (tot_mass << 1e-15).
+    ls = 1.0 / math.sqrt(-2.0 * math.log(0.8))
+    scale = 1e-18
+    _, m_len, clipped_frac = _adaptive_circulant_eigvals(
+        [("rbf", ls, 1.0, 1.0, scale)],
+        "sum",
+        total_len=2,
+        nugget=0.0,
+        clip_tol=1.0,
+        max_pad_factor=2,
+        max_fft_len=4,
+        device=torch.device("cpu"),
+    )
+    assert m_len == 4
+    lam0 = (1.0 + 2.0 * 0.8 + 0.8**4) * scale
+    lam1 = (1.0 - 0.8**4) * scale
+    lam2 = (1.0 - 2.0 * 0.8 + 0.8**4) * scale
+    expected_frac = (-lam2) / (lam0 + 2.0 * lam1 + (-lam2))
+    assert (lam0 + 2.0 * lam1 + (-lam2)) < 1e-15
+    assert clipped_frac == pytest.approx(expected_frac, rel=1e-12, abs=1e-15)
+
+    # All-zero spectrum must yield exact 0.0 without NaN/ZeroDivisionError.
+    _, m_zero, zero_frac = _adaptive_circulant_eigvals(
+        [("rbf", ls, 1.0, 1.0, 0.0)],
+        "sum",
+        total_len=2,
+        nugget=0.0,
+        clip_tol=1.0,
+        max_pad_factor=2,
+        max_fft_len=4,
+        device=torch.device("cpu"),
+    )
+    assert m_zero == 4
+    assert zero_frac == 0.0

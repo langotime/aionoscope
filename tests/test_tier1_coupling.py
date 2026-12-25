@@ -727,3 +727,118 @@ def test_cointegration_root_and_preserve_residuals_stationarity() -> None:
     )
     assert bool(r_out.data["channel_contract"].obs_mask[0, 0, 5].item())
     assert not bool(r_out.data["channel_contract"].obs_mask[0, 0, 7].item())
+
+
+def test_linear_factor_coupling_dtypes_and_single_or_zero_active_channels() -> None:
+    device = torch.device("cpu")
+    mask = torch.tensor(
+        [
+            [True, True, False],   # active_count == 2 (coupled)
+            [True, False, False],  # active_count == 1 (binary + known_future pass-through)
+            [True, False, False],  # active_count == 1 (categorical + known_future pass-through)
+            [False, False, False], # active_count == 0 (pass-through)
+        ],
+        dtype=torch.bool,
+        device=device,
+    )
+    target_mask = torch.tensor(
+        [
+            [True, True, False],
+            [False, False, False],
+            [False, False, False],
+            [False, False, False],
+        ],
+        dtype=torch.bool,
+        device=device,
+    )
+    obs = torch.ones((4, 3, 24), dtype=torch.bool, device=device)
+    obs[1, 1, :] = False
+    is_bin = torch.tensor(
+        [[False, False, False], [True, False, False], [False, False, False], [False, False, False]],
+        device=device,
+    )
+    is_cat = torch.tensor(
+        [[False, False, False], [False, False, False], [True, False, False], [False, False, False]],
+        device=device,
+    )
+    known_fut = torch.tensor(
+        [[False, False, False], [True, False, False], [True, False, False], [False, False, False]],
+        device=device,
+    )
+    for dtype in (torch.float64, torch.float32, torch.bfloat16, torch.float16):
+        sig = torch.randn((4, 3, 24), generator=torch.Generator().manual_seed(17), dtype=dtype)
+        sig[1, 1, 0] = float("nan")  # masked inactive channel must not poison row 1 pass-through
+        contract = ChannelContract.default_univariate(4, 3, 24, device).replace(
+            channel_mask=mask.clone(),
+            target_mask=target_mask.clone(),
+            obs_mask=obs.clone(),
+            is_binary=is_bin.clone(),
+            is_categorical=is_cat.clone(),
+            known_future_mask=known_fut.clone(),
+        )
+        for mode in ("uniform", "dominant", "power_law", "dipole"):
+            node = LinearFactorCouplingNode(mode=mode, dipole_rank=3)
+            out_state = node(
+                ProcessState(
+                    batch_size=4,
+                    device=device,
+                    data={"latent": sig.clone(), "channel_contract": contract},
+                    y={},
+                    meta={},
+                ),
+                rng=torch.Generator(device=device).manual_seed(29),
+            )
+            out = out_state.data["latent"]
+            assert out.dtype == dtype
+            assert torch.isfinite(out[0]).all()
+            assert torch.equal(out[0, 2, :], torch.zeros_like(out[0, 2, :]))
+            # active_count <= 1 rows pass through bit-unchanged (including NaN on masked channel).
+            torch.testing.assert_close(out[1:], sig[1:], rtol=0.0, atol=0.0, equal_nan=True)
+            out_contract = out_state.data["channel_contract"]
+            out_contract.validate_for_signal(out, name=f"LinearFactorCouplingNode[{mode},{dtype}]")
+            assert torch.equal(out_contract.channel_mask[1:], contract.channel_mask[1:])
+            assert torch.equal(out_contract.obs_mask[1:], contract.obs_mask[1:])
+            assert torch.equal(out_contract.is_binary[1:], contract.is_binary[1:])
+            assert torch.equal(out_contract.is_categorical[1:], contract.is_categorical[1:])
+            assert torch.equal(out_contract.known_future_mask[1:], contract.known_future_mask[1:])
+            if dtype == torch.float64 and mode == "uniform":
+                in_e = sig[0, :2, :].square().sum()
+                out_e = out[0, :2, :].square().sum()
+                torch.testing.assert_close(out_e, in_e, rtol=1e-12, atol=1e-12)
+
+    # float16 overflow clamp keeps coupled outputs finite instead of silently emitting inf.
+    big_fp16 = torch.full((2, 3, 8), 5e4, dtype=torch.float16, device=device)
+    big_out = LinearFactorCouplingNode(mode="uniform")(
+        ProcessState(batch_size=2, device=device, data={"latent": big_fp16}, y={}, meta={}),
+        rng=torch.Generator(device=device).manual_seed(53),
+    ).data["latent"]
+    assert big_out.dtype == torch.float16 and torch.isfinite(big_out).all()
+
+    # Integer input promotes to float32, and complex tensors fail fast for C=1 and C=3.
+    int_sig = torch.randint(-3, 4, (2, 3, 12), dtype=torch.int64, device=device)
+    int_out = LinearFactorCouplingNode(mode="uniform")(
+        ProcessState(batch_size=2, device=device, data={"latent": int_sig}, y={}, meta={}),
+        rng=torch.Generator(device=device).manual_seed(59),
+    ).data["latent"]
+    assert int_out.dtype == torch.float32 and torch.isfinite(int_out).all()
+    for ch in (1, 3):
+        for c_dtype in (torch.complex64, torch.complex128):
+            c_sig = torch.full((2, ch, 8), 1j, dtype=c_dtype, device=device)
+            with pytest.raises(ValueError, match="real-valued"):
+                LinearFactorCouplingNode(mode="uniform")(
+                    ProcessState(batch_size=2, device=device, data={"latent": c_sig}, y={}, meta={}),
+                    rng=torch.Generator(device=device).manual_seed(61),
+                )
+
+    # C == 2 with active_count == 1 and dipole_rank > C.
+    mask_2 = torch.tensor([[True, False], [True, True]], dtype=torch.bool, device=device)
+    sig_2 = torch.randn((2, 2, 16), generator=torch.Generator().manual_seed(31), dtype=torch.float64)
+    c_2 = ChannelContract.default_univariate(2, 2, 16, device).replace(
+        channel_mask=mask_2.clone(), target_mask=mask_2.clone()
+    )
+    out_2 = LinearFactorCouplingNode(mode="dipole", dipole_rank=3)(
+        ProcessState(batch_size=2, device=device, data={"latent": sig_2.clone(), "channel_contract": c_2}, y={}, meta={}),
+        rng=torch.Generator(device=device).manual_seed(37),
+    ).data["latent"]
+    assert out_2.dtype == torch.float64 and torch.isfinite(out_2).all()
+    torch.testing.assert_close(out_2[0], sig_2[0], rtol=0.0, atol=0.0)

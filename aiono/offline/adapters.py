@@ -537,6 +537,10 @@ def evaluate_varx_oracle_forecast(
             f"series must be a 2-D Tensor [C, T], got {type(series).__name__} "
             f"with shape {getattr(series, 'shape', None)}."
         )
+    if series.is_complex() or series.dtype == torch.bool:
+        raise ValueError(
+            f"series must be a real numeric (floating or integer) tensor, got dtype {series.dtype}."
+        )
     if not bool(torch.isfinite(series).all().item()):
         raise ValueError("series contains non-finite (NaN/Inf) values.")
     if isinstance(horizon, bool) or not isinstance(horizon, int) or horizon < 1:

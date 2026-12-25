@@ -29,7 +29,7 @@ noncomputable def periodicKernel (l p τ : ℝ) : ℝ :=
 
 /-- Exact Jacobi–Anger exponent identity: with `z = 1 / l^2` (`l ≠ 0`),
 `exp(-2 sin^2(π τ / p) / l^2) = exp(-z) * exp(z cos(2 π τ / p))`.
-Note: in Python (`gp_bank.py:218, 939`) the supported domain is `p > 0` and `l > 0`;
+Note: in Python (`gp_bank.py:161, 230, 974–976`) the supported domain is `p > 0` and `l > 0`;
 Lean's totalized division `x / 0 = 0` makes `p = 0` degenerate to `1 = 1`. -/
 theorem periodicKernel_eq_exp_cos {l : ℝ} (hl : l ≠ 0) (p τ : ℝ) :
     let z := 1 / l ^ 2

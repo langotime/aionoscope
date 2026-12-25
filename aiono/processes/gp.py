@@ -59,7 +59,7 @@ class SpectralGPNode(ProcessNode):
     """Generate ``[B, C, H + L]`` Gaussian Process samples via batched 7-smooth FFT.
 
     Covers RBF, Matérn (``nu in {0.5, 1.5, 2.5}``), random-phase Periodic
-    harmonics, exact Davies-Harte fGn/fBm (``H in (0.1, 0.9)``), opt-in
+    harmonics, exact Davies-Harte fGn/fBm (``H in [0.1, 0.9]``), opt-in
     circulant-embedding Rational Quadratic (``"rq"``, using PSD eigenvalue
     clamping renormalized to exact unit marginal variance whenever negative
     eigenvalues occur, e.g. large ``ell`` relative to ``T`` or the 16,384
@@ -150,7 +150,7 @@ class SpectralGPNode(ProcessNode):
         hurst_low, hurst_high = validate_range(hurst_range, name="hurst_range", positive=True)
         if not (0.1 <= hurst_low and hurst_high <= 0.9):
             raise ValueError(
-                f"hurst_range must stay strictly inside [0.1, 0.9], got {hurst_range}."
+                f"hurst_range must lie inside [0.1, 0.9], got {hurst_range}."
             )
 
         if lengthscale_range is not None and lengthscale_frac_range is not None:
@@ -195,9 +195,17 @@ class SpectralGPNode(ProcessNode):
         self.kernels = kernel_tuple
         self.lengthscale_range = resolved_ls
         self.period_range = resolved_p
-        self.periodic_smoothness_range = validate_range(
+        ps_lo, ps_hi = validate_range(
             periodic_smoothness_range, name="periodic_smoothness_range", positive=True
         )
+        ps_lo_f32 = float(torch.tensor(ps_lo, dtype=torch.float32).item())
+        ps_hi_f32 = float(torch.tensor(ps_hi, dtype=torch.float32).item())
+        if not (ps_lo_f32 > 0.0 and math.isfinite(ps_hi_f32)):
+            raise ValueError(
+                "periodic_smoothness_range must remain finite and strictly positive in float32, "
+                f"got {periodic_smoothness_range}."
+            )
+        self.periodic_smoothness_range = (ps_lo, ps_hi)
         self.num_harmonics = num_harmonics
         self.hurst_range = (hurst_low, hurst_high)
         self.alpha_range = validate_range(alpha_range, name="alpha_range", positive=True)
@@ -362,13 +370,14 @@ class SpectralGPNode(ProcessNode):
         channels: int | None = None,
     ) -> torch.Tensor:
         num_channels = self.channels if channels is None else channels
-        harmonics = torch.arange(
-            1, self.num_harmonics + 1, device=device, dtype=torch.float32
+        h_f64_1d = torch.arange(
+            1, self.num_harmonics + 1, device=device, dtype=torch.float64
         )  # [Nh]
-        weights = torch.exp(
-            -0.5 * (harmonics[None, None, :] / smoothness[:, :, None]) ** 2
-        ) / (harmonics[None, None, :] ** 2)  # [B, C, Nh]
-        weights = weights / weights.sum(dim=-1, keepdim=True).clamp(min=1e-12)  # [B, C, Nh]
+        s_f64 = smoothness.to(dtype=torch.float64)[:, :, None]  # [B, C, 1]
+        log_w = -0.5 * (h_f64_1d[None, None, :] / s_f64).square() - 2.0 * torch.log(
+            h_f64_1d[None, None, :]
+        )  # [B, C, Nh]
+        weights = torch.softmax(log_w, dim=-1).to(dtype=torch.float32)  # [B, C, Nh]
         stds = torch.sqrt(weights)  # [B, C, Nh]
 
         cos_coeffs = torch.randn(
@@ -386,9 +395,7 @@ class SpectralGPNode(ProcessNode):
 
         t_f64 = self.time_idx.to(device=device, dtype=torch.float64)[None, None, None, :]  # [1, 1, 1, H + L]
         p_f64 = periods.to(dtype=torch.float64)[:, :, None, None]  # [B, C, 1, 1]
-        h_f64 = torch.arange(
-            1, self.num_harmonics + 1, device=device, dtype=torch.float64
-        )[None, None, :, None]  # [1, 1, Nh, 1]
+        h_f64 = h_f64_1d[None, None, :, None]  # [1, 1, Nh, 1]
         frac = torch.remainder((t_f64 * h_f64) / p_f64, 1.0)  # [B, C, Nh, H + L]
         angles = (2.0 * math.pi * frac).to(dtype=torch.float32)  # [B, C, Nh, H + L]
         signal = (

@@ -446,7 +446,7 @@ theorem even_rfft_weighted_sum {p : ℕ} (hp : 0 < p) (g : ℕ → ℝ)
 
 /-- Weighted rFFT trace identity for even `m = 2 * p` (`p ≥ 1`):
 `λ_0 + 2 ∑_{k=1}^{p-1} λ_k + λ_p = m * c[0]`.
-(Matches `gp_bank.py:326–332`; `gp.py::_sample_rq_circulant` lines `451–455` apply the same
+(Matches `gp_bank.py:336–342`; `gp.py::_sample_rq_circulant` lines `451–455` apply the same
 `even_rfft_weighted_sum` weights to the **already-clamped** spectrum `max 0 λ_k`, yielding
 `posMass / m` for unit-variance renormalization rather than the unclipped trace `c[0]`.) -/
 theorem circEig_weighted_rfft_sum_even {p : ℕ} (hp : 0 < p) {c : Fin (2 * p) → ℝ}
@@ -747,8 +747,8 @@ theorem neg_mass_eq_clipped_frac_of_lt_half {m : ℕ} (hm : 0 < m) {c : Fin m �
   field_simp [htot_ne, hm_ne, hpn_ne]
 
 /-- Same identity without the redundant `f < 1/2` hypothesis (derived automatically from `r_0 > 0`).
-Runtime caveat: `gp_bank.py:331` clamps `tot_mass` below at `1e-15`, so Python's `clipped_frac`
-agrees with `f` precisely when `posMass + negMass ≥ 1e-15` (guaranteed if `m * r_0 ≥ 1e-15`). -/
+Zero-guard note: `gp_bank.py:341–342` uses exact `0.0 if tot_mass == 0.0 else neg_mass / tot_mass`
+(no `1e-15` clamp), matching Lean's division convention over all nonnegative scales. -/
 theorem neg_mass_eq_clipped_frac_formula {m : ℕ} (hm : 0 < m) {c : Fin m → ℝ}
     (hsym : IsCircSymm m hm c) (hr0 : 0 < c ⟨0, hm⟩) :
     let f := negMass m c / (posMass m c + negMass m c)
@@ -757,7 +757,7 @@ theorem neg_mass_eq_clipped_frac_formula {m : ℕ} (hm : 0 < m) {c : Fin m → �
 
 /-- Combined entrywise covariance error bound for an **unmodulated**, un-renormalized circulant
 embedding directly in terms of `f = negMass / (posMass + negMass)` (matching `gp_bank.py`'s
-`wood_chan` `clipped_frac` whenever `posMass + negMass ≥ 1e-15`; note that `_draw_from_circulant_eigvals`
+`wood_chan` `clipped_frac` with exact zero-guard; note that `_draw_from_circulant_eigvals`
 covariance equivalence in `float64` is verified numerically by `pytest`). -/
 theorem spectral_clipping_error_le_frac {m : ℕ} (hm : 0 < m) {c : Fin m → ℝ}
     (hsym : IsCircSymm m hm c) (hr0 : 0 < c ⟨0, hm⟩) (i j : Fin m) :

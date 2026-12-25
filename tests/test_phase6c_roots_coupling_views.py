@@ -58,7 +58,8 @@ def test_commit1_legacy_default_golden_parity() -> None:
     st_gpu = gp_u(_empty_state(6), rng=torch.Generator().manual_seed(101))
     is_mac_arm = sys.platform == "darwin" and platform.machine() == "arm64"
     if is_mac_arm:
-        assert _tensor_digest(st_gpu.data["latent"]) == "2a8909f388ff7b02"
+        # Updated for float64 log-space softmax periodic weights (max diff 2.38e-7 vs prior float32 exp).
+        assert _tensor_digest(st_gpu.data["latent"]) == "d9ec09a9acd8a579"
     st_gpu_r = gp_u(_empty_state(6), rng=torch.Generator().manual_seed(101))
     assert st_gpu.data["latent"].shape == (6, 4, 160)
     assert st_gpu.data["latent"].dtype == torch.float32
@@ -78,7 +79,8 @@ def test_commit1_legacy_default_golden_parity() -> None:
     gp_p = SpectralGPNode(seq_len=128, history_len=32, channels=4, pack_kernels=True)
     st_gpp = gp_p(_empty_state(6), rng=torch.Generator().manual_seed(101))
     if is_mac_arm:
-        assert _tensor_digest(st_gpp.data["latent"]) == "7bc31e1c8960ed4f"
+        # Updated for float64 log-space softmax periodic weights (max diff 1.19e-7 vs prior float32 exp).
+        assert _tensor_digest(st_gpp.data["latent"]) == "2077ec5bd599cfad"
     st_gpp_r = gp_p(_empty_state(6), rng=torch.Generator().manual_seed(101))
     assert st_gpp.data["latent"].shape == (6, 4, 160)
     assert torch.isfinite(st_gpp.data["latent"]).all()
@@ -664,7 +666,8 @@ def test_commit3_legacy_default_golden_parity() -> None:
     )
     ls_scm = g(batch_size=4, device=torch.device("cpu"), rng=torch.Generator().manual_seed(105))
     if is_mac_arm:
-        assert _tensor_digest(ls_scm.latent) == "c6c9f8e4066bb29b"
+        # Updated for float64 log-space softmax periodic weights (max diff 7.15e-7 vs prior float32 exp).
+        assert _tensor_digest(ls_scm.latent) == "626eec5f8c158b77"
         assert _tensor_digest(ls_scm.meta["causal_dag"]["adjacency"]) == "f667b3dabde4f22c"
     ls_scm_r = g(batch_size=4, device=torch.device("cpu"), rng=torch.Generator().manual_seed(105))
     assert ls_scm.latent.shape == (4, 4, 192)
@@ -691,7 +694,8 @@ def test_commit3_legacy_default_golden_parity() -> None:
     )
     ls_cov = g2(batch_size=4, device=torch.device("cpu"), rng=torch.Generator().manual_seed(106))
     if is_mac_arm:
-        assert _tensor_digest(ls_cov.latent) == "871adea3fa80a947"
+        # Updated for float64 log-space softmax periodic weights (max diff 1.19e-7 vs prior float32 exp).
+        assert _tensor_digest(ls_cov.latent) == "07e71b61aa52a1d4"
     ls_cov_r = g2(batch_size=4, device=torch.device("cpu"), rng=torch.Generator().manual_seed(106))
     assert ls_cov.latent.shape == (4, 7, 192)
     assert torch.isfinite(ls_cov.latent).all()

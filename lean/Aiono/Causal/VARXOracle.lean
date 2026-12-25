@@ -15,7 +15,7 @@ import Mathlib.Tactic.Ring
 
 /-! Multi-step VARX conditional-mean oracle recursion, crop-shift invariance, and
 algebraic `L²` Pythagorean MMSE optimality mirroring
-`aiono/offline/adapters.py::evaluate_varx_oracle_forecast` (lines 503–602).
+`aiono/offline/adapters.py::evaluate_varx_oracle_forecast` (lines 503–606).
 
 Following an algebraic inner-product-space projection style, conditional expectation given
 `𝒢 = σ(history, params, shared & future covariates through horizon)` is modeled as an
@@ -38,7 +38,7 @@ namespace Aiono.Causal
 `future_effects : [F, N, N]`, `past_effects : [H, N, N]`, `exog_persistence : ρ`).
 Note: Lean permits `p = 0`, `N = 0`, `horizon = 0`, and arbitrary real `ρ` as algebraic
 generalizations; Python additionally enforces `p ≥ 1`, `N ≥ 1`, `horizon ≥ 1`, and
-`0 ≤ ρ < 1` (`adapters.py:259-262, 294-303, 542-543`). -/
+`0 ≤ ρ < 1` (`adapters.py:259-262, 294-303, 546-547`). -/
 structure VARXParams (p N S F H : ℕ) where
   lagMatrices : Fin p → Matrix (Fin N) (Fin N) ℝ
   intercept : Fin N → ℝ
@@ -56,7 +56,7 @@ structure VARXData (N S F H : ℕ) where
   future : ℕ → Fin F → Fin N → ℝ
   past : ℕ → Fin H → Fin N → ℝ
 
-/-- Single-step forecast computation matching `adapters.py:589-597`:
+/-- Single-step forecast computation matching `adapters.py:593-601`:
 `intercept + B_shared *ᵥ shared[t] + ∑_{l < p} A_l *ᵥ state[-1 - l] +
  ∑_{j < F} B_fut[j] *ᵥ future[t, j] + ∑_{j < H} B_past[j] *ᵥ pastHat[j]`. -/
 def varxStep {p N S F H : ℕ} (params : VARXParams p N S F H)
@@ -78,7 +78,7 @@ theorem varxInitState_length {N : ℕ} (y : ℕ → Fin N → ℝ) (origin p : �
     (varxInitState y origin p).length = p := by
   simp [varxInitState]
 
-/-- Exact multi-step forecast loop matching `adapters.py:585-602`, decaying `pastHat` by
+/-- Exact multi-step forecast loop matching `adapters.py:589-606`, decaying `pastHat` by
 `params.persistence` *after* each forecast step so step `k` uses `ρ^k * past[origin - 1]`. -/
 def varxLoop {p N S F H : ℕ} (params : VARXParams p N S F H)
     (data : VARXData N S F H) (origin : ℕ) :

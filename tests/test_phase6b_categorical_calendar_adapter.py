@@ -755,7 +755,7 @@ def test_gregorian_calendar_math_known_dates_and_overflow_guard() -> None:
             )
             assert int(feats[0, 1, col].item()) == expected_bd
 
-    # int64 nanosecond overflow guard rejects dates past ~2261 or before ~1678.
+    # int64 nanosecond overflow guard rejects dates past 2262-04-10 or before 1677-09-23.
     with pytest.raises(ValueError, match="safe int64 nanosecond"):
         days_seconds_to_timestamps_ns(
             torch.tensor([[120_000]], dtype=torch.int64),
@@ -766,6 +766,56 @@ def test_gregorian_calendar_math_known_dates_and_overflow_guard() -> None:
             torch.tensor([[-120_000]], dtype=torch.int64),
             torch.tensor([[0]], dtype=torch.int64),
         )
+
+    # Arbitrary-precision year-range validation prevents silent int64 wrap on extreme years.
+    from aiono import CalendarProfileNode
+    from aiono.processes.calendar import _days_from_civil_int
+
+    for yr, mo, dy, expected in (
+        (1677, 9, 23, -106_750),
+        (1970, 1, 1, 0),
+        (2262, 4, 10, 106_750),
+    ):
+        assert _days_from_civil_int(yr, mo, dy) == expected
+        assert int(
+            days_from_civil(
+                torch.tensor(yr, dtype=torch.int64),
+                torch.tensor(mo, dtype=torch.int64),
+                torch.tensor(dy, dtype=torch.int64),
+            ).item()
+        ) == expected
+    ok_days, _, ok_ns, _ = sample_calendar_timeline(
+        4,
+        seq_len=4,
+        history_len=0,
+        freq="D",
+        start_year_range=(1678, 2261),
+        rng=torch.Generator().manual_seed(0),
+        device=torch.device("cpu"),
+    )
+    assert ok_days.shape == (4, 4) and ok_ns.dtype == torch.int64
+
+    for bad_range in (
+        (50505469855535079, 50505469855535079),
+        (-50505469855535079, -50505469855535079),
+        (-(10**30), 10**30),
+        (2000, 50505469855535079),
+        (1676, 1676),
+        (2263, 2263),
+    ):
+        with pytest.raises(ValueError, match="safe int64 nanosecond year bounds"):
+            CalendarProfileNode(seq_len=4, history_len=0, channels=1, start_year_range=bad_range)
+        for bad_freq in ("D", "W", "h", "ME", "QE"):
+            with pytest.raises(ValueError, match="safe int64 nanosecond year bounds"):
+                sample_calendar_timeline(
+                    2,
+                    seq_len=4,
+                    history_len=0,
+                    freq=bad_freq,
+                    start_year_range=bad_range,
+                    rng=torch.Generator().manual_seed(0),
+                    device=torch.device("cpu"),
+                )
 
 
 def test_calendar_profile_node_coupling_merge_crop_pool_and_guards() -> None:

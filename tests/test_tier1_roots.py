@@ -449,3 +449,42 @@ def test_spectral_gp_frac_ranges_and_additive_ets_per_channel_period_scan() -> N
     # Near-wrap test: frac_f64 = 1 - 2^-26 must clamp strictly below 1.0 in fp32.
     frac_near = torch.tensor(1.0 - 2.0**-26, dtype=torch.float64)
     assert float(frac_near.to(torch.float32).clamp(min=0.0, max=1.0 - 2.0**-24).item()) < 1.0
+
+
+def test_spectral_gp_periodic_small_smoothness_and_closed_hurst_bounds() -> None:
+    device = torch.device("cpu")
+    for pack_kernels in (False, True):
+        for smoothness in (0.05, 0.01):
+            node = SpectralGPNode(
+                seq_len=128,
+                history_len=0,
+                channels=1,
+                kernels=("periodic",),
+                periodic_smoothness_range=(smoothness, smoothness),
+                pack_kernels=pack_kernels,
+                linear_trend_prob=0.0,
+                quad_trend_prob=0.0,
+                white_noise_std_range=(0.0, 0.0),
+            )
+            state = ProcessState(batch_size=256, device=device, data={}, y={}, meta={})
+            out = node(state, rng=torch.Generator(device=device).manual_seed(123)).data["latent"]
+            assert torch.isfinite(out).all()
+            assert float(out.abs().max().item()) > 0.0
+            var = float(out.var().item())
+            assert 0.75 <= var <= 1.25, (
+                f"smoothness={smoothness} pack_kernels={pack_kernels} yielded degenerate var={var}"
+            )
+
+    # Smoothness bounds that underflow to 0 or overflow to inf in float32 fail fast.
+    for bad_smooth in ((1e-46, 1e-46), (1e-50, 0.5), (1.0, 1e40)):
+        with pytest.raises(ValueError, match="float32"):
+            SpectralGPNode(
+                seq_len=64, kernels=("periodic",), periodic_smoothness_range=bad_smooth
+            )
+
+    # Closed [0.1, 0.9] Hurst bounds accepted; strictly outside rejected.
+    SpectralGPNode(seq_len=64, kernels=("fgn",), hurst_range=(0.1, 0.9))
+    with pytest.raises(ValueError, match=r"lie inside \[0\.1, 0\.9\]"):
+        SpectralGPNode(seq_len=64, kernels=("fgn",), hurst_range=(0.09, 0.5))
+    with pytest.raises(ValueError, match=r"lie inside \[0\.1, 0\.9\]"):
+        SpectralGPNode(seq_len=64, kernels=("fgn",), hurst_range=(0.5, 0.91))
