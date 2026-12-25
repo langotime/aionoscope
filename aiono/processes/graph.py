@@ -289,6 +289,14 @@ def _assemble_indirect_specs_packed(
     return out
 
 
+def _has_mixed_consequence_init(dicts: list[dict[str, Any]]) -> bool:
+    for ck in ("consequence_lags", "consequence_weights"):
+        is_t = [isinstance(d.get(ck), torch.Tensor) for d in dicts]
+        if any(is_t) and not all(is_t):
+            return True
+    return False
+
+
 def _assemble_cov_meta_dict(
     out_key: str,
     entries: list[tuple[torch.Tensor, dict[str, Any]]],
@@ -308,6 +316,10 @@ def _assemble_cov_meta_dict(
     sigs = {_cov_meta_structural_sig(d) for d in dicts}
     if len(sigs) != 1:
         return None
+    if _has_mixed_consequence_init(dicts):
+        raise ValueError(
+            f"Cannot merge mixed initialized and deferred consequence metadata for '{out_key}'."
+        )
     first = dicts[0]
     merged: dict[str, Any] = {"out_key": out_key}
     has_fam_ids = all(isinstance(d.get("driver_family_ids"), torch.Tensor) and d["driver_family_ids"].ndim == 2 for d in dicts)
@@ -372,7 +384,7 @@ def _assemble_cov_meta_dict(
                                 inv_perm=inv_perm,
                             )
                 merged[field] = ib_out
-        elif field in ("indirect_max_lag", "consequence_max_lag") and all(
+        elif field in ("indirect_max_lag", "consequence_max_lag", "cat_max_classes") and all(
             isinstance(v, int) and not isinstance(v, bool) for v in vals
         ):
             merged[field] = max(int(v) for v in vals)
@@ -1560,14 +1572,20 @@ def _slice_meta_enabled(
         raw_map = meta.get(map_key)
         if isinstance(raw_map, dict):
             updated[map_key] = _isolate_sliced_value(raw_map, indices, batch_size)
-    # Slice prior anticipatory_target_mask tensors so multi-family packed effects align rows (M42b).
+    # Slice prior anticipatory_target_mask and partner_indices_by_row tensors so multi-family packed effects align rows (M42b / R18 L1).
     for ant_key in ("covariate_effects", "causal_dag"):
         raw_ant_d = meta.get(ant_key)
-        if isinstance(raw_ant_d, dict) and isinstance(raw_ant_d.get("anticipatory_target_mask"), torch.Tensor):
-            am = raw_ant_d["anticipatory_target_mask"]
-            if am.ndim >= 1 and am.shape[0] == batch_size:
-                idx = indices if am.device == indices.device else indices.to(device=am.device)
-                updated[ant_key] = {**raw_ant_d, "anticipatory_target_mask": am[idx]}
+        if isinstance(raw_ant_d, dict):
+            copied_ant: dict[str, Any] | None = None
+            for field_k in ("anticipatory_target_mask", "partner_indices_by_row"):
+                am = raw_ant_d.get(field_k)
+                if isinstance(am, torch.Tensor) and am.ndim >= 1 and am.shape[0] == batch_size:
+                    idx = indices if am.device == indices.device else indices.to(device=am.device)
+                    if copied_ant is None:
+                        copied_ant = dict(raw_ant_d)
+                    copied_ant[field_k] = am[idx]
+            if copied_ant is not None:
+                updated[ant_key] = copied_ant
     return updated
 
 
@@ -2302,10 +2320,11 @@ class Switch(ProcessOp):
                     merged_mask = updated_mask
                 merged_enabled[key] = merged_mask
 
-        # Propagate packed_mixture_keys so downstream PackedMixtureNodes detect key reuse.
+        # Propagate packed_mixture_keys only from active branches so downstream PackedMixtureNodes and
+        # recursive coupling discovery ignore zero-row unselected branches (R18 M2).
         parent_pm_keys = set(state.meta.get("packed_mixture_keys", []))
         propagated_pm_keys: set[str] = set()
-        for branch in all_branches:
+        for branch in active_branches:
             for pm_key in branch.meta.get("packed_mixture_keys", []):
                 if pm_key not in parent_pm_keys:
                     propagated_pm_keys.add(pm_key)
@@ -2316,15 +2335,15 @@ class Switch(ProcessOp):
                     target_pm.append(pm_key)
         for branch_idx, branch in enumerate(all_branches):
             branch_tag = "base" if branch_idx == 0 else f"case_{list(candidates.keys())[branch_idx - 1]}"
-            _merge_namespaced_meta_dict(
-                merged_meta=merged_meta,
-                parent_meta=state.meta,
-                branch_meta=branch.meta,
-                meta_key="packed_mixtures",
-                prefix=f"switch.{branch_tag}",
-                context=f"Switch ({branch_tag})",
-            )
             if id(branch) in active_branch_ids:
+                _merge_namespaced_meta_dict(
+                    merged_meta=merged_meta,
+                    parent_meta=state.meta,
+                    branch_meta=branch.meta,
+                    meta_key="packed_mixtures",
+                    prefix=f"switch.{branch_tag}",
+                    context=f"Switch ({branch_tag})",
+                )
                 for ck_key in branch.meta.get("_upstream_coupling_keys", []):
                     target_uck = merged_meta.setdefault("_upstream_coupling_keys", [])
                     if ck_key not in target_uck:
@@ -2508,13 +2527,23 @@ class Switch(ProcessOp):
                 fid_w = next(iter(fam_id_ws)) if can_merge_fids else 0
                 union_names, fid_remap = _build_family_vocab_union(present_br_fx) if can_merge_fids else ([], {})
                 asm_fids: torch.Tensor | None = None
-                if can_merge_fids and isinstance(base_fx_e, dict) and isinstance(base_fx_e.get("driver_family_ids"), torch.Tensor):
-                    if base_fx_e["driver_family_ids"].shape == (state.batch_size, fid_w):
-                        asm_fids = _remap_family_ids(
-                            base_fx_e["driver_family_ids"],
-                            tuple(base_fx_e.get("driver_family_names", ())),
-                            fid_remap,
-                        ).clone()
+                if can_merge_fids:
+                    init_fx_e = (
+                        base_fx_e
+                        if (
+                            isinstance(base_fx_e, dict)
+                            and isinstance(base_fx_e.get("driver_family_ids"), torch.Tensor)
+                            and base_fx_e["driver_family_ids"].shape == (state.batch_size, fid_w)
+                        )
+                        else present_br_fx[0]
+                    )
+                    if isinstance(init_fx_e, dict) and isinstance(init_fx_e.get("driver_family_ids"), torch.Tensor):
+                        if init_fx_e["driver_family_ids"].shape == (state.batch_size, fid_w):
+                            asm_fids = _remap_family_ids(
+                                init_fx_e["driver_family_ids"],
+                                tuple(init_fx_e.get("driver_family_names", ())),
+                                fid_remap,
+                            ).clone()
                 for case_id, candidate in candidates.items():
                     m_sw = masks[case_id]
                     cfx_m = candidate.meta.get("_effects_forecast_meta_by_key", {})
@@ -2679,9 +2708,8 @@ class Switch(ProcessOp):
                     if cov_mk == "_covariate_link_state_by_key" and any(
                         bool(d.get("__incompatible_roles__")) for d in present_cm
                     ):
-                        raise ValueError(
-                            f"Switch active branches have incompatible covariate structural role layouts for '{ck}'."
-                        )
+                        dst_cm_sw[ck] = {"__incompatible_roles__": True, "out_key": ck}
+                        continue
                     if len(present_cm) == 1 and len(active_branches) == 1:
                         out_cm = dict(present_cm[0])
                         out_cm["out_key"] = ck
@@ -2692,6 +2720,10 @@ class Switch(ProcessOp):
                         len(present_cm) == len(active_branches)
                         and len({_cov_meta_structural_sig(d) for d in present_cm}) == 1
                     ):
+                        if cov_mk == "_covariate_link_state_by_key" and _has_mixed_consequence_init(present_cm):
+                            raise ValueError(
+                                f"Switch active branches mix initialized and deferred consequence metadata for '{ck}'."
+                            )
                         first_cm = dict(present_cm[0])
                         first_cm["out_key"] = ck
                         has_f = all(isinstance(d.get("driver_family_ids"), torch.Tensor) and d["driver_family_ids"].ndim == 2 for d in present_cm)
@@ -2703,7 +2735,7 @@ class Switch(ProcessOp):
                             if field in ("out_key", "source_id", "driver_family_names"):
                                 continue
                             val0 = first_cm[field]
-                            if field in ("indirect_max_lag", "consequence_max_lag"):
+                            if field in ("indirect_max_lag", "consequence_max_lag", "cat_max_classes"):
                                 if all(
                                     isinstance(d.get(field), int) and not isinstance(d.get(field), bool)
                                     for d in present_cm
@@ -4146,13 +4178,8 @@ class PackedMixtureNode(ProcessOp):
                     cov_mk == "_covariate_link_state_by_key"
                     and any(bool(d.get("__incompatible_roles__")) for _, d in d_entries)
                 ):
-                    if all_families_ran_effects:
-                        dst_cm_pk[out_key] = {"__incompatible_roles__": True, "out_key": out_key}
-                        changed_cm = True
-                    else:
-                        raise ValueError(
-                            f"PackedMixtureNode active families have incompatible covariate structural role layouts for '{out_key}'."
-                        )
+                    dst_cm_pk[out_key] = {"__incompatible_roles__": True, "out_key": out_key}
+                    changed_cm = True
                 elif len(d_entries) == num_active_families and num_active_families > 0:
                     asm_cm = _assemble_cov_meta_dict(
                         out_key,

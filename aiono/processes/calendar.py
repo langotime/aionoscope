@@ -944,6 +944,18 @@ class CalendarCovariateMergeNode(ProcessNode):
             )
         num_cov = int(cov_x.shape[1])
 
+        ls_by_key_pre = state.meta.get("_covariate_link_state_by_key")
+        if (
+            isinstance(ls_by_key_pre, dict)
+            and self.covariate_key in ls_by_key_pre
+            and isinstance(ls_by_key_pre[self.covariate_key], dict)
+            and ls_by_key_pre[self.covariate_key].get("__incompatible_roles__")
+        ):
+            raise ValueError(
+                f"{self.node_name} cannot consume '{self.covariate_key}': active upstream branches "
+                "have incompatible covariate structural role layouts."
+            )
+
         merged_x = torch.cat([cov_x, cal_x.to(dtype=cov_x.dtype)], dim=1)  # [B, C_cov + C_cal, T]
         merged_c = ChannelContract._construct_unchecked(
             channel_mask=torch.cat([cov_c.channel_mask, cal_c.channel_mask], dim=1),
@@ -1076,16 +1088,17 @@ class CalendarCovariateMergeNode(ProcessNode):
 
         ls_by_key_raw = state.meta.get("_covariate_link_state_by_key")
         if (
-            self.link_state_key == "_covariate_link_state"
-            and isinstance(ls_by_key_raw, dict)
+            isinstance(ls_by_key_raw, dict)
             and self.covariate_key in ls_by_key_raw
+            and (
+                (
+                    isinstance(ls_by_key_raw[self.covariate_key], dict)
+                    and bool(ls_by_key_raw[self.covariate_key].get("_prefer_keyed_over_legacy"))
+                )
+                or self.link_state_key == "_covariate_link_state"
+            )
         ):
             cand_rl = ls_by_key_raw[self.covariate_key]
-            if isinstance(cand_rl, dict) and cand_rl.get("__incompatible_roles__"):
-                raise ValueError(
-                    f"{self.node_name} cannot consume '{self.covariate_key}': active upstream branches "
-                    "have incompatible covariate structural role layouts."
-                )
             raw_link = cand_rl if _cal_meta_valid(cand_rl, role_check=True) else None
         else:
             cand_rl = state.data.get(self.link_state_key)

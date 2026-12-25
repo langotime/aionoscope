@@ -2377,6 +2377,15 @@ class LinkedDriversNode(ProcessNode):
             "consequence_lags": conseq_lags,
             "consequence_weights": conseq_weights,
             "consequence_max_lag": self.consequence_lag_range[1],
+            "consequence_lag_bounds": (
+                torch.tensor(
+                    [self.consequence_lag_range[0], self.consequence_lag_range[1]],
+                    dtype=torch.int64,
+                    device=device,
+                )[None, :].expand(batch_size, 2).clone()
+                if self.consequence_indices
+                else None
+            ),
             "emit_role_label": self.emit_role_label,
         }
         state.data[self.link_state_key] = link_dict
@@ -3193,8 +3202,7 @@ class CovariateEffectsNode(ProcessNode):
         meta_ls_has_key = isinstance(ls_by_key, dict) and self.covariate_key in ls_by_key
         meta_ls_val = ls_by_key[self.covariate_key] if meta_ls_has_key else None
         if (
-            self.link_state_key == "_covariate_link_state"
-            and meta_ls_has_key
+            meta_ls_has_key
             and isinstance(meta_ls_val, dict)
             and meta_ls_val.get("__incompatible_roles__")
         ):
@@ -3203,15 +3211,13 @@ class CovariateEffectsNode(ProcessNode):
                 "have incompatible covariate structural role layouts."
             )
         if (
+            meta_ls_has_key
+            and isinstance(meta_ls_val, dict)
+            and bool(meta_ls_val.get("_prefer_keyed_over_legacy"))
+        ) or (
             self.link_state_key == "_covariate_link_state"
             and meta_ls_has_key
-            and (
-                meta_ls_val is None
-                or (
-                    isinstance(meta_ls_val, dict)
-                    and bool(meta_ls_val.get("_prefer_keyed_over_legacy"))
-                )
-            )
+            and meta_ls_val is None
         ):
             link_state: dict[str, Any] | None = meta_ls_val
         elif (
@@ -3229,7 +3235,7 @@ class CovariateEffectsNode(ProcessNode):
             )
         ):
             link_state = cand_ls
-        elif self.link_state_key == "_covariate_link_state" and meta_ls_has_key:
+        elif meta_ls_has_key:
             link_state = meta_ls_val
         elif (
             self.link_state_key == "_covariate_link_state"
@@ -3610,14 +3616,42 @@ class CovariateEffectsNode(ProcessNode):
 
         if conseq_indices and conseq_base is not None and (conseq_lags is None or conseq_weights is None):
             n_conseq = len(conseq_indices)
-            conseq_lags = torch.randint(
-                1,
-                max(2, conseq_max_lag + 1),
-                (batch_size, n_conseq, num_targets),
-                generator=rng,
-                device=device,
-                dtype=torch.int64,
-            )
+            c_bounds = link_state.get("consequence_lag_bounds") if isinstance(link_state, dict) else None
+            if isinstance(c_bounds, torch.Tensor) and c_bounds.shape == (batch_size, 2):
+                lo_b = c_bounds[:, 0].to(device=device, dtype=torch.int64)
+                hi_b = c_bounds[:, 1].to(device=device, dtype=torch.int64)
+                if bool((lo_b == lo_b[0]).all().item() and (hi_b == hi_b[0]).all().item()):
+                    lo0 = int(lo_b[0].item())
+                    hi0 = int(hi_b[0].item())
+                    conseq_lags = torch.randint(
+                        lo0,
+                        max(lo0 + 1, hi0 + 1),
+                        (batch_size, n_conseq, num_targets),
+                        generator=rng,
+                        device=device,
+                        dtype=torch.int64,
+                    )
+                else:
+                    span_b = (hi_b - lo_b + 1).clamp(min=1)
+                    u_c = torch.rand(
+                        (batch_size, n_conseq, num_targets),
+                        generator=rng,
+                        device=device,
+                        dtype=torch.float64,
+                    )
+                    raw_c = lo_b[:, None, None] + torch.floor(
+                        u_c * span_b[:, None, None].to(torch.float64)
+                    ).to(torch.int64)
+                    conseq_lags = torch.minimum(torch.maximum(raw_c, lo_b[:, None, None]), hi_b[:, None, None])
+            else:
+                conseq_lags = torch.randint(
+                    1,
+                    max(2, conseq_max_lag + 1),
+                    (batch_size, n_conseq, num_targets),
+                    generator=rng,
+                    device=device,
+                    dtype=torch.int64,
+                )
             c_mag = sample_uniform_range(
                 (0.5, 1.0), (batch_size, n_conseq, num_targets), rng=rng, device=device
             )
@@ -4456,7 +4490,7 @@ class CovariateEffectsNode(ProcessNode):
             )
             inherited_noised = cov_ev_mask if inherited_noised is None else (inherited_noised | cov_ev_mask)
         full_always_exempt: torch.Tensor | None = None
-        if not cov_exact_evicted and isinstance(cal_exempt_work, torch.Tensor):
+        if isinstance(cal_exempt_work, torch.Tensor):
             if cal_exempt_work.shape != (batch_size, num_cov):
                 if cal_ex_from_key_map:
                     raise ValueError(
