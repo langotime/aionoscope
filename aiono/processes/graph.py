@@ -2197,6 +2197,7 @@ class PackedMixtureNode(ProcessOp):
                 preloaded_shards=sub_preloaded,
             )
 
+            sub_effects_before = sub_meta.get("covariate_effects")
             candidate = self.families[family_name](sub_state, rng=family_rng)
 
             if self.validate_branch_isolation:
@@ -2261,7 +2262,7 @@ class PackedMixtureNode(ProcessOp):
                         )
 
             family_ran_effects = ("covariate_effects" in candidate.meta) and (
-                candidate.meta["covariate_effects"] is not state.meta.get("covariate_effects")
+                candidate.meta["covariate_effects"] is not sub_effects_before
             )
             if not family_ran_effects:
                 all_families_ran_effects = False

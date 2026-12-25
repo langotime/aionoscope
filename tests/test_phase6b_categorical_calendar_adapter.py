@@ -1905,7 +1905,13 @@ def test_round3_review_regressions_custom_keys_mixed_splits_and_missing_roles_me
         PackedMixtureNode(
             families={"l": fam_cov_as_latent}, output_keys={"latent", "channel_contract"}, history_len=24
         )(
-            ProcessState(batch_size=4, device=torch.device("cpu"), data={}, y={}, meta={"_rng_owned_by_graph": True}),
+            ProcessState(
+                batch_size=4,
+                device=torch.device("cpu"),
+                data={},
+                y={},
+                meta={"_rng_owned_by_graph": True, "covariate_effects": {"inherited": True}},
+            ),
             rng=torch.Generator().manual_seed(207),
         )
 
