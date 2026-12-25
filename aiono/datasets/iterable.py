@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping
 
 import torch
 from torch.utils.data import IterableDataset, get_worker_info
@@ -8,6 +8,8 @@ from torch.utils.data import IterableDataset, get_worker_info
 from ..core.pipeline import SynthPipeline
 from ..core.rng import rng_derive_seed
 from ..core.types import Observation
+from .hybrid import PrefetchedShardBatch, PrefetchedShardTensor
+from .pool import SuperBatchPool
 
 
 def _require_int(value: int, *, name: str, minimum: int) -> int:
@@ -40,8 +42,17 @@ class SynthBatchIterableDataset(IterableDataset[dict[str, Observation]]):
         rank: int = 0,
         world_size: int = 1,
         start_batch_idx: int = 0,
+        pool_steps: int = 1,
+        clone_slices: bool = False,
+        preloaded_shards_provider: (
+            Callable[
+                [int, int, int],
+                Mapping[str, PrefetchedShardTensor] | PrefetchedShardBatch | None,
+            ]
+            | None
+        ) = None,
     ) -> None:
-        """Initialize the dataset with pipeline, sharding, and replay settings."""
+        """Initialize the dataset with pipeline, sharding, pooling, and replay settings."""
         _require_int(batch_size, name="batch_size", minimum=1)
         _require_int(seed, name="seed", minimum=0)
         if max_batches is not None:
@@ -54,6 +65,7 @@ class SynthBatchIterableDataset(IterableDataset[dict[str, Observation]]):
                 f"rank must satisfy 0 <= rank < world_size, got rank={rank}, world_size={world_size}."
             )
         _require_int(start_batch_idx, name="start_batch_idx", minimum=0)
+        _require_int(pool_steps, name="pool_steps", minimum=1)
 
         self.pipeline = pipeline
         self.batch_size = batch_size
@@ -64,9 +76,28 @@ class SynthBatchIterableDataset(IterableDataset[dict[str, Observation]]):
         self.rank = rank
         self.world_size = world_size
         self.start_batch_idx = start_batch_idx
+        self.pool_steps = pool_steps
+        self.clone_slices = clone_slices
+        self.preloaded_shards_provider = preloaded_shards_provider
 
     def __iter__(self) -> Iterator[dict[str, Observation]]:
         """Yield deterministically seeded batches partitioned across rank and worker."""
+        if self.pool_steps > 1 or self.preloaded_shards_provider is not None:
+            yield from SuperBatchPool(
+                pipeline=self.pipeline,
+                batch_size=self.batch_size,
+                pool_steps=self.pool_steps,
+                device=self.device,
+                seed=self.seed,
+                max_batches=self.max_batches,
+                epoch=self.epoch,
+                rank=self.rank,
+                world_size=self.world_size,
+                start_batch_idx=self.start_batch_idx,
+                clone_slices=self.clone_slices,
+                preloaded_shards_provider=self.preloaded_shards_provider,
+            )
+            return
         worker_info = get_worker_info()
         worker_id = 0 if worker_info is None else worker_info.id
         num_workers = 1 if worker_info is None else worker_info.num_workers

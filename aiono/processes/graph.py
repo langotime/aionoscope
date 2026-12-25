@@ -1625,6 +1625,17 @@ class PackedMixtureNode(ProcessOp):
             self._probs_version = self.probs._version
         return self._host_probs
 
+    def __getstate__(self) -> dict[str, Any]:
+        state = dict(self.__dict__)
+        state["_probs_ref"] = None
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        if hasattr(self, "probs") and isinstance(self.probs, torch.Tensor):
+            self._probs_ref = weakref.ref(self.probs)
+            self._probs_version = self.probs._version
+
     def _load_from_state_dict(
         self,
         state_dict: dict[str, Any],

@@ -301,3 +301,421 @@ def test_standalone_reused_rng_advances_under_deterministic_quota() -> None:
     torch.testing.assert_close(g1.latent, g2.latent, rtol=0.0, atol=0.0)
     assert g1.meta["family_counts"] == g2.meta["family_counts"]
     assert "_rng_owned_by_graph" not in g1.meta
+
+
+def test_observation_slice_batch_v21_events_scalars_and_provenance() -> None:
+    from aiono import (
+        BalancedHybridRouter,
+        CorrelatedDropoutView,
+        DiscretizationView,
+        EventSchema,
+        EventStreamView,
+        ModelInput,
+        Observation,
+        SynthPipeline,
+        build_v21_covariate_pipeline,
+        shuffle_covariates_matched,
+    )
+    from aiono.core.events import EventBatch
+
+    device = torch.device("cpu")
+    # 1. build_v21_covariate_pipeline with VariatePermutationView + cutoff + ModelInput + shuffle
+    pipe = build_v21_covariate_pipeline(
+        seq_len=64,
+        history_len=32,
+        num_targets=4,
+        active_channels_range=(2, 4),
+        permute_channels=True,
+        p_future_cut=0.7,
+        origin_frac_range=(0.5, 0.5),
+    )
+    full = pipe(batch_size=32, device=device, batch_seed=31415)["cutoff"]
+    sliced = full.slice_batch(slice(4, 24))
+    assert sliced.x.shape == (20, 10, 64)
+    assert sliced.contract is not None and sliced.contract.obs_mask.shape == (20, 10, 64)
+    assert sliced.view_meta("VariatePermutationView")["perm"].shape == (20, 10)
+    assert sliced.view_meta("VariatePermutationView")["inv_perm"].shape == (20, 10)
+    assert sliced.y["channel_roles"].shape == (20, 10)
+    assert sliced.meta["process"]["covariate_roles"]["role_ids"].shape == (20, 6)
+    assert sliced.meta["process"]["covariate_effects"]["edge_mask"].shape[0] == 20
+    assert sliced.meta["process"]["covariate_forecast"]["eligible_mask"].shape == (20, 10)
+    assert sliced.meta["process"]["variable_channel_count"]["active_counts"].shape == (20,)
+    for mix_key, mix_entry in sliced.meta["process"]["packed_mixtures"].items():
+        if "family_counts" in mix_entry:
+            assert sum(mix_entry["family_counts"].values()) == 20
+        else:
+            assert mix_key in sliced.meta["process"]["pool"]["packed_mixtures"]
+            assert sum(
+                sliced.meta["process"]["pool"]["packed_mixtures"][mix_key]["family_counts"].values()
+            ) == 32
+        for fam_payload in mix_entry.get("family_meta", {}).values():
+            ridx = fam_payload["row_indices"]
+            assert int(ridx.min().item()) >= 0 and int(ridx.max().item()) < 20
+
+    mi = ModelInput.from_observation(sliced)
+    assert mi.x.shape == (20, 10, 64)
+    assert torch.isfinite(mi.x).all()
+    # Use a uniform channel_mask slice to verify matched stratified shuffle (and avoid random singleton strata).
+    shuf_full = build_v21_covariate_pipeline(
+        seq_len=64,
+        history_len=32,
+        num_targets=4,
+        active_channels_range=(4, 4),
+        permute_channels=True,
+        p_future_cut=0.0,
+        origin_frac_range=(0.5, 0.5),
+    )(batch_size=32, device=device, batch_seed=31415)["clean"].slice_batch(slice(4, 24))
+    shuf = shuffle_covariates_matched(
+        shuf_full, rng=torch.Generator(device=device).manual_seed(9), mode="covariates_only_stratified"
+    )
+    assert shuf.meta["control"]["unpermuted_for_shuffle"] is True
+
+    # Verify non-contiguous tensor index slicing & batch-scalar preservation at B=1
+    from aiono import DenseLatentView, ViewChain
+
+    single_pipe = SynthPipeline(
+        process=ProcessGraph(
+            name="SingleScalar",
+            outputs={"latent"},
+            graph=[_SimpleConstFamily(1.0)],
+        ),
+        views={
+            "chain": ViewChain(
+                DenseLatentView(),
+                CorrelatedDropoutView(block_prob=0.5, block_length=2),
+                DiscretizationView(num_levels=8, staircase_stride=2),
+            ),
+        },
+    )
+    one_obs = single_pipe(batch_size=1, device=device, batch_seed=1)["chain"]
+    dup_sliced = one_obs.slice_batch(torch.tensor([0, 0], dtype=torch.int64))
+    assert dup_sliced.x.shape == (2, 1, 4)
+    assert dup_sliced.view_meta("DiscretizationView")["samples"]["num_levels"].shape == (1,)
+    assert dup_sliced.view_meta("CorrelatedDropoutView")["samples"]["block_length"].shape == (1,)
+
+    # 2. EventStreamView mask slicing
+    schema = EventSchema(type_names=["ev"], param_names=["amp"], time_unit="samples")
+    ev_batch = EventBatch(
+        times=torch.arange(6, dtype=torch.float32)[None, :, None].squeeze(-1).expand(4, 6).clone(),
+        type_ids=torch.zeros((4, 6), dtype=torch.int64),
+        params=torch.ones((4, 6, 1)),
+        mask=torch.tensor(
+            [
+                [True, False, False, False, False, False],
+                [True, True, False, False, False, False],
+                [True, True, True, False, False, False],
+                [True, True, True, True, False, False],
+            ]
+        ),
+        schema=schema,
+        meta={},
+    )
+    from aiono.core.types import LatentState
+
+    ev_obs = EventStreamView()(LatentState(centers=torch.empty((4, 0)), latent=None, events=ev_batch, y={"ev_y": torch.arange(4)}, meta={}))
+    ev_sliced = ev_obs.slice_batch(torch.tensor([1, 3], dtype=torch.int64))
+    assert ev_sliced.x.shape == (2, 6, 3)
+    assert ev_sliced.meta["mask"].sum(dim=1).tolist() == [2, 4]
+    ev_mi = ModelInput.from_observation(ev_sliced)
+    assert ev_mi.event_mask is not None and ev_mi.event_mask.sum(dim=1).tolist() == [2, 4]
+
+    # 3. Reject non-batch-leading y tensors
+    bad_obs = Observation(x=torch.zeros((4, 1, 8)), y={"bad": torch.zeros((2,))}, meta={})
+    with pytest.raises(ValueError, match="batch-leading"):
+        bad_obs.slice_batch(slice(0, 2))
+
+    # 4. shard_provenance digest recomputation & parent_plan_digest preservation
+    row_ids = torch.tensor([10, 20, 30, 40], dtype=torch.int64)
+    offs = torch.tensor([0, 2, 4, 6], dtype=torch.int64)
+    orig_digest = compute_plan_digest(
+        manifest_sha256="deadbeef", node_path="offline", row_ids=row_ids, crop_offsets=offs
+    )
+    prov_obs = Observation(
+        x=torch.zeros((4, 1, 8)),
+        y={},
+        meta={
+            "process": {
+                "shard_provenance": {
+                    "offline": {
+                        "manifest_sha256": "deadbeef",
+                        "plan_digest": orig_digest,
+                        "row_ids": row_ids,
+                        "shard_ids": torch.zeros(4, dtype=torch.int64),
+                        "crop_offsets": offs,
+                    }
+                }
+            }
+        },
+    )
+    prov_sliced = prov_obs.slice_batch(slice(1, 3))
+    sp = prov_sliced.meta["process"]["shard_provenance"]["offline"]
+    assert sp["parent_plan_digest"] == orig_digest
+    assert sp["row_ids"].tolist() == [20, 30]
+    assert sp["plan_digest"] == compute_plan_digest(
+        manifest_sha256="deadbeef",
+        node_path="offline",
+        row_ids=sp["row_ids"],
+        crop_offsets=sp["crop_offsets"],
+    )
+
+    # 5. BalancedHybridRouter offline_fraction mutual exclusivity & pool scaling
+    with pytest.raises(ValueError, match="exactly one"):
+        BalancedHybridRouter()
+    with pytest.raises(ValueError, match="exactly one"):
+        BalancedHybridRouter(offline_count=2, offline_fraction=0.5)
+    router = BalancedHybridRouter(offline_fraction=0.5)
+    r_state = ProcessState(batch_size=16, device=device, data={}, y={}, meta={})
+    r_out = router(r_state, rng=torch.Generator(device=device).manual_seed(7))
+    assert int((r_out.data["hybrid_source_id"] == 1).sum().item()) == 8
+
+
+def test_super_batch_pool_resume_ddp_parity_and_guards(tmp_path) -> None:
+    from torch.utils.data import DataLoader
+
+    from aiono import (
+        BalancedHybridRouter,
+        CurriculumProcess,
+        CurriculumSchedule,
+        DenseLatentView,
+        HybridShardPrefetchDataset,
+        SuperBatchPool,
+        SynthPipeline,
+        build_tier1_root_mixture,
+    )
+    from aiono.datasets import SynthBatchIterableDataset
+    from aiono.datasets.hybrid import PrefetchedShardBatch
+    from aiono.offline import build_chaotic_ode_bank
+    from aiono.processes.shard_pool import ShardPoolProcessNode
+
+    device = torch.device("cpu")
+
+    class _CountingPipeline(SynthPipeline):
+        def __init__(self, inner: SynthPipeline) -> None:
+            super().__init__(process=inner.process, views=dict(inner.views))
+            self.calls: list[int] = []
+
+        def forward(self, batch_size: int, device: torch.device, *args, **kwargs):
+            self.calls.append(batch_size)
+            return super().forward(batch_size, device, *args, **kwargs)
+
+    base_pipe = SynthPipeline(
+        process=ProcessGraph(
+            name="PoolTest",
+            outputs={"latent", "channel_contract"},
+            graph=[build_tier1_root_mixture(seq_len=32, history_len=8, channels=2)],
+        ),
+        views={"clean": DenseLatentView()},
+    )
+
+    # 1. pool_steps=1 bit-exact parity with SynthBatchIterableDataset
+    ref_batches = list(
+        SynthBatchIterableDataset(
+            pipeline=base_pipe, batch_size=4, device=device, seed=1234, max_batches=5, epoch=2
+        )
+    )
+    pool1_batches = list(
+        SuperBatchPool(
+            pipeline=base_pipe,
+            batch_size=4,
+            pool_steps=1,
+            device=device,
+            seed=1234,
+            max_batches=5,
+            epoch=2,
+        )
+    )
+    for rb, pb in zip(ref_batches, pool1_batches, strict=True):
+        torch.testing.assert_close(rb["clean"].x, pb["clean"].x, rtol=0.0, atol=0.0)
+        assert rb["clean"].meta["process"]["provenance"] == pb["clean"].meta["process"]["provenance"]
+
+    # 2. Exact mid-pool resume invariant to start_batch_idx and max_batches truncation
+    uninterrupted = list(
+        SuperBatchPool(
+            pipeline=base_pipe,
+            batch_size=3,
+            pool_steps=4,
+            device=device,
+            seed=777,
+            max_batches=10,
+        )
+    )
+    for start_idx in (0, 3, 5, 7):
+        resumed = list(
+            SuperBatchPool(
+                pipeline=base_pipe,
+                batch_size=3,
+                pool_steps=4,
+                device=device,
+                seed=777,
+                max_batches=10,
+                start_batch_idx=start_idx,
+            )
+        )
+        assert len(resumed) == 10 - start_idx
+        for offset, r_batch in enumerate(resumed):
+            u_batch = uninterrupted[start_idx + offset]
+            torch.testing.assert_close(r_batch["clean"].x, u_batch["clean"].x, rtol=0.0, atol=0.0)
+            assert (
+                r_batch["clean"].meta["process"]["provenance"]["global_batch_id"]
+                == u_batch["clean"].meta["process"]["provenance"]["global_batch_id"]
+            )
+            assert (
+                r_batch["clean"].meta["process"]["provenance"]["pool_id"]
+                == u_batch["clean"].meta["process"]["provenance"]["pool_id"]
+            )
+    truncated = list(
+        SuperBatchPool(
+            pipeline=base_pipe,
+            batch_size=3,
+            pool_steps=4,
+            device=device,
+            seed=777,
+            max_batches=6,
+            clone_slices=True,
+        )
+    )
+    for idx in range(6):
+        torch.testing.assert_close(
+            truncated[idx]["clean"].x, uninterrupted[idx]["clean"].x, rtol=0.0, atol=0.0
+        )
+
+    # 3. DDP rank-local indexing (world_size in {2, 3}): exact forward count & zero duplicates
+    import math
+
+    for world_size in (2, 3):
+        seen_batch_ids: list[int] = []
+        seen_pool_ids: list[int] = []
+        for rank in range(world_size):
+            spy = _CountingPipeline(base_pipe)
+            local_batches = 7
+            out_batches = list(
+                SuperBatchPool(
+                    pipeline=spy,
+                    batch_size=2,
+                    pool_steps=4,
+                    device=device,
+                    seed=99,
+                    max_batches=local_batches,
+                    rank=rank,
+                    world_size=world_size,
+                )
+            )
+            assert len(spy.calls) == math.ceil(local_batches / 4)
+            assert all(bs == 8 for bs in spy.calls)
+            rank_pools = set()
+            for item in out_batches:
+                prov = item["clean"].meta["process"]["provenance"]
+                seen_batch_ids.append(prov["global_batch_id"])
+                rank_pools.add(prov["pool_id"])
+            seen_pool_ids.extend(rank_pools)
+        assert len(seen_batch_ids) == len(set(seen_batch_ids))
+        assert len(seen_pool_ids) == len(set(seen_pool_ids))
+
+    # 4. Rejections: CurriculumProcess, permute_batch, num_workers > 1
+    curr_proc = CurriculumProcess(
+        stages={"a": base_pipe.process},
+        schedule=CurriculumSchedule(stage_names=["a"], breakpoints=[(0, [1.0])]),
+        stage_label_key="stage",
+        initial_step=0,
+    )
+    with pytest.raises(ValueError, match="CurriculumProcess"):
+        SuperBatchPool(
+            pipeline=SynthPipeline(process=curr_proc, views={"clean": DenseLatentView()}),
+            batch_size=2,
+            pool_steps=2,
+            device=device,
+            seed=1,
+            max_batches=2,
+        )
+    with pytest.raises(ValueError, match="permute_batch"):
+        SuperBatchPool(
+            pipeline=base_pipe,
+            batch_size=2,
+            pool_steps=2,
+            device=device,
+            seed=1,
+            max_batches=2,
+            interventions=(InterventionSpec(target_channel=0, mode="permute_batch"),),
+        )
+    loader = DataLoader(
+        SuperBatchPool(
+            pipeline=base_pipe,
+            batch_size=2,
+            pool_steps=2,
+            device=device,
+            seed=1,
+            max_batches=4,
+        ),
+        batch_size=None,
+        num_workers=2,
+    )
+    with pytest.raises(ValueError, match="num_workers > 1"):
+        _ = list(loader)
+
+    # 5. Balanced hybrid super-batch pooling with pre-sliced pool_steps * K shards
+    ode_dir = tmp_path / "ode"
+    m_ode = build_chaotic_ode_bank(
+        ode_dir,
+        split="train",
+        num_trajectories=32,
+        channels=2,
+        total_len=40,
+        min_history_len=8,
+        burn_in=10,
+        device=device,
+        master_seed=12,
+    )
+    hyb_pipe = SynthPipeline(
+        process=ProcessGraph(
+            name="BalancedHybridPool",
+            outputs={"latent", "channel_contract"},
+            graph=[
+                BalancedHybridRouter(offline_fraction=0.5, family_key="src"),
+                PackedMixtureNode(
+                    families={
+                        "online": build_tier1_root_mixture(seq_len=32, history_len=8, channels=2),
+                        "offline": ShardPoolProcessNode(
+                            node_path="offline",
+                            channels=2,
+                            seq_len=32,
+                            history_len=8,
+                            expected_manifest_sha256=m_ode.manifest_sha256,
+                        ),
+                    },
+                    weights=[0.5, 0.5],
+                    output_keys={"latent", "channel_contract"},
+                    family_key="src",
+                    history_len=8,
+                    validate_branch_isolation=False,
+                ),
+            ],
+        ),
+        views={"clean": DenseLatentView()},
+    )
+    prefetch = HybridShardPrefetchDataset(
+        banks={"offline": ode_dir},
+        node_total_lens={"offline": 40},
+        batch_size=8,  # pool_steps=2 * batch_size=4
+        node_batch_sizes={"offline": 4},  # 50% of 8
+        master_seed=55,
+        max_batches=2,
+    )
+    cached_prefetch: dict[int, PrefetchedShardBatch] = {
+        item.global_batch_id: item for item in prefetch
+    }
+    hyb_batches = list(
+        SuperBatchPool(
+            pipeline=hyb_pipe,
+            batch_size=4,
+            pool_steps=2,
+            device=device,
+            seed=55,
+            max_batches=4,
+            preloaded_shards_provider=lambda _ep, gpid, _pbs: cached_prefetch[gpid],
+        )
+    )
+    assert len(hyb_batches) == 4
+    for batch in hyb_batches:
+        assert batch["clean"].x.shape == (4, 2, 40)
+        assert torch.isfinite(batch["clean"].x).all()
+

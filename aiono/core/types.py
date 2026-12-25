@@ -904,6 +904,431 @@ class LatentState:
     contract: ChannelContract | None = None
 
 
+_BATCH_SCALAR_SAMPLE_KEYS: frozenset[str] = frozenset(
+    {
+        "block_length",
+        "outage_length",
+        "num_levels",
+        "staircase_stride",
+        "freeze_length",
+        "gap_length",
+    }
+)
+_BATCH_LEADING_PROCESS_DICT_KEYS: frozenset[str] = frozenset(
+    {
+        "covariate_roles",
+        "covariate_effects",
+        "covariate_forecast",
+        "covariate_drivers",
+        "enabled",
+        "tier1_params",
+        "variable_channel_count",
+        "causal_dag",
+        "cointegration",
+        "cointegration_root",
+        "functional_coupling",
+        "linear_coupling",
+        "regime_coupling",
+    }
+)
+
+
+def _slice_tensor_if_batch_leading(
+    tensor: torch.Tensor,
+    idx_for_device: Any,
+    batch_size: int,
+    *,
+    clone_tensors: bool,
+) -> torch.Tensor:
+    if tensor.ndim >= 1 and tensor.shape[0] == batch_size:
+        index_obj = idx_for_device(tensor.device)
+        sliced = tensor[index_obj]
+        return sliced.clone() if clone_tensors else sliced
+    return tensor.clone() if clone_tensors else tensor
+
+
+def _slice_nested_batch_tensors(
+    value: Any,
+    idx_for_device: Any,
+    batch_size: int,
+    *,
+    skip_keys: frozenset[str] = frozenset(),
+    clone_tensors: bool = False,
+) -> Any:
+    if isinstance(value, torch.Tensor):
+        return _slice_tensor_if_batch_leading(
+            value, idx_for_device, batch_size, clone_tensors=clone_tensors
+        )
+    if isinstance(value, dict):
+        return {
+            key: (
+                (item.clone() if (clone_tensors and isinstance(item, torch.Tensor)) else item)
+                if key in skip_keys
+                else _slice_nested_batch_tensors(
+                    item,
+                    idx_for_device,
+                    batch_size,
+                    skip_keys=skip_keys,
+                    clone_tensors=clone_tensors,
+                )
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [
+            _slice_nested_batch_tensors(
+                item,
+                idx_for_device,
+                batch_size,
+                skip_keys=skip_keys,
+                clone_tensors=clone_tensors,
+            )
+            for item in value
+        ]
+    return value
+
+
+def _slice_shard_provenance_dict(
+    prov_map: dict[str, Any],
+    selected_rows_cpu: torch.Tensor,
+    parent_batch_size: int,
+    *,
+    family_row_maps: dict[str, tuple[torch.Tensor, list[int]]] | None = None,
+    clone_tensors: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Slice ``shard_provenance`` entries and recompute Blake2b ``plan_digest``."""
+    from ..datasets.hybrid import compute_plan_digest
+
+    sliced_map: dict[str, Any] = {}
+    pool_scoped: dict[str, Any] = {}
+    for node_path, entry in prov_map.items():
+        if not isinstance(entry, dict):
+            sliced_map[node_path] = entry
+            continue
+        row_ids = entry.get("row_ids")
+        if isinstance(row_ids, torch.Tensor) and row_ids.ndim == 1:
+            if row_ids.shape[0] == parent_batch_size:
+                local_idx = selected_rows_cpu
+            elif family_row_maps is not None and node_path in family_row_maps:
+                fam_local_keep, _ = family_row_maps[node_path]
+                if fam_local_keep.numel() == 0:
+                    continue
+                if row_ids.shape[0] != int(entry.get("_orig_len", row_ids.shape[0])):
+                    pool_scoped[node_path] = entry
+                    continue
+                local_idx = fam_local_keep
+            else:
+                pool_scoped[node_path] = entry
+                continue
+        else:
+            sliced_map[node_path] = dict(entry)
+            continue
+
+        orig_len = int(row_ids.shape[0])
+        updated: dict[str, Any] = {}
+        for key, val in entry.items():
+            if isinstance(val, torch.Tensor) and val.ndim >= 1 and val.shape[0] == orig_len:
+                idx = local_idx if val.device.type == "cpu" else local_idx.to(device=val.device)
+                sliced = val[idx]
+                updated[key] = sliced.clone() if clone_tensors else sliced
+            else:
+                updated[key] = val
+        new_rows = updated.get("row_ids")
+        new_offs = updated.get("crop_offsets")
+        manifest_sha = updated.get("manifest_sha256")
+        if (
+            isinstance(new_rows, torch.Tensor)
+            and isinstance(new_offs, torch.Tensor)
+            and isinstance(manifest_sha, str)
+        ):
+            updated["parent_plan_digest"] = entry.get("parent_plan_digest") or entry.get(
+                "plan_digest"
+            )
+            updated["plan_digest"] = compute_plan_digest(
+                manifest_sha256=manifest_sha,
+                node_path=node_path,
+                row_ids=new_rows.detach().cpu(),
+                crop_offsets=new_offs.detach().cpu(),
+            )
+        sliced_map[node_path] = updated
+    return sliced_map, pool_scoped
+
+
+def _rebase_packed_mixtures(
+    packed_map: dict[str, Any],
+    selected_rows_cpu: torch.Tensor,
+    *,
+    clone_tensors: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, tuple[torch.Tensor, list[int]]]]:
+    """Filter and rebase ``packed_mixtures`` ``row_indices`` into ``[0, B_slice)``."""
+    selected_list = selected_rows_cpu.tolist()
+    sliced_packed: dict[str, Any] = {}
+    pool_summaries: dict[str, Any] = {}
+    shard_row_maps: dict[str, tuple[torch.Tensor, list[int]]] = {}
+
+    for mix_key, entry in packed_map.items():
+        if not isinstance(entry, dict):
+            sliced_packed[mix_key] = entry
+            continue
+        raw_fam_meta = entry.get("family_meta")
+        orig_counts = entry.get("family_counts")
+        orig_seeds = entry.get("family_seeds")
+        family_names = list(entry.get("family_names", []))
+        if not isinstance(raw_fam_meta, dict):
+            pool_summaries[mix_key] = dict(entry)
+            continue
+
+        new_fam_meta: dict[str, Any] = {}
+        new_counts: dict[str, int] = {name: 0 for name in family_names}
+        new_seeds: dict[str, Any] = {}
+        for fam_name, fam_payload in raw_fam_meta.items():
+            if not isinstance(fam_payload, dict) or not isinstance(
+                fam_payload.get("row_indices"), torch.Tensor
+            ):
+                continue
+            orig_ridx: torch.Tensor = fam_payload["row_indices"]
+            orig_b_k = int(orig_ridx.shape[0])
+            orig_ridx_list = orig_ridx.detach().cpu().tolist()
+            orig_to_local = {int(orig_row): pos for pos, orig_row in enumerate(orig_ridx_list)}
+            new_row_positions: list[int] = []
+            local_keep_list: list[int] = []
+            for out_pos, src_row in enumerate(selected_list):
+                local_pos = orig_to_local.get(int(src_row))
+                if local_pos is not None:
+                    new_row_positions.append(out_pos)
+                    local_keep_list.append(local_pos)
+            new_counts[fam_name] = len(new_row_positions)
+            if not new_row_positions:
+                continue
+            local_keep_cpu = torch.tensor(local_keep_list, dtype=torch.int64)
+            rebased_ridx = torch.tensor(
+                new_row_positions, dtype=torch.int64, device=orig_ridx.device
+            )
+            if isinstance(orig_seeds, dict) and fam_name in orig_seeds:
+                new_seeds[fam_name] = orig_seeds[fam_name]
+
+            def _fam_idx(dev: torch.device, _lk: torch.Tensor = local_keep_cpu) -> torch.Tensor:
+                return _lk if dev.type == "cpu" else _lk.to(device=dev)
+
+            rebased_payload: dict[str, Any] = {"row_indices": rebased_ridx}
+            nested_pool: dict[str, Any] = {}
+            for p_key, p_val in fam_payload.items():
+                if p_key == "row_indices":
+                    continue
+                if p_key == "packed_mixtures" and isinstance(p_val, dict):
+                    sub_pm, sub_pool, sub_srm = _rebase_packed_mixtures(
+                        p_val, local_keep_cpu, clone_tensors=clone_tensors
+                    )
+                    rebased_payload[p_key] = sub_pm
+                    if sub_pool:
+                        nested_pool["packed_mixtures"] = sub_pool
+                    shard_row_maps.update(sub_srm)
+                elif p_key == "shard_provenance" and isinstance(p_val, dict):
+                    sub_sp, sub_sp_pool = _slice_shard_provenance_dict(
+                        p_val,
+                        local_keep_cpu,
+                        orig_b_k,
+                        clone_tensors=clone_tensors,
+                    )
+                    rebased_payload[p_key] = sub_sp
+                    if sub_sp_pool:
+                        nested_pool["shard_provenance"] = sub_sp_pool
+                    for sp_node in p_val:
+                        shard_row_maps[sp_node] = (local_keep_cpu, new_row_positions)
+                else:
+                    rebased_payload[p_key] = _slice_nested_batch_tensors(
+                        p_val, _fam_idx, orig_b_k, clone_tensors=clone_tensors
+                    )
+            if nested_pool:
+                rebased_payload["pool"] = nested_pool
+            new_fam_meta[fam_name] = rebased_payload
+
+        active_orig_count = (
+            sum(1 for cnt in orig_counts.values() if isinstance(cnt, int) and cnt > 0)
+            if isinstance(orig_counts, dict)
+            else 0
+        )
+        new_entry: dict[str, Any] = {"family_names": family_names}
+        if isinstance(orig_counts, dict) and len(raw_fam_meta) >= active_orig_count:
+            new_entry["family_counts"] = new_counts
+            new_entry["family_seeds"] = new_seeds
+        else:
+            pool_summaries[mix_key] = {
+                "family_names": family_names,
+                "family_counts": dict(orig_counts) if isinstance(orig_counts, dict) else {},
+                "family_seeds": dict(orig_seeds) if isinstance(orig_seeds, dict) else {},
+            }
+        if new_fam_meta:
+            new_entry["family_meta"] = new_fam_meta
+        sliced_packed[mix_key] = new_entry
+
+    return sliced_packed, pool_summaries, shard_row_maps
+
+
+def _slice_process_meta(
+    process_meta: dict[str, Any],
+    idx_for_device: Any,
+    selected_rows_cpu: torch.Tensor,
+    batch_size: int,
+    *,
+    clone_tensors: bool = False,
+) -> dict[str, Any]:
+    """Build a fresh process metadata dict sliced cleanly to ``selected_rows_cpu``."""
+    pool_scoped: dict[str, Any] = {}
+    shard_row_maps: dict[str, tuple[torch.Tensor, list[int]]] = {}
+    out: dict[str, Any] = {}
+    packed_res: dict[str, Any] | None = None
+
+    raw_packed = process_meta.get("packed_mixtures")
+    if isinstance(raw_packed, dict):
+        packed_res, pool_pm, shard_row_maps = _rebase_packed_mixtures(
+            raw_packed, selected_rows_cpu, clone_tensors=clone_tensors
+        )
+        if pool_pm:
+            pool_scoped["packed_mixtures"] = pool_pm
+
+    for key, val in process_meta.items():
+        if key == "packed_mixtures" and packed_res is not None:
+            out[key] = packed_res
+        elif key == "shard_provenance" and isinstance(val, dict):
+            sliced_sp, pool_sp = _slice_shard_provenance_dict(
+                val,
+                selected_rows_cpu,
+                batch_size,
+                family_row_maps=shard_row_maps,
+                clone_tensors=clone_tensors,
+            )
+            out[key] = sliced_sp
+            if pool_sp:
+                pool_scoped["shard_provenance"] = pool_sp
+        elif key in ("family_counts", "family_seeds") and isinstance(val, dict):
+            # Move full-pool top-level summaries under meta['pool'] unless unambiguously refreshed.
+            pool_scoped[key] = dict(val)
+        elif key == "samples" and isinstance(val, dict):
+            out[key] = _slice_nested_batch_tensors(
+                val,
+                idx_for_device,
+                batch_size,
+                skip_keys=_BATCH_SCALAR_SAMPLE_KEYS,
+                clone_tensors=clone_tensors,
+            )
+        elif key in _BATCH_LEADING_PROCESS_DICT_KEYS and isinstance(val, dict):
+            out[key] = _slice_nested_batch_tensors(
+                val, idx_for_device, batch_size, clone_tensors=clone_tensors
+            )
+        else:
+            out[key] = val
+
+    # Refresh top-level family_counts/family_seeds when a matching packed_mixtures entry exists.
+    if packed_res is not None:
+        for entry in packed_res.values():
+            if isinstance(entry, dict) and entry.get("family_names") == out.get("family_names"):
+                if "family_counts" in entry:
+                    out["family_counts"] = entry["family_counts"]
+                    pool_scoped.pop("family_counts", None)
+                if "family_seeds" in entry:
+                    out["family_seeds"] = entry["family_seeds"]
+                    pool_scoped.pop("family_seeds", None)
+                break
+
+    if pool_scoped:
+        existing_pool = out.get("pool")
+        out["pool"] = (
+            {**existing_pool, **pool_scoped}
+            if isinstance(existing_pool, dict)
+            else pool_scoped
+        )
+    return out
+
+
+def _slice_view_entry(
+    entry: dict[str, Any],
+    idx_for_device: Any,
+    selected_rows_cpu: torch.Tensor,
+    batch_size: int,
+    *,
+    clone_tensors: bool = False,
+) -> dict[str, Any]:
+    view_name = entry.get("view")
+    out: dict[str, Any] = {}
+    for key, val in entry.items():
+        if key == "process" and isinstance(val, dict):
+            out[key] = _slice_process_meta(
+                val, idx_for_device, selected_rows_cpu, batch_size, clone_tensors=clone_tensors
+            )
+        elif key == "mask" and view_name == "EventStreamView":
+            if not isinstance(val, torch.Tensor) or val.ndim < 1 or val.shape[0] != batch_size:
+                raise ValueError(
+                    f"EventStreamView meta['mask'] must have leading batch dim {batch_size}, "
+                    f"got {getattr(val, 'shape', None)}."
+                )
+            out[key] = _slice_tensor_if_batch_leading(
+                val, idx_for_device, batch_size, clone_tensors=clone_tensors
+            )
+        elif key in ("perm", "inv_perm") and view_name == "VariatePermutationView":
+            if not isinstance(val, torch.Tensor) or val.ndim < 1 or val.shape[0] != batch_size:
+                raise ValueError(
+                    f"VariatePermutationView meta['{key}'] must have leading batch dim {batch_size}, "
+                    f"got {getattr(val, 'shape', None)}."
+                )
+            out[key] = _slice_tensor_if_batch_leading(
+                val, idx_for_device, batch_size, clone_tensors=clone_tensors
+            )
+        elif key == "samples" and isinstance(val, dict):
+            out[key] = _slice_nested_batch_tensors(
+                val,
+                idx_for_device,
+                batch_size,
+                skip_keys=_BATCH_SCALAR_SAMPLE_KEYS,
+                clone_tensors=clone_tensors,
+            )
+        elif isinstance(val, torch.Tensor):
+            out[key] = _slice_tensor_if_batch_leading(
+                val, idx_for_device, batch_size, clone_tensors=clone_tensors
+            )
+        else:
+            out[key] = val
+    return out
+
+
+def _slice_observation_meta(
+    meta: dict[str, Any],
+    idx_for_device: Any,
+    selected_rows_cpu: torch.Tensor,
+    batch_size: int,
+    *,
+    clone_tensors: bool = False,
+) -> dict[str, Any]:
+    out = _slice_view_entry(
+        meta, idx_for_device, selected_rows_cpu, batch_size, clone_tensors=clone_tensors
+    )
+    if "views" in meta and isinstance(meta["views"], list):
+        out["views"] = [
+            (
+                _slice_view_entry(
+                    item,
+                    idx_for_device,
+                    selected_rows_cpu,
+                    batch_size,
+                    clone_tensors=clone_tensors,
+                )
+                if isinstance(item, dict)
+                else item
+            )
+            for item in meta["views"]
+        ]
+    # Handle top-level process dicts when Observation was constructed directly without a view wrapper.
+    if "process" not in meta and (
+        "packed_mixtures" in meta
+        or "shard_provenance" in meta
+        or any(key in meta for key in _BATCH_LEADING_PROCESS_DICT_KEYS)
+    ):
+        out = _slice_process_meta(
+            out, idx_for_device, selected_rows_cpu, batch_size, clone_tensors=clone_tensors
+        )
+    return out
+
+
 @dataclass(frozen=True)
 class Observation:
     """Observed signal produced by a View module."""
@@ -928,6 +1353,118 @@ class Observation:
             y=self.y if y is None else y,
             meta=self.meta if meta is None else meta,
             contract=resolved_contract,
+        )
+
+    def slice_batch(
+        self,
+        indices: slice | torch.Tensor,
+        *,
+        clone_tensors: bool = False,
+    ) -> Observation:
+        """Return a batch-sliced Observation keeping contract, labels, and metadata aligned."""
+        if not isinstance(self.x, torch.Tensor) or self.x.ndim < 1:
+            raise ValueError(
+                "Observation.slice_batch requires x to be a torch.Tensor with ndim >= 1."
+            )
+        batch_size = int(self.x.shape[0])
+        if isinstance(indices, slice):
+            start, stop, step = indices.indices(batch_size)
+            selected_rows_cpu = torch.arange(start, stop, step, dtype=torch.int64)
+            idx_obj: slice | torch.Tensor = indices
+
+            def _idx_for_device(_dev: torch.device) -> slice | torch.Tensor:
+                return indices
+
+        elif isinstance(indices, torch.Tensor):
+            if indices.ndim != 1:
+                raise ValueError(
+                    f"Observation.slice_batch tensor indices must be 1-D, got {tuple(indices.shape)}."
+                )
+            if indices.dtype == torch.bool:
+                if indices.shape[0] != batch_size:
+                    raise ValueError(
+                        "Observation.slice_batch bool mask length must match batch size "
+                        f"{batch_size}, got {indices.shape[0]}."
+                    )
+                idx_cpu = indices.detach().to(device="cpu")
+                selected_rows_cpu = torch.nonzero(idx_cpu, as_tuple=False).flatten()
+            elif indices.dtype == torch.int64:
+                idx_cpu = indices.detach().to(device="cpu")
+                if idx_cpu.numel() > 0 and bool(
+                    ((idx_cpu < 0) | (idx_cpu >= batch_size)).any().item()
+                ):
+                    raise IndexError(
+                        f"Observation.slice_batch indices out of bounds for batch_size={batch_size}."
+                    )
+                selected_rows_cpu = idx_cpu
+            else:
+                raise ValueError(
+                    "Observation.slice_batch tensor indices must be int64 or bool, "
+                    f"got {indices.dtype}."
+                )
+            dev_cache: dict[torch.device, torch.Tensor] = {}
+
+            def _idx_for_device(dev: torch.device) -> slice | torch.Tensor:
+                cached = dev_cache.get(dev)
+                if cached is None:
+                    cached = idx_cpu if dev.type == "cpu" else idx_cpu.to(device=dev)
+                    dev_cache[dev] = cached
+                return cached
+
+            idx_obj = _idx_for_device(self.x.device)
+        else:
+            raise TypeError(
+                "Observation.slice_batch expects a slice or 1-D torch.Tensor, "
+                f"got {type(indices).__name__}."
+            )
+
+        sliced_x = self.x[idx_obj]
+        if clone_tensors:
+            sliced_x = sliced_x.clone()
+
+        sliced_contract: ChannelContract | None = None
+        if self.contract is not None:
+            raw_sliced_contract = self.contract.slice_batch(idx_obj)
+            if clone_tensors:
+                sliced_contract = ChannelContract._construct_unchecked(
+                    channel_mask=raw_sliced_contract.channel_mask.clone(),
+                    target_mask=raw_sliced_contract.target_mask.clone(),
+                    known_future_mask=raw_sliced_contract.known_future_mask.clone(),
+                    is_binary=raw_sliced_contract.is_binary.clone(),
+                    obs_mask=raw_sliced_contract.obs_mask.clone(),
+                    origin=raw_sliced_contract.origin.clone(),
+                    future_cutoff=raw_sliced_contract.future_cutoff.clone(),
+                )
+            else:
+                sliced_contract = raw_sliced_contract
+
+        sliced_y: dict[str, torch.Tensor] = {}
+        for key, val in self.y.items():
+            if not isinstance(val, torch.Tensor):
+                raise TypeError(
+                    f"Observation.slice_batch label '{key}' must be a torch.Tensor, "
+                    f"got {type(val).__name__}."
+                )
+            if val.ndim < 1 or val.shape[0] != batch_size:
+                raise ValueError(
+                    f"Observation.slice_batch label '{key}' must be batch-leading with "
+                    f"dim 0 == {batch_size}, got {tuple(val.shape)}."
+                )
+            y_slice = val[_idx_for_device(val.device)]
+            sliced_y[key] = y_slice.clone() if clone_tensors else y_slice
+
+        sliced_meta = _slice_observation_meta(
+            self.meta,
+            _idx_for_device,
+            selected_rows_cpu,
+            batch_size,
+            clone_tensors=clone_tensors,
+        )
+        return Observation(
+            x=sliced_x,
+            y=sliced_y,
+            meta=sliced_meta,
+            contract=sliced_contract,
         )
 
     def view_meta(self, view_name: str) -> dict[str, Any]:

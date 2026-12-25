@@ -49,6 +49,7 @@ from .datasets.hybrid import (
     compute_plan_digest,
     make_hybrid_dataloader,
 )
+from .datasets.pool import SuperBatchPool
 from .kernels.pqrst import make_pqrst_kernel_bank, pqrst_kernel_size
 from .kernels.ptbxl import make_ptbxl_kernel_bank, ptbxl_kernel_size
 from .processes.coupling import (
@@ -294,6 +295,7 @@ __all__ = [
     "SingleEventNode",
     "StepChangepointNode",
     "StochasticVolNode",
+    "SuperBatchPool",
     "SynthPipeline",
     "Switch",
     "TSINode",

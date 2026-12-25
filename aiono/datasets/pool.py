@@ -1,0 +1,225 @@
+"""Super-batch pooling iterable dataset with exact rank-local DDP resume."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator, Mapping
+from typing import Any
+
+import torch
+from torch.utils.data import IterableDataset, get_worker_info
+
+from ..core.pipeline import SynthPipeline
+from ..core.rng import rng_derive_seed
+from ..core.types import InterventionSet, Observation, validate_interventions
+from ..processes.curriculum import CurriculumProcess
+from .hybrid import PrefetchedShardBatch, PrefetchedShardTensor
+
+
+def _require_int(value: int, *, name: str, minimum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an int, got {type(value).__name__}.")
+    if value < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {value}.")
+    return value
+
+
+def _attach_provenance(
+    obs: Observation,
+    provenance: dict[str, Any],
+) -> Observation:
+    updated_meta = dict(obs.meta)
+    process_meta = obs.meta.get("process")
+    if isinstance(process_meta, dict):
+        updated_meta["process"] = {**process_meta, "provenance": provenance}
+    else:
+        updated_meta["provenance"] = provenance
+    return obs.with_updates(meta=updated_meta)
+
+
+class SuperBatchPool(IterableDataset[dict[str, Observation]]):
+    """Generate ``pool_steps * batch_size`` super-batches and yield ``batch_size`` slices.
+
+    Amortizes Python graph dispatch, CUDA syncs, and per-family kernel-launch
+    overhead across ``pool_steps`` consecutive steps while preserving exact
+    rank-local DDP partitioning and mid-pool checkpoint resume:
+
+        local_pool, slice_idx = divmod(local_batch_idx, pool_steps)
+        global_pool_id = rank + local_pool * world_size
+        global_batch_id = rank + local_batch_idx * world_size
+
+    When ``pool_steps == 1``, uses the exact legacy 3-part seed
+    ``rng_derive_seed(seed, epoch, global_batch_id)`` for bit-exact parity with
+    ``SynthBatchIterableDataset``. When ``pool_steps > 1``, always generates the
+    full super-batch (even if ``max_batches`` truncates the final pool) from
+    ``rng_derive_seed(seed, epoch, global_pool_id, pool_steps)`` so replay and
+    resume are invariant to ``max_batches``.
+    """
+
+    def __init__(
+        self,
+        *,
+        pipeline: SynthPipeline,
+        batch_size: int,
+        pool_steps: int,
+        device: torch.device | str,
+        seed: int,
+        max_batches: int | None,
+        epoch: int = 0,
+        rank: int = 0,
+        world_size: int = 1,
+        start_batch_idx: int = 0,
+        clone_slices: bool = False,
+        interventions: InterventionSet | None = None,
+        preloaded_shards_provider: (
+            Callable[
+                [int, int, int],
+                Mapping[str, PrefetchedShardTensor] | PrefetchedShardBatch | None,
+            ]
+            | None
+        ) = None,
+    ) -> None:
+        _require_int(batch_size, name="batch_size", minimum=1)
+        _require_int(pool_steps, name="pool_steps", minimum=1)
+        _require_int(seed, name="seed", minimum=0)
+        if max_batches is not None:
+            _require_int(max_batches, name="max_batches", minimum=1)
+        _require_int(epoch, name="epoch", minimum=0)
+        _require_int(world_size, name="world_size", minimum=1)
+        _require_int(rank, name="rank", minimum=0)
+        if rank >= world_size:
+            raise ValueError(
+                f"rank must satisfy 0 <= rank < world_size, got rank={rank}, world_size={world_size}."
+            )
+        _require_int(start_batch_idx, name="start_batch_idx", minimum=0)
+        if not isinstance(clone_slices, bool):
+            raise TypeError(f"clone_slices must be a bool, got {type(clone_slices).__name__}.")
+        if isinstance(pipeline.process, CurriculumProcess):
+            raise ValueError(
+                "SuperBatchPool does not support stateful CurriculumProcess; use "
+                "SynthBatchIterableDataset(pool_steps=1) instead."
+            )
+        validated_interventions = validate_interventions(interventions)
+        if validated_interventions and pool_steps > 1:
+            for spec in validated_interventions:
+                if spec.mode == "permute_batch":
+                    raise ValueError(
+                        "SuperBatchPool(pool_steps > 1) rejects pool-wide "
+                        "InterventionSpec(mode='permute_batch') because cross-micro-batch "
+                        "permutation leaks across yielded slices."
+                    )
+
+        self.pipeline = pipeline
+        self.batch_size = batch_size
+        self.pool_steps = pool_steps
+        self.device = torch.device(device)
+        self.seed = seed
+        self.max_batches = max_batches
+        self.epoch = epoch
+        self.rank = rank
+        self.world_size = world_size
+        self.start_batch_idx = start_batch_idx
+        self.clone_slices = clone_slices
+        self.interventions = validated_interventions
+        self.preloaded_shards_provider = preloaded_shards_provider
+
+    def __iter__(self) -> Iterator[dict[str, Observation]]:
+        """Yield deterministically seeded ``batch_size`` slices across ranks."""
+        worker_info = get_worker_info()
+        worker_id = 0 if worker_info is None else worker_info.id
+        num_workers = 1 if worker_info is None else worker_info.num_workers
+        if self.pool_steps > 1 and num_workers > 1:
+            raise ValueError(
+                "SuperBatchPool(pool_steps > 1) does not support num_workers > 1 "
+                "(multi-worker iteration duplicates full pool generation). "
+                "Use num_workers=0 or pool_steps=1."
+            )
+
+        local_batch_idx = self.start_batch_idx + worker_id
+        current_pool_id: int | None = None
+        current_pool: dict[str, Observation] | None = None
+        pool_batch_size = self.batch_size * self.pool_steps
+        try:
+            while self.max_batches is None or local_batch_idx < self.max_batches:
+                local_pool, slice_idx = divmod(local_batch_idx, self.pool_steps)
+                global_pool_id = self.rank + local_pool * self.world_size
+                global_batch_id = self.rank + local_batch_idx * self.world_size
+
+                if current_pool is None or current_pool_id != global_pool_id:
+                    if self.pool_steps == 1:
+                        pool_seed = rng_derive_seed(self.seed, self.epoch, global_batch_id)
+                    else:
+                        pool_seed = rng_derive_seed(
+                            self.seed, self.epoch, global_pool_id, self.pool_steps
+                        )
+                    forward_kwargs: dict[str, Any] = {"batch_seed": pool_seed}
+                    if self.interventions is not None:
+                        forward_kwargs["interventions"] = self.interventions
+                    if self.preloaded_shards_provider is not None:
+                        preloaded = self.preloaded_shards_provider(
+                            self.epoch, global_pool_id, pool_batch_size
+                        )
+                        if isinstance(preloaded, PrefetchedShardBatch):
+                            if preloaded.global_batch_id != global_pool_id:
+                                raise ValueError(
+                                    f"SuperBatchPool expected preloaded shard batch "
+                                    f"global_batch_id={global_pool_id}, got "
+                                    f"{preloaded.global_batch_id}."
+                                )
+                            if preloaded.batch_size != pool_batch_size:
+                                raise ValueError(
+                                    f"SuperBatchPool expected preloaded shard batch_size="
+                                    f"{pool_batch_size}, got {preloaded.batch_size}."
+                                )
+                        if preloaded is not None:
+                            forward_kwargs["preloaded_shards"] = preloaded
+                    current_pool = self.pipeline(pool_batch_size, self.device, **forward_kwargs)
+                    current_pool_id = global_pool_id
+
+                if self.pool_steps == 1:
+                    raw_batch = current_pool
+                    batch_shape = {
+                        view_name: tuple(obs.x.shape) for view_name, obs in raw_batch.items()
+                    }
+                    provenance: dict[str, Any] = {
+                        "master_seed": self.seed,
+                        "epoch": self.epoch,
+                        "global_batch_id": global_batch_id,
+                        "device_type": self.device.type,
+                        "torch_version": torch.__version__,
+                        "batch_shape": batch_shape,
+                    }
+                else:
+                    start = slice_idx * self.batch_size
+                    stop = start + self.batch_size
+                    row_slice = slice(start, stop)
+                    raw_batch = {
+                        view_name: obs.slice_batch(row_slice, clone_tensors=self.clone_slices)
+                        for view_name, obs in current_pool.items()
+                    }
+                    batch_shape = {
+                        view_name: tuple(obs.x.shape) for view_name, obs in raw_batch.items()
+                    }
+                    provenance = {
+                        "master_seed": self.seed,
+                        "epoch": self.epoch,
+                        "pool_id": global_pool_id,
+                        "pool_batch_size": pool_batch_size,
+                        "slice_idx": slice_idx,
+                        "pool_steps": self.pool_steps,
+                        "global_batch_id": global_batch_id,
+                        "device_type": self.device.type,
+                        "torch_version": torch.__version__,
+                        "batch_shape": batch_shape,
+                    }
+
+                enriched_batch = {
+                    view_name: _attach_provenance(obs, provenance)
+                    for view_name, obs in raw_batch.items()
+                }
+                if slice_idx == self.pool_steps - 1:
+                    current_pool = None
+                    current_pool_id = None
+                yield enriched_batch
+                local_batch_idx += num_workers
+        finally:
+            current_pool = None

@@ -60,37 +60,63 @@ def apply_prefix_h_normalization(
 
 
 class BalancedHybridRouter(ProcessOp):
-    """Deterministically route exactly ``offline_count`` rows to family 1 and the rest to 0.
+    """Deterministically route exact offline row counts or fractions to family 1.
 
-    Enables zero-waste pre-sliced ``50/50`` hybrid batches where Stage-2 NVMe
-    prefetch reads strictly ``offline_count`` rows per batch without multinomial
-    size mismatches.
+    Enables zero-waste pre-sliced hybrid batches where Stage-2 NVMe prefetch
+    reads strictly ``offline_count`` (or ``round(offline_fraction * batch_size)``
+    for ``SuperBatchPool`` super-batches) rows without multinomial mismatches.
     """
 
-    def __init__(self, *, offline_count: int, family_key: str = "hybrid_source_id") -> None:
+    def __init__(
+        self,
+        *,
+        offline_count: int | None = None,
+        offline_fraction: float | None = None,
+        family_key: str = "hybrid_source_id",
+    ) -> None:
         super().__init__()
-        if isinstance(offline_count, bool) or not isinstance(offline_count, int) or offline_count < 0:
+        if (offline_count is None) == (offline_fraction is None):
             raise ValueError(
-                f"offline_count must be a non-negative int, got {offline_count!r}."
+                "BalancedHybridRouter requires exactly one of offline_count or offline_fraction."
             )
+        if offline_count is not None:
+            if isinstance(offline_count, bool) or not isinstance(offline_count, int) or offline_count < 0:
+                raise ValueError(
+                    f"offline_count must be a non-negative int, got {offline_count!r}."
+                )
+        if offline_fraction is not None:
+            if (
+                isinstance(offline_fraction, bool)
+                or not isinstance(offline_fraction, (int, float))
+                or not (0.0 <= float(offline_fraction) <= 1.0)
+            ):
+                raise ValueError(
+                    f"offline_fraction must lie in [0, 1], got {offline_fraction!r}."
+                )
         if not isinstance(family_key, str) or not family_key:
             raise ValueError(f"family_key must be a non-empty string, got {family_key!r}.")
         self.offline_count = offline_count
+        self.offline_fraction = float(offline_fraction) if offline_fraction is not None else None
         self.family_key = family_key
 
     def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
-        """Assign a deterministic shuffled permutation with exactly ``offline_count`` ones."""
+        """Assign a deterministic shuffled permutation with exact offline row count."""
         self._record_seed(state, rng)
         batch_size = state.batch_size
-        if self.offline_count > batch_size:
+        if self.offline_fraction is not None:
+            resolved_count = max(0, min(batch_size, int(round(self.offline_fraction * batch_size))))
+        else:
+            assert self.offline_count is not None
+            resolved_count = self.offline_count
+        if resolved_count > batch_size:
             raise ValueError(
-                f"BalancedHybridRouter offline_count ({self.offline_count}) exceeds "
+                f"BalancedHybridRouter offline_count ({resolved_count}) exceeds "
                 f"batch_size ({batch_size})."
             )
         base = torch.cat(
             [
-                torch.zeros(batch_size - self.offline_count, dtype=torch.int64, device=state.device),
-                torch.ones(self.offline_count, dtype=torch.int64, device=state.device),
+                torch.zeros(batch_size - resolved_count, dtype=torch.int64, device=state.device),
+                torch.ones(resolved_count, dtype=torch.int64, device=state.device),
             ]
         )  # [B]
         perm = torch.randperm(batch_size, generator=rng, device=state.device)
