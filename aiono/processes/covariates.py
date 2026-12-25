@@ -1455,9 +1455,9 @@ class CovariateDriversNode(ProcessNode):
         tok_map = dict(state.meta.get("_signal_source_tokens", {}))
         tok_map[self.out_key] = [("id", next_src_id)]
         state.meta["_signal_source_tokens"] = tok_map
-        prev_fq = state.meta.get("fluid_queue_coupled")
-        if isinstance(prev_fq, dict) and (prev_fq.get("out_key") or "latent") == self.out_key:
-            state.meta["fluid_queue_coupled"] = {"__stale__": True, "out_key": self.out_key}
+        from .graph import invalidate_fq_if_owner
+
+        invalidate_fq_if_owner(state.meta, self.out_key, data=state.data, contract_out_key=self.contract_out_key)
         drv_meta_dict: dict[str, Any] = {
             "out_key": self.out_key,
             "source_id": next_src_id,
@@ -2352,9 +2352,9 @@ class LinkedDriversNode(ProcessNode):
         tok_map = dict(state.meta.get("_signal_source_tokens", {}))
         tok_map[self.out_key] = [("id", next_src_id)]
         state.meta["_signal_source_tokens"] = tok_map
-        prev_fq = state.meta.get("fluid_queue_coupled")
-        if isinstance(prev_fq, dict) and (prev_fq.get("out_key") or "latent") == self.out_key:
-            state.meta["fluid_queue_coupled"] = {"__stale__": True, "out_key": self.out_key}
+        from .graph import invalidate_fq_if_owner
+
+        invalidate_fq_if_owner(state.meta, self.out_key, data=state.data, contract_out_key=self.contract_out_key)
         cal_ex_by_key = dict(state.meta.get("_calendar_exempt_cov_mask_by_key", {}))
         cal_ex_by_key[self.out_key] = None
         state.meta["_calendar_exempt_cov_mask_by_key"] = cal_ex_by_key
@@ -4922,11 +4922,15 @@ class PostCouplingRolePlanner(ProcessNode):
                     and cur_fq_src is not None
                     and int(fq["source_id"]) == int(cur_fq_src)
                 )
-                and isinstance(fq_dig, torch.Tensor)
-                and fq_dig.shape == (batch_size, 32)
-                and torch.equal(fq_dig.to(device=device), compute_fq_row_sha256(signal))
+                and isinstance(obs_names, (list, tuple))
                 and isinstance(obs_ids, torch.Tensor)
                 and obs_ids.shape == (batch_size, channels)
+                and isinstance(fq_dig, torch.Tensor)
+                and fq_dig.shape == (batch_size, 32)
+                and torch.equal(
+                    fq_dig.to(device=device),
+                    compute_fq_row_sha256(signal, observable_ids=obs_ids, observable_names=obs_names),
+                )
                 and "speed" in obs_names
                 and "served" in obs_names
                 and "utilization" in obs_names
@@ -4939,6 +4943,10 @@ class PostCouplingRolePlanner(ProcessNode):
                 ).any(dim=1, keepdim=True)
                 has_speed_target = (is_speed & target_mask).any(dim=1, keepdim=True)
                 kf_eligible = cov_active & is_speed & ~has_served_or_util & ~has_speed_target
+                fq_upd = dict(fq)
+                fq_upd["_fq_contract_key"] = self.contract_out_key
+                fq_upd["_fq_planned_row_sha256"] = fq_dig.clone()
+                state.meta["fluid_queue_coupled"] = fq_upd
 
         known_future_mask = kf_eligible & (
             torch.rand((batch_size, channels), generator=rng, device=device) < self.known_future_prob

@@ -1628,7 +1628,14 @@ def test_r1_planner_stacked_scm_indirect_latent_duplicate_speed_and_guards() -> 
     fq_names = ls_dup.meta["fluid_queue_coupled"]["observable_names"]
     oids = ls_dup.meta["fluid_queue_coupled"]["observable_ids"]
     is_spd = oids == fq_names.index("speed")
+    act_dup = ls_dup.contract.channel_mask
+    has_su_dup = (
+        ((oids == fq_names.index("served")) | (oids == fq_names.index("utilization"))) & act_dup
+    ).any(dim=1, keepdim=True)
     spd_tgt = (is_spd & ls_dup.contract.target_mask).any(dim=1, keepdim=True)
+    expected_kf_dup = act_dup & ~ls_dup.contract.target_mask & is_spd & ~has_su_dup & ~spd_tgt
+    assert torch.equal(ls_dup.contract.known_future_mask, expected_kf_dup)
+    assert int(ls_dup.contract.known_future_mask.sum().item()) > 0
     assert not bool((ls_dup.contract.known_future_mask & spd_tgt).any().item())
 
     # S2-M4: post-crop placement rejected even when history_len=0; all-categorical row fails fast
@@ -7931,7 +7938,7 @@ def test_r22_round23_fq_sha256_lineage_diagnostics_unrelated_wrappers_and_eager_
         output_keys={"latent", "channel_contract"}, schedule_mode="deterministic_quota", family_key="fsy",
     )(st_sy, rng=torch.Generator().manual_seed(2516))
     sid_sy = st_sy_pk.meta["_signal_source_id"]["latent"]
-    assert st_sy_pk.meta["_signal_source_tokens"]["latent"] == [("id", sid_sy)]
+    assert ("id", sid_sy) in st_sy_pk.meta["_signal_source_tokens"]["latent"]
     st_sy_ren = IdentityCouplingNode(in_key="latent", out_key="x_ren", contract_key="channel_contract")(
         st_sy_pk, rng=torch.Generator().manual_seed(2517)
     )
@@ -7972,3 +7979,241 @@ def test_r22_round23_fq_sha256_lineage_diagnostics_unrelated_wrappers_and_eager_
     )(st_eg, rng=torch.Generator().manual_seed(2521))
     cw_eg = st_eg.data["_covariate_link_state"]["consequence_weights"].abs().reshape(-1)
     assert int((cw_eg > 1.0).sum().item()) > 80
+
+
+def test_r23_round24_tokens_obs_digest_contract_revoke_vcc_passthrough_and_t1() -> None:
+    """Round-24 regression tests for R23 Seat 1 H, Codex H1-H2/M1-M3/L1, and Claude M1/L1-L2."""
+    from aiono.core.types import ModelInput
+    from aiono.processes import graph as graph_mod
+    from aiono.processes.coupling import IdentityCouplingNode, VariableChannelCountNode
+    from aiono.processes.covariates import (
+        CovariateEffectsNode,
+        CovariateForecastNode,
+        PostCouplingRolePlanner,
+    )
+    from aiono.processes.graph import PackedMixtureNode, ProcessGraph, ProcessNode, Switch
+    from aiono.processes.roots_v21 import FluidQueueNode
+    from aiono.views.dense import DenseLatentView
+
+    # Seat 1 High: Packed/Switch wrapping a FluidQueue driver preserves ancestor tokens for Effects lead/reuse checks
+    def _mk_eff_base() -> ProcessState:
+        s = FluidQueueNode(seq_len=64, history_len=32, channels=1, out_key="tgt")(
+            _empty_state(16), rng=torch.Generator().manual_seed(2601)
+        )
+        s = FluidQueueNode(seq_len=64, history_len=32, channels=2, out_key="q", contract_out_key="q_c", coupled_observables=True)(
+            s, rng=torch.Generator().manual_seed(2602)
+        )
+        s = CovariateEffectsNode(
+            history_len=32,
+            target_key="tgt", covariate_key="q", out_key="e1",
+            target_contract_key="channel_contract", covariate_contract_key="q_c", contract_out_key="e1_c",
+            lead_prob=0.0,
+        )(s, rng=torch.Generator().manual_seed(2603))
+        s.y["sel"] = torch.arange(16) % 2
+        return s
+
+    st_e_pk = PackedMixtureNode(
+        families={"id": IdentityCouplingNode(in_key="q", out_key="q", contract_key="q_c")},
+        output_keys={"q", "q_c"}, family_key="fe_pk",
+    )(_mk_eff_base(), rng=torch.Generator().manual_seed(2604))
+    q_toks_pk = set(st_e_pk.meta["_signal_source_tokens"]["q"])
+    assert q_toks_pk & set(st_e_pk.meta["_used_effects_source_ids"])
+    assert q_toks_pk & set(st_e_pk.meta["_signal_source_tokens"]["e1"])
+    st_e_sw = Switch(
+        label_key="sel",
+        cases={
+            0: IdentityCouplingNode(in_key="q", out_key="q2", contract_key="q_c"),
+            1: IdentityCouplingNode(in_key="q", out_key="q2", contract_key="q_c"),
+        },
+    )(_mk_eff_base(), rng=torch.Generator().manual_seed(2606))
+    q2_toks_sw = set(st_e_sw.meta["_signal_source_tokens"]["q2"])
+    assert q2_toks_sw & set(st_e_sw.meta["_used_effects_source_ids"])
+    assert q2_toks_sw & set(st_e_sw.meta["_signal_source_tokens"]["e1"])
+    # Verify CovariateEffectsNode(enable_lead=True, lead_prob=1.0) detects reused/self-target tokens on both Packed and Switch
+    qc_kf = st_e_pk.data["q_c"]
+    st_e_pk.data["q_c"] = qc_kf.replace(
+        target_mask=torch.zeros_like(qc_kf.target_mask),
+        known_future_mask=torch.ones_like(qc_kf.known_future_mask),
+        future_cutoff=torch.full_like(qc_kf.future_cutoff, qc_kf.obs_mask.shape[2]),
+    )
+    st_e2_pk = CovariateEffectsNode(
+        history_len=32,
+        target_key="e1", covariate_key="q", out_key="e2",
+        target_contract_key="e1_c", covariate_contract_key="q_c", contract_out_key="e2_c",
+        enable_lead=True, lead_prob=1.0,
+    )(st_e_pk, rng=torch.Generator().manual_seed(2605))
+    assert st_e2_pk.meta.get("_has_anticipatory_effects") is True
+    qc_kf_sw = st_e_sw.data["q_c"]
+    st_e_sw.data["q_c"] = qc_kf_sw.replace(
+        target_mask=torch.zeros_like(qc_kf_sw.target_mask),
+        known_future_mask=torch.ones_like(qc_kf_sw.known_future_mask),
+        future_cutoff=torch.full_like(qc_kf_sw.future_cutoff, qc_kf_sw.obs_mask.shape[2]),
+    )
+    st_e2_sw = CovariateEffectsNode(
+        history_len=32,
+        target_key="e1", covariate_key="q2", out_key="e2",
+        target_contract_key="e1_c", covariate_contract_key="q_c", contract_out_key="e2_c",
+        enable_lead=True, lead_prob=1.0,
+    )(st_e_sw, rng=torch.Generator().manual_seed(2607))
+    assert st_e2_sw.meta.get("_has_anticipatory_effects") is True
+
+    # Codex H1: isolated diagnostic observable_ids AND digest-bound authoritative observable_ids/names
+    st_h1 = FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True)(
+        _empty_state(64), rng=torch.Generator().manual_seed(2608)
+    )
+    auth_ids_before = st_h1.meta["fluid_queue_coupled"]["observable_ids"].clone()
+    st_h1.meta["fluid_queue"]["observable_ids"].copy_(torch.roll(auth_ids_before, shifts=1, dims=0))
+    assert torch.equal(st_h1.meta["fluid_queue_coupled"]["observable_ids"], auth_ids_before)
+    st_h1_bad_ids = FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True)(
+        _empty_state(64), rng=torch.Generator().manual_seed(2608)
+    )
+    st_h1_bad_ids.meta["fluid_queue_coupled"]["observable_ids"].copy_(
+        torch.roll(st_h1_bad_ids.meta["fluid_queue_coupled"]["observable_ids"], shifts=1, dims=0)
+    )
+    rp_h1_bad = PostCouplingRolePlanner(seq_len=64, history_len=32, known_future_prob=1.0)(
+        st_h1_bad_ids, rng=torch.Generator().manual_seed(2609)
+    )
+    assert not bool(rp_h1_bad.data["channel_contract"].known_future_mask.any().item())
+    st_h1_bad_names = FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True)(
+        _empty_state(64), rng=torch.Generator().manual_seed(2608)
+    )
+    st_h1_bad_names.meta["fluid_queue_coupled"]["observable_names"][0] = "tampered"
+    rp_h1_names = PostCouplingRolePlanner(seq_len=64, history_len=32, known_future_prob=1.0)(
+        st_h1_bad_names, rng=torch.Generator().manual_seed(2609)
+    )
+    assert not bool(rp_h1_names.data["channel_contract"].known_future_mask.any().item())
+
+    # Codex H2: post-planning Packed mutation & fresh queue (contract_out_key=None) revoke KF & clamp cutoffs
+    class _CopyCh0ToCh1(ProcessNode):
+        def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+            x = state.data["latent"]
+            x[:, 1, :] = x[:, 0, :]
+            return state
+
+    for fam_name, fam_node in (
+        ("mut", _CopyCh0ToCh1()),
+        ("fresh", FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True, contract_out_key=None)),
+    ):
+        g_h2 = ProcessGraph(
+            name=f"h2_{fam_name}",
+            outputs={"latent", "channel_contract"},
+            graph=[
+                FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True),
+                PostCouplingRolePlanner(seq_len=64, history_len=32, known_future_prob=1.0),
+                PackedMixtureNode(families={fam_name: fam_node}, output_keys={"latent"}, family_key=f"fh2_{fam_name}"),
+            ],
+        )
+        obs_h2 = DenseLatentView()(
+            g_h2(batch_size=128, device=torch.device("cpu"), rng=torch.Generator().manual_seed(2610))
+        )
+        mi_h2 = ModelInput.from_observation(obs_h2)
+        assert not bool(mi_h2.contract.known_future_mask.any().item())
+        assert bool((mi_h2.contract.future_cutoff <= mi_h2.contract.origin[:, None]).all().item())
+
+    # Also verify Switch replacement with fresh queue on a new key does not leak, and VariableChannelCountNode keeps KF
+    g_vcc = ProcessGraph(
+        name="vcc_kf",
+        outputs={"latent", "channel_contract"},
+        graph=[
+            FluidQueueNode(seq_len=64, history_len=32, channels=10, coupled_observables=True),
+            VariableChannelCountNode(min_channels=2, max_channels=4, contiguous=False),
+            PostCouplingRolePlanner(seq_len=64, history_len=32, known_future_prob=1.0),
+        ],
+    )
+    ls_vcc = g_vcc(batch_size=256, device=torch.device("cpu"), rng=torch.Generator().manual_seed(413))
+    assert int(ls_vcc.contract.known_future_mask.sum().item()) == 20
+
+    # Codex M2 & Claude M1: Packed passthrough preserves source_id; Packed(Queue+Planner) syncs driver meta
+    st_pt = FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True)(
+        _empty_state(32), rng=torch.Generator().manual_seed(2611)
+    )
+    st_pt = PostCouplingRolePlanner(seq_len=64, history_len=32, known_future_prob=0.5)(
+        st_pt, rng=torch.Generator().manual_seed(2612)
+    )
+    sid_pt0 = st_pt.meta["_signal_source_id"]["latent"]
+    st_pt_pk = PackedMixtureNode(
+        families={"id": IdentityCouplingNode(in_key="latent", out_key="latent", contract_key="channel_contract")},
+        output_keys={"latent", "channel_contract"}, family_key="fpt",
+    )(st_pt, rng=torch.Generator().manual_seed(2613))
+    assert st_pt_pk.meta["_signal_source_id"]["latent"] == sid_pt0
+    _ = CovariateForecastNode(in_key="latent", contract_key="channel_contract", out_key="fc_def")(
+        st_pt_pk, rng=torch.Generator().manual_seed(2614)
+    )
+    _ = CovariateForecastNode(
+        in_key="latent", contract_key="channel_contract", out_key="fc_cust", keep_exact_families=("gauss",),
+    )(st_pt_pk, rng=torch.Generator().manual_seed(2615))
+
+    class _QueuePlan(ProcessNode):
+        def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+            s = FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True)(state, rng=rng)
+            return PostCouplingRolePlanner(seq_len=64, history_len=32, known_future_prob=0.5)(s, rng=rng)
+
+    for seed in range(60):
+        st_m1 = PackedMixtureNode(
+            families={"a": _QueuePlan(), "b": _QueuePlan()}, weights=[0.8, 0.2],
+            output_keys={"latent", "channel_contract"}, family_key="fm1",
+        )(_empty_state(4), rng=torch.Generator().manual_seed(2700 + seed))
+        _ = CovariateForecastNode(in_key="latent", contract_key="channel_contract", out_key="fc_m1")(
+            st_m1, rng=torch.Generator().manual_seed(2800 + seed)
+        )
+
+    # Codex M3 / Claude L1-L2: tier1_params slicing, custom node_name, and out_key-scoped diagnostics
+    seen_t1_shapes: list[tuple[int, ...]] = []
+
+    class _CheckCustomT1(ProcessNode):
+        def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+            seen_t1_shapes.append(tuple(state.meta["tier1_params"]["Custom"]["observable_ids"].shape))
+            return FluidQueueNode(
+                seq_len=64, history_len=32, channels=2, coupled_observables=True, node_name="Custom"
+            )(state, rng=rng)
+
+    st_c_base = FluidQueueNode(
+        seq_len=64, history_len=32, channels=2, coupled_observables=True, node_name="Custom"
+    )(_empty_state(256), rng=torch.Generator().manual_seed(2620))
+    st_c_pk = PackedMixtureNode(
+        families={"a": _CheckCustomT1(), "b": _CheckCustomT1()}, weights=[0.5, 0.5],
+        output_keys={"latent", "channel_contract"}, schedule_mode="deterministic_quota", family_key="fcust",
+    )(st_c_base, rng=torch.Generator().manual_seed(2621))
+    assert seen_t1_shapes == [(128, 2), (128, 2)]
+    assert torch.equal(
+        st_c_pk.meta["tier1_params"]["Custom"]["observable_ids"],
+        st_c_pk.meta["fluid_queue_coupled"]["observable_ids"],
+    )
+
+    st_l1 = FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True)(
+        _empty_state(64), rng=torch.Generator().manual_seed(2622)
+    )
+    st_l1 = FluidQueueNode(
+        seq_len=64, history_len=32, channels=4, coupled_observables=False,
+        out_key="aux", contract_out_key="aux_c",
+    )(st_l1, rng=torch.Generator().manual_seed(2623))
+    st_l1_pk = PackedMixtureNode(
+        families={"id": IdentityCouplingNode(in_key="latent", out_key="latent", contract_key="channel_contract")},
+        output_keys={"latent", "channel_contract"}, family_key="fl1",
+    )(st_l1, rng=torch.Generator().manual_seed(2624))
+    assert tuple(st_l1_pk.meta["fluid_queue"]["observable_ids"].shape) == (64, 4)
+    assert st_l1_pk.meta["fluid_queue"]["coupled_observables"] is False
+    assert tuple(st_l1_pk.meta["tier1_params"]["FluidQueueNode"]["observable_ids"].shape) == (64, 4)
+
+    # Codex L1: unrelated Packed wrapper skips compute_fq_row_sha256 completely
+    orig_sha = graph_mod.compute_fq_row_sha256
+    sha_calls = 0
+
+    def _counting_sha(*args: Any, **kwargs: Any) -> torch.Tensor:
+        nonlocal sha_calls
+        sha_calls += 1
+        return orig_sha(*args, **kwargs)
+
+    class _WriteAux2(ProcessNode):
+        def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+            state.data["aux2"] = torch.zeros((state.batch_size, 1, 64), device=state.device)
+            return state
+
+    graph_mod.compute_fq_row_sha256 = _counting_sha  # type: ignore[assignment]
+    try:
+        _ = PackedMixtureNode(families={"a": _WriteAux2()}, output_keys={"aux2"}, family_key="fl1_skip")(
+            st_pt, rng=torch.Generator().manual_seed(2625)
+        )
+    finally:
+        graph_mod.compute_fq_row_sha256 = orig_sha  # type: ignore[assignment]
+    assert sha_calls == 0

@@ -316,8 +316,9 @@ class FluidQueueNode(ProcessNode):
             contract_out_key=self.contract_out_key,
         )
         queue_payload: dict[str, Any] = {
+            "out_key": self.out_key,
             "observable_names": list(QUEUE_OBSERVABLES),
-            "observable_ids": obs_ids,
+            "observable_ids": obs_ids.clone(),
             "coupled_observables": self.coupled_observables,
         }
         state.meta["fluid_queue"] = queue_payload
@@ -345,18 +346,30 @@ class FluidQueueNode(ProcessNode):
             state.meta["_signal_source_tokens"] = tok_map_fq
             from .graph import compute_fq_row_sha256
 
+            obs_ids_auth = obs_ids.clone()
             state.meta["fluid_queue_coupled"] = {
                 "out_key": self.out_key,
                 "source_id": next_fq_src,
                 "observable_names": list(QUEUE_OBSERVABLES),
-                "observable_ids": obs_ids,
-                "_fq_row_sha256": compute_fq_row_sha256(signal),
+                "observable_ids": obs_ids_auth,
+                "_fq_diag_node_name": self.node_name,
+                "_fq_row_sha256": compute_fq_row_sha256(
+                    signal,
+                    observable_ids=obs_ids_auth,
+                    observable_names=QUEUE_OBSERVABLES,
+                ),
             }
         elif isinstance(state.meta.get("fluid_queue_coupled"), dict):
             prev_fq = state.meta["fluid_queue_coupled"]
             if (prev_fq.get("out_key") or "latent") == self.out_key:
                 state.meta["fluid_queue_coupled"] = {"__stale__": True, "out_key": self.out_key}
-        record_tier1_meta(state, node_key=self.node_name, payload=queue_payload)
+        tier1_queue_payload: dict[str, Any] = {
+            "out_key": self.out_key,
+            "observable_names": list(QUEUE_OBSERVABLES),
+            "observable_ids": obs_ids.clone(),
+            "coupled_observables": self.coupled_observables,
+        }
+        record_tier1_meta(state, node_key=self.node_name, payload=tier1_queue_payload)
         return state
 
 

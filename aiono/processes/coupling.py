@@ -419,6 +419,38 @@ class VariableChannelCountNode(ProcessNode):
             (active_counts < avail_count).any().item()
         ):
             utils_invalidate_oracle_meta(state.meta, reason=self.node_name)
+        prev_fq_vc = state.meta.get("fluid_queue_coupled")
+        if isinstance(prev_fq_vc, dict) and (prev_fq_vc.get("out_key") or "latent") == self.in_key:
+            from .graph import compute_fq_row_sha256
+
+            vc_src_map = state.meta.get("_signal_source_id")
+            vc_cur_src = vc_src_map.get(self.in_key) if isinstance(vc_src_map, dict) else None
+            vc_oids = prev_fq_vc.get("observable_ids")
+            vc_names = prev_fq_vc.get("observable_names")
+            vc_dig = prev_fq_vc.get("_fq_row_sha256")
+            if (
+                not prev_fq_vc.get("__stale__")
+                and "source_id" in prev_fq_vc
+                and vc_cur_src is not None
+                and int(prev_fq_vc["source_id"]) == int(vc_cur_src)
+                and isinstance(vc_names, (list, tuple))
+                and isinstance(vc_oids, torch.Tensor)
+                and vc_oids.shape == (batch_size, channels)
+                and isinstance(vc_dig, torch.Tensor)
+                and vc_dig.shape == (batch_size, 32)
+                and torch.equal(
+                    vc_dig.to(device=signal.device),
+                    compute_fq_row_sha256(signal, observable_ids=vc_oids, observable_names=vc_names),
+                )
+            ):
+                fq_vc_cp = dict(prev_fq_vc)
+                fq_vc_cp["observable_ids"] = vc_oids.clone()
+                fq_vc_cp["_fq_row_sha256"] = compute_fq_row_sha256(
+                    out, observable_ids=vc_oids, observable_names=vc_names
+                )
+                state.meta["fluid_queue_coupled"] = fq_vc_cp
+            else:
+                state.meta["fluid_queue_coupled"] = {"__stale__": True, "out_key": self.in_key}
         _propagate_signal_lineage(
             state.meta, in_key=self.in_key, out_key=self.out_key, carry_forecast_meta=True
         )

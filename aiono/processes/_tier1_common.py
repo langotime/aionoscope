@@ -144,9 +144,9 @@ def emit_root_outputs(
         raise ValueError("out_key must be non-empty.")
     batch_size, channels, total_len = latent.shape
     state.data[out_key] = latent
-    prev_fq = state.meta.get("fluid_queue_coupled")
-    if isinstance(prev_fq, dict) and (prev_fq.get("out_key") or "latent") == out_key:
-        state.meta["fluid_queue_coupled"] = {"__stale__": True, "out_key": out_key}
+    from .graph import invalidate_fq_if_owner
+
+    invalidate_fq_if_owner(state.meta, out_key, data=state.data, contract_out_key=contract_out_key)
     if contract_out_key is not None:
         if not contract_out_key:
             raise ValueError("contract_out_key must be non-empty when provided.")
