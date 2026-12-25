@@ -184,6 +184,200 @@ def _random_orthogonal_batch(
         return torch.stack(basis, dim=-1).to(dtype=torch.float32)  # [B, R, K]
 
 
+def _random_active_orthogonal_square(
+    batch_size: int,
+    channels: int,
+    valid_src: torch.Tensor,
+    *,
+    rng: torch.Generator,
+    device: torch.device,
+) -> torch.Tensor:
+    """Draw Haar-orthogonal matrices ``[B, C, C]`` restricted to active indices per row.
+
+    Scatters the ``V_b`` orthonormal FP64 MGS columns directly onto the ``V_b``
+    active column indices so non-contiguous masks (e.g. ``[True, False, True]``)
+    preserve exact Haar measure on ``O(V_b)`` with zero rank collapse.
+    """
+    with torch.amp.autocast(device_type=_autocast_device_type(device), enabled=False):
+        active_count = valid_src.sum(dim=1)  # [B]
+        ch_idx = torch.arange(channels, device=device, dtype=torch.int64)[None, :].expand(
+            batch_size, channels
+        )  # [B, C]
+        sort_key = torch.where(valid_src, ch_idx, ch_idx + channels)  # [B, C]
+        active_order = torch.argsort(sort_key, dim=1)  # [B, C]
+        slot_valid = ch_idx < active_count[:, None]  # [B, C]
+
+        raw_compact = torch.randn(
+            (batch_size, channels, channels),
+            generator=rng,
+            device=device,
+            dtype=torch.float32,
+        ).to(dtype=torch.float64)  # [B, C, C]
+        compact_mask = slot_valid[:, :, None] & slot_valid[:, None, :]  # [B, C, C]
+        work = torch.where(compact_mask, raw_compact, torch.zeros_like(raw_compact))
+        basis: list[torch.Tensor] = []
+        for col_idx in range(channels):
+            vec = work[:, :, col_idx]  # [B, C]
+            norm = vec.norm(dim=-1, keepdim=True)  # [B, 1]
+            q_col = torch.where(norm > 1e-12, vec / norm.clamp(min=1e-12), torch.zeros_like(vec))
+            basis.append(q_col)
+            if col_idx + 1 < channels:
+                rem = work[:, :, col_idx + 1 :]
+                proj = torch.einsum("br,brk->bk", q_col, rem)
+                work[:, :, col_idx + 1 :] = rem - q_col[:, :, None] * proj[:, None, :]
+        q_compact = torch.stack(basis, dim=-1).to(dtype=torch.float32)  # [B, C, C]
+
+        row_scatter_idx = active_order[:, :, None].expand(batch_size, channels, channels)
+        q_rows = torch.zeros_like(q_compact)
+        q_rows.scatter_(dim=1, index=row_scatter_idx, src=q_compact)
+        col_scatter_idx = active_order[:, None, :].expand(batch_size, channels, channels)
+        out = torch.zeros_like(q_compact)
+        out.scatter_(dim=2, index=col_scatter_idx, src=q_rows)
+        return out
+
+
+class VariableChannelCountNode(ProcessNode):
+    """Randomly mask each batch row to ``V_b ~ U{min_channels..max_channels}`` active channels.
+
+    Placed once after online/offline root routing and before coupling so active
+    width never fingerprints root sources. Updates ``ChannelContract`` masks,
+    preserves at least one active target whenever ``target_mask`` is non-empty,
+    and invalidates offline oracle metadata whenever any channel is dropped.
+    """
+
+    def __init__(
+        self,
+        *,
+        min_channels: int = 1,
+        max_channels: int | None = None,
+        contiguous: bool = True,
+        in_key: str = "latent",
+        out_key: str = "latent",
+        contract_key: str | None = "channel_contract",
+        node_name: str = "VariableChannelCountNode",
+    ) -> None:
+        super().__init__()
+        if isinstance(min_channels, bool) or not isinstance(min_channels, int) or min_channels < 1:
+            raise ValueError(f"min_channels must be an int >= 1, got {min_channels!r}.")
+        if max_channels is not None:
+            if (
+                isinstance(max_channels, bool)
+                or not isinstance(max_channels, int)
+                or max_channels < min_channels
+            ):
+                raise ValueError(
+                    f"max_channels must be an int >= min_channels ({min_channels}), "
+                    f"got {max_channels!r}."
+                )
+        self.min_channels = min_channels
+        self.max_channels = max_channels
+        self.contiguous = bool(contiguous)
+        self.in_key = in_key
+        self.out_key = out_key
+        self.contract_key = contract_key
+        self.node_name = node_name
+
+    def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+        """Sample per-row active channel masks and update signal and contract."""
+        self._record_seed(state, rng)
+        signal, contract = _extract_coupling_input(
+            state,
+            in_key=self.in_key,
+            contract_key=self.contract_key,
+            name=self.node_name,
+        )
+        batch_size, channels, total_len = signal.shape
+        device = signal.device
+        max_ch = channels if self.max_channels is None else self.max_channels
+        if max_ch > channels:
+            raise ValueError(
+                f"{self.node_name} max_channels ({max_ch}) exceeds tensor C={channels}."
+            )
+        if self.min_channels > channels:
+            raise ValueError(
+                f"{self.node_name} min_channels ({self.min_channels}) exceeds tensor C={channels}."
+            )
+
+        if contract is None:
+            contract = ChannelContract.default_univariate(
+                batch_size=batch_size, channels=channels, seq_len=total_len, device=device
+            )
+
+        in_valid = contract.channel_mask  # [B, C]
+        in_target = contract.target_mask  # [B, C]
+        avail_count = in_valid.sum(dim=1)  # [B]
+        drawn = torch.randint(
+            self.min_channels,
+            max_ch + 1,
+            (batch_size,),
+            generator=rng,
+            device=device,
+            dtype=torch.int64,
+        )  # [B]
+        active_counts = torch.minimum(drawn, avail_count)  # [B]
+
+        ch_arange = torch.arange(channels, device=device, dtype=torch.int64)[None, :].expand(
+            batch_size, channels
+        )  # [B, C]
+        if self.contiguous:
+            order_key = torch.where(in_valid, ch_arange, ch_arange + channels)  # [B, C]
+            order = torch.argsort(order_key, dim=1)  # [B, C]
+        else:
+            scores = torch.rand((batch_size, channels), generator=rng, device=device)  # [B, C]
+            masked_scores = torch.where(in_valid, scores, torch.full_like(scores, -1.0))  # [B, C]
+            order = torch.argsort(masked_scores, dim=1, descending=True)  # [B, C]
+
+        pos_in_order = torch.empty_like(order)  # [B, C]
+        pos_in_order.scatter_(dim=1, index=order, src=ch_arange)
+        keep_mask = in_valid & (pos_in_order < active_counts[:, None])  # [B, C]
+
+        # Guarantee >= 1 active target whenever input target_mask is non-empty.
+        has_tgt = in_target.any(dim=1)  # [B]
+        missing_tgt = has_tgt & ~(in_target & keep_mask).any(dim=1)  # [B]
+        if bool(missing_tgt.any().item()):
+            tgt_key = torch.where(in_target, ch_arange, ch_arange + channels)  # [B, C]
+            first_tgt = tgt_key.argmin(dim=1)  # [B]
+            keep_mask = keep_mask.clone()
+            nontgt_kept = keep_mask & ~in_target
+            drop_key = torch.where(
+                nontgt_kept, pos_in_order, torch.full_like(pos_in_order, -1)
+            )  # [B, C]
+            last_nontgt = drop_key.argmax(dim=1)  # [B]
+            has_nontgt_kept = nontgt_kept.any(dim=1)
+            rows_to_fix = missing_tgt.nonzero().squeeze(-1)
+            for row_t in rows_to_fix:
+                r = int(row_t.item())
+                keep_mask[r, int(first_tgt[r].item())] = True
+                if bool(has_nontgt_kept[r].item()):
+                    keep_mask[r, int(last_nontgt[r].item())] = False
+            active_counts = keep_mask.sum(dim=1)
+
+        out = torch.where(keep_mask[:, :, None], signal, torch.zeros_like(signal))  # [B, C, H + L]
+        out_contract = ChannelContract._construct_unchecked(
+            channel_mask=keep_mask,
+            target_mask=contract.target_mask & keep_mask,
+            known_future_mask=contract.known_future_mask & keep_mask,
+            is_binary=contract.is_binary & keep_mask,
+            obs_mask=contract.obs_mask & keep_mask[:, :, None],
+            origin=contract.origin,
+            future_cutoff=torch.where(
+                keep_mask, contract.future_cutoff, torch.zeros_like(contract.future_cutoff)
+            ),
+        )
+        state.data[self.out_key] = out
+        if self.contract_key is not None:
+            state.data[self.contract_key] = out_contract
+        state.meta["variable_channel_count"] = {
+            "active_counts": active_counts,
+            "min_channels": self.min_channels,
+            "max_channels": max_ch,
+            "contiguous": self.contiguous,
+        }
+        if bool((active_counts < channels).any().item()):
+            utils_invalidate_oracle_meta(state.meta, reason=self.node_name)
+        return state
+
+
 class IdentityCouplingNode(ProcessNode):
     """Pass-through coupling node for ``C = 1`` and uncoupled multi-channel controls."""
 
@@ -278,6 +472,8 @@ class LinearFactorCouplingNode(ProcessNode):
             if contract is not None
             else torch.ones((batch_size, channels), dtype=torch.bool, device=device)
         )  # [B, C]
+        active_count = valid_src.sum(dim=1)  # [B]
+        coupled_row = active_count >= 2  # [B]
         safe_signal = (
             torch.where(
                 contract.obs_mask & valid_src[:, :, None],
@@ -288,17 +484,33 @@ class LinearFactorCouplingNode(ProcessNode):
             else signal
         )  # [B, C, H + L]
 
+        dipole_col_norms: torch.Tensor | None = None
+        scaled_sv: torch.Tensor | None = None
         if self.mode == "dipole":
             rank = min(self.dipole_rank, channels)
+            eff_rank = torch.minimum(
+                torch.full_like(active_count, rank), active_count
+            )  # [B]
+            slot_active = torch.arange(rank, device=device, dtype=torch.int64)[None, :] < eff_rank[:, None]  # [B, r]
             # Orthonormal basis over valid channels only so padded rows never resurrect.
             basis = _random_orthogonal_batch(
                 batch_size, channels, rank, rng=rng, device=device, row_mask=valid_src
             )  # [B, C, r]
+            basis = torch.where(slot_active[:, None, :], basis, torch.zeros_like(basis))
             dipole_src = torch.einsum("bcr,bct->brt", basis, safe_signal)  # [B, r, H + L]
-            # Sensor lead vectors on unit sphere, masked on padded destination rows.
-            leads = torch.randn((batch_size, channels, rank), generator=rng, device=device)  # [B, C, r]
-            leads = leads / leads.norm(dim=-1, keepdim=True).clamp(min=1e-6)  # [B, C, r]
-            leads = torch.where(valid_src[:, :, None], leads, torch.zeros_like(leads))  # [B, C, r]
+            # Sensor lead vectors on unit sphere, masked to active rank and valid rows BEFORE normalization.
+            leads_raw = torch.randn((batch_size, channels, rank), generator=rng, device=device)  # [B, C, r]
+            leads_raw = torch.where(
+                valid_src[:, :, None] & slot_active[:, None, :],
+                leads_raw,
+                torch.zeros_like(leads_raw),
+            )  # [B, C, r]
+            leads = leads_raw / leads_raw.norm(dim=-1, keepdim=True).clamp(min=1e-6)  # [B, C, r]
+            leads = torch.where(
+                valid_src[:, :, None] & slot_active[:, None, :],
+                leads,
+                torch.zeros_like(leads),
+            )  # [B, C, r]
             # Smooth causal dipole orientation modulation (strictly RNG-driven).
             num_angles = max(1, rank - 1)
             angle_noise = (
@@ -310,15 +522,17 @@ class LinearFactorCouplingNode(ProcessNode):
                 angle_noise,
             )  # [B, r - 1, H + L]
             if rank >= 2:
-                c0 = torch.cos(angle[:, 0, :])  # [B, H + L]
-                s0 = torch.sin(angle[:, 0, :])  # [B, H + L]
+                has_r2 = (eff_rank >= 2)[:, None]  # [B, 1]
+                c0 = torch.where(has_r2, torch.cos(angle[:, 0, :]), torch.ones_like(angle[:, 0, :]))
+                s0 = torch.where(has_r2, torch.sin(angle[:, 0, :]), torch.zeros_like(angle[:, 0, :]))
                 rot0 = c0 * dipole_src[:, 0, :] - s0 * dipole_src[:, 1, :]
                 rot1 = s0 * dipole_src[:, 0, :] + c0 * dipole_src[:, 1, :]
                 if rank == 2:
                     rotated = torch.stack([rot0, rot1], dim=1)  # [B, 2, H + L]
                 else:
-                    c1 = torch.cos(angle[:, 1, :])  # [B, H + L]
-                    s1 = torch.sin(angle[:, 1, :])  # [B, H + L]
+                    has_r3 = (eff_rank >= 3)[:, None]  # [B, 1]
+                    c1 = torch.where(has_r3, torch.cos(angle[:, 1, :]), torch.ones_like(angle[:, 1, :]))
+                    s1 = torch.where(has_r3, torch.sin(angle[:, 1, :]), torch.zeros_like(angle[:, 1, :]))
                     rot1_b = c1 * rot1 - s1 * dipole_src[:, 2, :]
                     rot2_b = s1 * rot1 + c1 * dipole_src[:, 2, :]
                     if rank == 3:
@@ -330,58 +544,89 @@ class LinearFactorCouplingNode(ProcessNode):
                         )  # [B, r, H + L]
             else:
                 rotated = dipole_src
-            out = torch.einsum("bcr,brt->bct", leads, rotated)  # [B, C, H + L]
-            out = torch.where(valid_src[:, :, None], out, torch.zeros_like(out))
+            out_mixed = torch.einsum("bcr,brt->bct", leads, rotated)  # [B, C, H + L]
+            out_mixed = torch.where(valid_src[:, :, None], out_mixed, torch.zeros_like(out_mixed))
             active_weights = (
                 (leads.abs() > 0.0).any(dim=-1, keepdim=True)
                 & valid_src[:, :, None]
                 & valid_src[:, None, :]
             )  # [B, C, C]
-            singular_vals = leads.norm(dim=1)  # [B, r] (column norms; avoids cuSOLVER svdvals overhead)
+            dipole_col_norms = leads.norm(dim=1)  # [B, r] (column norms, NOT singular values)
         else:
-            ranks = torch.arange(channels, device=device, dtype=torch.float32)  # [C]
+            active_rank = (torch.cumsum(valid_src.to(dtype=torch.int64), dim=1) - 1).clamp(min=0)
+            safe_rank = active_rank.to(dtype=torch.float32)  # [B, C]
             if self.mode == "uniform":
-                # Single Haar orthogonal draw already covers uniform-spectrum mixing.
-                mixing = _random_orthogonal_batch(
-                    batch_size, channels, channels, rng=rng, device=device, row_mask=valid_src
+                mixing = _random_active_orthogonal_square(
+                    batch_size, channels, valid_src, rng=rng, device=device
                 )  # [B, C, C]
-                scaled_sv = torch.ones((batch_size, channels), device=device, dtype=torch.float32)  # [B, C]
+                scaled_sv = valid_src.to(dtype=torch.float32)  # [B, C]
             else:
-                uv = _random_orthogonal_batch(
-                    2 * batch_size, channels, channels, rng=rng, device=device,
-                    row_mask=valid_src.repeat(2, 1),
+                uv = _random_active_orthogonal_square(
+                    2 * batch_size,
+                    channels,
+                    valid_src.repeat(2, 1),
+                    rng=rng,
+                    device=device,
                 )  # [2B, C, C]
                 u_mat, v_mat = uv[:batch_size], uv[batch_size:]  # [B, C, C]
                 if self.mode == "dominant":
-                    raw_sv = (self.dominant_decay ** ranks)[None, :].expand(batch_size, -1)  # [B, C]
+                    raw_sv = torch.where(
+                        valid_src,
+                        self.dominant_decay ** safe_rank,
+                        torch.zeros_like(safe_rank),
+                    )  # [B, C]
                 else:
                     alpha = sample_uniform_range(
                         self.power_law_alpha_range, (batch_size, 1), rng=rng, device=device
                     )  # [B, 1]
-                    raw_sv = (ranks[None, :] + 1.0).pow(-alpha)  # [B, C]
-                # Normalize Frobenius norm analytically to preserve average channel variance = 1.
+                    raw_sv = torch.where(
+                        valid_src,
+                        (safe_rank + 1.0).pow(-alpha),
+                        torch.zeros_like(safe_rank),
+                    )  # [B, C]
+                # Normalize Frobenius norm analytically to sqrt(V_b) per row.
                 frob_norm = raw_sv.square().sum(dim=-1, keepdim=True).sqrt().clamp(min=1e-6)  # [B, 1]
-                scaled_sv = raw_sv * (math.sqrt(float(channels)) / frob_norm)  # [B, C]
+                target_norm = active_count.clamp(min=1).to(dtype=torch.float32).sqrt()[:, None]  # [B, 1]
+                scaled_sv = torch.where(
+                    valid_src,
+                    raw_sv * (target_norm / frob_norm),
+                    torch.zeros_like(raw_sv),
+                )  # [B, C]
                 mixing = torch.einsum("bck,bk,bjk->bcj", u_mat, scaled_sv, v_mat)  # [B, C, C]
             # Mask BOTH source columns and destination rows to preserve padded channels.
             both_valid = valid_src[:, :, None] & valid_src[:, None, :]  # [B, C, C]
             mixing = torch.where(both_valid, mixing, torch.zeros_like(mixing))  # [B, C, C]
-            out = torch.einsum("bck,bkt->bct", mixing, safe_signal)  # [B, C, H + L]
+            out_mixed = torch.einsum("bck,bkt->bct", mixing, safe_signal)  # [B, C, H + L]
             active_weights = mixing != 0.0  # [B, C, C]
-            singular_vals = scaled_sv
 
+        # Pass V_b <= 1 rows through bit-unchanged (signal and contract).
+        out = torch.where(coupled_row[:, None, None], out_mixed, signal)  # [B, C, H + L]
         state.data[self.out_key] = out
         if contract is not None and self.contract_key is not None:
-            state.data[self.contract_key] = _propagate_contract_linear_mix(contract, active_weights)
-        record_tier1_meta(
-            state,
-            node_key=self.node_name,
-            payload={"mode": self.mode, "singular_values": singular_vals},
-        )
-        state.meta["linear_coupling"] = {
+            mixed_contract = _propagate_contract_linear_mix(contract, active_weights)
+            state.data[self.contract_key] = ChannelContract._construct_unchecked(
+                channel_mask=torch.where(coupled_row[:, None], mixed_contract.channel_mask, contract.channel_mask),
+                target_mask=torch.where(coupled_row[:, None], mixed_contract.target_mask, contract.target_mask),
+                known_future_mask=torch.where(
+                    coupled_row[:, None], mixed_contract.known_future_mask, contract.known_future_mask
+                ),
+                is_binary=torch.where(coupled_row[:, None], mixed_contract.is_binary, contract.is_binary),
+                obs_mask=torch.where(coupled_row[:, None, None], mixed_contract.obs_mask, contract.obs_mask),
+                origin=contract.origin,
+                future_cutoff=torch.where(
+                    coupled_row[:, None], mixed_contract.future_cutoff, contract.future_cutoff
+                ),
+            )
+        meta_payload: dict[str, object] = {
             "mode": self.mode,
-            "singular_values": singular_vals,
+            "effectively_coupled": coupled_row,
         }
+        if dipole_col_norms is not None:
+            meta_payload["column_norms"] = dipole_col_norms
+        else:
+            meta_payload["singular_values"] = scaled_sv
+        record_tier1_meta(state, node_key=self.node_name, payload=meta_payload)
+        state.meta["linear_coupling"] = dict(meta_payload)
         utils_invalidate_oracle_meta(state.meta, reason=self.node_name)
         return state
 
@@ -817,14 +1062,21 @@ class CausalLaggedSCMNode(ProcessNode):
             else torch.ones((batch_size, channels, total_len), dtype=torch.bool, device=device)
         )  # [B, C, H + L]
 
-        # Random per-sample topological order removes fixed channel-index shortcuts.
-        topo_perm = torch.argsort(
-            torch.rand((batch_size, channels), generator=rng, device=device), dim=-1
+        # Random per-sample topological order strictly over active channels (0..V_b-1).
+        active_count = valid_ch.sum(dim=1)  # [B]
+        coupled_row = active_count >= 2  # [B]
+        topo_scores = torch.rand((batch_size, channels), generator=rng, device=device)  # [B, C]
+        masked_topo = torch.where(valid_ch, topo_scores, torch.full_like(topo_scores, -1.0))  # [B, C]
+        topo_perm = torch.argsort(masked_topo, dim=-1, descending=True)  # [B, C]
+        ch_arange = torch.arange(channels, device=device, dtype=torch.int64)[None, :].expand(
+            batch_size, channels
         )  # [B, C]
+        active_rank = torch.empty((batch_size, channels), dtype=torch.int64, device=device)  # [B, C]
+        active_rank.scatter_(dim=1, index=topo_perm, src=ch_arange)
         num_layers = min(self.num_hops + 1, channels)
-        base_depths = (torch.arange(channels, device=device) * num_layers) // channels  # [C]
-        depths = torch.empty((batch_size, channels), dtype=torch.int64, device=device)  # [B, C]
-        depths.scatter_(dim=1, index=topo_perm, src=base_depths[None, :].expand(batch_size, -1))
+        row_num_layers = torch.clamp(active_count, min=1, max=self.num_hops + 1)  # [B]
+        depths = (active_rank * row_num_layers[:, None]) // active_count.clamp(min=1)[:, None]  # [B, C]
+        depths = torch.where(valid_ch, depths, torch.full_like(depths, -1))
 
         # Allowed edges strictly go from smaller depth to larger depth and between valid channels.
         allowed = (
@@ -836,6 +1088,21 @@ class CausalLaggedSCMNode(ProcessNode):
             torch.rand((batch_size, channels, channels), generator=rng, device=device)
             < self.edge_prob
         )  # [B, C, C]
+        # Guarantee at least 1 directed active edge whenever V_b >= 2 (fixes empty DAG at small V).
+        needs_edge = coupled_row & ~edge_mask.any(dim=(1, 2))  # [B]
+        flat_allowed = allowed.reshape(batch_size, channels * channels)
+        flat_scores = torch.where(
+            flat_allowed,
+            torch.rand((batch_size, channels * channels), generator=rng, device=device),
+            torch.full((batch_size, channels * channels), -1.0, device=device),
+        )
+        forced_flat = flat_scores.argmax(dim=1)  # [B]
+        forced_mask = torch.zeros_like(flat_allowed).scatter_(
+            dim=1,
+            index=forced_flat[:, None],
+            src=needs_edge[:, None],
+        ).reshape(batch_size, channels, channels)
+        edge_mask = edge_mask | (forced_mask & allowed)
         raw_weights = (
             torch.randn((batch_size, channels, channels), generator=rng, device=device)
         ) * edge_mask.to(dtype=torch.float32)  # [B, C, C]
@@ -955,6 +1222,7 @@ class CausalLaggedSCMNode(ProcessNode):
             out = torch.where(update_mask, stabilized, out)
             out_obs = torch.where(update_mask, out_obs & contrib_obs, out_obs)
 
+        out = torch.where(coupled_row[:, None, None], out, signal)
         state.data[self.out_key] = out
         if contract is not None and self.contract_key is not None:
             # Propagate masks along transitive closure of DAG edges (num_hops <= 4).
@@ -978,11 +1246,23 @@ class CausalLaggedSCMNode(ProcessNode):
                 torch.zeros((batch_size, channels), device=device, dtype=torch.int64),
             )  # [B, C]
             state.data[self.contract_key] = contract.replace(
-                target_mask=out_target,
-                known_future_mask=out_known,
-                is_binary=torch.zeros_like(contract.is_binary),
-                obs_mask=out_obs & valid_ch[:, :, None],
-                future_cutoff=out_cutoff,
+                target_mask=torch.where(coupled_row[:, None], out_target, contract.target_mask),
+                known_future_mask=torch.where(
+                    coupled_row[:, None], out_known, contract.known_future_mask
+                ),
+                is_binary=torch.where(
+                    coupled_row[:, None],
+                    torch.zeros_like(contract.is_binary),
+                    contract.is_binary,
+                ),
+                obs_mask=torch.where(
+                    coupled_row[:, None, None],
+                    out_obs & valid_ch[:, :, None],
+                    contract.obs_mask,
+                ),
+                future_cutoff=torch.where(
+                    coupled_row[:, None], out_cutoff, contract.future_cutoff
+                ),
             )
 
         # Strictly process-side DAG provenance (never enters ModelInput).
@@ -1176,6 +1456,8 @@ class RegimeCouplingNode(ProcessNode):
             if contract is not None
             else torch.ones((batch_size, channels), dtype=torch.bool, device=device)
         )  # [B, C]
+        active_count = valid_src.sum(dim=1)  # [B]
+        coupled_row = active_count >= 2  # [B]
         safe_signal = (
             torch.where(contract.obs_mask & valid_src[:, :, None], signal, torch.zeros_like(signal))
             if contract is not None
@@ -1198,14 +1480,15 @@ class RegimeCouplingNode(ProcessNode):
 
         eye = torch.eye(channels, device=device, dtype=torch.float32)[None, :, :]  # [1, C, C]
         off_noise = torch.randn((batch_size, channels, channels), generator=rng, device=device)
-        mat0 = eye + self.weak_coupling_scale * off_noise  # [B, C, C]
-        mat0 = mat0 / mat0.norm(dim=-1, keepdim=True).clamp(min=1e-6)  # [B, C, C]
-        mat1 = _random_orthogonal_batch(
-            batch_size, channels, channels, rng=rng, device=device, row_mask=valid_src
-        )  # [B, C, C]
-
         both_valid = valid_src[:, :, None] & valid_src[:, None, :]  # [B, C, C]
+        mat0 = eye + self.weak_coupling_scale * off_noise  # [B, C, C]
+        # Mask inactive columns/rows BEFORE row-norm normalization so padded widths do not shrink mat0.
         mat0 = torch.where(both_valid, mat0, torch.zeros_like(mat0))
+        mat0 = mat0 / mat0.norm(dim=-1, keepdim=True).clamp(min=1e-6)  # [B, C, C]
+        mat0 = torch.where(both_valid, mat0, torch.zeros_like(mat0))
+        mat1 = _random_active_orthogonal_square(
+            batch_size, channels, valid_src, rng=rng, device=device
+        )  # [B, C, C]
         mat1 = torch.where(both_valid, mat1, torch.zeros_like(mat1))
 
         shifted = _causal_shift(safe_signal, self.lag)  # [B, C, H + L]
@@ -1213,7 +1496,8 @@ class RegimeCouplingNode(ProcessNode):
         out1 = torch.einsum("bck,bkt->bct", mat1, shifted)  # [B, C, H + L]
         mixed = torch.where((regimes == 1)[:, None, :], out1, out0)  # [B, C, H + L]
         mix_beta = math.sqrt(1.0 - self.self_weight * self.self_weight)
-        out = self.self_weight * safe_signal + mix_beta * mixed  # [B, C, H + L]
+        out_mixed = self.self_weight * safe_signal + mix_beta * mixed  # [B, C, H + L]
+        out = torch.where(coupled_row[:, None, None], out_mixed, signal)  # [B, C, H + L]
 
         state.data[self.out_key] = out
         if contract is not None and self.contract_key is not None:
@@ -1226,8 +1510,21 @@ class RegimeCouplingNode(ProcessNode):
                 combined_obs = shifted_obs & contract.obs_mask
             else:
                 combined_obs = shifted_obs
-            state.data[self.contract_key] = _propagate_contract_linear_mix(
+            mixed_contract = _propagate_contract_linear_mix(
                 contract, active_weights, obs_mask_source=combined_obs
+            )
+            state.data[self.contract_key] = ChannelContract._construct_unchecked(
+                channel_mask=torch.where(coupled_row[:, None], mixed_contract.channel_mask, contract.channel_mask),
+                target_mask=torch.where(coupled_row[:, None], mixed_contract.target_mask, contract.target_mask),
+                known_future_mask=torch.where(
+                    coupled_row[:, None], mixed_contract.known_future_mask, contract.known_future_mask
+                ),
+                is_binary=torch.where(coupled_row[:, None], mixed_contract.is_binary, contract.is_binary),
+                obs_mask=torch.where(coupled_row[:, None, None], mixed_contract.obs_mask, contract.obs_mask),
+                origin=contract.origin,
+                future_cutoff=torch.where(
+                    coupled_row[:, None], mixed_contract.future_cutoff, contract.future_cutoff
+                ),
             )
         state.meta["regime_coupling"] = {
             "matrix_0": mat0,
@@ -1235,6 +1532,7 @@ class RegimeCouplingNode(ProcessNode):
             "stay_prob_0": stay0,
             "stay_prob_1": stay1,
             "lag": self.lag,
+            "effectively_coupled": coupled_row,
         }
         utils_invalidate_oracle_meta(state.meta, reason=self.node_name)
         return state

@@ -359,6 +359,7 @@ def build_hybrid_multivariate_pipeline(
     offline_weight: float = 0.5,
     balanced_offline_count: int | None = None,
     with_coupling: bool = True,
+    active_channels_range: tuple[int, int] | None = None,
     with_covariates: bool = False,
     covariate_roles: Sequence[str] | None = None,
     num_covariates: int = 4,
@@ -392,6 +393,7 @@ def build_hybrid_multivariate_pipeline(
         IdentityCouplingNode,
         LinearFactorCouplingNode,
         RegimeCouplingNode,
+        VariableChannelCountNode,
     )
     from .covariates import CovariateEffectsNode, CovariateForecastNode, LinkedDriversNode
     from .graph import PackedMixtureNode, ProcessGraph
@@ -463,6 +465,12 @@ def build_hybrid_multivariate_pipeline(
                 family_key=family_key,
                 history_len=history_len,
             )
+        )
+
+    if active_channels_range is not None:
+        min_v, max_v = active_channels_range
+        ops.append(
+            VariableChannelCountNode(min_channels=min_v, max_channels=max_v)
         )
 
     if with_coupling and channels > 1:

@@ -716,3 +716,66 @@ def test_review_regressions_flat_prefix_indirect_causality_decoy_matching_and_de
         history_len=32, modes=("additive_shift",), enable_lead=True, lead_prob=1.0, max_lead=1
     )(st_lead, rng=torch.Generator().manual_seed(1))
     assert float(st_lead.data["latent"][0, 0, -1].item()) == 0.0
+
+
+def test_variable_width_forced_target_connectivity_and_hybrid_placement() -> None:
+    from aiono import VariableChannelCountNode, build_hybrid_multivariate_pipeline
+
+    device = torch.device("cpu")
+    # 1. With only targets [2, 4] active out of 5, ensure_genuine_connected ALWAYS hits active targets.
+    batch_size, num_tgt, total_len, history_len = 64, 5, 96, 32
+    tgt_mask = torch.zeros((batch_size, num_tgt), dtype=torch.bool)
+    tgt_mask[:, [2, 4]] = True
+    tgt_c = ChannelContract.default_univariate(batch_size, num_tgt, total_len, device).replace(
+        channel_mask=tgt_mask,
+        target_mask=tgt_mask.clone(),
+        origin=torch.full((batch_size,), 64, dtype=torch.int64),
+        future_cutoff=torch.full((batch_size, num_tgt), 64, dtype=torch.int64),
+    )
+    st = ProcessState(
+        batch_size=batch_size,
+        device=device,
+        data={"latent": torch.randn(batch_size, num_tgt, total_len), "channel_contract": tgt_c},
+        y={},
+        meta={},
+    )
+    LinkedDriversNode(
+        seq_len=64,
+        history_len=history_len,
+        roles=("genuine_driver", "consequence"),
+        families=("gauss",),
+        channel_families=("gauss", "gauss"),
+        origin_frac_range=(0.5, 0.5),
+    )(st, rng=torch.Generator().manual_seed(11))
+    conseq_w = st.data["_covariate_link_state"]["consequence_weights"]  # [B, 1, 5]
+    # Active target count is 2 -> inactive targets zeroed and active scale uses sqrt(2), not sqrt(5).
+    assert torch.all(conseq_w[:, :, [0, 1, 3]] == 0.0)
+    assert float(conseq_w[:, :, [2, 4]].abs().max().item()) <= (1.0 / (2.0 ** 0.5)) + 1e-5
+    assert float(conseq_w[:, :, [2, 4]].abs().min().item()) >= (0.5 / (2.0 ** 0.5)) - 1e-5
+
+    CovariateEffectsNode(
+        history_len=history_len,
+        edge_prob=1e-6,
+        ensure_genuine_connected=True,
+    )(st, rng=torch.Generator().manual_seed(12))
+    edge_mask = st.meta["covariate_effects"]["edge_mask"]  # [B, 5, 1]
+    assert bool(edge_mask[:, [2, 4], 0].any(dim=1).all().item())
+    assert not bool(edge_mask[:, [0, 1, 3], 0].any().item())
+
+    # 2. Hybrid pipeline places VariableChannelCountNode ONCE after online/offline routing and before coupling.
+    hybrid_pipe = build_hybrid_multivariate_pipeline(
+        seq_len=64,
+        history_len=32,
+        channels=4,
+        online_weight=1.0,
+        offline_weight=0.0,
+        active_channels_range=(2, 3),
+        with_coupling=True,
+    )
+    node_types = [type(op) for op in hybrid_pipe.process.graph.ops]
+    assert node_types.count(VariableChannelCountNode) == 1
+    assert node_types.index(VariableChannelCountNode) == 1
+    obs = hybrid_pipe(batch_size=16, device=device, batch_seed=123)["clean"]
+    assert obs.contract is not None
+    active = obs.contract.channel_mask.sum(dim=1)
+    assert bool(((active >= 2) & (active <= 3)).all().item())

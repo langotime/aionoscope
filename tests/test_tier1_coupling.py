@@ -437,3 +437,107 @@ def test_fp64_mgs_orthonormality_tail_and_haar_sign_balance() -> None:
     dets = torch.linalg.det(q_mats)
     pos_frac = float((dets > 0).float().mean().item())
     assert 0.45 <= pos_frac <= 0.55
+
+
+def test_active_subspace_noncontiguous_masks_scm_v2_and_variable_width() -> None:
+    from aiono import VariableChannelCountNode
+
+    device = torch.device("cpu")
+    # 1. Non-contiguous mask [True, False, True, False, True] preserves exact rank 3 in LinearFactor & Regime.
+    mask_nc = torch.tensor([[True, False, True, False, True]] * 16, dtype=torch.bool, device=device)
+    sig_nc = torch.randn((16, 5, 128), generator=torch.Generator().manual_seed(7))
+    contract_nc = ChannelContract.default_univariate(16, 5, 128, device).replace(
+        channel_mask=mask_nc,
+        target_mask=mask_nc.clone(),
+    )
+    active_idx = [0, 2, 4]
+    eye3 = torch.eye(3, dtype=torch.float32)
+
+    for lin_mode in ("uniform", "dominant", "power_law", "dipole"):
+        lin_out = LinearFactorCouplingNode(mode=lin_mode, dipole_rank=3)(
+            ProcessState(
+                batch_size=16,
+                device=device,
+                data={"latent": sig_nc.clone(), "channel_contract": contract_nc},
+                y={},
+                meta={},
+            ),
+            rng=torch.Generator().manual_seed(13),
+        )
+        assert torch.all(lin_out.data["latent"][:, [1, 3], :] == 0.0)
+        lin_meta = lin_out.meta["linear_coupling"]
+        if lin_mode == "dipole":
+            assert "column_norms" in lin_meta
+            assert "singular_values" not in lin_meta
+        else:
+            sv = lin_meta["singular_values"]
+            assert torch.all(sv[:, [1, 3]] == 0.0)
+            frob = sv.square().sum(dim=-1).sqrt()
+            torch.testing.assert_close(frob, torch.full((16,), 3.0 ** 0.5), rtol=1e-4, atol=1e-4)
+
+    reg_out = RegimeCouplingNode(lag=1)(
+        ProcessState(
+            batch_size=16,
+            device=device,
+            data={"latent": sig_nc.clone(), "channel_contract": contract_nc},
+            y={},
+            meta={},
+        ),
+        rng=torch.Generator().manual_seed(19),
+    )
+    mat1 = reg_out.meta["regime_coupling"]["matrix_1"]  # [B, 5, 5]
+    mat0 = reg_out.meta["regime_coupling"]["matrix_0"]  # [B, 5, 5]
+    assert torch.all(mat0[:, [1, 3], :] == 0.0) and torch.all(mat0[:, :, [1, 3]] == 0.0)
+    assert torch.all(mat1[:, [1, 3], :] == 0.0) and torch.all(mat1[:, :, [1, 3]] == 0.0)
+    for b in range(16):
+        sub1 = mat1[b][active_idx][:, active_idx]
+        torch.testing.assert_close(sub1.T @ sub1, eye3, rtol=1e-4, atol=1e-4)
+        sub0_row_norms = mat0[b][active_idx][:, active_idx].norm(dim=-1)
+        torch.testing.assert_close(sub0_row_norms, torch.ones(3), rtol=1e-4, atol=1e-4)
+
+    # 2. CausalLaggedSCMNode at V=2 inside C=12 ALWAYS has >= 1 active edge (no empty DAGs).
+    mask_v2 = torch.zeros((64, 12), dtype=torch.bool, device=device)
+    mask_v2[:, 3] = True
+    mask_v2[:, 9] = True
+    sig_v2 = torch.randn((64, 12, 96), generator=torch.Generator().manual_seed(29))
+    contract_v2 = ChannelContract.default_univariate(64, 12, 96, device).replace(
+        channel_mask=mask_v2,
+        target_mask=mask_v2.clone(),
+    )
+    scm_out = CausalLaggedSCMNode(history_len=32, num_hops=3, min_lag=1, max_lag=4, edge_prob=0.2)(
+        ProcessState(
+            batch_size=64,
+            device=device,
+            data={"latent": sig_v2, "channel_contract": contract_v2},
+            y={},
+            meta={},
+        ),
+        rng=torch.Generator().manual_seed(31),
+    )
+    adj = scm_out.meta["causal_dag"]["adjacency"]  # [64, 12, 12]
+    edge_counts = (adj != 0.0).sum(dim=(1, 2))
+    assert bool((edge_counts >= 1).all().item())
+    assert torch.all(scm_out.data["latent"][~mask_v2] == 0.0)
+
+    # 3. VariableChannelCountNode preserves >= 1 target and invalidates oracle when dropping channels.
+    v_node = VariableChannelCountNode(min_channels=1, max_channels=3, contiguous=False)
+    base_c = ChannelContract.default_univariate(32, 5, 32, device).replace(
+        target_mask=torch.tensor([[False, False, False, True, False]] * 32, dtype=torch.bool),
+        known_future_mask=torch.tensor([[True, False, False, False, False]] * 32, dtype=torch.bool),
+    )
+    v_out = v_node(
+        ProcessState(
+            batch_size=32,
+            device=device,
+            data={"latent": torch.randn(32, 5, 32), "channel_contract": base_c},
+            y={},
+            meta={"has_oracle": True, "oracle_valid": True},
+        ),
+        rng=torch.Generator().manual_seed(37),
+    )
+    vc = v_out.data["channel_contract"]
+    assert bool((vc.channel_mask.sum(dim=1) >= 1).all().item())
+    assert bool((vc.channel_mask.sum(dim=1) <= 3).all().item())
+    assert bool((vc.target_mask.sum(dim=1) >= 1).all().item())
+    assert torch.all(v_out.data["latent"][~vc.channel_mask] == 0.0)
+    assert v_out.meta["oracle_valid"] is False

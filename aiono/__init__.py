@@ -59,6 +59,7 @@ from .processes.coupling import (
     IdentityCouplingNode,
     LinearFactorCouplingNode,
     RegimeCouplingNode,
+    VariableChannelCountNode,
 )
 from .processes.covariates import (
     BINARY_DRIVER_FAMILIES,
@@ -306,6 +307,7 @@ __all__ = [
     "UnitsAbsoluteView",
     "UnitsPercentOfCapacityView",
     "UniformSampler",
+    "VariableChannelCountNode",
     "WeightedPermutationSampler",
     "View",
     "ViewChain",

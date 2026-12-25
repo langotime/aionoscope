@@ -36,6 +36,7 @@ from .coupling import (
     IdentityCouplingNode,
     LinearFactorCouplingNode,
     RegimeCouplingNode,
+    VariableChannelCountNode,
 )
 from .covariates import (
     BINARY_DRIVER_FAMILIES,
@@ -145,6 +146,7 @@ __all__ = [
     "TimeShiftNode",
     "TrendSeasonAnomalyProcess",
     "UnionEventsNode",
+    "VariableChannelCountNode",
     "apply_prefix_h_normalization",
     "build_hybrid_multivariate_pipeline",
     "build_tier1_covariate_pipeline",

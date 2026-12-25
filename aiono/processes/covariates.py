@@ -1402,7 +1402,18 @@ class LinkedDriversNode(ProcessNode):
                     -torch.ones((1,), device=device),
                     torch.ones((1,), device=device),
                 )
-                conseq_weights = (conseq_sign * conseq_mag) / math.sqrt(float(num_tgt))  # [B, n_c, C_tgt]
+                if self.target_contract_key is not None and self.target_contract_key in state.data:
+                    tgt_ch_mask = state.data[self.target_contract_key].channel_mask  # [B, C_tgt]
+                    active_tgt_count = tgt_ch_mask.sum(dim=1).clamp(min=1).to(dtype=torch.float32)  # [B]
+                    tgt_valid_w = tgt_ch_mask[:, None, :].to(dtype=conseq_mag.dtype)
+                else:
+                    active_tgt_count = torch.full(
+                        (batch_size,), float(num_tgt), device=device, dtype=torch.float32
+                    )
+                    tgt_valid_w = 1.0
+                conseq_weights = (
+                    (conseq_sign * conseq_mag) / active_tgt_count[:, None, None].sqrt()
+                ) * tgt_valid_w  # [B, n_c, C_tgt]
                 shifted_tgt = _shift_causal_per_pair(
                     tgt_tensor, conseq_lags, self.consequence_lag_range[1]
                 )  # [B, n_c, C_tgt, T]
@@ -2033,12 +2044,23 @@ class CovariateEffectsNode(ProcessNode):
                 < self.edge_prob
             )  # [B, C_tgt, n_gen]
             if self.ensure_genuine_connected:
-                forced_tgt = torch.randint(
-                    0, num_targets, (batch_size, num_genuine), generator=rng, device=device
-                )  # [B, n_gen]
-                forced_mask = F.one_hot(forced_tgt, num_classes=num_targets).permute(0, 2, 1).to(
-                    dtype=torch.bool
-                )  # [B, C_tgt, n_gen]
+                tgt_valid_f = tgt_contract.channel_mask  # [B, C_tgt]
+                tgt_has_active = tgt_valid_f.any(dim=1, keepdim=True)  # [B, 1]
+                tgt_scores = torch.rand(
+                    (batch_size, num_targets, num_genuine), generator=rng, device=device
+                )  # [B, C_tgt, G]
+                masked_tgt_scores = torch.where(
+                    tgt_valid_f[:, :, None],
+                    tgt_scores,
+                    torch.full_like(tgt_scores, -1.0),
+                )  # [B, C_tgt, G]
+                forced_tgt = masked_tgt_scores.argmax(dim=1)  # [B, G]
+                forced_mask = (
+                    F.one_hot(forced_tgt, num_classes=num_targets)
+                    .permute(0, 2, 1)
+                    .to(dtype=torch.bool)
+                    & tgt_has_active[:, :, None]
+                )  # [B, C_tgt, G]
                 edge_mask = edge_mask | forced_mask
             edge_mask = (
                 edge_mask
@@ -2142,7 +2164,10 @@ class CovariateEffectsNode(ProcessNode):
                 -torch.ones((1,), device=device),
                 torch.ones((1,), device=device),
             )
-            conseq_weights = (c_sign * c_mag) / math.sqrt(float(num_targets))
+            active_tgt_count = tgt_contract.channel_mask.sum(dim=1).clamp(min=1).to(
+                dtype=torch.float32
+            )  # [B]
+            conseq_weights = (c_sign * c_mag) / active_tgt_count[:, None, None].sqrt()
 
         # Step 0: Freeze factual prefix-H / analytical statistics (ZERO whole-window stats, ZERO drift under do()).
         drv_thresh, drv_std = _compute_prefix_driver_stats(
@@ -2628,6 +2653,7 @@ def build_tier1_covariate_pipeline(
     origin_frac_range: tuple[float, float] = (0.35, 0.75),
     enable_lead: bool = True,
     with_coupling: bool = True,
+    active_channels_range: tuple[int, int] | None = None,
     p_future_cut: float = 0.0,
 ) -> Any:
     """Build a complete Phase 2 Tier-1 covariate + causal intervention ``SynthPipeline``.
@@ -2657,6 +2683,7 @@ def build_tier1_covariate_pipeline(
         IdentityCouplingNode,
         LinearFactorCouplingNode,
         RegimeCouplingNode,
+        VariableChannelCountNode,
     )
     from .graph import PackedMixtureNode, ProcessGraph
     from .stochastic import build_tier1_root_mixture
@@ -2671,6 +2698,11 @@ def build_tier1_covariate_pipeline(
             channels=num_targets,
         )
     ]
+    if active_channels_range is not None:
+        min_v, max_v = active_channels_range
+        ops.append(
+            VariableChannelCountNode(min_channels=min_v, max_channels=max_v)
+        )
     if with_coupling and num_targets > 1:
         ops.append(
             PackedMixtureNode(
