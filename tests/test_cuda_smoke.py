@@ -1275,3 +1275,91 @@ def test_cuda_phase7a_structured_gp_and_extended_ode(tmp_path) -> None:
         ch_fams = reader.read_companion_tensor("channel_family_ids")
         assert ch_fams is not None and ch_fams.shape == (256, 4)
 
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Phase 7B smoke tests")
+def test_phase7b_long_range_precedent_cuda_smoke() -> None:
+    """Verify LongRangePrecedentNode on CUDA at L=65k and L=262k (fp32 & bf16)."""
+    from aiono import InterventionSpec, LongRangePrecedentNode, ProcessGraph
+
+    device = torch.device("cuda")
+
+    for seq_len in (65_536, 262_144):
+        for dtype in (torch.float32, torch.bfloat16):
+            node_a = LongRangePrecedentNode(
+                seq_len=seq_len,
+                horizon=512,
+                num_targets=2,
+                num_genuine_precedents=2,
+                num_distractor_precedents=2,
+                chunk_size=32_768,
+                distance_range=(100, min(seq_len - 64, 250_000)),
+                width_range=(4, 32),
+                extra_hist_events_range=(0, 2),
+                output_dtype=dtype,
+            )
+            node_b = LongRangePrecedentNode(
+                seq_len=seq_len,
+                horizon=512,
+                num_targets=2,
+                num_genuine_precedents=2,
+                num_distractor_precedents=2,
+                chunk_size=19_337,
+                distance_range=(100, min(seq_len - 64, 250_000)),
+                width_range=(4, 32),
+                extra_hist_events_range=(0, 2),
+                output_dtype=dtype,
+            )
+            g_a = ProcessGraph(name="LR7BA", outputs={"latent", "channel_contract"}, graph=node_a)
+            g_b = ProcessGraph(name="LR7BB", outputs={"latent", "channel_contract"}, graph=node_b)
+            out_a = g_a(batch_size=2, device=device, rng=torch.Generator(device=device).manual_seed(7701))
+            out_b = g_b(batch_size=2, device=device, rng=torch.Generator(device=device).manual_seed(7701))
+            assert out_a.latent is not None and out_b.latent is not None
+            assert out_a.latent.shape == (2, 6, seq_len)
+            assert out_a.latent.dtype == dtype
+            assert torch.isfinite(out_a.latent).all()
+            atol = 1e-5 if dtype == torch.float32 else 0.0
+            if dtype == torch.float32:
+                assert float((out_a.latent - out_b.latent).abs().max().item()) < atol
+            else:
+                assert torch.equal(out_a.latent, out_b.latent)
+
+    # Forced overlapping simultaneous events and multiple multiplicative dips -> bit-exact CUDA replay.
+    ov_node = LongRangePrecedentNode(
+        seq_len=65_536,
+        horizon=512,
+        num_targets=1,
+        num_genuine_precedents=4,
+        num_distractor_precedents=2,
+        chunk_size=16_384,
+        distance_range=(1024, 1024),
+        width_range=(32, 32),
+        extra_hist_events_range=(0, 1),
+        post_event_prob=1.0,
+        effect_modes=("multiplicative_dip", "exp_decay"),
+        output_dtype=torch.float32,
+        node_name="ov_cuda",
+    )
+    ov_graph = ProcessGraph(name="LR7BOv", outputs={"latent", "channel_contract"}, graph=ov_node)
+    r1 = ov_graph(batch_size=2, device=device, rng=torch.Generator(device=device).manual_seed(7702))
+    r2 = ov_graph(batch_size=2, device=device, rng=torch.Generator(device=device).manual_seed(7702))
+    assert r1.latent is not None and r2.latent is not None
+    assert torch.equal(r1.latent, r2.latent)
+
+    # Causal check on CUDA: do(distractor, zero) == 0.0 vs do(genuine, zero) > 0.
+    cf_dist = ov_graph(
+        batch_size=2,
+        device=device,
+        rng=torch.Generator(device=device).manual_seed(7702),
+        interventions=(InterventionSpec(target_channel=5, mode="zero", node_name="ov_cuda"),),
+    )
+    cf_gen = ov_graph(
+        batch_size=2,
+        device=device,
+        rng=torch.Generator(device=device).manual_seed(7702),
+        interventions=(InterventionSpec(target_channel=1, mode="zero", node_name="ov_cuda"),),
+    )
+    assert cf_dist.latent is not None and cf_gen.latent is not None
+    assert float((cf_dist.latent[:, :1, :] - r1.latent[:, :1, :]).abs().max().item()) == 0.0
+    assert float((cf_gen.latent[:, :1, :] - r1.latent[:, :1, :]).abs().max().item()) > 0.1
+
+
