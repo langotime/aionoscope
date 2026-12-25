@@ -52,7 +52,14 @@ The library is built around a unidirectional flow:
 *   **Tier-1 Online GPU Core (Phase 1)**: Pure-PyTorch `H + L` root mixture (`build_tier1_root_mixture` — 14 families spanning spectral GP / Davies-Harte fGn/fBm, FFT ARMA/SARIMA, TSI, regime-switching OU, GARCH/GJR-GARCH, SV/EGARCH, ETS, Merton/Kou jumps, heavy tails, changepoints, spikes, non-sinusoidal waves, counter resets, and multiphasic pulses), causal multivariate couplings (`LinearFactorCouplingNode`, `FunctionalCouplingNode`, `CausalLaggedSCMNode`, `CointegrationCouplingNode`, `RegimeCouplingNode`, `HistoryCropNode`), and observation artifact views (`CorrelatedDropoutView`, `PersistentSampleHoldView`, `DiscretizationView`).
 *   **Covariates, Causal Roles & Structural Interventions (Phase 2)**: 9 GPU covariate driver families (`CovariateDriversNode`, incl. recoverable `calendar` with `period <= L / 2` and matched `rare_precedent` sparsity), 5 hidden causal roles (`LinkedDriversNode`: `genuine_driver`, `confounded_proxy`, `consequence`, `indirect_cause`, `independent_decoy` kept strictly out of `ModelInput`), unified causal effects (`CovariateEffectsNode`), post-origin `ForecastSpec` error (`CovariateForecastNode`), `FutureCutoffView` (`p_future_cut`), serializable structural `do(channel)` interventions (`InterventionSpec`), and matched permutation null controls (`shuffle_covariates_matched`).
 *   **Tier-2 Offline Shard Banks & 3-Stage Hybrid Pipeline (Phase 3)**: Immutable SHA-256-sealed shard banks (`aiono.offline`, strict `train`/`val`/`test`, benchmark, and `saw_text=False` allowlists), idempotent local NVMe staging, built-in pure-PyTorch chaotic ODE (disjoint train/val/test equation families) and exact compositional GP builders (`clipped_spectral_mass` + Cholesky fallback), optional lazy adapters under `aiono[offline]` (`synforecast`, `s2generator`, `dysts`, `aionoscope-fsm`), and decoupled `HybridBatchPlanner -> HybridShardPrefetchDataset (spawn, zero CUDA in workers) -> ShardPoolProcessNode` mixed online with Tier-1 GPU roots via `PackedMixtureNode` with automatic `oracle_valid` tracking.
-*   **Licensing**: Licensed under Apache-2.0 (`LICENSE`) with a root `NOTICE` file recording Phase 1–3 clean-room design references and pinned SHAs.
+*   **Aionoscope v2.1 Capability Map (Phases 5–7B)**:
+    *   **Phase 5 (Wave P0)**: `build_v21_covariate_pipeline`, `VariableChannelCountNode`, shared `VariatePermutationView`, `ModelInput.available_mask` / `unavailable_fill="nan"`, `NormalizeView(use_arcsinh=True)`, dyadic `causal_quantile`, cointegration roots/residuals, relative-lengthscale `SpectralGPNode`, and variable-period `AdditiveETSNode`.
+    *   **Phase 6A (Wave P1-A)**: `build_v21_fast_pipeline`, `CovariateEffectsNode(edge_chunk_size=...)`, and `SuperBatchPool` (measured `3.11×` amortized speedup for hybrid balanced pooling at `pool_steps=4` vs unpooled `pool_steps=1` in the `DOCUMENTATION.md` benchmark shape — not extrapolated to `L=1M`, since pooling retains `pool_steps * B` rows).
+    *   **Phase 6B (Wave P1-B)**: Clean-room `GroupedForecastBatch` (`ci-proto`-compatible interface, zero code copied from `continuousintelligence/ci` or `NX-AI/tirex`), `CalendarProfileNode` + `CalendarCovariateMergeNode`, opt-in `"categorical"` drivers, `TargetEncodeCategoricalView`, and `extract_grouped_supervision`.
+    *   **Phase 6C (Wave P1-C)**: Extended Tier-1 roots (`FluidQueueNode`, `IntermittentDemandNode`, `ForecastPFNNode`, `PerChannelRootMixtureNode`, `RootDirichletMixupNode`), bit-exact `CausalKernelCouplingNode`, `PostCouplingRolePlanner`, and `aiono/views/v21_views.py`.
+    *   **Phase 7A (Wave P2-A)**: Generic sealed manifest companions, structured exact compositional GP bank (Jacobi-Anger periodic expansion + diagonal-nugget split), locked 30-family equivalence-class-disjoint `fp64` RK4 ODE bank with deterministic skew-product coupling, and native/shim `Nixtla/synforecast@8e13c9b7` dispatch plus standalone verified `VARXTruth` conditional-mean oracle evaluation.
+    *   **Phase 7B (Wave P2-B)**: Dedicated `O(L)` 3D sparse `LongRangePrecedentNode` (`L = 64k..1M`, zero 4D tensors, chunk-size-invariant stateless SplitMix64 Box-Muller `float64` innovations, undistorted `d`-first log-uniform precedent distance, strictly-earlier sorted-gap extra events, unified 3D chunked causal interventions), `build_v21_long_range_precedent_pipeline`, and `O(N_targets * horizon)` direct indexing in `extract_grouped_supervision`.
+*   **Licensing**: Licensed under Apache-2.0 (`LICENSE`) with a root `NOTICE` file recording Phase 1–7B clean-room design references, pinned SHAs, and excluded upstream repositories.
 *   **Modular**: Components are composable `nn.Module`s.
 
 ## Why These Features Exist
@@ -85,6 +92,9 @@ For imbalanced **k-hot mixtures** (`num_enabled > 1`), see `examples/08_imbalanc
 
 *   `examples/01_simple_pulse.py`: smallest end-to-end process -> view -> batch example.
 *   `examples/02_multiview_ssl.py`: generate multiple observation views from one process execution.
+*   `examples/03_server_metrics.py`: server-metrics trend/season/anomaly process and unit views.
+*   `examples/04_curriculum_learning.py`: curriculum-style progression across staged processes.
+*   `examples/05_param_samplers.py`: sampler distributions and metadata provenance.
 *   `examples/06_basic_components.py`: benchmark-aligned `aiono_basic_components/v1` mixtures with enabled masks.
 *   `examples/07_imbalanced_components.py`: imbalanced single-component datasets via `component_id`.
 *   `examples/08_imbalanced_mixtures.py`: imbalanced k-hot mixtures via `component_order`.
@@ -93,6 +103,12 @@ For imbalanced **k-hot mixtures** (`num_enabled > 1`), see `examples/08_imbalanc
 *   `examples/13_tier1_gpu_multivariate.py`: Phase 1 Tier-1 online GPU root mixture + causal couplings + `HistoryCropNode` + artifact views.
 *   `examples/14_covariates_and_interventions.py`: Phase 2 covariates, 5 hidden causal roles, `CovariateForecastNode`, `FutureCutoffView`, structural `do(channel)` interventions, and matched shuffle null controls.
 *   `examples/15_hybrid_online_offline.py`: Phase 3 Tier-2 ODE/GP shard banks, allowlist guards, 3-stage hybrid online+offline prefetch pipeline, and automatic `oracle_valid` invalidation.
+*   `examples/16_v21_correctness_and_variable_width.py`: Phase 5 (Wave P0) variable channel width, shared variate permutation, `available_mask`, `arcsinh` normalization, cointegration, and dyadic `causal_quantile`.
+*   `examples/17_v21_gpu_speedup_and_pooling.py`: Phase 6A (Wave P1-A) `build_v21_fast_pipeline`, `SuperBatchPool` with exact mid-pool resume, and chunked `CovariateEffectsNode`.
+*   `examples/18_v21_ciproto_adapter_and_calendar.py`: Phase 6B (Wave P1-B) clean-room `ci-proto`-compatible grouped forecast adapter, calendar timeline, categorical covariates, and `TargetEncodeCategoricalView`.
+*   `examples/19_v21_roots_coupling_and_views.py`: Phase 6C (Wave P1-C) extended Tier-1 roots, `CausalKernelCouplingNode`, `PostCouplingRolePlanner`, and Phase 6C views.
+*   `examples/20_v21_offline_banks_and_varx_oracle.py`: Phase 7A (Wave P2-A) structured exact GP bank, 30-family skew-coupled ODE bank, and verified `VARXTruth` conditional-mean oracle evaluation.
+*   `examples/21_v21_long_range_precedent_and_summary.py`: Phase 7B (Wave P2-B) `O(L)` 3D sparse `LongRangePrecedentNode` (`L = 64k..1M`), `do(distractor)` vs `do(genuine)`, matched shuffle controls, and `norm_scope="none"` grouped adapter + supervision.
 
 ## Installation
 
@@ -100,7 +116,26 @@ For imbalanced **k-hot mixtures** (`num_enabled > 1`), see `examples/08_imbalanc
 uv sync
 ```
 
-Core dependencies remain lightweight (`torch`, `matplotlib`, `pytest`). For optional `.npy` offline shard tooling install `uv sync --extra offline`. Optional external adapters in `aiono/offline/adapters.py` (`SynForecastRustBuilder`, `SymbolicASTBuilder`, `DystsBuilder`, `FSMBankBuilder`) are lazy-imported and require caller-supplied shim modules wrapping each external package (raising actionable `ImportError` hints when absent).
+Core dependencies remain lightweight (`torch`, `matplotlib`, `pytest`). For optional `.npy` offline shard tooling install `uv sync --extra offline`. In `aiono/offline/adapters.py`, `SynForecastRustBuilder` supports both native `Nixtla/synforecast@8e13c9b7` (`backend_mode="auto"|"native"`) and caller-supplied shims (`backend_mode="shim"`), emitting verified `VARXTruth` oracle payloads (`oracle_capability="verified_varx_v1"`) when recipes validate; `SymbolicASTBuilder`, `DystsBuilder`, and `FSMBankBuilder` remain lazy-imported protocol-shim adapters raising actionable `ImportError` hints when absent.
+
+## Clean-Room Grouped Adapter Quickstart (`ci-proto`-Compatible)
+
+```python
+import torch
+
+from aiono import (
+    ModelInput,
+    build_v21_ciproto_compatible_pipeline,
+    extract_grouped_supervision,
+    to_grouped_forecast_batch,
+)
+
+pipeline = build_v21_ciproto_compatible_pipeline(seq_len=256, history_len=128, freq="h")
+obs = pipeline(batch_size=8, device=torch.device("cpu"), batch_seed=42)["clean"]
+mi = ModelInput.from_observation(obs, unavailable_fill="nan")
+batch = to_grouped_forecast_batch(mi, context_len=192, horizon=64, norm_scope="history", use_arcsinh=True)
+sup = extract_grouped_supervision(obs, batch)
+```
 
 ## Validation
 
@@ -306,3 +341,5 @@ See `ARCHITECTURE.md` for the design model and metadata contracts, and `DOCUMENT
 Phase 6C (Wave P1-C) adds opt-in RQ/compositional GPs, ARFIMA/real-pole/seasonal-MA ARMA, double-seasonal/log-multiplicative ETS, polyrhythm/AM-FM waves, dedicated GPU roots (`FluidQueueNode`, `IntermittentDemandNode`, `ForecastPFNNode`, `PerChannelRootMixtureNode`, `RootDirichletMixupNode`), bit-exact `CausalKernelCouplingNode`, structurally safe `PostCouplingRolePlanner`, and Phase 6C observation/augmentation views (`aiono/views/v21_views.py`). See `examples/19_v21_roots_coupling_and_views.py`.
 
 Phase 7A (Wave P2-A) adds generic sealed manifest companions (`extra_companion_tensors` / `extra_companion_json`), structured exact compositional GP sampling with Jacobi-Anger periodic expansion and diagonal-nugget splitting (`aiono/offline/gp_bank.py`), the locked 30-family equivalence-class-disjoint sparse-monomial `fp64` RK4 ODE bank with deterministic CUDA-reproducible skew-product coupling (`aiono/offline/ode_bank.py`), and native/shim `Nixtla/synforecast@8e13c9b7` dispatch plus standalone verified `VARXTruth` oracle evaluation (`aiono/offline/adapters.py`). See `examples/20_v21_offline_banks_and_varx_oracle.py`.
+
+Phase 7B (Wave P2-B) completes Aionoscope v2.1 with the dedicated `O(L)` 3D sparse `LongRangePrecedentNode` (`aiono/processes/long_range.py`, tested on both H200 and H100 Spot GPUs at `L = 65,536`, `262,144`, and `1,048,576`), `build_v21_long_range_precedent_pipeline`, and `O(N_targets * horizon)` direct indexing in `extract_grouped_supervision`. See `examples/21_v21_long_range_precedent_and_summary.py`.
