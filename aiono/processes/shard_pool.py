@@ -16,6 +16,7 @@ from ._tier1_common import emit_root_outputs, validate_tier1_dims
 from .graph import ProcessNode, ProcessOp, ProcessState, _resolve_device
 
 if TYPE_CHECKING:
+    from ..core.pipeline import SynthPipeline
     from ..datasets.hybrid import PrefetchedShardTensor
 
 
@@ -402,7 +403,7 @@ def build_hybrid_multivariate_pipeline(
     pack_distributions: bool = False,
     pack_families: bool = False,
     edge_chunk_size: int | None = None,
-) -> Any:
+) -> SynthPipeline:
     """Build a Stage-3 hybrid ``SynthPipeline`` mixing Tier-1 GPU + offline shards online.
 
     Composes:

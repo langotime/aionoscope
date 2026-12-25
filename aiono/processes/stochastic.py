@@ -21,7 +21,6 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from typing import Any, Literal
-import weakref
 
 import torch
 import torch.nn.functional as F
@@ -44,6 +43,7 @@ from .graph import (
     PackedMixtureNode,
     ProcessNode,
     ProcessState,
+    _HostProbsCache,
     _derive_host_seed_from_rng,
     _normalize_host_probs,
     _stable_name_salt,
@@ -1065,37 +1065,36 @@ class HeavyTailNode(ProcessNode):
         self.node_name = node_name
         self._pack_salt = _stable_name_salt(f"heavy_tail_pack:{node_name}")
         probs = sample_normalized_probs(weights, len(dist_tuple), name="HeavyTailNode")
-        host_probs = (
-            tuple(1.0 / len(dist_tuple) for _ in dist_tuple)
-            if weights is None
-            else _normalize_host_probs(weights, name="HeavyTailNode")
-        )
         self.register_buffer("dist_probs", probs)
-        self._host_dist_probs: tuple[float, ...] = host_probs
-        self._probs_ref = weakref.ref(self.dist_probs)
-        self._probs_version = self.dist_probs._version
+        host_probs = _normalize_host_probs(self.dist_probs, name="HeavyTailNode")
+        self._probs_cache = _HostProbsCache(host_probs, self.dist_probs)
 
     def _get_host_dist_probs(self) -> tuple[float, ...]:
-        ref = self._probs_ref()
-        if (
-            ref is self.dist_probs
-            and self.dist_probs._version != self._probs_version
-            and self.dist_probs.dtype in (torch.float32, torch.float64)
-        ):
-            self._host_dist_probs = _normalize_host_probs(self.dist_probs, name="HeavyTailNode")
-            self._probs_version = self.dist_probs._version
-        return self._host_dist_probs
+        return self._probs_cache.get(self.dist_probs, name="HeavyTailNode")
+
+    def _apply(self, fn: Any, recurse: bool = True) -> Any:
+        if hasattr(self, "_probs_cache") and isinstance(self.dist_probs, torch.Tensor):
+            self._probs_cache.flush_for_pickle(self.dist_probs, name="HeavyTailNode")
+        result = super()._apply(fn, recurse=recurse)
+        if hasattr(self, "_probs_cache") and isinstance(self.dist_probs, torch.Tensor):
+            self._probs_cache.rebind_after_apply(self.dist_probs)
+        return result
 
     def __getstate__(self) -> dict[str, Any]:
-        state = dict(self.__dict__)
-        state["_probs_ref"] = None
-        return state
+        if hasattr(self, "_probs_cache") and isinstance(self.dist_probs, torch.Tensor):
+            self._probs_cache.flush_for_pickle(self.dist_probs, name="HeavyTailNode")
+        return dict(self.__dict__)
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__.update(state)
         if hasattr(self, "dist_probs") and isinstance(self.dist_probs, torch.Tensor):
-            self._probs_ref = weakref.ref(self.dist_probs)
-            self._probs_version = self.dist_probs._version
+            if hasattr(self, "_probs_cache"):
+                self._probs_cache.rebind_after_apply(self.dist_probs)
+            else:
+                self._probs_cache = _HostProbsCache(
+                    _normalize_host_probs(self.dist_probs, name="HeavyTailNode"),
+                    self.dist_probs,
+                )
 
     def _load_from_state_dict(
         self,
@@ -1117,10 +1116,10 @@ class HeavyTailNode(ProcessNode):
             unexpected_keys,
             error_msgs,
         )
-        if isinstance(raw_probs, torch.Tensor):
-            self._host_dist_probs = _normalize_host_probs(raw_probs, name="HeavyTailNode")
-            self._probs_ref = weakref.ref(self.dist_probs)
-            self._probs_version = self.dist_probs._version
+        if hasattr(self, "_probs_cache") and isinstance(self.dist_probs, torch.Tensor):
+            self._probs_cache.on_load_state_dict(
+                raw_probs, self.dist_probs, name="HeavyTailNode"
+            )
 
     def _sample_distribution(
         self,
@@ -1234,7 +1233,11 @@ class HeavyTailNode(ProcessNode):
             ).reshape(shape_bc)  # [B, C]
             signal = torch.zeros(shape_bcl, device=device, dtype=torch.float32)  # [B, C, H + L]
             param_shape = (batch_size, self.channels, 1)
-            for idx, dist_name in enumerate(self.distributions):
+            # Preserve exact v1 canonical draw order independent of caller tuple ordering.
+            for dist_name in SUPPORTED_HEAVY_TAILS:
+                if dist_name not in self.distributions:
+                    continue
+                idx = self.distributions.index(dist_name)
                 draw = self._sample_distribution(
                     dist_name, param_shape, shape_bcl, rng=rng, device=device
                 )

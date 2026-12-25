@@ -20,11 +20,13 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from typing import Any, Literal
-import weakref
+from typing import TYPE_CHECKING, Any, Literal
 
 import torch
 import torch.nn.functional as F
+
+if TYPE_CHECKING:
+    from ..core.pipeline import SynthPipeline
 
 from ..core.rng import rng_derive_seed
 from ..core.types import (
@@ -46,6 +48,7 @@ from ._tier1_common import (
 from .graph import (
     ProcessNode,
     ProcessState,
+    _HostProbsCache,
     _derive_host_seed_from_rng,
     _normalize_host_probs,
     _stable_name_salt,
@@ -980,15 +983,9 @@ class CovariateDriversNode(ProcessNode):
             self.channel_families = None
 
         probs = sample_normalized_probs(weights, len(fam_tuple), name="CovariateDriversNode")
-        host_probs = (
-            tuple(1.0 / len(fam_tuple) for _ in fam_tuple)
-            if weights is None
-            else _normalize_host_probs(weights, name="CovariateDriversNode")
-        )
         self.register_buffer("family_probs", probs)
-        self._host_family_probs: tuple[float, ...] = host_probs
-        self._probs_ref = weakref.ref(self.family_probs)
-        self._probs_version = self.family_probs._version
+        host_probs = _normalize_host_probs(self.family_probs, name="CovariateDriversNode")
+        self._probs_cache = _HostProbsCache(host_probs, self.family_probs)
         if not isinstance(pack_families, bool):
             raise TypeError(
                 f"pack_families must be a bool, got {type(pack_families).__name__}."
@@ -1068,29 +1065,38 @@ class CovariateDriversNode(ProcessNode):
         else:
             self.fixed_known_future_buf: torch.Tensor | None = None
 
+    def _apply(self, fn: Any, recurse: bool = True) -> Any:
+        if hasattr(self, "_probs_cache") and isinstance(self.family_probs, torch.Tensor):
+            self._probs_cache.flush_for_pickle(self.family_probs, name="CovariateDriversNode")
+        res = super()._apply(fn, recurse=recurse)
+        if hasattr(self, "_probs_cache") and isinstance(self.family_probs, torch.Tensor):
+            self._probs_cache.rebind_after_apply(self.family_probs)
+        return res
+
     def _get_host_family_probs(self) -> tuple[float, ...]:
-        ref = self._probs_ref()
-        if (
-            ref is self.family_probs
-            and self.family_probs._version != self._probs_version
-            and self.family_probs.dtype in (torch.float32, torch.float64)
-        ):
-            self._host_family_probs = _normalize_host_probs(
-                self.family_probs, name="CovariateDriversNode"
-            )
-            self._probs_version = self.family_probs._version
-        return self._host_family_probs
+        return self._probs_cache.get(self.family_probs, name="CovariateDriversNode")
 
     def __getstate__(self) -> dict[str, Any]:
-        state = dict(self.__dict__)
-        state["_probs_ref"] = None
-        return state
+        if hasattr(self, "_probs_cache") and isinstance(self.family_probs, torch.Tensor):
+            self._probs_cache.flush_for_pickle(self.family_probs, name="CovariateDriversNode")
+        return dict(self.__dict__)
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__.update(state)
-        if hasattr(self, "family_probs") and isinstance(self.family_probs, torch.Tensor):
-            self._probs_ref = weakref.ref(self.family_probs)
-            self._probs_version = self.family_probs._version
+        if not hasattr(self, "_probs_cache") and isinstance(
+            getattr(self, "family_probs", None), torch.Tensor
+        ):
+            legacy_probs = state.get("_host_family_probs")
+            host_probs = (
+                tuple(float(v) for v in legacy_probs)
+                if isinstance(legacy_probs, (tuple, list))
+                else _normalize_host_probs(self.family_probs, name="CovariateDriversNode")
+            )
+            self._probs_cache = _HostProbsCache(host_probs, self.family_probs)
+        elif hasattr(self, "_probs_cache") and isinstance(
+            getattr(self, "family_probs", None), torch.Tensor
+        ):
+            self._probs_cache.rebind_after_apply(self.family_probs)
 
     def _load_from_state_dict(
         self,
@@ -1112,10 +1118,9 @@ class CovariateDriversNode(ProcessNode):
             unexpected_keys,
             error_msgs,
         )
-        if isinstance(raw_probs, torch.Tensor):
-            self._host_family_probs = _normalize_host_probs(raw_probs, name="CovariateDriversNode")
-            self._probs_ref = weakref.ref(self.family_probs)
-            self._probs_version = self.family_probs._version
+        self._probs_cache.on_load_state_dict(
+            raw_probs, self.family_probs, name="CovariateDriversNode"
+        )
 
     @_fp32_no_autocast
     def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
@@ -1123,6 +1128,12 @@ class CovariateDriversNode(ProcessNode):
         self._record_seed(state, rng)
         batch_size = state.batch_size
         device = state.device
+        # Derive host seed BEFORE _resolve_shared_origin can advance rng (avoids GPU sync).
+        host_seed: int | None = None
+        if self.fixed_family_ids_buf is None and self.pack_families:
+            host_seed = _derive_host_seed_from_rng(
+                rng, state, salt=self._pack_salt, device=device
+            )
         origin = _resolve_shared_origin(
             state,
             batch_size=batch_size,
@@ -1140,16 +1151,14 @@ class CovariateDriversNode(ProcessNode):
             ids = (
                 self.fixed_family_ids_buf.to(device=device, dtype=torch.int64)[None, :]
                 .expand(batch_size, self.num_covariates)
-                .contiguous()
+                .clone()
             )  # [B, C_cov]
             if self.pack_families and self._fixed_family_ids_host is not None:
                 host_ids_cpu = torch.tensor(
                     self._fixed_family_ids_host, dtype=torch.int64
                 )[None, :].expand(batch_size, self.num_covariates)
         elif self.pack_families:
-            host_seed = _derive_host_seed_from_rng(
-                rng, state, salt=self._pack_salt, device=device
-            )
+            assert host_seed is not None
             cpu_gen = torch.Generator(device="cpu").manual_seed(host_seed)
             host_probs = torch.tensor(self._get_host_family_probs(), dtype=torch.float64)
             host_ids_cpu = torch.multinomial(
@@ -1368,15 +1377,9 @@ class LinkedDriversNode(ProcessNode):
             self.channel_families = None
 
         probs = sample_normalized_probs(weights, len(fam_tuple), name="LinkedDriversNode")
-        host_probs = (
-            tuple(1.0 / len(fam_tuple) for _ in fam_tuple)
-            if weights is None
-            else _normalize_host_probs(weights, name="LinkedDriversNode")
-        )
         self.register_buffer("family_probs", probs)
-        self._host_family_probs: tuple[float, ...] = host_probs
-        self._probs_ref = weakref.ref(self.family_probs)
-        self._probs_version = self.family_probs._version
+        host_probs = _normalize_host_probs(self.family_probs, name="LinkedDriversNode")
+        self._probs_cache = _HostProbsCache(host_probs, self.family_probs)
         if not isinstance(pack_families, bool):
             raise TypeError(
                 f"pack_families must be a bool, got {type(pack_families).__name__}."
@@ -1526,29 +1529,38 @@ class LinkedDriversNode(ProcessNode):
             dec_mask_init[list(self.decoy_indices)] = True
         self.register_buffer("decoy_mask_buf", dec_mask_init, persistent=False)
 
+    def _apply(self, fn: Any, recurse: bool = True) -> Any:
+        if hasattr(self, "_probs_cache") and isinstance(self.family_probs, torch.Tensor):
+            self._probs_cache.flush_for_pickle(self.family_probs, name="LinkedDriversNode")
+        res = super()._apply(fn, recurse=recurse)
+        if hasattr(self, "_probs_cache") and isinstance(self.family_probs, torch.Tensor):
+            self._probs_cache.rebind_after_apply(self.family_probs)
+        return res
+
     def _get_host_family_probs(self) -> tuple[float, ...]:
-        ref = self._probs_ref()
-        if (
-            ref is self.family_probs
-            and self.family_probs._version != self._probs_version
-            and self.family_probs.dtype in (torch.float32, torch.float64)
-        ):
-            self._host_family_probs = _normalize_host_probs(
-                self.family_probs, name="LinkedDriversNode"
-            )
-            self._probs_version = self.family_probs._version
-        return self._host_family_probs
+        return self._probs_cache.get(self.family_probs, name="LinkedDriversNode")
 
     def __getstate__(self) -> dict[str, Any]:
-        state = dict(self.__dict__)
-        state["_probs_ref"] = None
-        return state
+        if hasattr(self, "_probs_cache") and isinstance(self.family_probs, torch.Tensor):
+            self._probs_cache.flush_for_pickle(self.family_probs, name="LinkedDriversNode")
+        return dict(self.__dict__)
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__.update(state)
-        if hasattr(self, "family_probs") and isinstance(self.family_probs, torch.Tensor):
-            self._probs_ref = weakref.ref(self.family_probs)
-            self._probs_version = self.family_probs._version
+        if not hasattr(self, "_probs_cache") and isinstance(
+            getattr(self, "family_probs", None), torch.Tensor
+        ):
+            legacy_probs = state.get("_host_family_probs")
+            host_probs = (
+                tuple(float(v) for v in legacy_probs)
+                if isinstance(legacy_probs, (tuple, list))
+                else _normalize_host_probs(self.family_probs, name="LinkedDriversNode")
+            )
+            self._probs_cache = _HostProbsCache(host_probs, self.family_probs)
+        elif hasattr(self, "_probs_cache") and isinstance(
+            getattr(self, "family_probs", None), torch.Tensor
+        ):
+            self._probs_cache.rebind_after_apply(self.family_probs)
 
     def _load_from_state_dict(
         self,
@@ -1570,10 +1582,9 @@ class LinkedDriversNode(ProcessNode):
             unexpected_keys,
             error_msgs,
         )
-        if isinstance(raw_probs, torch.Tensor):
-            self._host_family_probs = _normalize_host_probs(raw_probs, name="LinkedDriversNode")
-            self._probs_ref = weakref.ref(self.family_probs)
-            self._probs_version = self.family_probs._version
+        self._probs_cache.on_load_state_dict(
+            raw_probs, self.family_probs, name="LinkedDriversNode"
+        )
 
     @_fp32_no_autocast
     def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
@@ -1581,6 +1592,12 @@ class LinkedDriversNode(ProcessNode):
         self._record_seed(state, rng)
         batch_size = state.batch_size
         device = state.device
+        # Derive host seed BEFORE _resolve_shared_origin can advance rng (avoids GPU sync).
+        host_seed: int | None = None
+        if self.channel_families is None and self.pack_families:
+            host_seed = _derive_host_seed_from_rng(
+                rng, state, salt=self._pack_salt, device=device
+            )
         origin = _resolve_shared_origin(
             state,
             batch_size=batch_size,
@@ -1633,16 +1650,14 @@ class LinkedDriversNode(ProcessNode):
             ids = (
                 self.fixed_family_ids_buf.to(device=device, dtype=torch.int64)[None, :]
                 .expand(batch_size, self.num_covariates)
-                .contiguous()
+                .clone()
             )  # [B, C_cov]
             if self.pack_families and self._fixed_family_ids_host is not None:
                 host_ids_cpu = torch.tensor(
                     self._fixed_family_ids_host, dtype=torch.int64
                 )[None, :].expand(batch_size, self.num_covariates)
         elif self.pack_families:
-            host_seed = _derive_host_seed_from_rng(
-                rng, state, salt=self._pack_salt, device=device
-            )
+            assert host_seed is not None
             cpu_gen = torch.Generator(device="cpu").manual_seed(host_seed)
             host_probs_t = torch.tensor(self._get_host_family_probs(), dtype=torch.float64)
             cont_table_cpu = torch.tensor(self._cont_indices_tuple, dtype=torch.int64)
@@ -1950,7 +1965,7 @@ class LinkedDriversNode(ProcessNode):
         role_ids = (
             self.role_ids_template_buf.to(device=device, dtype=torch.int64)[None, :]
             .expand(batch_size, self.num_covariates)
-            .contiguous()
+            .clone()
         )  # [B, C_cov]
 
         channel_mask = torch.ones((batch_size, self.num_covariates), dtype=torch.bool, device=device)
@@ -1979,7 +1994,6 @@ class LinkedDriversNode(ProcessNode):
             "driver_scales": driver_scales,
             "calendar_periods": cal_periods,
             "genuine_indices": list(self.genuine_indices),
-            "genuine_indices_tensor": self.genuine_indices_buf.to(device=device, dtype=torch.int64),
             "proxy_indices": list(self.proxy_indices),
             "consequence_indices": list(self.consequence_indices),
             "indirect_indices": list(self.indirect_indices),
@@ -2118,6 +2132,9 @@ def _upstream_target_coupling_keys(meta: dict[str, Any]) -> list[str]:
     def _visit(node_meta: dict[str, Any]) -> None:
         for key in _UPSTREAM_TARGET_COUPLING_KEYS:
             if key in node_meta and key not in found:
+                found.append(key)
+        for key in node_meta.get("_upstream_coupling_keys", []):
+            if key not in found:
                 found.append(key)
         packed = node_meta.get("packed_mixtures")
         if isinstance(packed, dict):
@@ -2422,7 +2439,10 @@ class CovariateEffectsNode(ProcessNode):
       preserving non-descendants bit-identically (``0.0`` diff under
       ``do(independent_decoy)``). Note: ``t_start``/``t_end`` use pre-crop
       ``[0, H + L)`` coordinates; ``do(target)`` fails fast if an upstream
-      ``CausalLaggedSCMNode`` already coupled targets.
+      ``CausalLaggedSCMNode`` already coupled targets. When multiple
+      ``pairwise_gate`` edges reference the same partner driver,
+      ``effective_edge_mask`` accumulates partner activity via OR (rather than
+      overwriting with the last edge).
     """
 
     def __init__(
@@ -2505,6 +2525,32 @@ class CovariateEffectsNode(ProcessNode):
         self.out_key = out_key
         self.contract_out_key = contract_out_key
         self.node_name = node_name
+        # Internal device-local cache keeps static [G] indices outside batch-sliced state.
+        self._genuine_idx_cache: dict[tuple[tuple[int, ...], str, int | None], torch.Tensor] = {}
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = dict(self.__dict__)
+        state["_genuine_idx_cache"] = {}
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        if not hasattr(self, "_genuine_idx_cache") or not isinstance(
+            self._genuine_idx_cache, dict
+        ):
+            self._genuine_idx_cache = {}
+
+    def _get_genuine_indices_tensor(
+        self, genuine_indices: list[int], device: torch.device
+    ) -> torch.Tensor:
+        if not hasattr(self, "_genuine_idx_cache"):
+            self._genuine_idx_cache = {}
+        key = (tuple(genuine_indices), device.type, device.index)
+        cached = self._genuine_idx_cache.get(key)
+        if cached is None:
+            cached = torch.tensor(genuine_indices, device=device, dtype=torch.int64)
+            self._genuine_idx_cache[key] = cached
+        return cached
 
     @_fp32_no_autocast
     def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
@@ -2568,7 +2614,6 @@ class CovariateEffectsNode(ProcessNode):
         link_state: dict[str, Any] | None = state.data.get(self.link_state_key)
         if link_state is not None:
             genuine_indices = list(link_state["genuine_indices"])
-            genuine_indices_tensor: torch.Tensor | None = link_state.get("genuine_indices_tensor")
             conseq_indices = list(link_state["consequence_indices"])
             indirect_specs = list(link_state["indirect_specs"])
             indirect_max_lag = int(link_state["indirect_max_lag"])
@@ -2587,7 +2632,6 @@ class CovariateEffectsNode(ProcessNode):
             indirect_indices = list(link_state.get("indirect_indices", []))
         else:
             genuine_indices = list(range(num_cov))
-            genuine_indices_tensor = None
             conseq_indices = []
             indirect_specs = []
             indirect_max_lag = 0
@@ -2923,6 +2967,11 @@ class CovariateEffectsNode(ProcessNode):
                             batch_perm=batch_perm,
                         )
 
+        genuine_indices_tensor = (
+            self._get_genuine_indices_tensor(genuine_indices, device)
+            if genuine_indices
+            else None
+        )
         # Step 3: Vectorized target evaluation using FROZEN factual stats, then do(target).
         targets_out, affected_tgt, effective_edge_mask = _evaluate_covariate_targets_vectorized(
             base_targets=base_targets,
@@ -3436,175 +3485,29 @@ def build_tier1_covariate_pipeline(
     return SynthPipeline(process=process, views=views)
 
 
-def build_v21_covariate_pipeline(
+def _build_v21_pipeline_impl(
     *,
-    seq_len: int = 256,
-    history_len: int = 128,
-    num_targets: int = 4,
-    roles: Sequence[str] = (
-        "genuine_driver",
-        "genuine_driver",
-        "confounded_proxy",
-        "consequence",
-        "indirect_cause",
-        "independent_decoy",
-    ),
-    driver_families: Sequence[str] = SUPPORTED_DRIVER_FAMILIES,
-    effect_modes: Sequence[str] = SUPPORTED_EFFECT_MODES,
-    origin_frac_range: tuple[float, float] = (0.35, 0.75),
-    enable_lead: bool = True,
-    with_coupling: bool = True,
-    active_channels_range: tuple[int, int] | None = None,
-    permute_channels: bool = True,
-    p_future_cut: float = 0.0,
-) -> Any:
-    """Build the Aionoscope v2.1 covariate ``SynthPipeline`` preset.
-
-    Uses 6 covariates by default (2 ``genuine_driver`` channels so direct binary
-    drivers work alongside ``indirect_cause``), variable active target width,
-    updated Phase 5 couplings (shared-source ``FunctionalCouplingNode`` and
-    root-preserving ``CointegrationCouplingNode``), and optional shared
-    ``VariatePermutationView`` across ``clean`` and ``cutoff`` views.
-    """
-    from ..core.pipeline import SynthPipeline
-    from ..views.artifacts import FutureCutoffView, VariatePermutationView
-    from ..views.base import ViewChain
-    from ..views.dense import DenseLatentView
-    from .coupling import (
-        CausalLaggedSCMNode,
-        CointegrationCouplingNode,
-        FunctionalCouplingNode,
-        HistoryCropNode,
-        IdentityCouplingNode,
-        LinearFactorCouplingNode,
-        RegimeCouplingNode,
-        VariableChannelCountNode,
-    )
-    from .graph import PackedMixtureNode, ProcessGraph
-    from .stochastic import build_tier1_root_mixture
-
-    if p_future_cut < 0.0 or p_future_cut > 1.0:
-        raise ValueError(f"p_future_cut must lie in [0, 1], got {p_future_cut}.")
-
-    eff_active_range = (
-        active_channels_range if active_channels_range is not None else (1, num_targets)
-    )
-    ops: list[Any] = [
-        build_tier1_root_mixture(
-            seq_len=seq_len,
-            history_len=history_len,
-            channels=num_targets,
-        ),
-        VariableChannelCountNode(
-            min_channels=eff_active_range[0],
-            max_channels=eff_active_range[1],
-        ),
-    ]
-    if with_coupling and num_targets > 1:
-        ops.append(
-            PackedMixtureNode(
-                families={
-                    "identity": IdentityCouplingNode(),
-                    "linear": LinearFactorCouplingNode(mode="power_law"),
-                    "functional": FunctionalCouplingNode(max_lag=4, history_len=history_len),
-                    "scm": CausalLaggedSCMNode(
-                        history_len=history_len, num_hops=2, min_lag=1, max_lag=8
-                    ),
-                    "coint": CointegrationCouplingNode(
-                        preserve_residuals=True, history_len=history_len
-                    ),
-                    "regime": RegimeCouplingNode(lag=2),
-                },
-                output_keys={"latent", "channel_contract"},
-                family_key="coupling_family_id",
-                history_len=history_len,
-            )
-        )
-    ops.extend(
-        [
-            LinkedDriversNode(
-                seq_len=seq_len,
-                history_len=history_len,
-                roles=roles,
-                families=driver_families,
-                origin_frac_range=origin_frac_range,
-            ),
-            CovariateEffectsNode(
-                history_len=history_len,
-                modes=effect_modes,
-                enable_lead=enable_lead,
-            ),
-            HistoryCropNode(history_len=history_len),
-            CovariateForecastNode(),
-        ]
-    )
-    process = ProcessGraph(
-        name="V21CovariateProcess",
-        outputs={"latent", "channel_contract"},
-        base_meta={
-            "seq_len": seq_len,
-            "history_len": history_len,
-            "num_targets": num_targets,
-            "num_covariates": len(roles),
-            "active_channels_range": list(eff_active_range),
-            "permute_channels": bool(permute_channels),
-        },
-        graph=ops,
-    )
-    if permute_channels:
-        clean_view: Any = ViewChain(
-            DenseLatentView(),
-            VariatePermutationView(share_across_views=True),
-        )
-    else:
-        clean_view = DenseLatentView()
-    views: dict[str, Any] = {"clean": clean_view}
-    if p_future_cut > 0.0:
-        cutoff_steps: list[Any] = [
-            DenseLatentView(),
-            FutureCutoffView(p_future_cut=p_future_cut),
-        ]
-        if permute_channels:
-            cutoff_steps.append(VariatePermutationView(share_across_views=True))
-        views["cutoff"] = ViewChain(*cutoff_steps)
-    return SynthPipeline(process=process, views=views)
-
-
-def build_v21_fast_pipeline(
-    *,
-    seq_len: int = 256,
-    history_len: int = 128,
-    num_targets: int = 4,
-    roles: Sequence[str] = (
-        "genuine_driver",
-        "genuine_driver",
-        "confounded_proxy",
-        "consequence",
-        "indirect_cause",
-        "independent_decoy",
-    ),
-    driver_families: Sequence[str] = SUPPORTED_DRIVER_FAMILIES,
-    effect_modes: Sequence[str] = SUPPORTED_EFFECT_MODES,
-    origin_frac_range: tuple[float, float] = (0.35, 0.75),
-    enable_lead: bool = True,
-    with_coupling: bool = True,
-    active_channels_range: tuple[int, int] | None = None,
-    permute_channels: bool = True,
-    p_future_cut: float = 0.0,
-    schedule_mode: Literal["multinomial", "deterministic_quota"] = "deterministic_quota",
-    validate_branch_isolation: bool = False,
-    pack_kernels: bool = True,
-    pack_distributions: bool = True,
-    pack_families: bool = True,
-    edge_chunk_size: int | None = None,
-) -> Any:
-    """Build the Phase 6A GPU-optimized Aionoscope v2.1 ``SynthPipeline``.
-
-    Returns a plain ``SynthPipeline``; configure super-batch pooling separately
-    via ``SuperBatchPool`` (or ``SynthBatchIterableDataset(..., pool_steps=...)``).
-    Default optimization flags are grounded in Nebius H200 Spot and H100 Spot
-    ablation benchmarks (`scripts/bench_phase6a_speedup.py`).
-    """
+    process_name: str,
+    seq_len: int,
+    history_len: int,
+    num_targets: int,
+    roles: Sequence[str],
+    driver_families: Sequence[str],
+    effect_modes: Sequence[str],
+    origin_frac_range: tuple[float, float],
+    enable_lead: bool,
+    with_coupling: bool,
+    active_channels_range: tuple[int, int] | None,
+    permute_channels: bool,
+    p_future_cut: float,
+    schedule_mode: Literal["multinomial", "deterministic_quota"],
+    validate_branch_isolation: bool,
+    pack_kernels: bool,
+    pack_distributions: bool,
+    pack_families: bool,
+    edge_chunk_size: int | None,
+    record_opt_meta: bool,
+) -> SynthPipeline:
     from ..core.pipeline import SynthPipeline
     from ..views.artifacts import FutureCutoffView, VariatePermutationView
     from ..views.base import ViewChain
@@ -3685,23 +3588,29 @@ def build_v21_fast_pipeline(
             CovariateForecastNode(),
         ]
     )
+    base_meta: dict[str, Any] = {
+        "seq_len": seq_len,
+        "history_len": history_len,
+        "num_targets": num_targets,
+        "num_covariates": len(roles),
+        "active_channels_range": list(eff_active_range),
+        "permute_channels": bool(permute_channels),
+    }
+    if record_opt_meta:
+        base_meta.update(
+            {
+                "schedule_mode": schedule_mode,
+                "validate_branch_isolation": validate_branch_isolation,
+                "pack_kernels": pack_kernels,
+                "pack_distributions": pack_distributions,
+                "pack_families": pack_families,
+                "edge_chunk_size": edge_chunk_size,
+            }
+        )
     process = ProcessGraph(
-        name="V21FastCovariateProcess",
+        name=process_name,
         outputs={"latent", "channel_contract"},
-        base_meta={
-            "seq_len": seq_len,
-            "history_len": history_len,
-            "num_targets": num_targets,
-            "num_covariates": len(roles),
-            "active_channels_range": list(eff_active_range),
-            "permute_channels": bool(permute_channels),
-            "schedule_mode": schedule_mode,
-            "validate_branch_isolation": validate_branch_isolation,
-            "pack_kernels": pack_kernels,
-            "pack_distributions": pack_distributions,
-            "pack_families": pack_families,
-            "edge_chunk_size": edge_chunk_size,
-        },
+        base_meta=base_meta,
         graph=ops,
     )
     if permute_channels:
@@ -3721,3 +3630,125 @@ def build_v21_fast_pipeline(
             cutoff_steps.append(VariatePermutationView(share_across_views=True))
         views["cutoff"] = ViewChain(*cutoff_steps)
     return SynthPipeline(process=process, views=views)
+
+
+def build_v21_covariate_pipeline(
+    *,
+    seq_len: int = 256,
+    history_len: int = 128,
+    num_targets: int = 4,
+    roles: Sequence[str] = (
+        "genuine_driver",
+        "genuine_driver",
+        "confounded_proxy",
+        "consequence",
+        "indirect_cause",
+        "independent_decoy",
+    ),
+    driver_families: Sequence[str] = SUPPORTED_DRIVER_FAMILIES,
+    effect_modes: Sequence[str] = SUPPORTED_EFFECT_MODES,
+    origin_frac_range: tuple[float, float] = (0.35, 0.75),
+    enable_lead: bool = True,
+    with_coupling: bool = True,
+    active_channels_range: tuple[int, int] | None = None,
+    permute_channels: bool = True,
+    p_future_cut: float = 0.0,
+) -> SynthPipeline:
+    """Build the Aionoscope v2.1 covariate ``SynthPipeline`` preset.
+
+    Uses 6 covariates by default (2 ``genuine_driver`` channels so direct binary
+    drivers work alongside ``indirect_cause``), variable active target width,
+    updated Phase 5 couplings (shared-source ``FunctionalCouplingNode`` and
+    root-preserving ``CointegrationCouplingNode``), and optional shared
+    ``VariatePermutationView`` across ``clean`` and ``cutoff`` views.
+    """
+    return _build_v21_pipeline_impl(
+        process_name="V21CovariateProcess",
+        seq_len=seq_len,
+        history_len=history_len,
+        num_targets=num_targets,
+        roles=roles,
+        driver_families=driver_families,
+        effect_modes=effect_modes,
+        origin_frac_range=origin_frac_range,
+        enable_lead=enable_lead,
+        with_coupling=with_coupling,
+        active_channels_range=active_channels_range,
+        permute_channels=permute_channels,
+        p_future_cut=p_future_cut,
+        schedule_mode="multinomial",
+        validate_branch_isolation=True,
+        pack_kernels=False,
+        pack_distributions=False,
+        pack_families=False,
+        edge_chunk_size=None,
+        record_opt_meta=False,
+    )
+
+
+def build_v21_fast_pipeline(
+    *,
+    seq_len: int = 256,
+    history_len: int = 128,
+    num_targets: int = 4,
+    roles: Sequence[str] = (
+        "genuine_driver",
+        "genuine_driver",
+        "confounded_proxy",
+        "consequence",
+        "indirect_cause",
+        "independent_decoy",
+    ),
+    driver_families: Sequence[str] = SUPPORTED_DRIVER_FAMILIES,
+    effect_modes: Sequence[str] = SUPPORTED_EFFECT_MODES,
+    origin_frac_range: tuple[float, float] = (0.35, 0.75),
+    enable_lead: bool = True,
+    with_coupling: bool = True,
+    active_channels_range: tuple[int, int] | None = None,
+    permute_channels: bool = True,
+    p_future_cut: float = 0.0,
+    schedule_mode: Literal["multinomial", "deterministic_quota"] = "deterministic_quota",
+    validate_branch_isolation: bool = False,
+    pack_kernels: bool = False,
+    pack_distributions: bool = False,
+    pack_families: bool = False,
+    edge_chunk_size: int | None = None,
+) -> SynthPipeline:
+    """Build the Phase 6A GPU-optimized Aionoscope v2.1 ``SynthPipeline``.
+
+    Returns a plain ``SynthPipeline``; configure super-batch pooling separately
+    via ``SuperBatchPool`` (or ``SynthBatchIterableDataset(..., pool_steps=...)``).
+    Default optimization flags are grounded in Nebius H200 Spot and H100 Spot
+    ablation benchmarks (`scripts/bench_phase6a_speedup.py`).
+
+    Note:
+        Combining ``validate_branch_isolation=False`` with
+        ``schedule_mode="deterministic_quota"`` lowers unpooled latency on
+        large batches (e.g. ``B=256``). On its own (``step1a -> step1b``),
+        ``deterministic_quota`` is roughly neutral for ``B >= 64`` (``-3.2%``
+        to ``+2.0%``) and slower on small unpooled batches (e.g. ``+22%`` at
+        ``B=16``) because systematic apportionment spreads rows across more
+        distinct active families.
+    """
+    return _build_v21_pipeline_impl(
+        process_name="V21FastCovariateProcess",
+        seq_len=seq_len,
+        history_len=history_len,
+        num_targets=num_targets,
+        roles=roles,
+        driver_families=driver_families,
+        effect_modes=effect_modes,
+        origin_frac_range=origin_frac_range,
+        enable_lead=enable_lead,
+        with_coupling=with_coupling,
+        active_channels_range=active_channels_range,
+        permute_channels=permute_channels,
+        p_future_cut=p_future_cut,
+        schedule_mode=schedule_mode,
+        validate_branch_isolation=validate_branch_isolation,
+        pack_kernels=pack_kernels,
+        pack_distributions=pack_distributions,
+        pack_families=pack_families,
+        edge_chunk_size=edge_chunk_size,
+        record_opt_meta=True,
+    )

@@ -106,6 +106,46 @@ class MissingnessView(View):
             raise ValueError(f"shape must be [B, C, L], got {shape}.")
         batch_size, channels, seq_len = shape
 
+        if "slice_parent_batch_size" in meta or "slice_row_indices" in meta:
+            if "slice_parent_batch_size" not in meta or "slice_row_indices" not in meta:
+                raise ValueError(
+                    "Sliced MissingnessView meta must provide both "
+                    "'slice_parent_batch_size' and 'slice_row_indices'."
+                )
+            parent_b = meta["slice_parent_batch_size"]
+            if isinstance(parent_b, bool) or not isinstance(parent_b, int) or parent_b < 1:
+                raise ValueError(
+                    f"slice_parent_batch_size must be a positive int, got {parent_b!r}."
+                )
+            parent_shape = (parent_b, channels, seq_len)
+            row_indices = meta["slice_row_indices"]
+            if (
+                not isinstance(row_indices, torch.Tensor)
+                or row_indices.ndim != 1
+                or row_indices.dtype != torch.int64
+            ):
+                raise ValueError(
+                    "slice_row_indices must be a 1-D int64 Tensor."
+                )
+            if int(row_indices.shape[0]) != batch_size:
+                raise ValueError(
+                    f"slice_row_indices length {int(row_indices.shape[0])} does not "
+                    f"match requested batch_size={batch_size}."
+                )
+            parent_meta = {
+                k: v
+                for k, v in meta.items()
+                if k not in ("slice_parent_batch_size", "slice_row_indices", "slice_parent_probs")
+            }
+            parent_probs = meta.get("slice_parent_probs")
+            if isinstance(parent_probs, dict):
+                parent_meta.update(parent_probs)
+            full_masks = MissingnessView.sample_masks(
+                parent_meta, shape=parent_shape, device=device
+            )
+            idx_dev = row_indices.to(device=device, dtype=torch.int64)
+            return {k: v[idx_dev] for k, v in full_masks.items()}
+
         def _resolve_prob(name: str) -> torch.Tensor:
             value = meta[name]
             if isinstance(value, torch.Tensor):

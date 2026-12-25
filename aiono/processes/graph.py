@@ -75,13 +75,15 @@ def _normalize_graphspec(graph: GraphSpec) -> ProcessOp:
 
 
 def _clone_meta_value(value: Any) -> Any:
-    """Recursively copy dict/list metadata containers and clone tensor leaves."""
+    """Recursively copy dict/list/tuple metadata containers and clone tensor leaves."""
     if isinstance(value, torch.Tensor):
         return value.detach().clone() if value.requires_grad else value.clone()
     if isinstance(value, dict):
         return {key: _clone_meta_value(item) for key, item in value.items()}
     if isinstance(value, list):
         return [_clone_meta_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_clone_meta_value(item) for item in value)
     return value
 
 
@@ -173,6 +175,8 @@ def _clone_data_value(value: Any) -> Any:
         return {k: _clone_data_value(v) for k, v in value.items()}
     if isinstance(value, list):
         return [_clone_data_value(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_clone_data_value(v) for v in value)
     return value
 
 
@@ -205,6 +209,10 @@ def _data_values_equal(first: Any, second: Any) -> bool:
         return len(first) == len(second) and all(
             _data_values_equal(a, b) for a, b in zip(first, second, strict=True)
         )
+    if isinstance(first, tuple) and isinstance(second, tuple):
+        return len(first) == len(second) and all(
+            _data_values_equal(a, b) for a, b in zip(first, second, strict=True)
+        )
     return first is second
 
 
@@ -221,7 +229,10 @@ def _check_parent_data_preserved(
         if key in ignored:
             continue
         if key not in candidate_data:
-            continue
+            raise ValueError(
+                f"{context} deleted existing key '{key}'. "
+                "Write new keys instead of modifying parent state."
+            )
         cand_val = candidate_data[key]
         if cand_val is not branch_data_before[key]:
             raise ValueError(
@@ -445,6 +456,8 @@ def _slice_value(value: Any, indices: torch.Tensor, batch_size: int) -> Any:
         return {k: _slice_value(v, indices, batch_size) for k, v in value.items()}
     if isinstance(value, list):
         return [_slice_value(v, indices, batch_size) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_slice_value(v, indices, batch_size) for v in value)
     return value
 
 
@@ -454,6 +467,83 @@ def _stable_name_salt(name: str) -> int:
     return int.from_bytes(digest, "little") & ((1 << 63) - 1)
 
 
+def _safe_tensor_version(tensor: torch.Tensor) -> int | None:
+    """Return tensor version counter, or None for inference tensors (which lack one)."""
+    if tensor.is_inference():
+        return None
+    return int(tensor._version)
+
+
+class _HostProbsCache:
+    """Pickle-safe, ``_apply``-aware float64 host probability cache.
+
+    Initialized from the authoritative fp32 buffer stored in ``state_dict`` so
+    construction and strict fp32 reload produce identical quota counts. Flushes
+    pending mutations/reassignments before ``_apply`` transforms so live
+    ``.to()`` / ``.bfloat16()`` / ``.double()`` preserve exact precision while
+    subsequent edits of any dtype (including bf16 and inference tensors) refresh
+    cleanly. Note: saving a checkpoint *after* casting to ``.bfloat16()`` writes
+    rounded bf16 weights because no hidden state-dict key is added.
+    """
+
+    def __init__(self, host_probs: tuple[float, ...], buf: torch.Tensor) -> None:
+        self.host_probs: tuple[float, ...] = host_probs
+        self.ref: weakref.ReferenceType[torch.Tensor] | None = weakref.ref(buf)
+        self.version: int | None = _safe_tensor_version(buf)
+        self._inf_vals: tuple[float, ...] | None = (
+            tuple(buf.detach().cpu().to(dtype=torch.float64).tolist())
+            if buf.is_inference()
+            else None
+        )
+
+    def rebind_after_apply(self, buf: torch.Tensor) -> None:
+        self.ref = weakref.ref(buf)
+        self.version = _safe_tensor_version(buf)
+        self._inf_vals = (
+            tuple(buf.detach().cpu().to(dtype=torch.float64).tolist())
+            if buf.is_inference()
+            else None
+        )
+
+    def get(self, buf: torch.Tensor, *, name: str) -> tuple[float, ...]:
+        ref_obj = self.ref() if self.ref is not None else None
+        if ref_obj is not buf:
+            # Direct buffer reassignment of any dtype (e.g. module.probs = new_tensor).
+            self.host_probs = _normalize_host_probs(buf, name=name)
+            self.rebind_after_apply(buf)
+        else:
+            cur_ver = _safe_tensor_version(buf)
+            if cur_ver is None or self.version is None:
+                cur_vals = tuple(buf.detach().cpu().to(dtype=torch.float64).tolist())
+                if cur_vals != self._inf_vals:
+                    self.host_probs = _normalize_host_probs(buf, name=name)
+                    self._inf_vals = cur_vals
+                self.version = cur_ver
+            elif cur_ver != self.version:
+                self.host_probs = _normalize_host_probs(buf, name=name)
+                self.version = cur_ver
+        return self.host_probs
+
+    def flush_for_pickle(self, buf: torch.Tensor, *, name: str) -> None:
+        self.get(buf, name=name)
+
+    def on_load_state_dict(
+        self, raw_probs: Any, buf: torch.Tensor, *, name: str
+    ) -> None:
+        if isinstance(raw_probs, torch.Tensor) and raw_probs.shape == buf.shape:
+            self.host_probs = _normalize_host_probs(raw_probs, name=name)
+        self.rebind_after_apply(buf)
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {"host_probs": self.host_probs, "ref": None, "version": None, "_inf_vals": None}
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.host_probs = tuple(state["host_probs"])
+        self.ref = None
+        self.version = None
+        self._inf_vals = None
+
+
 def _derive_host_seed_from_rng(
     rng: torch.Generator,
     state: ProcessState,
@@ -461,8 +551,13 @@ def _derive_host_seed_from_rng(
     salt: int,
     device: torch.device,
 ) -> int:
-    """Derive a host seed without GPU sync when ``rng`` is a graph-owned fresh generator."""
+    """Derive a host seed without GPU sync when ``rng`` is a graph-owned fresh generator.
+
+    Consumes the one-shot ``_rng_owned_by_graph`` token so a composite op reusing
+    the same ``rng`` twice cannot draw duplicate host seeds.
+    """
     if state.meta.get("_rng_owned_by_graph") is True and rng_is_initial_state(rng):
+        state.meta.pop("_rng_owned_by_graph", None)
         return rng_derive_seed(int(rng.initial_seed()), salt, int(state.batch_size))
     return int(
         torch.randint(
@@ -494,17 +589,120 @@ def _normalize_host_probs(raw: Sequence[float] | torch.Tensor, *, name: str) -> 
     return tuple(val / total for val in values)
 
 
+def _snapshot_structure(value: Any) -> Any:
+    """Capture lightweight zero-sync structure holding live object refs to avoid id() reuse."""
+    if isinstance(value, torch.Tensor):
+        return ("tensor", value, tuple(value.shape), value.dtype, value.device)
+    if isinstance(value, ChannelContract):
+        return (
+            "contract",
+            value,
+            _snapshot_structure(value.channel_mask),
+            _snapshot_structure(value.target_mask),
+            _snapshot_structure(value.known_future_mask),
+            _snapshot_structure(value.is_binary),
+            _snapshot_structure(value.obs_mask),
+            _snapshot_structure(value.origin),
+            _snapshot_structure(value.future_cutoff),
+        )
+    if isinstance(value, EventBatch):
+        return (
+            "events",
+            value,
+            value.schema,
+            _snapshot_structure(value.times),
+            _snapshot_structure(value.type_ids),
+            _snapshot_structure(value.params),
+            _snapshot_structure(value.mask),
+        )
+    if isinstance(value, dict):
+        return ("dict", value, {k: _snapshot_structure(v) for k, v in value.items()})
+    if isinstance(value, list):
+        return ("list", value, [_snapshot_structure(v) for v in value])
+    if isinstance(value, tuple):
+        return ("tuple", value, tuple(_snapshot_structure(v) for v in value))
+    return ("obj", value)
+
+
+def _check_structure_preserved(
+    snap: Any,
+    cur: Any,
+    *,
+    context: str,
+    kind: str,
+    key: str,
+) -> None:
+    """Zero-sync recursive guard catching deletion, overwrite, or shape/dtype resize."""
+    tag = snap[0]
+    if tag == "tensor":
+        if not isinstance(cur, torch.Tensor) or cur is not snap[1]:
+            raise ValueError(
+                f"{context} overwrote existing {kind} '{key}'. "
+                "Write new keys or move the node outside."
+            )
+        if tuple(cur.shape) != snap[2] or cur.dtype != snap[3] or cur.device != snap[4]:
+            raise ValueError(
+                f"{context} mutated existing {kind} '{key}' metadata (shape/dtype/device)."
+            )
+    elif tag == "contract":
+        if not isinstance(cur, ChannelContract) or cur is not snap[1]:
+            raise ValueError(f"{context} overwrote existing {kind} '{key}'.")
+        for field_snap, field_cur in zip(
+            snap[2:],
+            (
+                cur.channel_mask,
+                cur.target_mask,
+                cur.known_future_mask,
+                cur.is_binary,
+                cur.obs_mask,
+                cur.origin,
+                cur.future_cutoff,
+            ),
+            strict=True,
+        ):
+            _check_structure_preserved(field_snap, field_cur, context=context, kind=kind, key=key)
+    elif tag == "events":
+        if not isinstance(cur, EventBatch) or cur is not snap[1] or cur.schema != snap[2]:
+            raise ValueError(f"{context} overwrote existing {kind} '{key}'.")
+        for field_snap, field_cur in zip(
+            snap[3:], (cur.times, cur.type_ids, cur.params, cur.mask), strict=True
+        ):
+            _check_structure_preserved(field_snap, field_cur, context=context, kind=kind, key=key)
+    elif tag == "dict":
+        if not isinstance(cur, dict) or cur is not snap[1]:
+            raise ValueError(f"{context} overwrote existing {kind} '{key}'.")
+        for sub_k, sub_snap in snap[2].items():
+            if sub_k not in cur:
+                raise ValueError(
+                    f"{context} deleted existing nested {kind} '{key}.{sub_k}'."
+                )
+            _check_structure_preserved(
+                sub_snap, cur[sub_k], context=context, kind=kind, key=f"{key}.{sub_k}"
+            )
+    elif tag in ("list", "tuple"):
+        expected_type = list if tag == "list" else tuple
+        if not isinstance(cur, expected_type) or cur is not snap[1] or len(cur) != len(snap[2]):
+            raise ValueError(f"{context} overwrote or resized existing {kind} '{key}'.")
+        for idx, (item_snap, item_cur) in enumerate(zip(snap[2], cur, strict=True)):
+            _check_structure_preserved(
+                item_snap, item_cur, context=context, kind=kind, key=f"{key}[{idx}]"
+            )
+    else:
+        if cur is not snap[1]:
+            raise ValueError(f"{context} overwrote existing {kind} '{key}'.")
+
+
 def _check_parent_keys_and_identity(
-    before: dict[str, Any],
+    before_struct: dict[str, Any],
     after: dict[str, Any],
     *,
     context: str,
     kind: str,
     ignore_keys: set[str] | None = None,
 ) -> None:
-    """Zero-sync guard catching deleted or overwritten parent keys."""
+    """Zero-sync guard catching deleted, overwritten, or resized parent entries."""
     ignored = ignore_keys or set()
-    for key, orig_val in before.items():
+    for key, snap in before_struct.items():
         if key in ignored:
             continue
         if key not in after:
@@ -512,11 +710,7 @@ def _check_parent_keys_and_identity(
                 f"{context} deleted existing {kind} '{key}'. "
                 "Write new keys instead of modifying parent state."
             )
-        if after[key] is not orig_val:
-            raise ValueError(
-                f"{context} overwrote existing {kind} '{key}'. "
-                "Write new keys or move the node outside."
-            )
+        _check_structure_preserved(snap, after[key], context=context, kind=kind, key=key)
 
 
 def _isolate_sliced_value(value: Any, indices: torch.Tensor, batch_size: int) -> Any:
@@ -539,6 +733,8 @@ def _isolate_sliced_value(value: Any, indices: torch.Tensor, batch_size: int) ->
         return {k: _isolate_sliced_value(v, indices, batch_size) for k, v in value.items()}
     if isinstance(value, list):
         return [_isolate_sliced_value(v, indices, batch_size) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_isolate_sliced_value(v, indices, batch_size) for v in value)
     return value
 
 
@@ -975,17 +1171,19 @@ class Seq(ProcessOp):
             device=state.device,
         )
         out = state
-        had_owned = "_rng_owned_by_graph" in out.meta
-        prev_owned = out.meta.get("_rng_owned_by_graph")
-        out.meta["_rng_owned_by_graph"] = True
+        orig_meta = state.meta
+        had_owned = "_rng_owned_by_graph" in orig_meta
+        prev_owned = orig_meta.get("_rng_owned_by_graph")
         try:
             for op, child_rng in zip(self.ops, child_generators, strict=True):
+                out.meta["_rng_owned_by_graph"] = True
                 out = op(out, rng=child_rng)
         finally:
-            if had_owned:
-                out.meta["_rng_owned_by_graph"] = prev_owned
-            else:
-                out.meta.pop("_rng_owned_by_graph", None)
+            for target_meta in (orig_meta, out.meta):
+                if had_owned:
+                    target_meta["_rng_owned_by_graph"] = prev_owned
+                else:
+                    target_meta.pop("_rng_owned_by_graph", None)
         return out
 
 
@@ -1204,7 +1402,32 @@ class Switch(ProcessOp):
             for pm_key in sorted(propagated_pm_keys):
                 if pm_key not in target_pm:
                     target_pm.append(pm_key)
-        for branch in all_branches:
+        for branch_idx, branch in enumerate(all_branches):
+            branch_tag = "base" if branch_idx == 0 else f"case_{list(candidates.keys())[branch_idx - 1]}"
+            _merge_namespaced_meta_dict(
+                merged_meta=merged_meta,
+                parent_meta=state.meta,
+                branch_meta=branch.meta,
+                meta_key="packed_mixtures",
+                prefix=f"switch.{branch_tag}",
+                context=f"Switch ({branch_tag})",
+            )
+            for ck_key in branch.meta.get("_upstream_coupling_keys", []):
+                target_uck = merged_meta.setdefault("_upstream_coupling_keys", [])
+                if ck_key not in target_uck:
+                    target_uck.append(ck_key)
+            for ck_key in (
+                "causal_dag",
+                "functional_coupling",
+                "linear_coupling",
+                "regime_coupling",
+                "cointegration",
+                "cointegration_root",
+            ):
+                if ck_key in branch.meta and ck_key not in state.meta:
+                    target_uck = merged_meta.setdefault("_upstream_coupling_keys", [])
+                    if ck_key not in target_uck:
+                        target_uck.append(ck_key)
             for mn in branch.meta.get("_matched_intervention_nodes", []):
                 target_mn = merged_meta.setdefault("_matched_intervention_nodes", [])
                 if mn not in target_mn:
@@ -1398,6 +1621,30 @@ class Parallel(ProcessOp):
                 merged_meta=merged_meta,
                 parent_meta=state.meta,
                 branch_meta=candidate.meta,
+                meta_key="packed_mixtures",
+                prefix=name,
+                context=f"Parallel branch '{name}'",
+            )
+            for ck_key in candidate.meta.get("_upstream_coupling_keys", []):
+                target_uck = merged_meta.setdefault("_upstream_coupling_keys", [])
+                if ck_key not in target_uck:
+                    target_uck.append(ck_key)
+            for ck_key in (
+                "causal_dag",
+                "functional_coupling",
+                "linear_coupling",
+                "regime_coupling",
+                "cointegration",
+                "cointegration_root",
+            ):
+                if ck_key in candidate.meta and ck_key not in state.meta:
+                    target_uck = merged_meta.setdefault("_upstream_coupling_keys", [])
+                    if ck_key not in target_uck:
+                        target_uck.append(ck_key)
+            _merge_namespaced_meta_dict(
+                merged_meta=merged_meta,
+                parent_meta=state.meta,
+                branch_meta=candidate.meta,
                 meta_key="shard_provenance",
                 prefix=name,
                 context=f"Parallel branch '{name}'",
@@ -1504,6 +1751,30 @@ class Scope(ProcessOp):
             merged_meta=merged_meta,
             parent_meta=state.meta,
             branch_meta=candidate.meta,
+            meta_key="packed_mixtures",
+            prefix=self.prefix,
+            context=f"Scope '{self.prefix}'",
+        )
+        for ck_key in candidate.meta.get("_upstream_coupling_keys", []):
+            target_uck = merged_meta.setdefault("_upstream_coupling_keys", [])
+            if ck_key not in target_uck:
+                target_uck.append(ck_key)
+        for ck_key in (
+            "causal_dag",
+            "functional_coupling",
+            "linear_coupling",
+            "regime_coupling",
+            "cointegration",
+            "cointegration_root",
+        ):
+            if ck_key in candidate.meta and ck_key not in state.meta:
+                target_uck = merged_meta.setdefault("_upstream_coupling_keys", [])
+                if ck_key not in target_uck:
+                    target_uck.append(ck_key)
+        _merge_namespaced_meta_dict(
+            merged_meta=merged_meta,
+            parent_meta=state.meta,
+            branch_meta=candidate.meta,
             meta_key="shard_provenance",
             prefix=self.prefix,
             context=f"Scope '{self.prefix}'",
@@ -1591,7 +1862,6 @@ class PackedMixtureNode(ProcessOp):
 
         num_families = len(self.family_names)
         if weights is None:
-            host_probs = tuple(1.0 / num_families for _ in range(num_families))
             probs = torch.full((num_families,), 1.0 / num_families, dtype=torch.float32)  # [K]
         else:
             if len(weights) != num_families:
@@ -1599,12 +1869,14 @@ class PackedMixtureNode(ProcessOp):
                     "PackedMixtureNode weights length must match number of families. "
                     f"Got {len(weights)} vs {num_families}."
                 )
-            host_probs = _normalize_host_probs(weights, name="PackedMixtureNode")
-            probs = torch.tensor(host_probs, dtype=torch.float32)  # [K]
+            # Preserve exact v1 float32 normalization for legacy multinomial parity.
+            weight_tensor = torch.tensor(list(weights), dtype=torch.float32)  # [K]
+            total_f32 = float(weight_tensor.sum().item())
+            probs = weight_tensor / total_f32  # [K]
         self.register_buffer("probs", probs)
-        self._host_probs: tuple[float, ...] = host_probs
-        self._probs_ref = weakref.ref(self.probs)
-        self._probs_version = self.probs._version
+        # Derive host probabilities from the exact fp32 buffer stored in state_dict.
+        host_probs = _normalize_host_probs(self.probs, name="PackedMixtureNode")
+        self._probs_cache = _HostProbsCache(host_probs, self.probs)
 
         self.output_keys = set(output_keys)
         self.family_key = family_key
@@ -1614,27 +1886,32 @@ class PackedMixtureNode(ProcessOp):
         self._family_key_salt = _stable_name_salt(f"packed_mixture:{family_key}")
 
     def _get_host_probs(self) -> tuple[float, ...]:
-        """Return cached float64 probabilities, refreshing only on direct in-place mutation."""
-        ref = self._probs_ref()
-        if (
-            ref is self.probs
-            and self.probs._version != self._probs_version
-            and self.probs.dtype in (torch.float32, torch.float64)
-        ):
-            self._host_probs = _normalize_host_probs(self.probs, name="PackedMixtureNode")
-            self._probs_version = self.probs._version
-        return self._host_probs
+        """Return cached float64 probabilities, refreshing on mutation/replacement."""
+        return self._probs_cache.get(self.probs, name="PackedMixtureNode")
+
+    def _apply(self, fn: Any, recurse: bool = True) -> Any:
+        if hasattr(self, "_probs_cache") and isinstance(self.probs, torch.Tensor):
+            self._probs_cache.flush_for_pickle(self.probs, name="PackedMixtureNode")
+        result = super()._apply(fn, recurse=recurse)
+        if hasattr(self, "_probs_cache") and isinstance(self.probs, torch.Tensor):
+            self._probs_cache.rebind_after_apply(self.probs)
+        return result
 
     def __getstate__(self) -> dict[str, Any]:
-        state = dict(self.__dict__)
-        state["_probs_ref"] = None
-        return state
+        if hasattr(self, "_probs_cache") and isinstance(self.probs, torch.Tensor):
+            self._probs_cache.flush_for_pickle(self.probs, name="PackedMixtureNode")
+        return dict(self.__dict__)
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__.update(state)
         if hasattr(self, "probs") and isinstance(self.probs, torch.Tensor):
-            self._probs_ref = weakref.ref(self.probs)
-            self._probs_version = self.probs._version
+            if hasattr(self, "_probs_cache"):
+                self._probs_cache.rebind_after_apply(self.probs)
+            else:
+                self._probs_cache = _HostProbsCache(
+                    _normalize_host_probs(self.probs, name="PackedMixtureNode"),
+                    self.probs,
+                )
 
     def _load_from_state_dict(
         self,
@@ -1656,10 +1933,8 @@ class PackedMixtureNode(ProcessOp):
             unexpected_keys,
             error_msgs,
         )
-        if isinstance(raw_probs, torch.Tensor):
-            self._host_probs = _normalize_host_probs(raw_probs, name="PackedMixtureNode")
-            self._probs_ref = weakref.ref(self.probs)
-            self._probs_version = self.probs._version
+        if hasattr(self, "_probs_cache") and isinstance(self.probs, torch.Tensor):
+            self._probs_cache.on_load_state_dict(raw_probs, self.probs, name="PackedMixtureNode")
 
     def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
         """Partition rows by family ID, run only active families, and scatter outputs."""
@@ -1873,13 +2148,13 @@ class PackedMixtureNode(ProcessOp):
                     for key, val in state.data.items()
                     if key != self.family_key
                 }
-                sub_data_before = dict(sub_data_cloned)
+                sub_data_before = {k: _snapshot_structure(v) for k, v in sub_data_cloned.items()}
                 sub_y_snapshot = None
                 sub_y_cloned = {
                     key: _isolate_sliced_value(val, row_indices, batch_size)
                     for key, val in state.y.items()
                 }
-                sub_y_before = dict(sub_y_cloned)
+                sub_y_before = {k: _snapshot_structure(v) for k, v in sub_y_cloned.items()}
             sub_meta = _slice_meta_enabled(
                 _clone_meta_value(state.meta),
                 row_indices,
@@ -1964,17 +2239,24 @@ class PackedMixtureNode(ProcessOp):
             for out_key in self.output_keys:
                 collected_outputs[out_key].append((row_indices, candidate.data[out_key]))
 
-            _check_parent_labels_preserved(
-                sub_y_before,
-                candidate.y,
-                context=f"PackedMixtureNode family '{family_name}'",
-            )
             if self.validate_branch_isolation:
                 assert sub_y_snapshot is not None
+                _check_parent_labels_preserved(
+                    sub_y_before,
+                    candidate.y,
+                    context=f"PackedMixtureNode family '{family_name}'",
+                )
                 _check_label_snapshots_unmutated(
                     sub_y_snapshot,
                     candidate.y,
                     context=f"PackedMixtureNode family '{family_name}'",
+                )
+            else:
+                _check_parent_keys_and_identity(
+                    sub_y_before,
+                    candidate.y,
+                    context=f"PackedMixtureNode family '{family_name}'",
+                    kind="label",
                 )
             new_y_keys = set(candidate.y.keys()) - base_y_keys
             if expected_new_y_keys is None:
@@ -2025,8 +2307,23 @@ class PackedMixtureNode(ProcessOp):
                 "oracle_valid",
                 "oracle_invalidated_by",
             ):
-                if prov_key in candidate.meta and prov_key not in state.meta:
+                if prov_key not in candidate.meta:
+                    continue
+                if prov_key not in state.meta:
                     provenance_payload[prov_key] = _clone_meta_value(candidate.meta[prov_key])
+                elif (
+                    prov_key in ("packed_mixtures", "shard_provenance", "tier1_params")
+                    and isinstance(candidate.meta[prov_key], dict)
+                    and isinstance(state.meta[prov_key], dict)
+                ):
+                    parent_sub = state.meta[prov_key]
+                    added_sub = {
+                        sub_k: _clone_meta_value(sub_v)
+                        for sub_k, sub_v in candidate.meta[prov_key].items()
+                        if sub_k not in parent_sub
+                    }
+                    if added_sub:
+                        provenance_payload[prov_key] = added_sub
             active_family_metas.append(candidate.meta)
             # Propagate matched node_name & consumed preloaded shard tracking.
             for matched_name in candidate.meta.get("_matched_intervention_nodes", []):
@@ -2037,10 +2334,13 @@ class PackedMixtureNode(ProcessOp):
                 if ck not in newly_consumed:
                     newly_consumed.append(ck)
             if provenance_payload:
-                family_meta[family_name] = {
+                fam_entry: dict[str, Any] = {
                     "row_indices": row_indices,
                     **provenance_payload,
                 }
+                if row_indices_cpu is not None:
+                    fam_entry["_row_indices_cpu"] = row_indices_cpu
+                family_meta[family_name] = fam_entry
 
         if new_family_label_names:
             merged_meta.setdefault("label_names", {}).update(new_family_label_names)
@@ -2071,6 +2371,7 @@ class PackedMixtureNode(ProcessOp):
         merged_meta["family_names"] = list(self.family_names)
         merged_meta["family_counts"] = family_counts
         merged_meta["family_seeds"] = family_seeds
+        merged_meta.pop("_rng_owned_by_graph", None)
         merged_meta.setdefault("packed_mixture_keys", []).append(self.family_key)
         packed_entry: dict[str, Any] = {
             "family_names": list(self.family_names),
@@ -2161,12 +2462,18 @@ class ProcessGraph(Process):
             interventions=validated_interventions,
             preloaded_shards=validated_shards,
         )
-        state = self.graph(state, rng=generator)
+        orig_meta = state.meta
+        orig_meta["_rng_owned_by_graph"] = True
+        try:
+            state = self.graph(state, rng=generator)
+        finally:
+            orig_meta.pop("_rng_owned_by_graph", None)
+            state.meta.pop("_rng_owned_by_graph", None)
 
         matched_nodes = set(state.meta.pop("_matched_intervention_nodes", []))
         state.meta.pop("_in_packed_subbatch", None)
         state.meta.pop("_consumed_preloaded_shards", None)
-        state.meta.pop("_rng_owned_by_graph", None)
+        state.meta.pop("_upstream_coupling_keys", None)
         if validated_interventions:
             for spec in validated_interventions:
                 if spec.node_name is not None and spec.node_name not in matched_nodes:

@@ -14,7 +14,6 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from typing import Any
-import weakref
 
 import torch
 
@@ -35,6 +34,7 @@ from ._tier1_common import (
 from .graph import (
     ProcessNode,
     ProcessState,
+    _HostProbsCache,
     _derive_host_seed_from_rng,
     _normalize_host_probs,
     _stable_name_salt,
@@ -194,15 +194,9 @@ class SpectralGPNode(ProcessNode):
         probs = sample_normalized_probs(
             kernel_weights, len(self.kernels), name="SpectralGPNode"
         )
-        host_probs = (
-            tuple(1.0 / len(self.kernels) for _ in self.kernels)
-            if kernel_weights is None
-            else _normalize_host_probs(kernel_weights, name="SpectralGPNode")
-        )
         self.register_buffer("kernel_probs", probs)
-        self._host_kernel_probs: tuple[float, ...] = host_probs
-        self._probs_ref = weakref.ref(self.kernel_probs)
-        self._probs_version = self.kernel_probs._version
+        host_probs = _normalize_host_probs(self.kernel_probs, name="SpectralGPNode")
+        self._probs_cache = _HostProbsCache(host_probs, self.kernel_probs)
         omega = 2.0 * math.pi * torch.fft.rfftfreq(self.fft_len, d=1.0)  # [fft_len // 2 + 1]
         self.register_buffer("omega", omega.to(dtype=torch.float32))
         t_idx = torch.arange(total_len, dtype=torch.int64)  # [H + L]
@@ -213,28 +207,31 @@ class SpectralGPNode(ProcessNode):
         self.register_buffer("dh_lags", dh_lags)
 
     def _get_host_kernel_probs(self) -> tuple[float, ...]:
-        ref = self._probs_ref()
-        if (
-            ref is self.kernel_probs
-            and self.kernel_probs._version != self._probs_version
-            and self.kernel_probs.dtype in (torch.float32, torch.float64)
-        ):
-            self._host_kernel_probs = _normalize_host_probs(
-                self.kernel_probs, name="SpectralGPNode"
-            )
-            self._probs_version = self.kernel_probs._version
-        return self._host_kernel_probs
+        return self._probs_cache.get(self.kernel_probs, name="SpectralGPNode")
+
+    def _apply(self, fn: Any, recurse: bool = True) -> Any:
+        if hasattr(self, "_probs_cache") and isinstance(self.kernel_probs, torch.Tensor):
+            self._probs_cache.flush_for_pickle(self.kernel_probs, name="SpectralGPNode")
+        result = super()._apply(fn, recurse=recurse)
+        if hasattr(self, "_probs_cache") and isinstance(self.kernel_probs, torch.Tensor):
+            self._probs_cache.rebind_after_apply(self.kernel_probs)
+        return result
 
     def __getstate__(self) -> dict[str, Any]:
-        state = dict(self.__dict__)
-        state["_probs_ref"] = None
-        return state
+        if hasattr(self, "_probs_cache") and isinstance(self.kernel_probs, torch.Tensor):
+            self._probs_cache.flush_for_pickle(self.kernel_probs, name="SpectralGPNode")
+        return dict(self.__dict__)
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__.update(state)
         if hasattr(self, "kernel_probs") and isinstance(self.kernel_probs, torch.Tensor):
-            self._probs_ref = weakref.ref(self.kernel_probs)
-            self._probs_version = self.kernel_probs._version
+            if hasattr(self, "_probs_cache"):
+                self._probs_cache.rebind_after_apply(self.kernel_probs)
+            else:
+                self._probs_cache = _HostProbsCache(
+                    _normalize_host_probs(self.kernel_probs, name="SpectralGPNode"),
+                    self.kernel_probs,
+                )
 
     def _load_from_state_dict(
         self,
@@ -256,10 +253,10 @@ class SpectralGPNode(ProcessNode):
             unexpected_keys,
             error_msgs,
         )
-        if isinstance(raw_probs, torch.Tensor):
-            self._host_kernel_probs = _normalize_host_probs(raw_probs, name="SpectralGPNode")
-            self._probs_ref = weakref.ref(self.kernel_probs)
-            self._probs_version = self.kernel_probs._version
+        if hasattr(self, "_probs_cache") and isinstance(self.kernel_probs, torch.Tensor):
+            self._probs_cache.on_load_state_dict(
+                raw_probs, self.kernel_probs, name="SpectralGPNode"
+            )
 
     def _sample_stationary_spectral(
         self,
@@ -391,23 +388,23 @@ class SpectralGPNode(ProcessNode):
         shape_bc = (batch_size, self.channels)
 
         with torch.amp.autocast(device_type=_autocast_device_type(device), enabled=False):
-            lengthscales = sample_log_uniform_range(
-                self.lengthscale_range, shape_bc, rng=rng, device=device
-            )  # [B, C]
-            periods = sample_log_uniform_range(
-                self.period_range, shape_bc, rng=rng, device=device
-            )  # [B, C]
-            smoothness = sample_uniform_range(
-                self.periodic_smoothness_range, shape_bc, rng=rng, device=device
-            )  # [B, C]
-            hurst = sample_uniform_range(
-                self.hurst_range, shape_bc, rng=rng, device=device
-            )  # [B, C]
-
             if self.pack_kernels:
+                # Derive host seed BEFORE any RNG consumption for zero-sync graph execution.
                 host_seed = _derive_host_seed_from_rng(
                     rng, state, salt=self._pack_salt, device=device
                 )
+                lengthscales = sample_log_uniform_range(
+                    self.lengthscale_range, shape_bc, rng=rng, device=device
+                )  # [B, C]
+                periods = sample_log_uniform_range(
+                    self.period_range, shape_bc, rng=rng, device=device
+                )  # [B, C]
+                smoothness = sample_uniform_range(
+                    self.periodic_smoothness_range, shape_bc, rng=rng, device=device
+                )  # [B, C]
+                hurst = sample_uniform_range(
+                    self.hurst_range, shape_bc, rng=rng, device=device
+                )  # [B, C]
                 cpu_gen = torch.Generator(device="cpu").manual_seed(host_seed)
                 host_probs = torch.tensor(self._get_host_kernel_probs(), dtype=torch.float64)
                 kernel_ids_cpu = torch.multinomial(
@@ -486,12 +483,25 @@ class SpectralGPNode(ProcessNode):
 
                 signal = signal_flat.reshape(batch_size, self.channels, self.total_len)  # [B, C, H + L]
             else:
+                # Exact v1 draw order: kernel_ids FIRST, then lengthscales/periods/smoothness/hurst.
                 kernel_ids = torch.multinomial(
                     self.kernel_probs.to(device=device, dtype=torch.float32),
                     num_samples=batch_size * self.channels,
                     replacement=True,
                     generator=rng,
                 ).reshape(shape_bc)  # [B, C]
+                lengthscales = sample_log_uniform_range(
+                    self.lengthscale_range, shape_bc, rng=rng, device=device
+                )  # [B, C]
+                periods = sample_log_uniform_range(
+                    self.period_range, shape_bc, rng=rng, device=device
+                )  # [B, C]
+                smoothness = sample_uniform_range(
+                    self.periodic_smoothness_range, shape_bc, rng=rng, device=device
+                )  # [B, C]
+                hurst = sample_uniform_range(
+                    self.hurst_range, shape_bc, rng=rng, device=device
+                )  # [B, C]
 
                 signal = torch.zeros(
                     (batch_size, self.channels, self.total_len),

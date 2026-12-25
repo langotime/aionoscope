@@ -24,10 +24,13 @@ class SynthBatchIterableDataset(IterableDataset[dict[str, Observation]]):
     """Deterministic iterable dataset yielding batches from a SynthPipeline.
 
     Each yielded batch is seeded strictly from ``(seed, epoch, global_batch_id)``
-    where ``global_batch_id = rank + local_batch_idx * world_size``. Multi-worker
-    DataLoaders partition ``local_batch_idx`` across ``worker_id`` so
-    ``max_batches`` is the total batch count per rank and changing
-    ``num_workers`` yields the exact same batch set by ``global_batch_id``.
+    where ``global_batch_id = rank + local_batch_idx * world_size``. When
+    ``pool_steps == 1`` and ``preloaded_shards_provider is None``, multi-worker
+    DataLoaders partition ``local_batch_idx`` across ``worker_id`` so changing
+    ``num_workers`` yields the exact same batch set by ``global_batch_id``. When
+    ``pool_steps > 1`` or ``preloaded_shards_provider is not None``, iteration
+    delegates to ``SuperBatchPool`` (when ``pool_steps > 1``, ``num_workers > 1``
+    raises explicitly) to amortize GPU dispatch across ``pool_steps`` slices.
     """
 
     def __init__(

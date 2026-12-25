@@ -15,6 +15,7 @@ Measures:
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import math
 import statistics
@@ -112,7 +113,9 @@ def _bench_pipeline_step(
     try:
         _reset_mem(device)
         for idx in range(warmup_steps):
-            _ = pipe(batch_size=batch_size, device=device, batch_seed=1000 + idx)
+            warm_out = pipe(batch_size=batch_size, device=device, batch_seed=1000 + idx)
+            del warm_out
+        gc.collect()
         _sync(device)
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
@@ -190,8 +193,10 @@ def _bench_pool(
             seed=9001,
             max_batches=warmup_pools * pool_steps,
         )
-        for _ in warm_ds:
-            pass
+        for warm_item in warm_ds:
+            del warm_item
+        del warm_ds
+        gc.collect()
         _sync(device)
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
@@ -318,13 +323,15 @@ def _bench_edge_chunking(
                     y=dict(base_state.y),
                     meta=dict(base_state.meta),
                 )
-                _ = node(st, rng=torch.Generator(device=device).manual_seed(500 + idx))
+                warm_out = node(st, rng=torch.Generator(device=device).manual_seed(500 + idx))
+                del warm_out
+            gc.collect()
             _sync(device)
             if device.type == "cuda":
                 torch.cuda.reset_peak_memory_stats(device)
 
             times_ms: list[float] = []
-            last_out: torch.Tensor | None = None
+            last_out_cpu: torch.Tensor | None = None
             for idx in range(iters):
                 st = ProcessState(
                     batch_size=batch_size,
@@ -338,15 +345,23 @@ def _bench_edge_chunking(
                 out = node(st, rng=torch.Generator(device=device).manual_seed(600))
                 _sync(device)
                 times_ms.append((time.perf_counter() - t0) * 1000.0)
-                last_out = out.data["latent"]
+                if idx == iters - 1:
+                    last_out_cpu = out.data["latent"].detach().cpu().clone()
+                del out
 
-            assert last_out is not None
+            peak_mb = _peak_vram_mb(device)
+            assert last_out_cpu is not None
             if chunk_size is None:
-                ref_out = last_out.detach().clone()
+                ref_out = last_out_cpu
                 max_diff = 0.0
             else:
                 assert ref_out is not None
-                max_diff = float((last_out - ref_out).abs().max().item())
+                diff_t = (last_out_cpu - ref_out).abs()
+                if not bool(torch.isfinite(diff_t).all().item()):
+                    raise AssertionError(
+                        f"Non-finite edge-chunk diff for chunk_size={chunk_size}."
+                    )
+                max_diff = float(diff_t.max().item())
 
             results.append(
                 {
@@ -359,10 +374,11 @@ def _bench_edge_chunking(
                     "edge_chunk_size": chunk_size,
                     "mean_ms": round(statistics.fmean(times_ms), 3),
                     "p95_ms": round(_percentile(times_ms, 95.0), 3),
-                    "peak_vram_mb": round(_peak_vram_mb(device), 1),
+                    "peak_vram_mb": round(peak_mb, 1),
                     "max_abs_diff_vs_unchunked": max_diff,
                 }
             )
+            del last_out_cpu
         except torch.OutOfMemoryError as exc:
             _reset_mem(device)
             results.append(
@@ -432,25 +448,86 @@ def _bench_hybrid_and_resume(
             p_future_cut=0.5,
             schedule_mode="deterministic_quota",
             validate_branch_isolation=False,
-            pack_kernels=True,
-            pack_distributions=True,
-            pack_families=True,
+            pack_kernels=False,
+            pack_distributions=False,
+            pack_families=False,
         ).to(device)
 
-        def _provider(_ep: int, gpid: int, _pbs: int) -> PrefetchedShardBatch:
+        def _provider(ep: int, gpid: int, _pbs: int) -> PrefetchedShardBatch:
+            if ep != 0:
+                raise ValueError(f"Unexpected benchmark epoch={ep}; expected 0.")
             return host_batches[gpid].to(device, non_blocking=False)
 
+        # Measure unpooled hybrid baseline (pool_steps=1) for direct comparison.
+        unpooled_prefetch = HybridShardPrefetchDataset(
+            banks={"offline": ode_dir},
+            node_total_lens={"offline": total_len},
+            batch_size=batch_size,
+            node_batch_sizes={"offline": batch_size // 2},
+            master_seed=405,
+            max_batches=2 + pool_steps,
+        )
+        unpooled_host: dict[int, PrefetchedShardBatch] = {
+            item.global_batch_id: item for item in unpooled_prefetch
+        }
+
+        def _unpooled_provider(ep: int, gpid: int, _pbs: int) -> PrefetchedShardBatch:
+            if ep != 0:
+                raise ValueError(f"Unexpected unpooled benchmark epoch={ep}; expected 0.")
+            return unpooled_host[gpid].to(device, non_blocking=False)
+
         _reset_mem(device)
-        for _ in SuperBatchPool(
+        for warm_item in SuperBatchPool(
+            pipeline=hyb_pipe,
+            batch_size=batch_size,
+            pool_steps=1,
+            device=device,
+            seed=405,
+            max_batches=2,
+            preloaded_shards_provider=_unpooled_provider,
+        ):
+            del warm_item
+        gc.collect()
+        _sync(device)
+        if device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(device)
+        unpooled_times_ms: list[float] = []
+        unpooled_it = iter(
+            SuperBatchPool(
+                pipeline=hyb_pipe,
+                batch_size=batch_size,
+                pool_steps=1,
+                device=device,
+                seed=405,
+                max_batches=pool_steps,
+                preloaded_shards_provider=_unpooled_provider,
+            )
+        )
+        for _ in range(pool_steps):
+            _sync(device)
+            t0 = time.perf_counter()
+            item = next(unpooled_it)
+            _sync(device)
+            unpooled_times_ms.append((time.perf_counter() - t0) * 1000.0)
+            del item
+        del unpooled_it
+        unpooled_mean_ms = statistics.fmean(unpooled_times_ms)
+        unpooled_peak_mb = _peak_vram_mb(device)
+        gc.collect()
+
+        # Warm up at least 2 full pools before measuring pooled hybrid latency & VRAM.
+        _reset_mem(device)
+        for warm_item in SuperBatchPool(
             pipeline=hyb_pipe,
             batch_size=batch_size,
             pool_steps=pool_steps,
             device=device,
             seed=404,
-            max_batches=pool_steps,
+            max_batches=2 * pool_steps,
             preloaded_shards_provider=_provider,
         ):
-            pass
+            del warm_item
+        gc.collect()
         _sync(device)
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
@@ -465,19 +542,28 @@ def _bench_hybrid_and_resume(
             max_batches=total_batches,
             preloaded_shards_provider=_provider,
         )
+        it = iter(ds)
         refill_ms: list[float] = []
+        slice_ms: list[float] = []
+        _sync(device)
         t_start = time.perf_counter()
-        for step_idx, item in enumerate(ds):
+        for step_idx in range(total_batches):
             _sync(device)
+            t0 = time.perf_counter()
+            item = next(it)
+            _sync(device)
+            dt_ms = (time.perf_counter() - t0) * 1000.0
             if step_idx % pool_steps == 0:
-                refill_ms.append(0.0)
+                refill_ms.append(dt_ms)
+            else:
+                slice_ms.append(dt_ms)
             del item
         _sync(device)
         total_ms = (time.perf_counter() - t_start) * 1000.0
         amort_ms = total_ms / float(total_batches)
         hyb_peak_mb = _peak_vram_mb(device)
 
-        # Uninterrupted vs mid-pool resumed exact replay verification
+        # Uninterrupted vs mid-pool resumed exact replay verification across all views & provenance.
         full_batches = list(
             SuperBatchPool(
                 pipeline=hyb_pipe,
@@ -508,8 +594,54 @@ def _bench_hybrid_and_resume(
             max_diff = 0.0
             for offset, r_item in enumerate(resumed):
                 u_item = full_batches[start_idx + offset]
-                diff = float((r_item["cutoff"].x - u_item["cutoff"].x).abs().max().item())
-                max_diff = max(max_diff, diff)
+                assert set(r_item.keys()) == set(u_item.keys()), "View key mismatch on resume."
+                for view_name in sorted(u_item.keys()):
+                    r_obs = r_item[view_name]
+                    u_obs = u_item[view_name]
+                    if not (
+                        bool(torch.isfinite(r_obs.x).all().item())
+                        and bool(torch.isfinite(u_obs.x).all().item())
+                    ):
+                        raise AssertionError(f"Non-finite x on resume ({view_name}, start={start_idx}).")
+                    diff = float((r_obs.x - u_obs.x).abs().max().item())
+                    if not math.isfinite(diff):
+                        raise AssertionError(f"Non-finite diff on resume ({view_name}).")
+                    max_diff = max(max_diff, diff)
+                    assert diff == 0.0, f"Resume x mismatch ({view_name}, start={start_idx}): {diff}"
+                    assert set(r_obs.y.keys()) == set(u_obs.y.keys()), "Label key mismatch on resume."
+                    for y_key in u_obs.y:
+                        assert torch.equal(r_obs.y[y_key], u_obs.y[y_key]), (
+                            f"Resume label mismatch ({view_name}.{y_key}, start={start_idx})."
+                        )
+                    assert (r_obs.contract is None) == (u_obs.contract is None)
+                    if r_obs.contract is not None and u_obs.contract is not None:
+                        for c_field in (
+                            "channel_mask",
+                            "target_mask",
+                            "known_future_mask",
+                            "is_binary",
+                            "obs_mask",
+                            "origin",
+                            "future_cutoff",
+                        ):
+                            assert torch.equal(
+                                getattr(r_obs.contract, c_field),
+                                getattr(u_obs.contract, c_field),
+                            ), f"Resume contract.{c_field} mismatch ({view_name}, start={start_idx})."
+                    if "views" in u_obs.meta:
+                        for r_vm, u_vm in zip(r_obs.meta["views"], u_obs.meta["views"], strict=True):
+                            if r_vm.get("view") == "VariatePermutationView":
+                                assert torch.equal(r_vm["perm"], u_vm["perm"])
+                                assert torch.equal(r_vm["inv_perm"], u_vm["inv_perm"])
+                    r_proc = r_obs.meta.get("process", {})
+                    u_proc = u_obs.meta.get("process", {})
+                    r_sp = r_proc.get("shard_provenance", {})
+                    u_sp = u_proc.get("shard_provenance", {})
+                    assert set(r_sp.keys()) == set(u_sp.keys()), "Shard provenance keys mismatch."
+                    for sp_key in u_sp:
+                        assert r_sp[sp_key]["plan_digest"] == u_sp[sp_key]["plan_digest"], (
+                            f"Resume plan_digest mismatch ({sp_key}, start={start_idx})."
+                        )
             resumed_diffs[str(start_idx)] = max_diff
 
         return {
@@ -518,7 +650,12 @@ def _bench_hybrid_and_resume(
             "pool_steps": pool_steps,
             "channels": channels,
             "seq_len": seq_len,
+            "unpooled_mean_ms_per_batch": round(unpooled_mean_ms, 3),
+            "unpooled_peak_vram_mb": round(unpooled_peak_mb, 1),
             "mean_ms_per_batch": round(amort_ms, 3),
+            "refill_p50_ms": round(_percentile(refill_ms, 50.0), 3),
+            "refill_p95_ms": round(_percentile(refill_ms, 95.0), 3),
+            "slice_mean_ms": round(statistics.fmean(slice_ms), 3) if slice_ms else 0.0,
             "peak_vram_mb": round(hyb_peak_mb, 1),
             "resume_max_abs_diff": resumed_diffs,
         }
@@ -640,6 +777,10 @@ def main() -> None:
         ),
     ]
 
+    print(
+        f"Running representative 6-shape subset of (B in {{16,32,64,256}}, C in {{4,12}}, "
+        f"L in {{512,2048}}): {ablation_shapes}"
+    )
     ablation_rows: list[dict[str, Any]] = []
     for batch_size, channels, seq_len in ablation_shapes:
         for label, flags in configs:
@@ -664,9 +805,9 @@ def main() -> None:
     pool_flags = {
         "schedule_mode": "deterministic_quota",
         "validate_branch_isolation": False,
-        "pack_kernels": True,
-        "pack_distributions": True,
-        "pack_families": True,
+        "pack_kernels": False,
+        "pack_distributions": False,
+        "pack_families": False,
     }
     pool_shapes = [(16, 12, 128)] if args.quick else [(256, 12, 512), (64, 12, 2048)]
     pool_rows: list[dict[str, Any]] = []

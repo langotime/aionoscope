@@ -648,6 +648,7 @@ def test_super_batch_pool_resume_ddp_parity_and_guards(tmp_path) -> None:
         ),
         batch_size=None,
         num_workers=2,
+        multiprocessing_context="spawn",
     )
     with pytest.raises(ValueError, match="num_workers > 1"):
         _ = list(loader)
@@ -952,5 +953,1048 @@ def test_covariate_effects_edge_chunking_exact_parity_and_interventions() -> Non
                     cand.meta["covariate_effects"]["partner_indices"]
                     == ref.meta["covariate_effects"]["partner_indices"]
                 )
+
+
+def test_nested_mixtures_preserve_coupling_provenance_for_do_target() -> None:
+    """Codex C1: nested target coupling inside an outer mixture must still block do(target)."""
+    from aiono import (
+        CovariateEffectsNode,
+        IdentityCouplingNode,
+        LinearFactorCouplingNode,
+        LinkedDriversNode,
+        build_tier1_root_mixture,
+    )
+
+    device = torch.device("cpu")
+    seq_len, history_len = 48, 24
+    inner_mix = PackedMixtureNode(
+        families={"linear": LinearFactorCouplingNode(mode="power_law")},
+        output_keys={"latent", "channel_contract"},
+        family_key="inner_coupling_id",
+        history_len=history_len,
+    )
+    outer_mix = PackedMixtureNode(
+        families={"coupled": inner_mix, "id": IdentityCouplingNode()},
+        weights=[1.0, 0.0],
+        output_keys={"latent", "channel_contract"},
+        family_key="outer_coupling_id",
+        history_len=history_len,
+    )
+    graph = ProcessGraph(
+        name="NestedCouplingGuard",
+        outputs={"latent", "channel_contract"},
+        graph=[
+            build_tier1_root_mixture(seq_len=seq_len, history_len=history_len, channels=2),
+            outer_mix,
+            LinkedDriversNode(seq_len=seq_len, history_len=history_len, num_covariates=4),
+            CovariateEffectsNode(history_len=history_len),
+        ],
+    )
+    with pytest.raises(ValueError, match="do\\(target\\)"):
+        graph(
+            batch_size=4,
+            device=device,
+            rng=torch.Generator(device=device).manual_seed(7),
+            interventions=(InterventionSpec(target_channel=0, mode="shift", value=1.0),),
+        )
+
+
+def test_legacy_8d72ef0_exact_rng_and_output_parity() -> None:
+    """Codex H1 / Claude H1, M6, M7: frozen parity fixtures captured from main @ 8d72ef0.
+
+    Checks exact RNG state SHA-256 and fp32 probability bit patterns across platforms,
+    plus tight cross-platform numeric fingerprints (handles ARM64 vs x86_64 libm/FFT ULPs).
+    """
+    import hashlib
+
+    from aiono import HeavyTailNode, SpectralGPNode, build_tier1_root_mixture, build_v21_covariate_pipeline
+
+    def _rng_sha(g: torch.Generator) -> str:
+        return hashlib.sha256(g.get_state().cpu().contiguous().numpy().tobytes()).hexdigest()
+
+    def _assert_fingerprint(t: torch.Tensor, expected: dict[str, object]) -> None:
+        f = t.detach().cpu().to(torch.float64).reshape(-1)
+        assert float(f.sum().item()) == pytest.approx(expected["sum"], rel=1e-4, abs=1e-4)
+        assert float(f.abs().sum().item()) == pytest.approx(expected["abs_sum"], rel=1e-4, abs=1e-4)
+        assert float(f.norm().item()) == pytest.approx(expected["l2"], rel=1e-4, abs=1e-4)
+        torch.testing.assert_close(
+            f[:4], torch.tensor(expected["first4"], dtype=torch.float64), rtol=1e-4, atol=1e-4
+        )
+        torch.testing.assert_close(
+            f[-4:], torch.tensor(expected["last4"], dtype=torch.float64), rtol=1e-4, atol=1e-4
+        )
+
+    dev = torch.device("cpu")
+
+    gp = SpectralGPNode(seq_len=64, history_len=32, channels=4)
+    rng_gp = torch.Generator(device=dev).manual_seed(42)
+    out_gp = gp(ProcessState(batch_size=4, device=dev, data={}, y={}, meta={}), rng=rng_gp)
+    _assert_fingerprint(
+        out_gp.data["latent"],
+        {
+            "sum": -354.971302121412,
+            "abs_sum": 1197.4604138089344,
+            "l2": 39.15081739493851,
+            "first4": [-1.5546867847442627, -1.6180578470230103, -1.593422770500183, -1.6358282566070557],
+            "last4": [1.2375197410583496, 1.1038414239883423, 0.7986507415771484, 0.4849957227706909],
+        },
+    )
+    assert _rng_sha(rng_gp) == "60a80919e58034d3200c3fabba39cbe227f1084da279f2b76f5202a667740599"
+
+    ht = HeavyTailNode(seq_len=64, history_len=32, channels=4, distributions=("poisson", "student_t"))
+    rng_ht = torch.Generator(device=dev).manual_seed(42)
+    out_ht = ht(ProcessState(batch_size=4, device=dev, data={}, y={}, meta={}), rng=rng_ht)
+    _assert_fingerprint(
+        out_ht.data["latent"],
+        {
+            "sum": 3122.5679576625116,
+            "abs_sum": 3560.109180354979,
+            "l2": 155.54140264456868,
+            "first4": [1.0, 0.0, 2.0, 3.0],
+            "last4": [0.5610426068305969, 0.28125330805778503, 0.3489063084125519, -0.9702489376068115],
+        },
+    )
+    assert _rng_sha(rng_ht) == "c4177c73285fded6cc8d47fc0bfdf655acda83d2ca69b153dd7738ad4dbc66f9"
+
+    mix = PackedMixtureNode(
+        families={f"f{i}": _SimpleConstFamily(float(i)) for i in range(4)},
+        weights=[0.1, 0.2, 0.3, 0.7],
+        output_keys={"latent"},
+    )
+    assert [int(v) for v in mix.probs.view(torch.int32).tolist()] == [
+        1033734617,
+        1042123225,
+        1047285446,
+        1057609886,
+    ]
+
+    t1 = build_tier1_root_mixture(seq_len=64, history_len=32, channels=4)
+    rng_t1 = torch.Generator(device=dev).manual_seed(42)
+    out_t1 = t1(ProcessState(batch_size=8, device=dev, data={}, y={}, meta={}), rng=rng_t1)
+    _assert_fingerprint(
+        out_t1.data["latent"],
+        {
+            "sum": 28.393803497742347,
+            "abs_sum": 2500.325645681144,
+            "l2": 72.73628862572899,
+            "first4": [-2.3971753120422363, -2.264329671859741, -1.3740875720977783, -0.4159013628959656],
+            "last4": [0.2381373792886734, 0.17224615812301636, 0.10559608042240143, 0.04529614746570587],
+        },
+    )
+    assert _rng_sha(rng_t1) == "2d12caf720955f2efddc6dd18a3c10928680412f28c4bdc04acce918c4bcd7a2"
+
+    vp = build_v21_covariate_pipeline(
+        seq_len=64, history_len=32, num_targets=4, p_future_cut=0.5, permute_channels=True
+    )
+    out_vp = vp(batch_size=8, device=dev, batch_seed=42)["cutoff"]
+    _assert_fingerprint(
+        out_vp.x,
+        {
+            "sum": 1171.8470985120457,
+            "abs_sum": 3453.2969032339743,
+            "l2": 75.63700117674527,
+            "first4": [0.46369630098342896, 0.48992791771888733, 0.6933491826057434, 0.629971981048584],
+            "last4": [0.47738009691238403, 0.31230467557907104, -0.1699855923652649, 0.09634287655353546],
+        },
+    )
+
+
+def test_host_probs_cache_mutation_transforms_pickle_and_inference_mode() -> None:
+    """Codex H2 / Claude M2, L1: _HostProbsCache across .double(), replace, pickle, inference_mode."""
+    import pickle
+
+    from aiono import CovariateDriversNode, HeavyTailNode, LinkedDriversNode, SpectralGPNode
+
+    def _factories():
+        return [
+            (
+                "probs",
+                lambda w: PackedMixtureNode(
+                    families={"a": _SimpleConstFamily(0.0), "b": _SimpleConstFamily(1.0)},
+                    weights=w,
+                    output_keys={"latent"},
+                    schedule_mode="deterministic_quota",
+                ),
+                lambda m: m._get_host_probs(),
+            ),
+            (
+                "kernel_probs",
+                lambda w: SpectralGPNode(
+                    seq_len=32, history_len=16, channels=2, kernels=("rbf", "periodic"), kernel_weights=w, pack_kernels=True
+                ),
+                lambda m: m._get_host_kernel_probs(),
+            ),
+            (
+                "dist_probs",
+                lambda w: HeavyTailNode(
+                    seq_len=32, history_len=16, channels=2, distributions=("student_t", "poisson"), weights=w, pack_distributions=True
+                ),
+                lambda m: m._get_host_dist_probs(),
+            ),
+            (
+                "family_probs",
+                lambda w: CovariateDriversNode(
+                    seq_len=32, history_len=16, num_covariates=2, families=("step", "gauss"), weights=w, pack_families=True
+                ),
+                lambda m: m._get_host_family_probs(),
+            ),
+            (
+                "family_probs",
+                lambda w: LinkedDriversNode(
+                    seq_len=32, history_len=16, roles=("genuine_driver", "independent_decoy"), families=("step", "gauss"), weights=w, pack_families=True
+                ),
+                lambda m: m._get_host_family_probs(),
+            ),
+        ]
+
+    for buf_name, make, getter in _factories():
+        # 1. .double() followed by in-place mutation [1, 0] -> [0, 1]
+        m_dbl = make([1.0, 0.0]).double()
+        getattr(m_dbl, buf_name).copy_(torch.tensor([0.0, 1.0], dtype=torch.float64))
+        assert getter(m_dbl) == pytest.approx((0.0, 1.0))
+
+        # 1b. In-place mutation BEFORE .double() must flush pending changes first
+        m_rev = make([1.0, 0.0])
+        getattr(m_rev, buf_name).copy_(torch.tensor([0.0, 1.0], dtype=torch.float32))
+        m_rev = m_rev.double()
+        assert getter(m_rev) == pytest.approx((0.0, 1.0))
+
+        # 2. Direct buffer replacement
+        m_rep = make([1.0, 0.0])
+        setattr(m_rep, buf_name, torch.tensor([0.0, 1.0], dtype=torch.float32))
+        assert getter(m_rep) == pytest.approx((0.0, 1.0))
+
+        # 3. In-place mutation immediately before pickle (no intervening lookup)
+        m_pkl = make([1.0, 0.0])
+        getattr(m_pkl, buf_name).copy_(torch.tensor([0.0, 1.0], dtype=torch.float32))
+        restored = pickle.loads(pickle.dumps(m_pkl))
+        assert getter(restored) == pytest.approx((0.0, 1.0))
+
+        # 4. Strict fp32 reload restores exact probs
+        m_src = make([0.1, 0.9])
+        sd_fp32 = dict(m_src.state_dict())
+        m_dst = make([0.5, 0.5])
+        m_dst.load_state_dict(sd_fp32, strict=True)
+        assert getter(m_dst)[0] == pytest.approx(0.1, rel=1e-6)
+        assert getter(m_dst)[1] == pytest.approx(0.9, rel=1e-6)
+
+        # 5. Live .bfloat16() preserves fp64 precision in host cache
+        m_bf16 = make([0.1, 0.9]).bfloat16()
+        assert getter(m_bf16)[0] == pytest.approx(0.1, rel=1e-6)
+        assert getter(m_bf16)[1] == pytest.approx(0.9, rel=1e-6)
+
+        # 6. Construction under torch.inference_mode() must not crash on _version
+        with torch.inference_mode():
+            m_inf = make([0.2, 0.8])
+        assert getter(m_inf)[0] == pytest.approx(0.2, rel=1e-6)
+
+
+def test_rng_owned_by_graph_does_not_leak_after_seq() -> None:
+    """Codex H3 / Claude L2: Seq must restore _rng_owned_by_graph on original caller state."""
+    from aiono.processes.graph import Seq
+
+    dev = torch.device("cpu")
+    mix = PackedMixtureNode(
+        families={f"f{i}": _SimpleConstFamily(float(i)) for i in range(4)},
+        output_keys={"latent"},
+        schedule_mode="deterministic_quota",
+    )
+    seq = Seq([mix])
+    orig_state = ProcessState(batch_size=4, device=dev, data={}, y={}, meta={})
+    seq_out = seq(orig_state, rng=torch.Generator(device=dev).manual_seed(10))
+    assert "_rng_owned_by_graph" not in orig_state.meta
+    assert "_rng_owned_by_graph" not in seq_out.meta
+
+    gen = torch.Generator(device=dev).manual_seed(42)
+    out1 = mix(orig_state, rng=gen)
+    out2 = mix(orig_state, rng=gen)
+    assert out1.meta["family_seeds"] != out2.meta["family_seeds"]
+
+
+def test_nested_shard_provenance_and_direct_samples_digest_sync(tmp_path) -> None:
+    """Codex H4 / Claude M3: recursive shard mapping precedence & samples digest sync."""
+    from aiono import DenseLatentView, Observation, SynthPipeline, build_tier1_root_mixture
+    from aiono.datasets.hybrid import PrefetchedShardBatch
+    from aiono.processes.shard_pool import ShardPoolProcessNode
+
+    dev = torch.device("cpu")
+    seq_len, hist_len, batch_size = 16, 8, 8
+    total_len = seq_len + hist_len
+
+    def _make_shard(node_path: str, n: int) -> PrefetchedShardTensor:
+        rids = torch.arange(n, dtype=torch.int64)
+        offs = torch.zeros(n, dtype=torch.int64)
+        data = rids.to(torch.float32)[:, None, None].expand(n, 1, total_len).clone()
+        return PrefetchedShardTensor(
+            data=data,
+            manifest_sha256="f" * 64,
+            plan_digest=compute_plan_digest(
+                manifest_sha256="f" * 64, node_path=node_path, row_ids=rids, crop_offsets=offs
+            ),
+            node_path=node_path,
+            split="train",
+            saw_text=False,
+            benchmark_tag=None,
+            shard_ids=torch.zeros(n, dtype=torch.int64),
+            row_ids=rids,
+            local_row_ids=rids,
+            crop_offsets=offs,
+            has_oracle=False,
+            reuse_stats={},
+        )
+
+    # 1. Single active quota family (row_ids len == parent B, permuted order)
+    shard_all = _make_shard("off_all", batch_size)
+    mix_single = PackedMixtureNode(
+        families={
+            "off": ShardPoolProcessNode(
+                node_path="off_all",
+                channels=1,
+                seq_len=seq_len,
+                history_len=hist_len,
+                normalize_prefix_h=False,
+            ),
+            "unused": _SimpleConstFamily(0.0),
+        },
+        weights=[1.0, 0.0],
+        output_keys={"latent", "channel_contract"},
+        schedule_mode="deterministic_quota",
+        history_len=hist_len,
+    )
+    st_single = ProcessGraph(
+        name="SingleQuotaOff", outputs={"latent", "channel_contract"}, graph=[mix_single]
+    )(
+        batch_size=batch_size,
+        device=dev,
+        rng=torch.Generator(device=dev).manual_seed(17),
+        preloaded_shards={"off_all": shard_all},
+    )
+    obs_single = DenseLatentView()(st_single).slice_batch(slice(2, 6))
+    expected_rows = obs_single.x[:, 0, 0].to(torch.int64).tolist()
+    sp_single = obs_single.meta["process"]["shard_provenance"]["off_all"]
+    assert sp_single["row_ids"].tolist() == expected_rows
+    assert sp_single["plan_digest"] == compute_plan_digest(
+        manifest_sha256="f" * 64,
+        node_path="off_all",
+        row_ids=sp_single["row_ids"],
+        crop_offsets=sp_single["crop_offsets"],
+    )
+
+    # 2. Nested online/offline mixture + 1-row slice (must never IndexError or mislabel online rows)
+    inner_hyb = PackedMixtureNode(
+        families={
+            "online": build_tier1_root_mixture(seq_len=seq_len, history_len=hist_len, channels=1),
+            "offline": ShardPoolProcessNode(
+                node_path="off_nested",
+                channels=1,
+                seq_len=seq_len,
+                history_len=hist_len,
+                normalize_prefix_h=False,
+            ),
+        },
+        weights=[0.5, 0.5],
+        output_keys={"latent", "channel_contract"},
+        family_key="inner_src",
+        schedule_mode="deterministic_quota",
+        history_len=hist_len,
+    )
+    outer_wrap = PackedMixtureNode(
+        families={"sub": inner_hyb},
+        weights=[1.0],
+        output_keys={"latent", "channel_contract"},
+        family_key="outer_src",
+        schedule_mode="deterministic_quota",
+        history_len=hist_len,
+    )
+    shard_nested = _make_shard("off_nested", batch_size)
+    st_nested = ProcessGraph(
+        name="NestedOff", outputs={"latent", "channel_contract"}, graph=[outer_wrap]
+    )(
+        batch_size=batch_size,
+        device=dev,
+        rng=torch.Generator(device=dev).manual_seed(29),
+        preloaded_shards={"off_nested": shard_nested},
+    )
+    obs_nested_full = DenseLatentView()(st_nested)
+    for row_idx in range(batch_size):
+        row_obs = obs_nested_full.slice_batch(slice(row_idx, row_idx + 1))
+        sub_meta = row_obs.meta["process"]["packed_mixtures"]["outer_src"]["family_meta"]["sub"]
+        inner_meta = sub_meta["packed_mixtures"]["inner_src"]
+        if inner_meta["family_counts"]["offline"] == 1:
+            assert "off_nested" in row_obs.meta["process"]["shard_provenance"]
+            rid = int(row_obs.meta["process"]["shard_provenance"]["off_nested"]["row_ids"].item())
+            assert int(row_obs.x[0, 0, 0].item()) == rid
+        else:
+            assert "off_nested" not in row_obs.meta["process"]["shard_provenance"]
+
+    # 3. Direct offline ProcessGraph syncs samples[node]['plan_digest']
+    direct_pipe = SynthPipeline(
+        process=ProcessGraph(
+            name="DirectOff",
+            outputs={"latent", "channel_contract"},
+            graph=[
+                ShardPoolProcessNode(
+                    node_path="direct_off", channels=1, seq_len=seq_len, history_len=hist_len
+                )
+            ],
+        ),
+        views={"clean": DenseLatentView()},
+    )
+    direct_obs = direct_pipe(
+        batch_size=batch_size,
+        device=dev,
+        batch_seed=3,
+        preloaded_shards=PrefetchedShardBatch(
+            shards={"direct_off": _make_shard("direct_off", batch_size)},
+            global_batch_id=0,
+            epoch=0,
+            rank=0,
+            world_size=1,
+            batch_size=batch_size,
+            reuse_stats={},
+        ),
+    )["clean"].slice_batch(slice(1, 5))
+    sp_dir = direct_obs.meta["process"]["shard_provenance"]["direct_off"]
+    smp_dir = direct_obs.meta["process"]["samples"]["direct_off"]
+    assert smp_dir["plan_digest"] == sp_dir["plan_digest"]
+    assert smp_dir["row_ids"].tolist() == sp_dir["row_ids"].tolist()
+
+
+def test_genuine_indices_not_permuted_at_b_eq_g_and_singleton_buffer_isolation() -> None:
+    """Codex H5 & H6: static [G] channel indices survive B==G quota perm; B==1 buffers never alias."""
+    from aiono import CovariateDriversNode, CovariateEffectsNode, LinkedDriversNode
+
+    dev = torch.device("cpu")
+    seq_len, hist_len, batch_size = 32, 24, 4
+    total_len = seq_len + hist_len
+    roles = ("genuine_driver", "genuine_driver", "genuine_driver", "genuine_driver")
+
+    # 1. B == G == 4 inside quota mixture with non-identity permutation
+    for validate_iso in (False, True):
+        effects = CovariateEffectsNode(history_len=hist_len, edge_prob=1.0)
+        mix = PackedMixtureNode(
+            families={"eff": effects, "unused": _SimpleConstFamily(0.0)},
+            weights=[1.0, 0.0],
+            output_keys={"latent", "channel_contract"},
+            schedule_mode="deterministic_quota",
+            validate_branch_isolation=validate_iso,
+            history_len=hist_len,
+        )
+        ld = LinkedDriversNode(seq_len=seq_len, history_len=hist_len, roles=roles, origin_frac_range=(0.5, 0.5))
+        tgt = torch.randn((batch_size, 2, total_len), generator=torch.Generator(device=dev).manual_seed(5))
+        base_state = ld(
+            ProcessState(
+                batch_size=batch_size,
+                device=dev,
+                data={"latent": tgt, "channel_contract": ChannelContract.default_univariate(batch_size, 2, total_len, dev).replace(origin=torch.full((batch_size,), hist_len + seq_len // 2, dtype=torch.int64))},
+                y={},
+                meta={"origin_sampled": True},
+            ),
+            rng=torch.Generator(device=dev).manual_seed(6),
+        )
+        assert "genuine_indices_tensor" not in base_state.data["_covariate_link_state"]
+        out_mix = mix(
+            ProcessState(
+                batch_size=batch_size,
+                device=dev,
+                data=dict(base_state.data),
+                y=dict(base_state.y),
+                meta={**base_state.meta, "_rng_owned_by_graph": True},
+            ),
+            rng=torch.Generator(device=dev).manual_seed(7),
+        )
+        # Re-running single-family effects on the exact permuted row order and un-permuting must match.
+        fam_seed = out_mix.meta["family_seeds"]["eff"]
+        fam_ridx = out_mix.meta["packed_mixtures"][out_mix.meta["packed_mixture_keys"][-1]]["family_meta"]["eff"]["row_indices"]
+        inv_ridx = torch.argsort(fam_ridx)
+        from aiono.processes.graph import _slice_value
+
+        st_perm = ProcessState(
+            batch_size=batch_size,
+            device=dev,
+            data={k: _slice_value(v, fam_ridx, batch_size) for k, v in base_state.data.items()},
+            y=dict(base_state.y),
+            meta=dict(base_state.meta),
+        )
+        out_ref = CovariateEffectsNode(history_len=hist_len, edge_prob=1.0)(
+            st_perm, rng=torch.Generator(device=dev).manual_seed(fam_seed)
+        )
+        torch.testing.assert_close(
+            out_mix.data["latent"], out_ref.data["latent"][inv_ridx], rtol=1e-6, atol=1e-6
+        )
+
+    # 2. Singleton B=1 mutation of returned role_ids / driver_family_ids must not corrupt buffers
+    cov = CovariateDriversNode(
+        seq_len=seq_len,
+        history_len=hist_len,
+        num_covariates=2,
+        families=("step", "gauss", "price", "promo", "calendar"),
+        channel_families=("step", "calendar"),
+    )
+    out_c1 = cov(ProcessState(batch_size=1, device=dev, data={}, y={}, meta={}), rng=torch.Generator(device=dev).manual_seed(1))
+    out_c1.meta["covariate_drivers"]["CovariateDriversNode"]["driver_family_ids"].zero_()
+    out_c2 = cov(ProcessState(batch_size=2, device=dev, data={}, y={}, meta={}), rng=torch.Generator(device=dev).manual_seed(2))
+    assert out_c2.meta["covariate_drivers"]["CovariateDriversNode"]["driver_family_ids"][:, 1].tolist() == [4, 4]
+
+    ld1 = LinkedDriversNode(
+        seq_len=seq_len,
+        history_len=hist_len,
+        roles=("genuine_driver", "independent_decoy"),
+        families=("step", "gauss", "price", "promo", "calendar"),
+        channel_families=("step", "calendar"),
+    )
+    out_l1 = ld1(ProcessState(batch_size=1, device=dev, data={}, y={}, meta={}), rng=torch.Generator(device=dev).manual_seed(1))
+    out_l1.meta["covariate_roles"]["role_ids"].fill_(99)
+    out_l1.meta["covariate_roles"]["driver_family_ids"].zero_()
+    out_l2 = ld1(ProcessState(batch_size=2, device=dev, data={}, y={}, meta={}), rng=torch.Generator(device=dev).manual_seed(2))
+    assert out_l2.meta["covariate_roles"]["role_ids"][:, 1].tolist() == [4, 4]
+    assert out_l2.meta["covariate_roles"]["driver_family_ids"][:, 1].tolist() == [4, 4]
+
+
+def test_packed_gp_and_drivers_zero_randint_sync_in_graph(monkeypatch) -> None:
+    """Codex M1 / Claude M1: packed GP and driver nodes must derive host seed before RNG use."""
+    import aiono.processes.graph as graph_mod
+    from aiono import CovariateDriversNode, LinkedDriversNode, SpectralGPNode
+
+    orig_derive = graph_mod._derive_host_seed_from_rng
+    orig_randint = torch.randint
+
+    def _guarded_derive(*args, **kwargs):
+        def _fail_randint(*_a, **_kw):
+            raise AssertionError("Unexpected fallback torch.randint sync in _derive_host_seed_from_rng!")
+
+        graph_mod.torch.randint = _fail_randint  # type: ignore[assignment]
+        try:
+            return orig_derive(*args, **kwargs)
+        finally:
+            graph_mod.torch.randint = orig_randint  # type: ignore[assignment]
+
+    monkeypatch.setattr(graph_mod, "_derive_host_seed_from_rng", _guarded_derive)
+    monkeypatch.setattr("aiono.processes.gp._derive_host_seed_from_rng", _guarded_derive)
+    monkeypatch.setattr("aiono.processes.covariates._derive_host_seed_from_rng", _guarded_derive)
+    dev = torch.device("cpu")
+    for op in (
+        SpectralGPNode(seq_len=32, history_len=16, channels=2, pack_kernels=True),
+        CovariateDriversNode(
+            seq_len=32, history_len=16, num_covariates=4, pack_families=True, out_key="latent"
+        ),
+        LinkedDriversNode(
+            seq_len=32, history_len=16, num_covariates=4, pack_families=True, out_key="latent"
+        ),
+    ):
+        g = ProcessGraph(name="SyncFree", outputs={"latent"}, graph=[op])
+        _ = g(batch_size=4, device=dev, rng=torch.Generator(device=dev).manual_seed(12))
+
+
+def test_super_batch_pool_storage_release_and_topology_guards(tmp_path) -> None:
+    """Codex M2 & M4 / Claude M4 & M5: weakref release before next refill & epoch/rank/world checks."""
+    import gc
+    import weakref
+
+    from aiono import DenseLatentView, Observation, SuperBatchPool, SynthPipeline
+    from aiono.datasets.hybrid import PrefetchedShardBatch
+
+    dev = torch.device("cpu")
+    created_refs: list[weakref.ReferenceType[torch.Tensor]] = []
+
+    class _TrackedFamily(ProcessOp):
+        def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+            if created_refs:
+                gc.collect()
+                assert created_refs[-1]() is None, "Previous pool storage still alive at refill!"
+            buf = torch.ones((state.batch_size, 2, 16), device=state.device, dtype=torch.float32)
+            created_refs.append(weakref.ref(buf))
+            state.data["latent"] = buf
+            return state
+
+    pipe = SynthPipeline(
+        process=ProcessGraph(name="MemTest", outputs={"latent"}, graph=[_TrackedFamily()]),
+        views={"clean": DenseLatentView()},
+    )
+    it = iter(SuperBatchPool(pipeline=pipe, batch_size=2, pool_steps=3, device=dev, seed=1, max_batches=6))
+    while True:
+        try:
+            item = next(it)
+        except StopIteration:
+            break
+        del item
+    gc.collect()
+    assert created_refs[-1]() is None
+
+    # Truncated final pool must release immediately upon yielding the last requested batch.
+    created_refs.clear()
+    it_trunc = iter(SuperBatchPool(pipeline=pipe, batch_size=2, pool_steps=4, device=dev, seed=2, max_batches=2))
+    first = next(it_trunc)
+    del first
+    second = next(it_trunc)
+    del second
+    assert next(it_trunc, None) is None
+    gc.collect()
+    assert created_refs[-1]() is None
+
+    # clone_slices=True must clone tensors inside unrecognized process metadata dicts.
+    raw_custom = torch.arange(4, dtype=torch.float32)
+    obs = Observation(x=torch.zeros((4, 1, 8)), y={}, meta={"process": {"custom_extra": {"t": raw_custom}}})
+    cloned = obs.slice_batch(slice(0, 2), clone_tensors=True)
+    raw_custom.fill_(99.0)
+    assert float(cloned.meta["process"]["custom_extra"]["t"].abs().max().item()) == 3.0
+
+    # Reject mismatched epoch, rank, and world_size on PrefetchedShardBatch.
+    for bad_ep, bad_rank, bad_ws, msg in (
+        (0, 0, 1, "epoch"),
+        (1, 1, 2, "rank"),
+        (1, 0, 2, "world_size"),
+    ):
+        with pytest.raises(ValueError, match=msg):
+            list(
+                SuperBatchPool(
+                    pipeline=pipe,
+                    batch_size=2,
+                    pool_steps=2,
+                    device=dev,
+                    seed=3,
+                    max_batches=2,
+                    epoch=1,
+                    rank=0,
+                    world_size=1,
+                    preloaded_shards_provider=lambda _e, gpid, _bs, be=bad_ep, br=bad_rank, bw=bad_ws: PrefetchedShardBatch(
+                        shards={}, global_batch_id=gpid, epoch=be, rank=br, world_size=bw, batch_size=4, reuse_stats={}
+                    ),
+                )
+            )
+
+
+def test_observation_slice_metadata_missingness_ecg_and_wrapperless() -> None:
+    """Codex M3 / Claude H2 & L3: Missingness replay, B=1 gap_length, uncoupled_calendar, ECG A0, wrapper-less."""
+    from aiono import DenseLatentView, ECGLeadsView, MissingnessView, Observation, SynthPipeline, ViewChain
+    from aiono.core.types import LatentState
+
+    dev = torch.device("cpu")
+    # 1. MissingnessView exact mask replay after slicing (contiguous + repeated [0,0] + nested)
+    miss_pipe = SynthPipeline(
+        process=ProcessGraph(name="MissTest", outputs={"latent"}, graph=[_SimpleConstFamily(1.0)]),
+        views={
+            "miss": ViewChain(
+                DenseLatentView(),
+                MissingnessView(dropout_prob=0.5, gap_prob=0.5, gap_length=2, hold_prob=0.3),
+            )
+        },
+    )
+    full_m = miss_pipe(batch_size=8, device=dev, batch_seed=19)["miss"]
+    full_masks = MissingnessView.sample_masks(full_m.view_meta("MissingnessView"), shape=tuple(full_m.x.shape), device=dev)
+    for idx in (slice(2, 6), torch.tensor([5, 1, 1, 7], dtype=torch.int64)):
+        sl = full_m.slice_batch(idx)
+        sl_masks = MissingnessView.sample_masks(sl.view_meta("MissingnessView"), shape=tuple(sl.x.shape), device=dev)
+        for k in full_masks:
+            torch.testing.assert_close(sl_masks[k], full_masks[k][idx], rtol=0, atol=0)
+    # Nested slice of slice
+    nested_sl = full_m.slice_batch(slice(1, 7)).slice_batch(torch.tensor([3, 0], dtype=torch.int64))
+    nested_masks = MissingnessView.sample_masks(nested_sl.view_meta("MissingnessView"), shape=tuple(nested_sl.x.shape), device=dev)
+    for k in full_masks:
+        torch.testing.assert_close(nested_masks[k], full_masks[k][torch.tensor([4, 1], dtype=torch.int64)], rtol=0, atol=0)
+
+    # B=1 duplicated [0, 0] keeps gap_length scalar shape (1,)
+    one_m = miss_pipe(batch_size=1, device=dev, batch_seed=21)["miss"]
+    dup_m = one_m.slice_batch(torch.tensor([0, 0], dtype=torch.int64))
+    assert dup_m.view_meta("MissingnessView")["gap_length"].shape == (1,)
+    _ = MissingnessView.sample_masks(dup_m.view_meta("MissingnessView"), shape=tuple(dup_m.x.shape), device=dev)
+
+    # 2. uncoupled_calendar_channels moved to meta["pool"]["covariate_roles"]
+    cal_obs = Observation(
+        x=torch.zeros((4, 1, 8)),
+        y={},
+        meta={
+            "process": {
+                "covariate_roles": {
+                    "uncoupled_calendar_mask": torch.tensor([[False], [True], [False], [False]]),
+                    "uncoupled_calendar_channels": [0],
+                }
+            }
+        },
+    )
+    cal_sl = cal_obs.slice_batch(slice(0, 1))
+    assert "uncoupled_calendar_channels" not in cal_sl.meta["process"]["covariate_roles"]
+    assert cal_sl.meta["process"]["pool"]["covariate_roles"]["uncoupled_calendar_channels"] == [0]
+
+    # 3. ECGLeadsView static A0[C, K] preserved when B == C
+    ecg_view = ECGLeadsView(A0=torch.eye(4, 2), jitter_std=0.0, max_delay=0)
+    c_leads = int(ecg_view.A0.shape[0])
+    ls = LatentState(
+        centers=torch.empty((c_leads, 0)),
+        latent=torch.randn((c_leads, ecg_view.A0.shape[1], 16)),
+        events=None,
+        y={},
+        meta={},
+    )
+    ecg_obs = ecg_view(ls, rng=torch.Generator(device=dev).manual_seed(5))
+    ecg_sl = ecg_obs.slice_batch(slice(0, 2))
+    assert ecg_sl.meta["A0"].shape == ecg_obs.meta["A0"].shape
+
+    # 4. Wrapper-less process Observation must NOT double-slice samples
+    wrap_obs = Observation(
+        x=torch.zeros((4, 1, 8)),
+        y={},
+        meta={"samples": {"node": {"vals": torch.tensor([10, 20, 30, 40])}}, "covariate_roles": {"role_ids": torch.arange(4)}},
+    )
+    wrap_sl = wrap_obs.slice_batch(torch.tensor([2, 0, 3, 1], dtype=torch.int64))
+    assert wrap_sl.meta["samples"]["node"]["vals"].tolist() == [30, 10, 40, 20]
+
+
+def test_narrow_isolation_structural_guards_and_tuple_cloning() -> None:
+    """Codex M7 / Claude L7: nested key deletion, shape change, tuple isolation, and true-mode deletion."""
+    dev = torch.device("cpu")
+
+    class _BadStructNode(ProcessOp):
+        def __init__(self, mode: str) -> None:
+            super().__init__()
+            self.mode = mode
+
+        def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+            if self.mode == "del_nested":
+                del state.data["nested"]["inner"]
+            elif self.mode == "resize_data":
+                state.data["keep_me"].resize_(2)
+            elif self.mode == "mutate_tuple":
+                state.data["pair"][0].zero_()
+            elif self.mode == "del_parent":
+                del state.data["keep_me"]
+            state.data["latent"] = torch.ones((state.batch_size, 1, 4), device=state.device)
+            return state
+
+    for mode, val_iso, match in (
+        ("del_nested", False, "nested|deleted|structure"),
+        ("resize_data", False, "shape|structure"),
+        ("del_parent", True, "deleted"),
+    ):
+        st = ProcessState(
+            batch_size=4,
+            device=dev,
+            data={"keep_me": torch.ones(4), "nested": {"inner": torch.ones(4)}},
+            y={},
+            meta={"_rng_owned_by_graph": True},
+        )
+        node = PackedMixtureNode(
+            families={"b": _BadStructNode(mode)},
+            output_keys={"latent"},
+            schedule_mode="deterministic_quota",
+            validate_branch_isolation=val_iso,
+        )
+        with pytest.raises(ValueError, match=match):
+            node(st, rng=torch.Generator(device=dev).manual_seed(1))
+
+    # Tuple-contained tensors must remain isolated even when validate_branch_isolation=False.
+    t_tup = torch.tensor([1.0, 2.0, 3.0, 4.0])
+    st_tup = ProcessState(
+        batch_size=4,
+        device=dev,
+        data={"pair": (t_tup,)},
+        y={},
+        meta={"_rng_owned_by_graph": True},
+    )
+    node_tup = PackedMixtureNode(
+        families={"b": _BadStructNode("mutate_tuple")},
+        output_keys={"latent"},
+        schedule_mode="deterministic_quota",
+        validate_branch_isolation=False,
+    )
+    node_tup(st_tup, rng=torch.Generator(device=dev).manual_seed(2))
+    assert t_tup.tolist() == [1.0, 2.0, 3.0, 4.0]
+
+
+def test_round2_switch_scope_do_target_cache_tuples_and_replay_fixes() -> None:
+    """Round 2 review fixes: Switch/Scope C1, cache H1/H2, tuples H3, Missingness+pool, sequential mixtures, single-op."""
+    import gc
+    import weakref
+
+    from aiono import (
+        CovariateDriversNode,
+        CovariateEffectsNode,
+        DenseLatentView,
+        IdentityCouplingNode,
+        LinearFactorCouplingNode,
+        LinkedDriversNode,
+        MissingnessView,
+        Observation,
+        SamplingAggregationView,
+        Scope,
+        SuperBatchPool,
+        Switch,
+        SynthPipeline,
+        ViewChain,
+        build_tier1_root_mixture,
+    )
+
+    dev = torch.device("cpu")
+    seq_len, hist_len = 48, 24
+
+    from aiono.processes.graph import Seq
+
+    # 1. Codex C1: Switch and Scope wrapping coupled mixture must block do(target)
+    for wrapper_kind in ("switch", "scope"):
+        root_and_couple = PackedMixtureNode(
+            families={
+                "coupled": Seq(
+                    [
+                        build_tier1_root_mixture(
+                            seq_len=seq_len, history_len=hist_len, channels=2, family_key="inner_r"
+                        ),
+                        LinearFactorCouplingNode(mode="power_law"),
+                    ]
+                )
+            },
+            output_keys={"latent", "channel_contract"},
+            family_key="wrapped_coupling_id",
+            history_len=hist_len,
+        )
+        if wrapper_kind == "switch":
+            wrap: ProcessOp = Switch(
+                label_key="route_id",
+                default=build_tier1_root_mixture(
+                    seq_len=seq_len, history_len=hist_len, channels=2, family_key="wrapped_coupling_id"
+                ),
+                cases={1: root_and_couple},
+            )
+
+            class _SetRoute(ProcessOp):
+                def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+                    state.y["route_id"] = torch.ones((state.batch_size,), dtype=torch.int64, device=state.device)
+                    return state
+
+            ops: list[ProcessOp] = [
+                _SetRoute(),
+                wrap,
+                LinkedDriversNode(seq_len=seq_len, history_len=hist_len, num_covariates=4),
+                CovariateEffectsNode(history_len=hist_len),
+            ]
+        else:
+            ops = [
+                Scope(prefix="sc", op=root_and_couple),
+                LinkedDriversNode(
+                    seq_len=seq_len,
+                    history_len=hist_len,
+                    num_covariates=4,
+                    target_key="sc.latent",
+                    target_contract_key="sc.channel_contract",
+                ),
+                CovariateEffectsNode(
+                    history_len=hist_len,
+                    target_key="sc.latent",
+                    target_contract_key="sc.channel_contract",
+                ),
+            ]
+        g = ProcessGraph(name=f"Wrap_{wrapper_kind}", outputs={"latent", "channel_contract"}, graph=ops)
+        with pytest.raises(ValueError, match="do\\(target\\)"):
+            g(
+                batch_size=4,
+                device=dev,
+                rng=torch.Generator(device=dev).manual_seed(3),
+                interventions=(InterventionSpec(target_channel=0, mode="shift", value=1.0),),
+            )
+
+    # 2. Codex H1 / Claude R1: mutate-then-.double(), bf16 replace/mutate, inference-mode mutate
+    mix_m = PackedMixtureNode(
+        families={"a": _SimpleConstFamily(0.0), "b": _SimpleConstFamily(1.0)},
+        weights=[1.0, 0.0],
+        output_keys={"latent"},
+        schedule_mode="deterministic_quota",
+    )
+    mix_m.probs.copy_(torch.tensor([0.0, 1.0], dtype=torch.float32))
+    mix_m = mix_m.double()
+    assert mix_m._get_host_probs() == pytest.approx((0.0, 1.0))
+
+    mix_bf = PackedMixtureNode(
+        families={"a": _SimpleConstFamily(0.0), "b": _SimpleConstFamily(1.0)},
+        weights=[1.0, 0.0],
+        output_keys={"latent"},
+        schedule_mode="deterministic_quota",
+    ).bfloat16()
+    mix_bf.probs = torch.tensor([0.0, 1.0], dtype=torch.bfloat16)
+    assert mix_bf._get_host_probs() == pytest.approx((0.0, 1.0))
+    mix_bf.probs.copy_(torch.tensor([1.0, 0.0], dtype=torch.bfloat16))
+    assert mix_bf._get_host_probs() == pytest.approx((1.0, 0.0))
+
+    with torch.inference_mode():
+        mix_inf = PackedMixtureNode(
+            families={"a": _SimpleConstFamily(0.0), "b": _SimpleConstFamily(1.0)},
+            weights=[1.0, 0.0],
+            output_keys={"latent"},
+            schedule_mode="deterministic_quota",
+        )
+        mix_inf.probs.copy_(torch.tensor([0.0, 1.0], dtype=torch.float32))
+        assert mix_inf._get_host_probs() == pytest.approx((0.0, 1.0))
+
+    # 3. Codex H2: exact strict fp32 checkpoint replay on quota boundary weights
+    boundary_w = [0.4686737992358, 0.5313262007642]
+    m_orig = PackedMixtureNode(
+        families={"a": _SimpleConstFamily(0.0), "b": _SimpleConstFamily(1.0)},
+        weights=boundary_w,
+        output_keys={"latent"},
+        schedule_mode="deterministic_quota",
+    )
+    sd_b = dict(m_orig.state_dict())
+    m_reload = PackedMixtureNode(
+        families={"a": _SimpleConstFamily(0.0), "b": _SimpleConstFamily(1.0)},
+        weights=[0.5, 0.5],
+        output_keys={"latent"},
+        schedule_mode="deterministic_quota",
+    )
+    m_reload.load_state_dict(sd_b, strict=True)
+    st_a = m_orig(ProcessState(batch_size=128, device=dev, data={}, y={}, meta={"_rng_owned_by_graph": True}), rng=torch.Generator(device=dev).manual_seed(0))
+    st_b = m_reload(ProcessState(batch_size=128, device=dev, data={}, y={}, meta={"_rng_owned_by_graph": True}), rng=torch.Generator(device=dev).manual_seed(0))
+    assert st_a.meta["family_counts"] == st_b.meta["family_counts"]
+
+    # 4. Codex H3: tuple-contained tensors isolated under BOTH validate_branch_isolation=True and False
+    class _MutateTupleNode(ProcessOp):
+        def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+            state.data["pair"][0].zero_()
+            state.meta["meta_pair"][0].zero_()
+            state.data["latent"] = torch.ones((state.batch_size, 1, 4), device=state.device)
+            return state
+
+    for iso_flag in (True, False):
+        d_t = torch.tensor([1.0, 2.0, 3.0, 4.0])
+        m_t = torch.tensor([5.0, 6.0])
+        st_tup = ProcessState(
+            batch_size=4,
+            device=dev,
+            data={"pair": (d_t,)},
+            y={},
+            meta={"meta_pair": (m_t,), "_rng_owned_by_graph": True},
+        )
+        m_iso = PackedMixtureNode(
+            families={"x": _MutateTupleNode()},
+            output_keys={"latent"},
+            schedule_mode="deterministic_quota",
+            validate_branch_isolation=iso_flag,
+        )
+        if iso_flag:
+            with pytest.raises(ValueError, match="mutated existing key 'pair'"):
+                m_iso(st_tup, rng=torch.Generator(device=dev).manual_seed(2))
+        else:
+            m_iso(st_tup, rng=torch.Generator(device=dev).manual_seed(2))
+        assert d_t.tolist() == [1.0, 2.0, 3.0, 4.0]
+        assert m_t.tolist() == [5.0, 6.0]
+
+    # 5. Claude R2 / Codex M3: MissingnessView followed by SamplingAggregationView downsampling
+    down_pipe = SynthPipeline(
+        process=ProcessGraph(name="MissDown", outputs={"latent"}, graph=[_SimpleConstFamily(1.0)]),
+        views={
+            "v": ViewChain(
+                DenseLatentView(),
+                MissingnessView(dropout_prob=0.5, gap_prob=0.5, gap_length=2, hold_prob=0.2),
+                SamplingAggregationView(mode="mean", window=2),
+            )
+        },
+    )
+    full_d = down_pipe(batch_size=8, device=dev, batch_seed=31)["v"]
+    pre_shape = (8, 1, 4)
+    full_masks_d = MissingnessView.sample_masks(full_d.view_meta("MissingnessView"), shape=pre_shape, device=dev)
+    sl_d = full_d.slice_batch(slice(2, 6))
+    sl_masks_d = MissingnessView.sample_masks(sl_d.view_meta("MissingnessView"), shape=(4, 1, 4), device=dev)
+    for k in full_masks_d:
+        torch.testing.assert_close(sl_masks_d[k], full_masks_d[k][2:6], rtol=0, atol=0)
+
+    # 6. Codex M3: sequential mixtures with identical family names refresh from owning (last) mixture
+    seq_obs = Observation(
+        x=torch.zeros((4, 1, 8)),
+        y={},
+        meta={
+            "process": {
+                "packed_mixture_keys": ["m1", "m2"],
+                "family_names": ["a", "b"],
+                "family_counts": {"a": 2, "b": 2},
+                "family_seeds": {"a": 11, "b": 22},
+                "packed_mixtures": {
+                    "m1": {
+                        "family_names": ["a", "b"],
+                        "family_counts": {"a": 2, "b": 2},
+                        "family_seeds": {"a": 1, "b": 2},
+                        "family_meta": {
+                            "a": {"row_indices": torch.tensor([0, 1])},
+                            "b": {"row_indices": torch.tensor([2, 3])},
+                        },
+                    },
+                    "m2": {
+                        "family_names": ["a", "b"],
+                        "family_counts": {"a": 2, "b": 2},
+                        "family_seeds": {"a": 11, "b": 22},
+                        "family_meta": {
+                            "a": {"row_indices": torch.tensor([2, 3])},
+                            "b": {"row_indices": torch.tensor([0, 1])},
+                        },
+                    },
+                },
+            }
+        },
+    )
+    seq_sl = seq_obs.slice_batch(slice(0, 2))
+    assert seq_sl.meta["process"]["family_counts"] == {"a": 0, "b": 2}
+
+    # 7. Codex M1: single-op ProcessGraph(graph=op) preserves _rng_owned_by_graph without fallback sync
+    import aiono.processes.graph as graph_mod
+
+    orig_derive = graph_mod._derive_host_seed_from_rng
+    orig_randint = torch.randint
+
+    def _no_randint(*args, **kwargs):
+        def _boom(*_a, **_kw):
+            raise AssertionError("Unexpected fallback randint in single-op ProcessGraph!")
+
+        graph_mod.torch.randint = _boom  # type: ignore[assignment]
+        try:
+            return orig_derive(*args, **kwargs)
+        finally:
+            graph_mod.torch.randint = orig_randint  # type: ignore[assignment]
+
+    prev_derive = graph_mod._derive_host_seed_from_rng
+    graph_mod._derive_host_seed_from_rng = _no_randint
+    try:
+        single_op = PackedMixtureNode(
+            families={"a": _SimpleConstFamily(1.0), "b": _SimpleConstFamily(2.0)},
+            output_keys={"latent"},
+            schedule_mode="deterministic_quota",
+        )
+        single_g = ProcessGraph(name="SingleOp", outputs={"latent"}, graph=single_op)
+        single_out = single_g(batch_size=4, device=dev, rng=torch.Generator(device=dev).manual_seed(5))
+        assert "_rng_owned_by_graph" not in single_out.meta
+    finally:
+        graph_mod._derive_host_seed_from_rng = prev_derive
+
+    # 8. Codex M2: truncated pool storage released WITHOUT exhausting/closing iterator
+    refs: list[weakref.ReferenceType[torch.Tensor]] = []
+
+    class _RefOp(ProcessOp):
+        def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+            t = torch.ones((state.batch_size, 1, 8), device=state.device)
+            refs.append(weakref.ref(t))
+            state.data["latent"] = t
+            return state
+
+    it_t = iter(
+        SuperBatchPool(
+            pipeline=SynthPipeline(
+                process=ProcessGraph(name="TruncRef", outputs={"latent"}, graph=[_RefOp()]),
+                views={"clean": DenseLatentView()},
+            ),
+            batch_size=2,
+            pool_steps=4,
+            device=dev,
+            seed=9,
+            max_batches=2,
+        )
+    )
+    b0 = next(it_t)
+    del b0
+    b1 = next(it_t)
+    del b1
+    gc.collect()
+    assert refs[-1]() is None
+
+    # 9. Neon L1 / Codex M / Claude R5: driver _apply accepts recurse= (e.g. .to_empty)
+    for drv_node in (
+        CovariateDriversNode(seq_len=32, history_len=16, num_covariates=2, pack_families=True),
+        LinkedDriversNode(seq_len=32, history_len=16, num_covariates=2, pack_families=True),
+    ):
+        _ = drv_node.to_empty(device="cpu")
 
 
