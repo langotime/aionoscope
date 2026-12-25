@@ -4870,6 +4870,7 @@ class PackedMixtureNode(ProcessOp):
                 "fluid_queue",
                 "intermittent_demand",
                 "forecast_pfn",
+                "long_range_precedent",
                 "post_coupling_roles",
             ):
                 if prov_key not in candidate.meta:

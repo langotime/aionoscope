@@ -120,6 +120,13 @@ from .processes.curriculum import CurriculumProcess
 from .processes.constant import ConstantLatentNode, ConstantProcess
 from .processes.ecg import ECGProcess, ECGRhythmParams, ECGMorphologyParams
 from .processes.gp import EXTENDED_GP_KERNELS, SpectralGPNode
+from .processes.long_range import (
+    LONG_RANGE_ROLE_DISTRACTOR,
+    LONG_RANGE_ROLE_GENUINE,
+    LongRangePrecedentNode,
+    SUPPORTED_LONG_RANGE_EFFECT_MODES,
+    build_v21_long_range_precedent_pipeline,
+)
 from .processes.pulse_train import PulseTrainProcess
 from .processes.roots_v21 import (
     FluidQueueNode,
@@ -327,6 +334,9 @@ __all__ = [
     "LinearFactorCouplingNode",
     "LinearTrendView",
     "LinkedDriversNode",
+    "LONG_RANGE_ROLE_DISTRACTOR",
+    "LONG_RANGE_ROLE_GENUINE",
+    "LongRangePrecedentNode",
     "LogUniformSampler",
     "LogTrendView",
     "LatentState",
@@ -376,6 +386,7 @@ __all__ = [
     "SUPPORTED_EFFECT_MODES",
     "SUPPORTED_INTERMITTENT_MODES",
     "SUPPORTED_INTERVENTION_MODES",
+    "SUPPORTED_LONG_RANGE_EFFECT_MODES",
     "SUPPORTED_SHUFFLE_CONTROL_MODES",
     "SUPPORTED_WAVE_MODES",
     "SetLabelsNode",
@@ -425,6 +436,7 @@ __all__ = [
     "build_v21_ciproto_compatible_pipeline",
     "build_v21_covariate_pipeline",
     "build_v21_fast_pipeline",
+    "build_v21_long_range_precedent_pipeline",
     "calendar_channel_names",
     "civil_from_days",
     "days_from_civil",

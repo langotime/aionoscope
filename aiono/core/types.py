@@ -1118,6 +1118,7 @@ _BATCH_LEADING_PROCESS_DICT_KEYS: frozenset[str] = frozenset(
         "fluid_queue_coupled",
         "intermittent_demand",
         "forecast_pfn",
+        "long_range_precedent",
         "post_coupling_roles",
     }
 )

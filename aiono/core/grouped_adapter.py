@@ -594,10 +594,9 @@ def extract_grouped_supervision(
     in_bounds = (src_t >= 0) & (src_t < seq_len)  # [N_targets, horizon]
     if seq_len > 0:
         safe_t = src_t.clamp(min=0, max=seq_len - 1)
-        rows_x = raw_x[tgt_rows_b, tgt_rows_c, :]  # [N_targets, L]
-        rows_obs = contract.obs_mask[tgt_rows_b, tgt_rows_c, :]  # [N_targets, L]
-        raw_vals = torch.gather(rows_x, dim=1, index=safe_t)  # [N_targets, horizon]
-        raw_obs = torch.gather(rows_obs, dim=1, index=safe_t)  # [N_targets, horizon]
+        # Direct 3D gather avoids allocating full [N_targets, L] intermediate rows at L = 1M.
+        raw_vals = raw_x[tgt_rows_b[:, None], tgt_rows_c[:, None], safe_t]  # [N_targets, horizon]
+        raw_obs = contract.obs_mask[tgt_rows_b[:, None], tgt_rows_c[:, None], safe_t]  # [N_targets, horizon]
         is_fin = torch.isfinite(raw_vals) if raw_vals.is_floating_point() else torch.ones_like(raw_obs)
         loss_mask = in_bounds & raw_obs & is_fin  # [N_targets, horizon]
     else:
