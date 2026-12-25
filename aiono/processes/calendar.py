@@ -1087,22 +1087,19 @@ class CalendarCovariateMergeNode(ProcessNode):
             return True
 
         ls_by_key_raw = state.meta.get("_covariate_link_state_by_key")
-        if (
-            isinstance(ls_by_key_raw, dict)
-            and self.covariate_key in ls_by_key_raw
-            and (
-                (
-                    isinstance(ls_by_key_raw[self.covariate_key], dict)
-                    and bool(ls_by_key_raw[self.covariate_key].get("_prefer_keyed_over_legacy"))
-                )
-                or self.link_state_key == "_covariate_link_state"
-            )
-        ):
-            cand_rl = ls_by_key_raw[self.covariate_key]
-            raw_link = cand_rl if _cal_meta_valid(cand_rl, role_check=True) else None
+        cand_legacy = state.data.get(self.link_state_key)
+        legacy_valid = _cal_meta_valid(cand_legacy, role_check=True)
+        has_keyed_ls = isinstance(ls_by_key_raw, dict) and self.covariate_key in ls_by_key_raw
+        cand_keyed = ls_by_key_raw[self.covariate_key] if has_keyed_ls else None
+        prefer_keyed = has_keyed_ls and (
+            self.link_state_key == "_covariate_link_state"
+            or (isinstance(cand_keyed, dict) and bool(cand_keyed.get("_prefer_keyed_over_legacy")))
+            or not legacy_valid
+        )
+        if prefer_keyed:
+            raw_link = cand_keyed if _cal_meta_valid(cand_keyed, role_check=True) else None
         else:
-            cand_rl = state.data.get(self.link_state_key)
-            raw_link = cand_rl if _cal_meta_valid(cand_rl, role_check=True) else None
+            raw_link = cand_legacy if legacy_valid else None
         if isinstance(raw_link, dict):
             link_copy = dict(raw_link)
             prev_roles = list(raw_link["roles"])

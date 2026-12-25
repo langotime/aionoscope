@@ -1490,6 +1490,10 @@ class CovariateDriversNode(ProcessNode):
             state.meta["_forecast_exact_evicted_keys"] = sorted(
                 set(state.meta["_forecast_exact_evicted_keys"]) - {self.out_key}
             )
+        if isinstance(state.meta.get("_forecast_exact_evicted_rows_by_key"), dict):
+            ev_rc = dict(state.meta["_forecast_exact_evicted_rows_by_key"])
+            ev_rc.pop(self.out_key, None)
+            state.meta["_forecast_exact_evicted_rows_by_key"] = ev_rc
         if state.meta.get("_covariate_exact_mask_out_key") == self.out_key:
             state.meta["_covariate_exact_mask_out_key"] = "__stale__"
         if state.meta.get("_covariate_exempt_always_mask_out_key") == self.out_key:
@@ -2343,6 +2347,10 @@ class LinkedDriversNode(ProcessNode):
             state.meta["_forecast_exact_evicted_keys"] = sorted(
                 set(state.meta["_forecast_exact_evicted_keys"]) - {self.out_key}
             )
+        if isinstance(state.meta.get("_forecast_exact_evicted_rows_by_key"), dict):
+            ev_rc = dict(state.meta["_forecast_exact_evicted_rows_by_key"])
+            ev_rc.pop(self.out_key, None)
+            state.meta["_forecast_exact_evicted_rows_by_key"] = ev_rc
         if state.meta.get("_covariate_exact_mask_out_key") == self.out_key:
             state.meta["_covariate_exact_mask_out_key"] = "__stale__"
         if state.meta.get("_covariate_exempt_always_mask_out_key") == self.out_key:
@@ -2381,6 +2389,15 @@ class LinkedDriversNode(ProcessNode):
                 torch.tensor(
                     [self.consequence_lag_range[0], self.consequence_lag_range[1]],
                     dtype=torch.int64,
+                    device=device,
+                )[None, :].expand(batch_size, 2).clone()
+                if self.consequence_indices
+                else None
+            ),
+            "consequence_weight_bounds": (
+                torch.tensor(
+                    [self.consequence_weight_range[0], self.consequence_weight_range[1]],
+                    dtype=torch.float32,
                     device=device,
                 )[None, :].expand(batch_size, 2).clone()
                 if self.consequence_indices
@@ -3652,9 +3669,29 @@ class CovariateEffectsNode(ProcessNode):
                     device=device,
                     dtype=torch.int64,
                 )
-            c_mag = sample_uniform_range(
-                (0.5, 1.0), (batch_size, n_conseq, num_targets), rng=rng, device=device
-            )
+            c_w_bounds = link_state.get("consequence_weight_bounds") if isinstance(link_state, dict) else None
+            if isinstance(c_w_bounds, torch.Tensor) and c_w_bounds.shape == (batch_size, 2):
+                w_lo = c_w_bounds[:, 0].to(device=device, dtype=torch.float32)
+                w_hi = c_w_bounds[:, 1].to(device=device, dtype=torch.float32)
+                if bool((w_lo == w_lo[0]).all().item() and (w_hi == w_hi[0]).all().item()):
+                    c_mag = sample_uniform_range(
+                        (float(w_lo[0].item()), float(w_hi[0].item())),
+                        (batch_size, n_conseq, num_targets),
+                        rng=rng,
+                        device=device,
+                    )
+                else:
+                    u_w = torch.rand(
+                        (batch_size, n_conseq, num_targets),
+                        generator=rng,
+                        device=device,
+                        dtype=torch.float32,
+                    )
+                    c_mag = w_lo[:, None, None] + u_w * (w_hi - w_lo)[:, None, None]
+            else:
+                c_mag = sample_uniform_range(
+                    (0.5, 1.0), (batch_size, n_conseq, num_targets), rng=rng, device=device
+                )
             c_sign = torch.where(
                 torch.rand((batch_size, n_conseq, num_targets), generator=rng, device=device) < 0.5,
                 -torch.ones((1,), device=device),
@@ -4449,9 +4486,23 @@ class CovariateEffectsNode(ProcessNode):
         # Respect upstream exactness eviction (e.g. SCM on covariate_key) and prior noised masks
         # without altering CovariateEffectsNode's own structural output (Codex M2 / Claude M1 & L2).
         cov_exact_evicted = self.covariate_key in state.meta.get("_forecast_exact_evicted_keys", ())
-        exact_mask_fx = (
-            torch.zeros_like(exact_mask_work) if cov_exact_evicted else exact_mask_work
+        ev_rows_map_in = state.meta.get("_forecast_exact_evicted_rows_by_key")
+        ev_rows_in = (
+            ev_rows_map_in.get(self.covariate_key)
+            if (cov_exact_evicted and isinstance(ev_rows_map_in, dict))
+            else None
         )
+        cov_ev_rows: torch.Tensor | None = (
+            ev_rows_in.to(device=device, dtype=torch.bool)
+            if (isinstance(ev_rows_in, torch.Tensor) and ev_rows_in.ndim == 1 and ev_rows_in.shape == (batch_size,))
+            else None
+        )
+        if cov_exact_evicted and cov_ev_rows is not None:
+            exact_mask_fx = exact_mask_work & ~cov_ev_rows[:, None]
+        elif cov_exact_evicted:
+            exact_mask_fx = torch.zeros_like(exact_mask_work)
+        else:
+            exact_mask_fx = exact_mask_work
         full_exact_mask = torch.cat(
             [
                 torch.zeros((batch_size, num_targets), dtype=torch.bool, device=device),
@@ -4481,10 +4532,15 @@ class CovariateEffectsNode(ProcessNode):
                     dim=1,
                 )
         if cov_exact_evicted:
+            cov_ev_cols = (
+                cov_ev_rows[:, None].expand(batch_size, num_cov)
+                if cov_ev_rows is not None
+                else torch.ones((batch_size, num_cov), dtype=torch.bool, device=device)
+            )
             cov_ev_mask = torch.cat(
                 [
                     torch.zeros((batch_size, num_targets), dtype=torch.bool, device=device),
-                    torch.ones((batch_size, num_cov), dtype=torch.bool, device=device),
+                    cov_ev_cols,
                 ],
                 dim=1,
             )
@@ -4548,6 +4604,10 @@ class CovariateEffectsNode(ProcessNode):
             state.meta["_forecast_exact_evicted_keys"] = sorted(
                 set(state.meta["_forecast_exact_evicted_keys"]) - {self.out_key}
             )
+        if isinstance(state.meta.get("_forecast_exact_evicted_rows_by_key"), dict):
+            ev_rc = dict(state.meta["_forecast_exact_evicted_rows_by_key"])
+            ev_rc.pop(self.out_key, None)
+            state.meta["_forecast_exact_evicted_rows_by_key"] = ev_rc
         for stale_map_key, tombstone in (
             ("_calendar_exempt_cov_mask_by_key", None),
             ("_covariate_driver_meta_by_key", {}),
@@ -4904,6 +4964,10 @@ class PostCouplingRolePlanner(ProcessNode):
             state.meta["_forecast_exact_evicted_keys"] = sorted(
                 set(state.meta["_forecast_exact_evicted_keys"]) - {self.out_key}
             )
+        if isinstance(state.meta.get("_forecast_exact_evicted_rows_by_key"), dict):
+            ev_rc = dict(state.meta["_forecast_exact_evicted_rows_by_key"])
+            ev_rc.pop(self.out_key, None)
+            state.meta["_forecast_exact_evicted_rows_by_key"] = ev_rc
         state.meta["covariate_roles"] = {
             "role_names": [COUPLED_COVARIATE_ROLE] * channels,
             "role_vocab": list(EXTENDED_COVARIATE_ROLES),
