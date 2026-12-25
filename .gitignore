@@ -11,3 +11,4 @@ build/
 htmlcov/
 
 .artifacts/
+lean/.lake/
