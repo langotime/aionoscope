@@ -2260,7 +2260,9 @@ class PackedMixtureNode(ProcessOp):
                             f"{contract_out.obs_mask.shape[2]} must exceed history_len={self.history_len}."
                         )
 
-            family_ran_effects = "covariate_effects" in candidate.meta
+            family_ran_effects = ("covariate_effects" in candidate.meta) and (
+                candidate.meta["covariate_effects"] is not state.meta.get("covariate_effects")
+            )
             if not family_ran_effects:
                 all_families_ran_effects = False
             for out_key in self.output_keys:
@@ -2271,9 +2273,10 @@ class PackedMixtureNode(ProcessOp):
                     if (
                         ex_key == "_calendar_exempt_cov_mask"
                         and not family_ran_effects
-                        and bool(self.output_keys - {"channel_contract", "latent"})
                         and any(
-                            isinstance(v, dict) and "calendar_indices" in v
+                            isinstance(v, dict)
+                            and "calendar_indices" in v
+                            and v.get("_calendar_covariate_key") in self.output_keys
                             for v in candidate.data.values()
                         )
                     ):

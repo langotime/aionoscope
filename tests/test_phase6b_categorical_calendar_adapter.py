@@ -1768,7 +1768,7 @@ def test_round3_review_regressions_custom_keys_mixed_splits_and_missing_roles_me
     from aiono import CalendarCovariateMergeNode, CalendarProfileNode, Seq
 
     # 1. Codex R3 M1 / Claude R3 L1: CovariateEffectsNode(out_key="covariates") AND heterogeneous
-    #    target/covariate splits summing to equal combined width (1+5 == 2+4 == 6).
+    #    target/covariate splits summing to equal combined width (1+6 == 2+5 == 7).
     fam_ow = Seq(
         [
             CalendarProfileNode(seq_len=16, history_len=24, channels=1, freq="D", pad_to_max_channels=True),
@@ -1837,11 +1837,17 @@ def test_round3_review_regressions_custom_keys_mixed_splits_and_missing_roles_me
             rng=torch.Generator().manual_seed(203),
         )
 
-    # 3. Codex R3 M2 / Claude R3 L3: raw_link present with absent covariate_roles meta works cleanly.
+    # 3. Codex R3 M2 / Claude R3 L3 / Codex R4: raw_link present with absent covariate_roles meta preserves
+    #    non-zero roles (e.g. independent_decoy=4) and emit_role_label=False.
     st_mid = Seq(
         [
             CalendarProfileNode(seq_len=16, history_len=24, channels=1, freq="D"),
-            LinkedDriversNode(seq_len=16, history_len=24, roles=("genuine_driver",)),
+            LinkedDriversNode(
+                seq_len=16,
+                history_len=24,
+                roles=("genuine_driver", "independent_decoy"),
+                emit_role_label=False,
+            ),
         ]
     )(
         ProcessState(batch_size=4, device=torch.device("cpu"), data={}, y={}, meta={"_rng_owned_by_graph": True}),
@@ -1851,6 +1857,57 @@ def test_round3_review_regressions_custom_keys_mixed_splits_and_missing_roles_me
     st_merged = CalendarCovariateMergeNode()(st_mid, rng=torch.Generator().manual_seed(205))
     assert "driver_family_names" in st_merged.meta["covariate_roles"]
     assert "driver_family_ids" in st_merged.meta["covariate_roles"]
+    assert st_merged.meta["covariate_roles"]["role_ids"][0].tolist() == [0, 4, 5, 5, 5]
+    assert "covariate_roles" not in st_merged.y
+
+    # 4. Codex R4: target-only custom output allowed; pre-effect covariates exported under 'latent' rejected.
+    fam_tgt_only = Seq(
+        [
+            CalendarProfileNode(seq_len=16, history_len=24, channels=1, freq="D", out_key="targets", contract_key="channel_contract"),
+            LinkedDriversNode(
+                seq_len=16,
+                history_len=24,
+                roles=("genuine_driver",),
+                target_key="targets",
+                target_contract_key="channel_contract",
+                out_key="drivers",
+                contract_out_key="covariate_contract",
+                link_state_key="links",
+            ),
+            CalendarCovariateMergeNode(covariate_key="drivers", covariate_contract_key="covariate_contract", link_state_key="links"),
+        ]
+    )
+    st_tgt_only = PackedMixtureNode(
+        families={"t": fam_tgt_only}, output_keys={"targets", "channel_contract"}, history_len=24
+    )(
+        ProcessState(batch_size=4, device=torch.device("cpu"), data={}, y={}, meta={"_rng_owned_by_graph": True}),
+        rng=torch.Generator().manual_seed(206),
+    )
+    assert st_tgt_only.data["targets"].shape == (4, 1, 40)
+
+    fam_cov_as_latent = Seq(
+        [
+            CalendarProfileNode(seq_len=16, history_len=24, channels=1, freq="D", out_key="targets", contract_key="target_contract"),
+            LinkedDriversNode(
+                seq_len=16,
+                history_len=24,
+                roles=("genuine_driver",),
+                target_key="targets",
+                target_contract_key="target_contract",
+                out_key="latent",
+                contract_out_key="channel_contract",
+                link_state_key="links",
+            ),
+            CalendarCovariateMergeNode(covariate_key="latent", covariate_contract_key="channel_contract", link_state_key="links"),
+        ]
+    )
+    with pytest.raises(ValueError, match="custom covariate_key"):
+        PackedMixtureNode(
+            families={"l": fam_cov_as_latent}, output_keys={"latent", "channel_contract"}, history_len=24
+        )(
+            ProcessState(batch_size=4, device=torch.device("cpu"), data={}, y={}, meta={"_rng_owned_by_graph": True}),
+            rng=torch.Generator().manual_seed(207),
+        )
 
 
 

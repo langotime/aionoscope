@@ -870,6 +870,7 @@ class CalendarCovariateMergeNode(ProcessNode):
                 "consequence_lags": None,
                 "consequence_weights": None,
                 "consequence_max_lag": 0,
+                "_calendar_covariate_key": self.covariate_key,
             }
             state.meta["covariate_roles"] = {
                 "role_names": [CALENDAR_KNOWN_FUTURE_ROLE] * num_cal,
@@ -958,6 +959,7 @@ class CalendarCovariateMergeNode(ProcessNode):
                 *list(raw_link.get("calendar_indices", [])),
                 *cal_indices,
             ]
+            link_copy["_calendar_covariate_key"] = self.covariate_key
             state.data[self.link_state_key] = link_copy
         else:
             drv_meta = state.data.get("_covariate_driver_meta", {})
@@ -1024,6 +1026,7 @@ class CalendarCovariateMergeNode(ProcessNode):
                 "consequence_lags": None,
                 "consequence_weights": None,
                 "consequence_max_lag": 0,
+                "_calendar_covariate_key": self.covariate_key,
             }
             if "cat_max_classes" in drv_meta:
                 synth_link["cat_max_classes"] = int(drv_meta["cat_max_classes"])
@@ -1074,21 +1077,19 @@ class CalendarCovariateMergeNode(ProcessNode):
             roles_meta["calendar_covariate_names"] = cal_names
             state.meta["covariate_roles"] = roles_meta
         else:
-            synth_roles_ids = torch.cat(
-                [torch.zeros((batch_size, num_cov), dtype=torch.int64, device=device), cal_role_ids],
-                dim=1,
-            )
             state.meta["covariate_roles"] = {
-                "role_names": [*["genuine_driver"] * num_cov, *([CALENDAR_KNOWN_FUTURE_ROLE] * num_cal)],
+                "role_names": list(resolved_link["roles"]),
                 "role_vocab": list(ALL_COVARIATE_ROLES),
-                "role_ids": synth_roles_ids,
+                "role_ids": resolved_link["role_ids"],
                 "driver_family_names": list(resolved_link["driver_family_names"]),
                 "driver_family_ids": resolved_link["driver_family_ids"],
                 "calendar_indices": cal_indices,
                 "calendar_covariate_names": cal_names,
             }
 
-        emit_role_label = bool(roles_meta.get("emit_role_label", True))
+        emit_role_label = bool(
+            roles_meta.get("emit_role_label", resolved_link.get("emit_role_label", True))
+        )
         if "covariate_roles" in state.y and isinstance(state.y["covariate_roles"], torch.Tensor):
             state.y["covariate_roles"] = torch.cat([state.y["covariate_roles"], cal_role_ids], dim=1)
         elif "covariate_roles" not in state.y and emit_role_label:

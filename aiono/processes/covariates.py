@@ -2271,6 +2271,7 @@ class LinkedDriversNode(ProcessNode):
             "consequence_lags": conseq_lags,
             "consequence_weights": conseq_weights,
             "consequence_max_lag": self.consequence_lag_range[1],
+            "emit_role_label": self.emit_role_label,
         }
         state.meta["covariate_roles"] = {
             "role_names": list(self.roles),
