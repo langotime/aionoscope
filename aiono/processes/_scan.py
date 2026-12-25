@@ -189,7 +189,7 @@ def parallel_markov_chain(
             device=device,
             dtype=torch.float32,
         )  # [..., T, R]
-        # Step map: g_t(i) = count of CDF thresholds strictly below u_t.
+        # Step map: g_t(i) = count of CDF thresholds less than or equal to u_t.
         cdf_expanded = cdf[..., None, :, :]  # [..., 1, R, R]
         map_cur = (uniform[..., None] >= cdf_expanded).sum(dim=-1).clamp(max=num_states - 1)  # [..., T, R]
         map_dtype = torch.uint8 if num_states <= 256 else torch.int64
@@ -301,6 +301,8 @@ def blelloch_reflected_affine_scan(
     Uses Hillis-Steele ``O(log T)`` parallel depth / ``O(T log T)`` work in
     ``float64`` (autocast disabled) with the exact associative 3-tuple map
     composition ``(a1, b1, c1) o (a2, b2, c2) = (a2*a1, a2*b1 + b2, max(a2*c1 + b2, c2))``.
+    Requires ``a_t >= 0`` (see ``lean/Aiono/Scan/Tropical.lean::reflectedAffine_neg_counterexample``);
+    for arbitrary signed ``a_t`` use ``blelloch_clamped_affine_scan``.
 
     Args:
         a: Non-negative multiplicative retention factors ``[..., T]``.
@@ -382,3 +384,175 @@ def blelloch_reflected_affine_scan(
             else y0.to(dtype=torch.float64)[..., None]
         )
         return torch.maximum(a_cur * q0 + b_cur, c_cur).to(dtype=out_dtype)
+
+
+def blelloch_clamped_affine_scan(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    lo: torch.Tensor,
+    hi: torch.Tensor,
+    y0: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Solve ``y_t = clamp(a_t * y_{t-1} + b_t, min=lo_t, max=hi_t)`` for arbitrary signed ``a_t``.
+
+    Executes a Hillis-Steele inclusive prefix scan in ``ceil(log2(T))`` parallel depth
+    and ``O(T log T)`` work in ``float64`` (with ``torch.amp.autocast`` disabled) using
+    the associative 4-tuple semigroup verified in
+    ``lean/Aiono/Scan/Tropical.lean::ClampedAffineOp``:
+    swapping ``(prev_lo, prev_hi)`` whenever ``curr_a < 0``.
+
+    Note:
+        Inference-only (uses ``out=`` buffers; raises ``ValueError`` if autograd
+        is enabled and any input tracks gradients). Exact mathematical
+        equivalence holds over ``ℝ`` for finite inputs with ``lo_t <= hi_t``.
+        Over IEEE-754 ``float64``, well-conditioned / contractive slopes
+        (``∏ |a_s| << 2^53``) match the sequential recurrence closely, whereas
+        sustained expanding slopes (``|a_t| > 1``) can suffer catastrophic
+        cancellation before overflow (e.g., ``a=2, b=-1, lo=0, hi=2, y0=1`` loses
+        its unit offset at ``t=53`` while remaining finite) as well as overflow
+        to ``inf``/``NaN`` (e.g., ``a=2, b=0, lo=-1, hi=1`` hits ``inf * 0`` at
+        ``t=1023``). Non-finite inputs and non-finite final ``float64`` outputs
+        fail fast with ``ValueError``.
+
+    Args:
+        a: Signed multiplicative coefficients ``[..., T]`` (positive, zero, or negative).
+        b: Additive forcing terms ``[..., T]`` matching ``a``'s shape/device.
+        lo: Lower clamp bounds ``[..., T]`` matching ``a``'s shape/device (``lo <= hi``).
+        hi: Upper clamp bounds ``[..., T]`` matching ``a``'s shape/device (``lo <= hi``).
+        y0: Optional initial state ``[...]`` matching ``a.shape[:-1]`` (default zero).
+
+    Returns:
+        Tensor ``y`` of shape ``[..., T]`` cast back to the promoted input dtype.
+    """
+    tensors = (("a", a), ("b", b), ("lo", lo), ("hi", hi))
+    for name, value in tensors:
+        if not isinstance(value, torch.Tensor):
+            raise TypeError(
+                "blelloch_clamped_affine_scan expects torch.Tensor inputs for a, b, lo, hi; "
+                f"{name} got {type(value).__name__}."
+            )
+    if a.ndim < 1:
+        raise ValueError(f"a must have at least 1 dimension [..., T], got {tuple(a.shape)}.")
+    for name, value in tensors[1:]:
+        if value.shape != a.shape:
+            raise ValueError(
+                f"a, b, lo, hi must have identical shapes; a has {tuple(a.shape)} "
+                f"but {name} has {tuple(value.shape)}."
+            )
+        if value.device != a.device:
+            raise ValueError(
+                f"{name} device {value.device} does not match a device {a.device}."
+            )
+    for name, value in tensors:
+        if not value.is_floating_point():
+            raise TypeError(
+                f"a, b, lo, hi must be floating-point tensors; {name} has dtype {value.dtype}."
+            )
+
+    out_dtype = torch.result_type(a, b)
+    out_dtype = torch.promote_types(out_dtype, lo.dtype)
+    out_dtype = torch.promote_types(out_dtype, hi.dtype)
+    if y0 is not None:
+        if not isinstance(y0, torch.Tensor):
+            raise TypeError(f"y0 must be a torch.Tensor or None, got {type(y0).__name__}.")
+        if y0.shape != a.shape[:-1]:
+            raise ValueError(
+                f"y0 must have shape {tuple(a.shape[:-1])} matching a.shape[:-1], "
+                f"got {tuple(y0.shape)}."
+            )
+        if y0.device != a.device:
+            raise ValueError(f"y0 device {y0.device} does not match a device {a.device}.")
+        if not y0.is_floating_point():
+            raise TypeError(f"y0 must be a floating-point tensor, got {y0.dtype}.")
+        out_dtype = torch.promote_types(out_dtype, y0.dtype)
+
+    if torch.is_grad_enabled() and (
+        a.requires_grad
+        or b.requires_grad
+        or lo.requires_grad
+        or hi.requires_grad
+        or (y0 is not None and y0.requires_grad)
+    ):
+        raise ValueError(
+            "blelloch_clamped_affine_scan is inference-only and does not support autograd; "
+            "run under torch.no_grad() or pass detached tensors."
+        )
+
+    seq_len = int(a.shape[-1])
+    if seq_len == 0:
+        return torch.empty(a.shape, dtype=out_dtype, device=a.device)
+
+    with torch.amp.autocast(device_type=_autocast_device_type(a.device), enabled=False):
+        a_cur = a.to(dtype=torch.float64, memory_format=torch.contiguous_format, copy=True)  # [..., T]
+        b_cur = b.to(dtype=torch.float64, memory_format=torch.contiguous_format, copy=True)  # [..., T]
+        lo_cur = lo.to(dtype=torch.float64, memory_format=torch.contiguous_format, copy=True)  # [..., T]
+        hi_cur = hi.to(dtype=torch.float64, memory_format=torch.contiguous_format, copy=True)  # [..., T]
+        y0_cur = None if y0 is None else y0.to(dtype=torch.float64)  # [...]
+
+        # Validate finiteness and bound ordering in a single host sync on the happy path
+        # (catches NaN/inf inputs, 0 * inf corruption, and lo > hi).
+        all_finite = (
+            torch.isfinite(a_cur).all()
+            & torch.isfinite(b_cur).all()
+            & torch.isfinite(lo_cur).all()
+            & torch.isfinite(hi_cur).all()
+        )
+        if y0_cur is not None:
+            all_finite = all_finite & torch.isfinite(y0_cur).all()
+        bounds_valid = (lo_cur <= hi_cur).all()
+        if not bool((all_finite & bounds_valid).item()):
+            if not bool(all_finite.item()):
+                raise ValueError(
+                    "blelloch_clamped_affine_scan requires finite inputs for a, b, lo, hi, and y0."
+                )
+            raise ValueError("blelloch_clamped_affine_scan requires lo <= hi everywhere.")
+
+        if seq_len > 1:
+            num_steps = math.ceil(math.log2(seq_len))
+            a_next = torch.empty_like(a_cur)  # [..., T]
+            b_next = torch.empty_like(b_cur)  # [..., T]
+            lo_next = torch.empty_like(lo_cur)  # [..., T]
+            hi_next = torch.empty_like(hi_cur)  # [..., T]
+            for step in range(num_steps):
+                stride = 1 << step
+                a_next[..., :stride].copy_(a_cur[..., :stride])
+                b_next[..., :stride].copy_(b_cur[..., :stride])
+                lo_next[..., :stride].copy_(lo_cur[..., :stride])
+                hi_next[..., :stride].copy_(hi_cur[..., :stride])
+
+                prev_a = a_cur[..., :-stride]  # [..., T - stride]
+                prev_b = b_cur[..., :-stride]  # [..., T - stride]
+                prev_lo = lo_cur[..., :-stride]  # [..., T - stride]
+                prev_hi = hi_cur[..., :-stride]  # [..., T - stride]
+                curr_a = a_cur[..., stride:]  # [..., T - stride]
+                curr_b = b_cur[..., stride:]  # [..., T - stride]
+                curr_lo = lo_cur[..., stride:]  # [..., T - stride]
+                curr_hi = hi_cur[..., stride:]  # [..., T - stride]
+
+                torch.mul(curr_a, prev_a, out=a_next[..., stride:])
+                torch.addcmul(curr_b, curr_a, prev_b, out=b_next[..., stride:])
+                curr_nonneg = curr_a >= 0.0  # [..., T - stride]
+                lo_cand = torch.where(curr_nonneg, prev_lo, prev_hi)  # [..., T - stride]
+                hi_cand = torch.where(curr_nonneg, prev_hi, prev_lo)  # [..., T - stride]
+                lo_raw = torch.addcmul(curr_b, curr_a, lo_cand)  # [..., T - stride]
+                hi_raw = torch.addcmul(curr_b, curr_a, hi_cand)  # [..., T - stride]
+                torch.clamp(lo_raw, min=curr_lo, max=curr_hi, out=lo_next[..., stride:])
+                torch.clamp(hi_raw, min=curr_lo, max=curr_hi, out=hi_next[..., stride:])
+
+                a_cur, a_next = a_next, a_cur
+                b_cur, b_next = b_next, b_cur
+                lo_cur, lo_next = lo_next, lo_cur
+                hi_cur, hi_next = hi_next, hi_cur
+
+        q0 = (
+            torch.zeros((*a.shape[:-1], 1), dtype=torch.float64, device=a.device)
+            if y0_cur is None
+            else y0_cur[..., None]
+        )  # [..., 1]
+        out_f64 = torch.clamp(a_cur * q0 + b_cur, min=lo_cur, max=hi_cur)  # [..., T]
+        if not bool(torch.isfinite(out_f64).all().item()):
+            raise ValueError(
+                "blelloch_clamped_affine_scan encountered non-finite output values "
+                "(likely float64 overflow from sustained |a_t| > 1)."
+            )
+        return out_f64.to(dtype=out_dtype)

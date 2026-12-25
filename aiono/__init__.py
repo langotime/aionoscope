@@ -62,6 +62,7 @@ from .datasets.hybrid import (
 from .datasets.pool import SuperBatchPool
 from .kernels.pqrst import make_pqrst_kernel_bank, pqrst_kernel_size
 from .kernels.ptbxl import make_ptbxl_kernel_bank, ptbxl_kernel_size
+from .processes._scan import blelloch_clamped_affine_scan
 from .processes.calendar import (
     ALL_COVARIATE_ROLES,
     CALENDAR_FREQS,
@@ -429,6 +430,7 @@ __all__ = [
     "ViewChain",
     "apply_channel_intervention",
     "apply_prefix_h_normalization",
+    "blelloch_clamped_affine_scan",
     "build_calendar_features",
     "build_hybrid_multivariate_pipeline",
     "build_tier1_covariate_pipeline",
