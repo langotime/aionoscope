@@ -36,6 +36,18 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--shard-size", type=int, default=256)
     parser.add_argument("--device", type=str, default="cpu")
+    parser.add_argument(
+        "--max-fft-pad-factor",
+        type=int,
+        default=16,
+        help="Maximum adaptive circulant FFT padding factor for --builder gp.",
+    )
+    parser.add_argument(
+        "--max-fft-len",
+        type=int,
+        default=65536,
+        help="Maximum adaptive circulant FFT length for --builder gp.",
+    )
     parser.add_argument("--family", type=str, default="varx", help="Family for synforecast.")
     parser.add_argument(
         "--families",
@@ -87,6 +99,8 @@ def main() -> None:
             total_len=args.total_len,
             min_history_len=args.history_len,
             kernels=args.families if args.families is not None else ("rbf", "matern15", "matern25", "rq", "periodic", "linear"),
+            max_pad_factor=args.max_fft_pad_factor,
+            max_fft_len=args.max_fft_len,
             master_seed=args.seed,
             shard_size=args.shard_size,
             device=args.device,
