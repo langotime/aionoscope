@@ -15,6 +15,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import shutil
 import struct
 import tempfile
@@ -38,7 +39,28 @@ _COMPANION_DTYPES: dict[str, tuple[torch.dtype, int]] = {
     "float64": (torch.float64, 8),
     "bool": (torch.bool, 1),
 }
+_RESERVED_COMPANION_NAMES = frozenset(
+    {
+        "parent_trajectory_ids",
+        "equation_family_ids",
+        "clipped_spectral_mass",
+        "oracle_meta",
+    }
+)
+_COMPANION_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$")
 _READ_CHUNK_BYTES = 8 * 1024 * 1024
+
+
+def _validate_companion_name(name: str, *, field_name: str) -> str:
+    if not isinstance(name, str) or not _COMPANION_NAME_RE.fullmatch(name) or ".." in name:
+        raise ValueError(
+            f"{field_name} must be a safe non-empty stem without path separators, got {name!r}."
+        )
+    if name.lower() in _RESERVED_COMPANION_NAMES:
+        raise ValueError(
+            f"{field_name} {name!r} collides with a reserved manifest companion name."
+        )
+    return name
 
 
 def _validate_rel_path(rel_path: str, *, field_name: str) -> str:
@@ -174,6 +196,7 @@ class ShardManifest:
     file_format: str = "bin"
     companion_files: tuple[ShardFileEntry, ...] = ()
     companion_dtypes: tuple[tuple[str, str], ...] = ()
+    companion_shapes: tuple[tuple[str, tuple[int, ...]], ...] = ()
     extra: tuple[tuple[str, Any], ...] = ()
 
     def __post_init__(self) -> None:
@@ -252,6 +275,10 @@ class ShardManifest:
             "companion_dtypes": {name: dtype_name for name, dtype_name in self.companion_dtypes},
             "extra": dict(self.extra),
         }
+        if self.companion_shapes:
+            payload["companion_shapes"] = {
+                name: list(shape) for name, shape in self.companion_shapes
+            }
         if include_digest:
             payload["manifest_sha256"] = self.manifest_sha256
         return payload
@@ -273,6 +300,13 @@ class ShardManifest:
         for entry_name, dtype_name in self.companion_dtypes:
             if entry_name == name:
                 return dtype_name
+        return None
+
+    def companion_shape(self, name: str) -> tuple[int, ...] | None:
+        """Look up the declared shape tuple for a multi-dimensional companion tensor."""
+        for entry_name, shape in self.companion_shapes:
+            if entry_name == name:
+                return shape
         return None
 
     @classmethod
@@ -317,6 +351,25 @@ class ShardManifest:
         if not isinstance(raw_comp_dtypes, Mapping):
             raise ValueError("companion_dtypes must be a mapping.")
         comp_dtypes = tuple((str(k), str(v)) for k, v in sorted(raw_comp_dtypes.items()))
+        raw_comp_shapes = payload.get("companion_shapes", {})
+        if not isinstance(raw_comp_shapes, Mapping):
+            raise ValueError("companion_shapes must be a mapping.")
+        validated_shapes: list[tuple[str, tuple[int, ...]]] = []
+        n_traj = int(payload["num_trajectories"])
+        for shape_name, raw_dims in sorted(raw_comp_shapes.items()):
+            if not isinstance(raw_dims, (list, tuple)) or not raw_dims:
+                raise ValueError(f"companion_shapes[{shape_name!r}] must be a non-empty list of ints.")
+            dims_tuple = tuple(
+                _validate_non_bool_int(d, field_name=f"companion_shapes[{shape_name!r}]", minimum=1)
+                for d in raw_dims
+            )
+            if dims_tuple[0] != n_traj:
+                raise ValueError(
+                    f"companion_shapes[{shape_name!r}] first dimension {dims_tuple[0]} "
+                    f"must equal num_trajectories={n_traj}."
+                )
+            validated_shapes.append((str(shape_name), dims_tuple))
+        comp_shapes = tuple(validated_shapes)
         raw_extra = payload.get("extra", {})
         if not isinstance(raw_extra, Mapping):
             raise ValueError("extra must be a mapping.")
@@ -342,6 +395,7 @@ class ShardManifest:
             manifest_sha256=recorded_sha,
             companion_files=companions,
             companion_dtypes=comp_dtypes,
+            companion_shapes=comp_shapes,
             extra=extra,
         )
 
@@ -377,6 +431,8 @@ def write_shard_bank(
     parent_trajectory_ids: torch.Tensor | None = None,
     clipped_spectral_mass: torch.Tensor | None = None,
     oracle_payload: Mapping[str, Any] | None = None,
+    extra_companion_tensors: Mapping[str, torch.Tensor] | None = None,
+    extra_companion_json: Mapping[str, Any] | None = None,
     benchmark_tag: str | None = None,
     saw_text: bool = False,
     has_oracle: bool = False,
@@ -448,6 +504,14 @@ def write_shard_bank(
                 f"shape={tuple(equation_family_ids.shape)}."
             )
         eq_ids = equation_family_ids.detach().to(device="cpu").contiguous()
+        if equation_families:
+            min_id = int(eq_ids.min().item())
+            max_id = int(eq_ids.max().item())
+            if min_id < 0 or max_id >= len(equation_families):
+                raise ValueError(
+                    f"equation_family_ids must lie in [0, {len(equation_families)}), "
+                    f"got range [{min_id}, {max_id}]."
+                )
 
     clip_mass: torch.Tensor | None = None
     if clipped_spectral_mass is not None:
@@ -464,6 +528,69 @@ def write_shard_bank(
         if not bool(torch.isfinite(clipped_spectral_mass).all().item()):
             raise ValueError("clipped_spectral_mass values must all be finite.")
         clip_mass = clipped_spectral_mass.detach().to(device="cpu", dtype=torch.float64).contiguous()
+
+    validated_extra_tensors: dict[str, tuple[str, torch.Tensor]] = {}
+    validated_extra_shapes: dict[str, list[int]] = {}
+    validated_extra_json: dict[str, str] = {}
+    seen_companion_names_lower: set[str] = set()
+    if extra_companion_tensors is not None:
+        dtype_to_name = {dtype: name for name, (dtype, _) in _COMPANION_DTYPES.items()}
+        for raw_name, tensor in extra_companion_tensors.items():
+            clean_name = _validate_companion_name(raw_name, field_name="extra_companion_tensors key")
+            folded = clean_name.lower()
+            if folded in seen_companion_names_lower:
+                raise ValueError(
+                    f"Case-insensitive duplicate companion name {clean_name!r}."
+                )
+            if not isinstance(tensor, torch.Tensor):
+                raise TypeError(
+                    f"extra_companion_tensors[{clean_name!r}] must be a torch.Tensor, "
+                    f"got {type(tensor).__name__}."
+                )
+            if tensor.ndim < 1 or int(tensor.shape[0]) != num_traj:
+                raise ValueError(
+                    f"extra_companion_tensors[{clean_name!r}] must have first dimension "
+                    f"num_trajectories={num_traj}, got shape={tuple(tensor.shape)}."
+                )
+            if any(int(dim) <= 0 for dim in tensor.shape):
+                raise ValueError(
+                    f"extra_companion_tensors[{clean_name!r}] must not contain zero-width "
+                    f"dimensions, got shape={tuple(tensor.shape)}."
+                )
+            dtype_name = dtype_to_name.get(tensor.dtype)
+            if dtype_name is None:
+                raise ValueError(
+                    f"extra_companion_tensors[{clean_name!r}] has unsupported dtype "
+                    f"{tensor.dtype}; allowed={tuple(_COMPANION_DTYPES)}."
+                )
+            if tensor.is_floating_point() and not bool(torch.isfinite(tensor).all().item()):
+                raise ValueError(
+                    f"extra_companion_tensors[{clean_name!r}] contains non-finite values."
+                )
+            seen_companion_names_lower.add(folded)
+            validated_extra_tensors[clean_name] = (
+                dtype_name,
+                tensor.detach().to(device="cpu").contiguous(),
+            )
+            if tensor.ndim > 1:
+                validated_extra_shapes[clean_name] = [int(d) for d in tensor.shape]
+    if extra_companion_json is not None:
+        for raw_name, obj in extra_companion_json.items():
+            clean_name = _validate_companion_name(raw_name, field_name="extra_companion_json key")
+            folded = clean_name.lower()
+            if folded in seen_companion_names_lower:
+                raise ValueError(
+                    f"Case-insensitive duplicate companion name {clean_name!r}."
+                )
+            if isinstance(obj, list) and len(obj) != num_traj:
+                raise ValueError(
+                    f"extra_companion_json[{clean_name!r}] list length {len(obj)} "
+                    f"does not match num_trajectories={num_traj}."
+                )
+            seen_companion_names_lower.add(folded)
+            validated_extra_json[clean_name] = json.dumps(
+                obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+            )
 
     target_dir = Path(bank_dir).resolve()
     target_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -559,7 +686,7 @@ def write_shard_bank(
                 oracle_rel = "meta/oracle_meta.json"
                 oracle_path = tmp_dir / oracle_rel
                 oracle_path.write_text(
-                    json.dumps(dict(oracle_payload), sort_keys=True, indent=2) + "\n",
+                    json.dumps(dict(oracle_payload), sort_keys=True, indent=2, allow_nan=False) + "\n",
                     encoding="utf-8",
                 )
                 companion_entries.append(
@@ -571,6 +698,35 @@ def write_shard_bank(
                     )
                 )
                 companion_dtypes["oracle_meta"] = "json"
+
+            for comp_name in sorted(validated_extra_tensors):
+                dtype_name, comp_tensor = validated_extra_tensors[comp_name]
+                comp_rel = f"meta/{comp_name}.bin"
+                comp_path = tmp_dir / comp_rel
+                _write_raw_bin(comp_path, comp_tensor)
+                companion_entries.append(
+                    ShardFileEntry(
+                        path=comp_rel,
+                        num_rows=num_traj,
+                        sha256=compute_file_sha256(comp_path),
+                        bytes=comp_path.stat().st_size,
+                    )
+                )
+                companion_dtypes[comp_name] = dtype_name
+
+            for comp_name in sorted(validated_extra_json):
+                comp_rel = f"meta/{comp_name}.json"
+                comp_path = tmp_dir / comp_rel
+                comp_path.write_text(validated_extra_json[comp_name] + "\n", encoding="utf-8")
+                companion_entries.append(
+                    ShardFileEntry(
+                        path=comp_rel,
+                        num_rows=num_traj,
+                        sha256=compute_file_sha256(comp_path),
+                        bytes=comp_path.stat().st_size,
+                    )
+                )
+                companion_dtypes[comp_name] = "json"
 
             unsigned_payload: dict[str, Any] = {
                 "schema_version": MANIFEST_SCHEMA_VERSION,
@@ -594,6 +750,8 @@ def write_shard_bank(
                 "companion_dtypes": companion_dtypes,
                 "extra": dict(extra or {}),
             }
+            if validated_extra_shapes:
+                unsigned_payload["companion_shapes"] = validated_extra_shapes
             manifest_sha = compute_manifest_sha256(unsigned_payload)
             signed_payload = {**unsigned_payload, "manifest_sha256": manifest_sha}
             manifest = ShardManifest.from_payload(signed_payload)
@@ -934,15 +1092,41 @@ class ShardBankReader:
         torch_dtype, itemsize = _COMPANION_DTYPES[dtype_name]
         full_path = _resolve_contained_path(self.bank_dir, entry.path, field_name="companion.path")
         numel = entry.bytes // itemsize
-        return _read_raw_bin_tensor(full_path, torch_dtype, numel)
+        flat = _read_raw_bin_tensor(full_path, torch_dtype, numel)
+        shape = self.manifest.companion_shape(name)
+        if shape is not None:
+            if not shape or shape[0] != self.manifest.num_trajectories or any(d <= 0 for d in shape):
+                raise ValueError(
+                    f"Companion '{name}' has invalid declared shape {shape} "
+                    f"for num_trajectories={self.manifest.num_trajectories}."
+                )
+            expected_numel = 1
+            for dim in shape:
+                expected_numel *= dim
+            if expected_numel != numel:
+                raise ValueError(
+                    f"Companion '{name}' declared shape {shape} ({expected_numel} elements) "
+                    f"does not match file element count {numel}."
+                )
+            return flat.reshape(shape)
+        return flat
+
+    def read_companion_json(self, name: str) -> Any | None:
+        """Load a sealed companion JSON file (e.g. ``kernel_expressions``) if present."""
+        entry = self.manifest.companion_entry(name)
+        if entry is None:
+            return None
+        dtype_name = self.manifest.companion_dtype(name)
+        if dtype_name != "json":
+            raise ValueError(f"Companion '{name}' is declared as {dtype_name!r}, expected 'json'.")
+        full_path = _resolve_contained_path(self.bank_dir, entry.path, field_name="companion.path")
+        return json.loads(full_path.read_text(encoding="utf-8"))
 
     def read_oracle_meta(self) -> dict[str, Any] | None:
         """Load companion ``oracle_meta.json`` if present."""
-        entry = self.manifest.companion_entry("oracle_meta")
-        if entry is None:
+        data = self.read_companion_json("oracle_meta")
+        if data is None:
             return None
-        full_path = _resolve_contained_path(self.bank_dir, entry.path, field_name="companion.path")
-        data = json.loads(full_path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise ValueError("oracle_meta.json must contain a JSON object.")
         return data

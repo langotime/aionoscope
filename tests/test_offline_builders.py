@@ -350,16 +350,31 @@ def test_builtin_exact_gp_bank_spectral_clip_logging_and_cholesky(tmp_path: Path
     assert float((emp_cov - cov).abs().max().item()) < 0.08
 
 
-def test_optional_adapters_import_errors_and_mocks(tmp_path: Path) -> None:
+def test_optional_adapters_import_errors_and_mocks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib
+
+    real_import = importlib.import_module
+
+    def _block_optional(name: str, *args, **kwargs):
+        if name in {"synforecast", "s2generator", "dysts", "aionoscope_fsm"}:
+            raise ImportError(f"simulated missing {name}")
+        return real_import(name, *args, **kwargs)
+
     # Uninstalled optional backends fail fast with actionable install hints.
-    for builder, kwargs in (
-        (SynForecastRustBuilder(), {"family": "varx"}),
-        (SymbolicASTBuilder(), {}),
-        (DystsBuilder(), {"families": ("Lorenz",)}),
-        (FSMBankBuilder(), {}),
-    ):
-        with pytest.raises(ImportError, match="Install with:"):
-            builder.build_bank(tmp_path / "unused", num_trajectories=2, channels=2, total_len=16, **kwargs)
+    with monkeypatch.context() as mp:
+        mp.setattr(importlib, "import_module", _block_optional)
+        for builder, kwargs in (
+            (SynForecastRustBuilder(), {"family": "varx"}),
+            (SymbolicASTBuilder(), {}),
+            (DystsBuilder(), {"families": ("Lorenz",)}),
+            (FSMBankBuilder(), {}),
+        ):
+            with pytest.raises(ImportError, match="Install with:"):
+                builder.build_bank(
+                    tmp_path / "unused", num_trajectories=2, channels=2, total_len=16, **kwargs
+                )
 
     # Mock SynForecast VARX refuses missing/empty oracle_meta and accepts valid VARXTruth.
     mock_sf_empty = types.SimpleNamespace(

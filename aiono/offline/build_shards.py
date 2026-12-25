@@ -36,7 +36,51 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--shard-size", type=int, default=256)
     parser.add_argument("--device", type=str, default="cpu")
-    parser.add_argument("--family", type=str, default="varx", help="Family for synforecast.")
+    parser.add_argument(
+        "--catalog",
+        choices=("default", "extended"),
+        default="default",
+        help="ODE family catalog for --builder ode (default: 10 families; extended: 30 families).",
+    )
+    parser.add_argument(
+        "--skew-prob",
+        type=float,
+        default=0.0,
+        help="Probability of same-split autonomous polynomial skew-product coupling for --builder ode.",
+    )
+    parser.add_argument(
+        "--max-fft-pad-factor",
+        type=int,
+        default=16,
+        help="Maximum adaptive circulant FFT padding factor for --builder gp.",
+    )
+    parser.add_argument(
+        "--max-fft-len",
+        type=int,
+        default=65536,
+        help="Maximum adaptive circulant FFT length for --builder gp.",
+    )
+    parser.add_argument(
+        "--family",
+        type=str,
+        default="varx",
+        help=(
+            "Family for --builder synforecast: hawkes_exp, hawkes_power_law, "
+            "inar, multiplicative_ets, copula, or varx."
+        ),
+    )
+    parser.add_argument(
+        "--backend-mode",
+        choices=("auto", "native", "shim"),
+        default="auto",
+        help="Backend dispatch mode for --builder synforecast.",
+    )
+    parser.add_argument(
+        "--n-workers",
+        type=int,
+        default=1,
+        help="Worker threads for native --builder synforecast generation.",
+    )
     parser.add_argument(
         "--families",
         type=str,
@@ -71,6 +115,8 @@ def main() -> None:
             channels=args.channels,
             total_len=args.total_len,
             min_history_len=args.history_len,
+            catalog=args.catalog,
+            skew_prob=args.skew_prob,
             families=args.families,
             forbidden_families=args.forbidden_families,
             master_seed=args.seed,
@@ -87,6 +133,8 @@ def main() -> None:
             total_len=args.total_len,
             min_history_len=args.history_len,
             kernels=args.families if args.families is not None else ("rbf", "matern15", "matern25", "rq", "periodic", "linear"),
+            max_pad_factor=args.max_fft_pad_factor,
+            max_fft_len=args.max_fft_len,
             master_seed=args.seed,
             shard_size=args.shard_size,
             device=args.device,
@@ -103,6 +151,8 @@ def main() -> None:
             min_history_len=args.history_len,
             master_seed=args.seed,
             shard_size=args.shard_size,
+            backend_mode=args.backend_mode,
+            n_workers=args.n_workers,
             overwrite=args.overwrite,
         )
     elif args.builder == "symbolic":

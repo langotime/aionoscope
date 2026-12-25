@@ -1140,3 +1140,138 @@ def test_phase6c_cuda_smoke_and_causality() -> None:
         assert obs.x.device == device
         assert obs.y["channel_roles"].shape == (8, 4)
         assert obs.y["channel_root_family"].shape == (8, 4)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device not available")
+def test_cuda_phase7a_structured_gp_and_extended_ode(tmp_path) -> None:
+    from aiono.offline import (
+        SPLIT_EXTENDED_ODE_FAMILIES,
+        ShardBankReader,
+        build_chaotic_ode_bank,
+    )
+    from aiono.offline.gp_bank import _eval_cov_matrix, _sample_gp_trajectory
+
+    device = torch.device("cuda:0")
+    total_len = 512
+    t_idx = torch.arange(total_len, dtype=torch.float64, device=device)
+
+    # 1. Explicit reproducible GP expressions on CUDA: zero Cholesky fallback, zero clipping,
+    #    exact covariance match on linear/periodic(p=25.7)/rq/rbf, and same-device replay.
+    cases = [
+        ([("linear", 1.0, 12.0, 1.0, 1.0)], "sum", "structured_rank"),
+        ([("linear", 1.0, 12.0, 1.0, 0.5), ("rbf", 12.0, 12.0, 1.0, 0.5)], "sum", "structured_wood_chan"),
+        ([("linear", 1.0, 12.0, 1.0, 1.0), ("rbf", 12.0, 12.0, 1.0, 1.0)], "product", "structured_wood_chan"),
+        ([("linear", 1.0, 12.0, 1.0, 1.0), ("periodic", 1.0, 25.7, 1.0, 1.0)], "product", "structured_rank"),
+        ([("linear", 1.0, 12.0, 1.0, 1.0), ("rq", 16.0, 12.0, 0.75, 1.0)], "product", "structured_wood_chan"),
+    ]
+    for terms, mode, exp_solver in cases:
+        res_a = _sample_gp_trajectory(
+            terms,
+            mode,
+            total_len,
+            16,
+            noise_var=0.02,
+            clip_tol=1e-10,
+            cholesky_fallback=True,
+            rng=torch.Generator(device=device).manual_seed(7070),
+            device=device,
+        )
+        res_b = _sample_gp_trajectory(
+            terms,
+            mode,
+            total_len,
+            16,
+            noise_var=0.02,
+            clip_tol=1e-10,
+            cholesky_fallback=True,
+            rng=torch.Generator(device=device).manual_seed(7070),
+            device=device,
+        )
+        assert res_a.used_cholesky is False
+        assert res_a.applied_clipped_mass == 0.0
+        assert res_a.solver_mode == exp_solver
+        torch.testing.assert_close(res_a.samples, res_b.samples, rtol=0.0, atol=0.0)
+
+    # Covariance sanity check on linear * periodic(p=25.7) on CUDA with 4096 channels.
+    per_terms = [("linear", 1.0, 12.0, 1.0, 1.0), ("periodic", 1.0, 25.7, 1.0, 1.0)]
+    cov_ref = _eval_cov_matrix(per_terms, "product", t_idx[:64], noise_var=0.02)
+    res_cov = _sample_gp_trajectory(
+        per_terms,
+        "product",
+        64,
+        4096,
+        noise_var=0.02,
+        clip_tol=1e-10,
+        cholesky_fallback=True,
+        rng=torch.Generator(device=device).manual_seed(7071),
+        device=device,
+    )
+    assert res_cov.used_cholesky is False and res_cov.applied_clipped_mass == 0.0
+    emp_cov = (res_cov.samples.T @ res_cov.samples) / 4096.0
+    assert float((emp_cov - cov_ref).abs().max().item()) < 0.12
+
+    # 2. Extended 30-family ODE bank across train/val/test with skew_prob=0.3 on CUDA:
+    #    100% finite, non-constant, bounded, split-disjoint, AND bit-exact manifest_sha256 replay.
+    seen_families: set[str] = set()
+    for split, fam_pool in SPLIT_EXTENDED_ODE_FAMILIES.items():
+        dir_a = tmp_path / f"ode_cuda_{split}_a"
+        dir_b = tmp_path / f"ode_cuda_{split}_b"
+        m_a = build_chaotic_ode_bank(
+            dir_a,
+            split=split,
+            catalog="extended",
+            skew_prob=0.3,
+            num_trajectories=len(fam_pool),
+            channels=4,
+            total_len=64,
+            min_history_len=16,
+            burn_in=40,
+            master_seed=7072,
+            device=device,
+        )
+        m_b = build_chaotic_ode_bank(
+            dir_b,
+            split=split,
+            catalog="extended",
+            skew_prob=0.3,
+            num_trajectories=len(fam_pool),
+            channels=4,
+            total_len=64,
+            min_history_len=16,
+            burn_in=40,
+            master_seed=7072,
+            device=device,
+        )
+        assert m_a.manifest_sha256 == m_b.manifest_sha256, f"CUDA ODE nondeterminism in split={split}"
+        assert not (seen_families & set(m_a.equation_families))
+        seen_families.update(m_a.equation_families)
+        with ShardBankReader(dir_a, allowed_splits=(split,)) as reader:
+            batch = reader.read_batch(
+                shard_ids=[0] * m_a.num_trajectories,
+                local_row_ids=list(range(m_a.num_trajectories)),
+                crop_offsets=[0] * m_a.num_trajectories,
+                crop_len=64,
+            )
+            assert torch.isfinite(batch).all()
+            assert float(batch.abs().max().item()) <= 1e4
+            assert float(batch.std(dim=-1).min().item()) > 1e-7
+
+    # 3. Full-length val skew regression (Codex H1: rossler -> genesio at T=576, burn_in=200).
+    m_val_full = build_chaotic_ode_bank(
+        tmp_path / "ode_cuda_val_full",
+        split="val",
+        catalog="extended",
+        skew_prob=0.3,
+        num_trajectories=256,
+        channels=4,
+        total_len=576,
+        min_history_len=64,
+        burn_in=200,
+        master_seed=42,
+        device=device,
+    )
+    assert m_val_full.num_trajectories == 256
+    with ShardBankReader(tmp_path / "ode_cuda_val_full", allowed_splits=("val",)) as reader:
+        ch_fams = reader.read_companion_tensor("channel_family_ids")
+        assert ch_fams is not None and ch_fams.shape == (256, 4)
+

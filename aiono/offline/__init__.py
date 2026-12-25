@@ -1,11 +1,15 @@
 """Tier-2 offline shard bank contracts, staging, builders, and optional adapters."""
 
 from .adapters import (
+    ORACLE_CAPABILITY_OPAQUE_SHIM,
+    ORACLE_CAPABILITY_VERIFIED_VARX,
     DystsBuilder,
     FSMBankBuilder,
     SymbolicASTBuilder,
     SynForecastRustBuilder,
     canonicalize_expression,
+    evaluate_varx_oracle_forecast,
+    select_varx_oracle_entry,
 )
 from .gp_bank import SUPPORTED_EXACT_GP_KERNELS, build_exact_gp_bank
 from .manifest import (
@@ -24,7 +28,15 @@ from .ode_bank import (
     DEFAULT_TEST_ODE_FAMILIES,
     DEFAULT_TRAIN_ODE_FAMILIES,
     DEFAULT_VAL_ODE_FAMILIES,
+    EXTENDED_ODE_FAMILIES,
+    EXTENDED_TEST_ODE_FAMILIES,
+    EXTENDED_TRAIN_ODE_FAMILIES,
+    EXTENDED_VAL_ODE_FAMILIES,
+    ODE_SYSTEM_SPECS,
+    SPLIT_DEFAULT_ODE_FAMILIES,
+    SPLIT_EXTENDED_ODE_FAMILIES,
     SUPPORTED_ODE_FAMILIES,
+    ODESystemSpec,
     build_chaotic_ode_bank,
 )
 from .staging import stage_shard_bank_to_local
@@ -34,9 +46,19 @@ __all__ = [
     "DEFAULT_TRAIN_ODE_FAMILIES",
     "DEFAULT_VAL_ODE_FAMILIES",
     "DystsBuilder",
+    "EXTENDED_ODE_FAMILIES",
+    "EXTENDED_TEST_ODE_FAMILIES",
+    "EXTENDED_TRAIN_ODE_FAMILIES",
+    "EXTENDED_VAL_ODE_FAMILIES",
     "FSMBankBuilder",
     "MANIFEST_FILENAME",
     "MANIFEST_SCHEMA_VERSION",
+    "ODE_SYSTEM_SPECS",
+    "ODESystemSpec",
+    "ORACLE_CAPABILITY_OPAQUE_SHIM",
+    "ORACLE_CAPABILITY_VERIFIED_VARX",
+    "SPLIT_DEFAULT_ODE_FAMILIES",
+    "SPLIT_EXTENDED_ODE_FAMILIES",
     "SUPPORTED_EXACT_GP_KERNELS",
     "SUPPORTED_ODE_FAMILIES",
     "SUPPORTED_SPLITS",
@@ -50,7 +72,9 @@ __all__ = [
     "canonicalize_expression",
     "compute_file_sha256",
     "compute_manifest_sha256",
+    "evaluate_varx_oracle_forecast",
     "load_and_verify_manifest",
+    "select_varx_oracle_entry",
     "stage_shard_bank_to_local",
     "write_shard_bank",
 ]
