@@ -161,6 +161,21 @@ def _propagate_signal_lineage(
         edges.append(edge)
     meta["_cross_key_edges"] = edges
     meta["_has_cross_key_coupling"] = True
+    # Carry forward per-output forecast & calendar-exemption metadata across renames (Claude M2/M3).
+    raw_fx = meta.get("_effects_forecast_meta_by_key")
+    if isinstance(raw_fx, dict) and in_key in raw_fx and isinstance(raw_fx[in_key], dict):
+        fx_map = dict(raw_fx)
+        fx_copy = dict(raw_fx[in_key])
+        fx_copy["out_key"] = out_key
+        if out_key in src_map:
+            fx_copy["source_id"] = int(src_map[out_key])
+        fx_map[out_key] = fx_copy
+        meta["_effects_forecast_meta_by_key"] = fx_map
+    raw_cal = meta.get("_calendar_exempt_cov_mask_by_key")
+    if isinstance(raw_cal, dict) and in_key in raw_cal and raw_cal[in_key] is not None:
+        cal_map = dict(raw_cal)
+        cal_map[out_key] = raw_cal[in_key]
+        meta["_calendar_exempt_cov_mask_by_key"] = cal_map
 
 
 def _propagate_role_firewall_meta(
@@ -169,6 +184,7 @@ def _propagate_role_firewall_meta(
     *,
     parent_meta: dict[str, Any] | None = None,
     key_prefix: str = "",
+    parent_data_keys: set[str] | None = None,
 ) -> None:
     """Propagate scalar crop, history, lineage, disqualifying role, and anticipation flags."""
     if src_meta.get("_history_cropped") is True and (
@@ -180,13 +196,22 @@ def _propagate_role_firewall_meta(
     if src_req > parent_req:
         _record_required_history_len(dst_meta, src_req)
 
-    # Propagate source-identity counter, per-key token sets, and single-source IDs (M33).
+    # Propagate source-identity counter, per-key token sets, and single-source IDs (M33, L31, Seat 1 M1).
     src_next = src_meta.get("_next_signal_source_id")
     if isinstance(src_next, int) and not isinstance(src_next, bool):
         dst_next = dst_meta.get("_next_signal_source_id")
         if not isinstance(dst_next, int) or isinstance(dst_next, bool) or src_next > dst_next:
             dst_meta["_next_signal_source_id"] = src_next
     par_toks = parent_meta.get("_signal_source_tokens") if (parent_meta is not None and isinstance(parent_meta.get("_signal_source_tokens"), dict)) else {}
+    par_ids = parent_meta.get("_signal_source_id") if (parent_meta is not None and isinstance(parent_meta.get("_signal_source_id"), dict)) else {}
+
+    def _map_key(k: str) -> str:
+        if not key_prefix:
+            return k
+        if parent_data_keys is not None:
+            return f"{key_prefix}.{k}" if k not in parent_data_keys else k
+        return f"{key_prefix}.{k}" if (k not in par_toks and k not in par_ids) else k
+
     src_toks = src_meta.get("_signal_source_tokens")
     if isinstance(src_toks, dict) and src_toks:
         dst_toks = dict(dst_meta.get("_signal_source_tokens", {})) if isinstance(dst_meta.get("_signal_source_tokens"), dict) else {}
@@ -195,19 +220,38 @@ def _propagate_role_firewall_meta(
                 continue
             v_sorted = sorted(set(v))
             if par_toks.get(k) != v_sorted:
-                out_k = f"{key_prefix}.{k}" if (key_prefix and k not in par_toks) else k
+                out_k = _map_key(k)
                 existing = set(dst_toks.get(out_k, ()))
                 dst_toks[out_k] = sorted(existing | set(v_sorted))
         dst_meta["_signal_source_tokens"] = dst_toks
-    par_ids = parent_meta.get("_signal_source_id") if (parent_meta is not None and isinstance(parent_meta.get("_signal_source_id"), dict)) else {}
     src_ids = src_meta.get("_signal_source_id")
     if isinstance(src_ids, dict) and src_ids:
         dst_ids = dict(dst_meta.get("_signal_source_id", {})) if isinstance(dst_meta.get("_signal_source_id"), dict) else {}
         for k, v in src_ids.items():
             if par_ids.get(k) != v:
-                out_k = f"{key_prefix}.{k}" if (key_prefix and k not in par_ids) else k
+                out_k = _map_key(k)
                 dst_ids[out_k] = v
         dst_meta["_signal_source_id"] = dst_ids
+    if src_meta.get("_in_packed_subbatch") is not True:
+        src_fx = src_meta.get("_effects_forecast_meta_by_key")
+        par_fx = parent_meta.get("_effects_forecast_meta_by_key") if (parent_meta is not None and isinstance(parent_meta.get("_effects_forecast_meta_by_key"), dict)) else {}
+        if isinstance(src_fx, dict) and src_fx:
+            dst_fx = dict(dst_meta.get("_effects_forecast_meta_by_key", {})) if isinstance(dst_meta.get("_effects_forecast_meta_by_key"), dict) else {}
+            for k, v in src_fx.items():
+                if par_fx.get(k) is not v and isinstance(v, dict):
+                    out_k = _map_key(k)
+                    v_copy = dict(v)
+                    v_copy["out_key"] = out_k
+                    dst_fx[out_k] = v_copy
+            dst_meta["_effects_forecast_meta_by_key"] = dst_fx
+        src_cal = src_meta.get("_calendar_exempt_cov_mask_by_key")
+        par_cal = parent_meta.get("_calendar_exempt_cov_mask_by_key") if (parent_meta is not None and isinstance(parent_meta.get("_calendar_exempt_cov_mask_by_key"), dict)) else {}
+        if isinstance(src_cal, dict) and src_cal:
+            dst_cal = dict(dst_meta.get("_calendar_exempt_cov_mask_by_key", {})) if isinstance(dst_meta.get("_calendar_exempt_cov_mask_by_key"), dict) else {}
+            for k, v in src_cal.items():
+                if par_cal.get(k) is not v:
+                    dst_cal[_map_key(k)] = v
+            dst_meta["_calendar_exempt_cov_mask_by_key"] = dst_cal
     if src_meta.get("_has_cross_key_coupling") is True:
         dst_meta["_has_cross_key_coupling"] = True
     src_edges = src_meta.get("_cross_key_edges")
@@ -218,10 +262,7 @@ def _propagate_role_firewall_meta(
         for edge in src_edges:
             if isinstance(edge, tuple) and len(edge) == 2:
                 e_in, e_out = edge
-                if key_prefix and e_out not in par_toks and e_out not in par_ids:
-                    mapped_edge = (e_in, f"{key_prefix}.{e_out}")
-                else:
-                    mapped_edge = edge
+                mapped_edge = (_map_key(e_in), _map_key(e_out))
             else:
                 mapped_edge = edge
             if mapped_edge not in merged_edges:
@@ -1059,22 +1100,33 @@ def _slice_meta_enabled(
     indices: torch.Tensor,
     batch_size: int,
 ) -> dict[str, Any]:
-    """Slice batch-leading tensors inside meta['enabled'] for packed sub-batches."""
+    """Slice batch-leading tensors inside meta['enabled'] and per-key covariate maps for packed sub-batches."""
+    updated = dict(meta)
     enabled = meta.get("enabled")
-    if not isinstance(enabled, dict):
-        return meta
-    sliced_enabled: dict[str, Any] = {}
-    for key, mask in enabled.items():
-        if isinstance(mask, torch.Tensor):
-            if mask.ndim < 1 or mask.shape[0] != batch_size:
-                raise ValueError(
-                    f"meta['enabled']['{key}'] must have leading batch dim {batch_size}, "
-                    f"got {tuple(mask.shape)}."
-                )
-            sliced_enabled[key] = mask[indices]
-        else:
-            sliced_enabled[key] = mask
-    return {**meta, "enabled": sliced_enabled}
+    if isinstance(enabled, dict):
+        sliced_enabled: dict[str, Any] = {}
+        for key, mask in enabled.items():
+            if isinstance(mask, torch.Tensor):
+                if mask.ndim < 1 or mask.shape[0] != batch_size:
+                    raise ValueError(
+                        f"meta['enabled']['{key}'] must have leading batch dim {batch_size}, "
+                        f"got {tuple(mask.shape)}."
+                    )
+                sliced_enabled[key] = mask[indices]
+            else:
+                sliced_enabled[key] = mask
+        updated["enabled"] = sliced_enabled
+    for map_key in (
+        "_covariate_link_state_by_key",
+        "_covariate_driver_meta_by_key",
+        "_covariate_roles_by_key",
+        "_calendar_exempt_cov_mask_by_key",
+        "_effects_forecast_meta_by_key",
+    ):
+        raw_map = meta.get(map_key)
+        if isinstance(raw_map, dict):
+            updated[map_key] = _isolate_sliced_value(raw_map, indices, batch_size)
+    return updated
 
 
 def _contract_select(
@@ -1596,6 +1648,8 @@ class Switch(ProcessOp):
         ):
             branch_state, branch_data_before, branch_y_snapshot = _clone_state(state)
             branch_state.meta["_rng_owned_by_graph"] = True
+            if "_next_signal_source_id" in merged_meta:
+                branch_state.meta["_next_signal_source_id"] = merged_meta["_next_signal_source_id"]
             candidate = op(branch_state, rng=child_rng)
             _check_parent_data_preserved(
                 state.data, branch_data_before, candidate.data, context="Switch branch"
@@ -1885,6 +1939,8 @@ class Parallel(ProcessOp):
         ):
             branch_state, branch_data_before, branch_y_snapshot = _clone_state(state)
             branch_state.meta["_rng_owned_by_graph"] = True
+            if "_next_signal_source_id" in merged_meta:
+                branch_state.meta["_next_signal_source_id"] = merged_meta["_next_signal_source_id"]
             candidate = op(branch_state, rng=child_rng)
             _check_parent_data_preserved(
                 state.data, branch_data_before, candidate.data, context=f"Parallel branch '{name}'"
@@ -1965,7 +2021,13 @@ class Parallel(ProcessOp):
                 prefix=name,
                 context=f"Parallel branch '{name}'",
             )
-            _propagate_role_firewall_meta(merged_meta, candidate.meta, parent_meta=state.meta)
+            _propagate_role_firewall_meta(
+                merged_meta,
+                candidate.meta,
+                parent_meta=state.meta,
+                key_prefix=name,
+                parent_data_keys=base_keys,
+            )
             branch_metas.append(candidate.meta)
             trace_entries.extend(_new_trace_entries(state.meta, candidate.meta))
 
@@ -2090,7 +2152,11 @@ class Scope(ProcessOp):
             context=f"Scope '{self.prefix}'",
         )
         _propagate_role_firewall_meta(
-            merged_meta, candidate.meta, parent_meta=state.meta, key_prefix=self.prefix
+            merged_meta,
+            candidate.meta,
+            parent_meta=state.meta,
+            key_prefix=self.prefix,
+            parent_data_keys=set(state.data.keys()),
         )
         _merge_oracle_and_shard_meta(
             merged_meta=merged_meta,
@@ -2370,6 +2436,9 @@ class PackedMixtureNode(ProcessOp):
             "_covariate_exempt_always_mask": [],
             "_calendar_exempt_cov_mask": [],
         }
+        collected_fx: dict[str, list[tuple[torch.Tensor, dict[str, Any] | None]]] = {
+            key: [] for key in self.output_keys
+        }
         all_families_ran_effects = True
         collected_y: dict[str, list[tuple[torch.Tensor, Any]]] = {}
         expected_new_y_keys: set[str] | None = None
@@ -2562,6 +2631,11 @@ class PackedMixtureNode(ProcessOp):
                 all_families_ran_effects = False
             for out_key in self.output_keys:
                 collected_outputs[out_key].append((row_indices, candidate.data[out_key]))
+                cand_fx_map = candidate.meta.get("_effects_forecast_meta_by_key")
+                cand_fx = cand_fx_map.get(out_key) if isinstance(cand_fx_map, dict) else None
+                collected_fx[out_key].append(
+                    (row_indices, cand_fx if isinstance(cand_fx, dict) else None)
+                )
             for ex_key in ("_covariate_exempt_always_mask", "_calendar_exempt_cov_mask"):
                 raw_ex = candidate.data.get(ex_key)
                 if isinstance(raw_ex, torch.Tensor) and raw_ex.dtype == torch.bool:
@@ -2760,6 +2834,97 @@ class PackedMixtureNode(ProcessOp):
                 tensor_only=True,
                 inv_perm=active_inv_perm,
             )
+
+        # Assemble per-output forecast metadata across packed families (M35 / Claude M1 & M2).
+        for out_key, fx_entries in collected_fx.items():
+            present_fx = [entry for _, entry in fx_entries if entry is not None]
+            if not present_fx:
+                continue
+            ref_sig = merged_data.get(out_key)
+            ref_w = int(ref_sig.shape[1]) if (isinstance(ref_sig, torch.Tensor) and ref_sig.ndim == 3) else None
+            ex_list: list[tuple[torch.Tensor, torch.Tensor]] = []
+            al_list: list[tuple[torch.Tensor, torch.Tensor]] = []
+            any_always = any(isinstance(e.get("always_exempt"), torch.Tensor) for e in present_fx)
+            ok_exact = ref_w is not None
+            for r_idx, entry in fx_entries:
+                if entry is not None and isinstance(entry.get("full_exact_mask"), torch.Tensor):
+                    fe = entry["full_exact_mask"]
+                    if ref_w is not None and fe.ndim == 2 and int(fe.shape[1]) == ref_w:
+                        ex_list.append((r_idx, fe))
+                    else:
+                        ok_exact = False
+                elif ref_w is not None:
+                    ex_list.append(
+                        (r_idx, torch.zeros((int(r_idx.shape[0]), ref_w), dtype=torch.bool, device=device))
+                    )
+                if any_always and ref_w is not None:
+                    if entry is not None and isinstance(entry.get("always_exempt"), torch.Tensor):
+                        ae = entry["always_exempt"]
+                        if ae.ndim == 2 and int(ae.shape[1]) == ref_w:
+                            al_list.append((r_idx, ae))
+                        else:
+                            any_always = False
+                    else:
+                        al_list.append(
+                            (r_idx, torch.zeros((int(r_idx.shape[0]), ref_w), dtype=torch.bool, device=device))
+                        )
+            if ok_exact and ex_list:
+                asm_exact = _assemble_packed_values(
+                    f"_fx_exact:{out_key}",
+                    ex_list,
+                    batch_size=batch_size,
+                    device=device,
+                    tensor_only=True,
+                    inv_perm=active_inv_perm,
+                )
+                asm_always = (
+                    _assemble_packed_values(
+                        f"_fx_always:{out_key}",
+                        al_list,
+                        batch_size=batch_size,
+                        device=device,
+                        tensor_only=True,
+                        inv_perm=active_inv_perm,
+                    )
+                    if (any_always and al_list)
+                    else None
+                )
+                fx_merged: dict[str, Any] = {
+                    "out_key": out_key,
+                    "full_exact_mask": asm_exact,
+                    "always_exempt": asm_always,
+                    "num_targets": present_fx[0].get("num_targets")
+                    if len({e.get("num_targets") for e in present_fx}) == 1
+                    else None,
+                    "num_cov": present_fx[0].get("num_cov")
+                    if len({e.get("num_cov") for e in present_fx}) == 1
+                    else None,
+                }
+                if len({tuple(e.get("driver_family_names", ())) for e in present_fx}) == 1 and len(present_fx) == len(fx_entries):
+                    cov_widths = {
+                        int(e["driver_family_ids"].shape[1])
+                        for e in present_fx
+                        if isinstance(e.get("driver_family_ids"), torch.Tensor) and e["driver_family_ids"].ndim == 2
+                    }
+                    if len(cov_widths) == 1 and all(isinstance(e.get("driver_family_ids"), torch.Tensor) for e in present_fx):
+                        fx_merged["driver_family_names"] = list(present_fx[0].get("driver_family_names", []))
+                        fx_merged["driver_family_ids"] = _assemble_packed_values(
+                            f"_fx_fam_ids:{out_key}",
+                            [(r_idx, e["driver_family_ids"]) for r_idx, e in fx_entries if e is not None],
+                            batch_size=batch_size,
+                            device=device,
+                            tensor_only=True,
+                            inv_perm=active_inv_perm,
+                        )
+                if len(present_fx) == 1:
+                    fx_merged["link_state"] = present_fx[0].get("link_state")
+                else:
+                    fx_merged["link_state"] = None
+                dst_fx_map = dict(merged_meta.get("_effects_forecast_meta_by_key", {})) if isinstance(merged_meta.get("_effects_forecast_meta_by_key"), dict) else {}
+                dst_fx_map[out_key] = fx_merged
+                merged_meta["_effects_forecast_meta_by_key"] = dst_fx_map
+                if asm_always is not None and "_covariate_exempt_always_mask" not in merged_data:
+                    merged_data["_covariate_exempt_always_mask"] = asm_always
 
         merged_y = dict(state.y)
         for key, entries in collected_y.items():

@@ -4145,7 +4145,7 @@ def test_r10_round11_source_sets_forecast_calendar_and_wrapper_lineage() -> None
         PostCouplingRolePlanner(seq_len=64, history_len=32)(st, rng=torch.Generator().manual_seed(1305))
 
     # Claude X1: owner-tagged anticipatory_target_mask mismatches T2 (same width 4)
-    with pytest.raises(ValueError, match="anticipatory|incompatible"):
+    with pytest.raises(ValueError, match="anticipatory"):
         st = SpectralGPNode(seq_len=64, history_len=32, channels=2)(
             _empty_state(16), rng=torch.Generator().manual_seed(1306)
         )
@@ -4167,7 +4167,7 @@ def test_r10_round11_source_sets_forecast_calendar_and_wrapper_lineage() -> None
             covariate_key="latent", covariate_contract_key="channel_contract",
             out_key="t2", enable_lead=False,
         )(st, rng=torch.Generator().manual_seed(1310))
-        PostCouplingRolePlanner(seq_len=64, history_len=32)(st, rng=torch.Generator().manual_seed(1311))
+        PostCouplingRolePlanner(seq_len=64, history_len=32, in_key="t2", out_key="t2")(st, rng=torch.Generator().manual_seed(1311))
 
     # Codex H21 / Claude X2 / Seat 1 H1.1: CovariateForecastNode rename propagates source identity
     for lp in (0.35, 1.0):
@@ -4193,7 +4193,7 @@ def test_r10_round11_source_sets_forecast_calendar_and_wrapper_lineage() -> None
             PostCouplingRolePlanner(seq_len=64, history_len=32)(st, rng=torch.Generator().manual_seed(1317))
 
     # Claude X3 / Seat 1 H1.2: effects(T, A)->comb then effects(A, comb, lead=1)
-    with pytest.raises(ValueError, match="anticipatory|incompatible"):
+    with pytest.raises(ValueError, match="anticipatory"):
         st = SpectralGPNode(seq_len=64, history_len=32, channels=2)(
             _empty_state(16), rng=torch.Generator().manual_seed(1318)
         )
@@ -4210,7 +4210,7 @@ def test_r10_round11_source_sets_forecast_calendar_and_wrapper_lineage() -> None
             covariate_key="comb", covariate_contract_key="channel_contract",
             out_key="da_out", enable_lead=True, lead_prob=1.0,
         )(st, rng=torch.Generator().manual_seed(1321))
-        PostCouplingRolePlanner(seq_len=64, history_len=32)(st, rng=torch.Generator().manual_seed(1322))
+        PostCouplingRolePlanner(seq_len=64, history_len=32, in_key="da_out", out_key="da_out")(st, rng=torch.Generator().manual_seed(1322))
 
     # Claude Medium 1: calendar merge + effects keeps full role_names & role_ids widths
     st_cm = CalendarProfileNode(seq_len=64, history_len=32, channels=2, freq="h")(
@@ -4371,7 +4371,7 @@ def test_r10_round11_source_sets_forecast_calendar_and_wrapper_lineage() -> None
     )(st_w0, rng=torch.Generator().manual_seed(1362))
     assert st_wp.meta["_signal_source_id"]["dz"] == id_a
     st_wpar = Parallel(branches={"b": _CopyAZ()})(st_w0, rng=torch.Generator().manual_seed(1363))
-    assert st_wpar.meta["_signal_source_id"]["dz"] == id_a
+    assert st_wpar.meta["_signal_source_id"]["b.dz"] == id_a
     st_wsw_in = ProcessState(
         batch_size=st_w0.batch_size,
         device=st_w0.device,
@@ -4406,3 +4406,227 @@ def test_r10_round11_source_sets_forecast_calendar_and_wrapper_lineage() -> None
         rng=torch.Generator().manual_seed(1365),
     )
     assert float((st_off.data["latent"][0, 0, 1] - st_off.data["latent"][0, 0, 0]).abs().item()) > 1e-3
+
+
+def test_r11_round12_unregistered_target_parallel_packed_and_forecast_isolation() -> None:
+    from aiono.processes.calendar import CalendarCovariateMergeNode, CalendarProfileNode
+    from aiono.processes.coupling import IdentityCouplingNode
+    from aiono.processes.covariates import (
+        CovariateDriversNode,
+        CovariateEffectsNode,
+        CovariateForecastNode,
+        LinkedDriversNode,
+        PostCouplingRolePlanner,
+    )
+    from aiono.processes.graph import PackedMixtureNode, Parallel, ProcessNode, Scope, Switch
+
+    # H22 / Seat 1 H1 / Claude High 1: unregistered GP root target reused as anticipated driver
+    for lp in (0.35, 1.0):
+        with pytest.raises(ValueError, match="anticipatory"):
+            st = SpectralGPNode(seq_len=64, history_len=32, channels=2, out_key="tgt_s")(
+                _empty_state(16), rng=torch.Generator().manual_seed(1401)
+            )
+            st = CovariateDriversNode(
+                seq_len=64, history_len=32, num_covariates=2, known_future_prob=1.0,
+                out_key="db", contract_out_key="db_c",
+            )(st, rng=torch.Generator().manual_seed(1402))
+            st.data["tgt_s_c"] = st.data["channel_contract"].replace(
+                target_mask=torch.zeros((16, 2), dtype=torch.bool),
+                known_future_mask=torch.ones((16, 2), dtype=torch.bool),
+                origin=st.data["db_c"].origin,
+                future_cutoff=torch.full((16, 2), 96, dtype=torch.int64),
+            )
+            st = CovariateEffectsNode(
+                history_len=32, min_lag=0, max_lag=0, target_key="tgt_s", target_contract_key=None,
+                covariate_key="db", covariate_contract_key="db_c", out_key="mix", enable_lead=False,
+            )(st, rng=torch.Generator().manual_seed(1403))
+            st = CovariateEffectsNode(
+                history_len=32, min_lag=0, max_lag=0, target_key="mix", target_contract_key=None,
+                covariate_key="tgt_s", covariate_contract_key="tgt_s_c",
+                out_key="latent", enable_lead=True, lead_prob=lp,
+            )(st, rng=torch.Generator().manual_seed(1404))
+            PostCouplingRolePlanner(seq_len=64, history_len=32)(st, rng=torch.Generator().manual_seed(1405))
+    # Lead-disabled control passes cleanly.
+    st_h22_ok = SpectralGPNode(seq_len=64, history_len=32, channels=2, out_key="tgt_s")(
+        _empty_state(8), rng=torch.Generator().manual_seed(1401)
+    )
+    st_h22_ok = CovariateDriversNode(
+        seq_len=64, history_len=32, num_covariates=2, known_future_prob=1.0,
+        out_key="db", contract_out_key="db_c",
+    )(st_h22_ok, rng=torch.Generator().manual_seed(1402))
+    st_h22_ok.data["tgt_s_c"] = st_h22_ok.data["channel_contract"].replace(
+        target_mask=torch.zeros((8, 2), dtype=torch.bool),
+        known_future_mask=torch.ones((8, 2), dtype=torch.bool),
+        origin=st_h22_ok.data["db_c"].origin,
+        future_cutoff=torch.full((8, 2), 96, dtype=torch.int64),
+    )
+    st_h22_ok = CovariateEffectsNode(
+        history_len=32, min_lag=0, max_lag=0, target_key="tgt_s", target_contract_key=None,
+        covariate_key="db", covariate_contract_key="db_c", out_key="mix", enable_lead=False,
+    )(st_h22_ok, rng=torch.Generator().manual_seed(1403))
+    st_h22_ok = CovariateEffectsNode(
+        history_len=32, min_lag=0, max_lag=0, target_key="mix", target_contract_key=None,
+        covariate_key="tgt_s", covariate_contract_key="tgt_s_c",
+        out_key="latent", enable_lead=False,
+    )(st_h22_ok, rng=torch.Generator().manual_seed(1404))
+    PostCouplingRolePlanner(seq_len=64, history_len=32)(st_h22_ok, rng=torch.Generator().manual_seed(1405))
+
+    # Seat 1 M1 / Codex L31: Scope preserves unregistered parent key; Parallel assigns distinct branch IDs
+    st_sp = SpectralGPNode(seq_len=64, history_len=32, channels=2)(
+        _empty_state(4), rng=torch.Generator().manual_seed(1406)
+    )
+    st_sp = Scope(
+        prefix="s",
+        op=IdentityCouplingNode(in_key="latent", out_key="copy", contract_key="channel_contract"),
+    )(st_sp, rng=torch.Generator().manual_seed(1407))
+    assert "latent" in st_sp.meta["_signal_source_id"]
+    assert "s.latent" not in st_sp.meta["_signal_source_id"]
+    assert "s.copy" in st_sp.meta["_signal_source_id"]
+    st_par_d = Parallel(
+        branches={
+            "b1": CovariateDriversNode(seq_len=64, history_len=32, num_covariates=2, out_key="d", contract_out_key="dc"),
+            "b2": CovariateDriversNode(seq_len=64, history_len=32, num_covariates=2, out_key="d", contract_out_key="dc"),
+        }
+    )(_empty_state(4), rng=torch.Generator().manual_seed(1408))
+    assert st_par_d.meta["_signal_source_id"]["b1.d"] != st_par_d.meta["_signal_source_id"]["b2.d"]
+
+    # Codex M34 / Claude Medium 2 & 3: per-output forecast isolation, rename preservation, custom exact families
+    st_m3 = SpectralGPNode(seq_len=64, history_len=32, channels=2)(
+        _empty_state(8), rng=torch.Generator().manual_seed(1410)
+    )
+    st_m3 = CovariateDriversNode(
+        seq_len=64, history_len=32, num_covariates=2, families=("gauss",), known_future_prob=1.0,
+        out_key="da", contract_out_key="da_c",
+    )(st_m3, rng=torch.Generator().manual_seed(1411))
+    st_m3 = CovariateDriversNode(
+        seq_len=64, history_len=32, num_covariates=2, families=("calendar",), known_future_prob=1.0,
+        out_key="db", contract_out_key="db_c",
+    )(st_m3, rng=torch.Generator().manual_seed(1412))
+    st_m3 = CovariateEffectsNode(
+        history_len=32, max_lag=4, target_key="latent", covariate_key="da",
+        covariate_contract_key="da_c", out_key="m1", contract_out_key="m1_c", enable_lead=False,
+    )(st_m3, rng=torch.Generator().manual_seed(1413))
+    st_m3 = CovariateEffectsNode(
+        history_len=32, max_lag=4, target_key="latent", covariate_key="db",
+        covariate_contract_key="db_c", out_key="m2", contract_out_key="m2_c", enable_lead=False,
+    )(st_m3, rng=torch.Generator().manual_seed(1414))
+    pre_m1 = st_m3.data["m1"].clone()
+    st_m1_fc = CovariateForecastNode(in_key="m1", contract_key="m1_c", out_key="m1_fc")(
+        st_m3, rng=torch.Generator().manual_seed(1415)
+    )
+    fut_m1 = torch.arange(st_m1_fc.data["m1_fc"].shape[2])[None, None, :] >= st_m1_fc.data["m1_c"].origin[:, None, None]
+    assert bool(((st_m1_fc.data["m1_fc"][:, 2:, :] != pre_m1[:, 2:, :]) | ~fut_m1).all().item())
+    # Rename preserves calendar protection and custom keep_exact_families resolution.
+    st_ren = CalendarProfileNode(seq_len=64, history_len=32, channels=2, freq="h")(
+        _empty_state(8), rng=torch.Generator().manual_seed(1416)
+    )
+    st_ren = LinkedDriversNode(seq_len=64, history_len=32, roles=("genuine_driver",), families=("schedule",), known_future_override=(True,))(
+        st_ren, rng=torch.Generator().manual_seed(1417)
+    )
+    st_ren = CalendarCovariateMergeNode()(st_ren, rng=torch.Generator().manual_seed(1418))
+    st_ren = CovariateEffectsNode(history_len=32, max_lag=4, enable_lead=False)(
+        st_ren, rng=torch.Generator().manual_seed(1419)
+    )
+    st_ren = IdentityCouplingNode(in_key="latent", out_key="x_ren", contract_key="channel_contract")(
+        st_ren, rng=torch.Generator().manual_seed(1420)
+    )
+    pre_ren = st_ren.data["x_ren"].clone()
+    st_ren_fc = CovariateForecastNode(in_key="x_ren", out_key="x_ren_fc", keep_exact_families=())(
+        st_ren, rng=torch.Generator().manual_seed(1421)
+    )
+    # Calendar cols (3..6) remain bit-exact after rename!
+    assert torch.equal(st_ren_fc.data["x_ren_fc"][:, 3:, :], pre_ren[:, 3:, :])
+    # M34 standalone: Calendar A -> effects(A) -> Gaussian B (combined width) -> Forecast(B) noises ALL of B
+    st_sa = SpectralGPNode(seq_len=64, history_len=32, channels=2)(
+        _empty_state(8), rng=torch.Generator().manual_seed(1422)
+    )
+    st_sa = CovariateDriversNode(
+        seq_len=64, history_len=32, num_covariates=2, families=("calendar",), known_future_prob=1.0,
+        out_key="ca", contract_out_key="ca_c",
+    )(st_sa, rng=torch.Generator().manual_seed(1423))
+    st_sa = CovariateEffectsNode(
+        history_len=32, max_lag=4, covariate_key="ca", covariate_contract_key="ca_c", enable_lead=False,
+    )(st_sa, rng=torch.Generator().manual_seed(1424))
+    st_sa = CovariateDriversNode(
+        seq_len=64, history_len=32, num_covariates=4, families=("gauss",), known_future_prob=1.0,
+        out_key="gb", contract_out_key="gb_c",
+    )(st_sa, rng=torch.Generator().manual_seed(1425))
+    pre_gb = st_sa.data["gb"].clone()
+    st_gb_fc = CovariateForecastNode(in_key="gb", contract_key="gb_c", out_key="gb_fc")(
+        st_sa, rng=torch.Generator().manual_seed(1426)
+    )
+    fut_gb = torch.arange(st_gb_fc.data["gb_fc"].shape[2])[None, None, :] >= st_gb_fc.data["gb_c"].origin[:, None, None]
+    assert bool(((st_gb_fc.data["gb_fc"] != pre_gb) | ~fut_gb).all().item())
+
+    # Codex M35 / Claude Medium 1 & 2: wrapped & packed plain drivers, 2 active families, Linked+calendar packed forecast
+    st_p0 = SpectralGPNode(seq_len=64, history_len=32, channels=2)(
+        _empty_state(16), rng=torch.Generator().manual_seed(1427)
+    )
+    st_p0 = CovariateDriversNode(seq_len=64, history_len=32, num_covariates=2)(
+        st_p0, rng=torch.Generator().manual_seed(1428)
+    )
+    eff_op = CovariateEffectsNode(
+        history_len=32, max_lag=4, out_key="eff_out", contract_out_key="eff_c", enable_lead=False
+    )
+    assert Scope(prefix="sc", op=eff_op)(st_p0, rng=torch.Generator().manual_seed(1429)).data["sc.eff_out"].shape[0] == 16
+    assert Parallel(branches={"br": eff_op})(st_p0, rng=torch.Generator().manual_seed(1430)).data["br.eff_out"].shape[0] == 16
+    st_sw_p = ProcessState(batch_size=16, device=torch.device("cpu"), data=dict(st_p0.data), y={"s": torch.zeros((16,), dtype=torch.int64)}, meta=dict(st_p0.meta))
+    assert Switch(label_key="s", cases={0: eff_op})(st_sw_p, rng=torch.Generator().manual_seed(1431)).data["eff_out"].shape[0] == 16
+    st_pk2 = PackedMixtureNode(
+        families={"e1": CovariateEffectsNode(history_len=32, max_lag=4, enable_lead=False), "e2": CovariateEffectsNode(history_len=32, max_lag=4, enable_lead=False)},
+        weights=[0.5, 0.5],
+        output_keys={"latent", "channel_contract"},
+        family_key="fe2",
+    )(st_p0, rng=torch.Generator().manual_seed(1432))
+    assert st_pk2.data["latent"].shape == (16, 4, 96)
+    # Linked + calendar -> Packed(effects x2) -> Forecast(keep_exact_families=()) preserves ALL calendar cols!
+    st_pc = CalendarProfileNode(seq_len=64, history_len=32, channels=2, freq="h")(
+        _empty_state(16), rng=torch.Generator().manual_seed(1433)
+    )
+    st_pc = LinkedDriversNode(seq_len=64, history_len=32, roles=("genuine_driver",))(
+        st_pc, rng=torch.Generator().manual_seed(1434)
+    )
+    st_pc = CalendarCovariateMergeNode()(st_pc, rng=torch.Generator().manual_seed(1435))
+    st_pc = PackedMixtureNode(
+        families={"e1": CovariateEffectsNode(history_len=32, max_lag=4, enable_lead=False), "e2": CovariateEffectsNode(history_len=32, max_lag=4, enable_lead=False)},
+        weights=[0.5, 0.5],
+        output_keys={"latent", "channel_contract"},
+        family_key="fec",
+    )(st_pc, rng=torch.Generator().manual_seed(1436))
+    pre_pc = st_pc.data["latent"].clone()
+    st_pc_fc = CovariateForecastNode(keep_exact_families=())(
+        st_pc, rng=torch.Generator().manual_seed(1437)
+    )
+    assert torch.equal(st_pc_fc.data["latent"][:, 3:, :], pre_pc[:, 3:, :])
+
+    # Codex M36 / Seat 1 L1: CalendarCovariateMergeNode & CovariateDriversNode role-label ownership
+    st_l1 = CalendarProfileNode(seq_len=64, history_len=32, channels=2, freq="h")(
+        _empty_state(8), rng=torch.Generator().manual_seed(1438)
+    )
+    st_l1 = LinkedDriversNode(
+        seq_len=64, history_len=32, roles=("confounded_proxy",),
+        out_key="db", contract_out_key="db_c", emit_role_label=True,
+    )(st_l1, rng=torch.Generator().manual_seed(1439))
+    st_l1 = CovariateDriversNode(
+        seq_len=64, history_len=32, num_covariates=1, out_key="da", contract_out_key="da_c",
+    )(st_l1, rng=torch.Generator().manual_seed(1440))
+    st_l1 = CalendarCovariateMergeNode(covariate_key="da", covariate_contract_key="da_c")(
+        st_l1, rng=torch.Generator().manual_seed(1441)
+    )
+    assert st_l1.y["covariate_roles"][0].tolist() == st_l1.meta["covariate_roles"]["role_ids"][0].tolist()
+    assert st_l1.y["covariate_roles"][0, 0].item() == 0
+    # Linked A -> plain default drivers -> effects(A) keeps A's requested role label
+    st_m36 = SpectralGPNode(seq_len=64, history_len=32, channels=2)(
+        _empty_state(4), rng=torch.Generator().manual_seed(1442)
+    )
+    st_m36 = LinkedDriversNode(
+        seq_len=64, history_len=32, roles=("genuine_driver", "independent_decoy"),
+        out_key="la", contract_out_key="la_c", emit_role_label=True,
+    )(st_m36, rng=torch.Generator().manual_seed(1443))
+    st_m36 = CovariateDriversNode(seq_len=64, history_len=32, num_covariates=2)(
+        st_m36, rng=torch.Generator().manual_seed(1444)
+    )
+    st_m36 = CovariateEffectsNode(
+        history_len=32, max_lag=4, covariate_key="la", covariate_contract_key="la_c", enable_lead=False,
+    )(st_m36, rng=torch.Generator().manual_seed(1445))
+    assert "covariate_roles" in st_m36.y and st_m36.y["covariate_roles"][0].tolist() == [0, 4]

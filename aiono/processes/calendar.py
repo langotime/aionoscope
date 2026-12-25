@@ -917,6 +917,7 @@ class CalendarCovariateMergeNode(ProcessNode):
             rm_by_key_e[self.covariate_key] = dict(early_roles)
             state.meta["_covariate_roles_by_key"] = rm_by_key_e
             state.y["covariate_roles"] = cal_role_ids
+            state.meta["_covariate_roles_y_source_id"] = next_src_e
             return state
 
         cov_x = state.data[self.covariate_key]  # [B, C_cov, T]
@@ -1177,12 +1178,21 @@ class CalendarCovariateMergeNode(ProcessNode):
         emit_role_label = bool(
             roles_meta.get("emit_role_label", resolved_link.get("emit_role_label", True))
         )
-        if (
+        src_map_cal = state.meta.get("_signal_source_id", {})
+        cur_cal_src = src_map_cal.get(self.covariate_key) if isinstance(src_map_cal, dict) else None
+        y_src_cal = state.meta.get("_covariate_roles_y_source_id")
+        y_matches_cal = (
             "covariate_roles" in state.y
             and isinstance(state.y["covariate_roles"], torch.Tensor)
             and state.y["covariate_roles"].shape == (batch_size, num_cov)
-        ):
+            and (y_src_cal is None or cur_cal_src is None or int(y_src_cal) == int(cur_cal_src))
+        )
+        if y_matches_cal:
             state.y["covariate_roles"] = torch.cat([state.y["covariate_roles"], cal_role_ids], dim=1)
+            if cur_cal_src is not None:
+                state.meta["_covariate_roles_y_source_id"] = int(cur_cal_src)
         elif emit_role_label:
             state.y["covariate_roles"] = state.meta["covariate_roles"]["role_ids"]
+            if cur_cal_src is not None:
+                state.meta["_covariate_roles_y_source_id"] = int(cur_cal_src)
         return state
