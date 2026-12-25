@@ -25,9 +25,11 @@ from ..core.types import ChannelContract
 from ..core.utils import utils_invalidate_oracle_meta
 from ._scan import _autocast_device_type, _fp32_no_autocast, blelloch_affine_scan, parallel_markov_chain
 from ._tier1_common import (
+    emit_root_outputs,
     record_tier1_meta,
     sample_uniform_range,
     validate_range,
+    validate_tier1_dims,
     validate_unique_names,
 )
 from .graph import ProcessNode, ProcessState
@@ -1279,6 +1281,123 @@ class CausalLaggedSCMNode(ProcessNode):
         return state
 
 
+class CointegrationRootNode(ProcessNode):
+    """Joint multivariate root generating rank-``r`` common I(1) trends + OU spreads.
+
+    Opt-in root family (leaves the legacy 14-family ``build_tier1_root_mixture``
+    weights and seeds untouched). Requires ``channels >= 2``.
+    """
+
+    def __init__(
+        self,
+        *,
+        seq_len: int,
+        history_len: int = 0,
+        channels: int = 2,
+        rank: int | None = None,
+        spread_ratio_range: tuple[float, float] = (0.15, 0.6),
+        spread_phi_range: tuple[float, float] = (0.65, 0.94),
+        out_key: str = "latent",
+        contract_out_key: str | None = "channel_contract",
+        node_name: str = "CointegrationRootNode",
+    ) -> None:
+        super().__init__()
+        self.total_len = validate_tier1_dims(
+            seq_len=seq_len, history_len=history_len, channels=channels
+        )
+        if channels < 2:
+            raise ValueError(
+                f"CointegrationRootNode requires channels >= 2, got {channels}."
+            )
+        resolved_rank = rank if rank is not None else max(1, min(2, channels - 1))
+        if isinstance(resolved_rank, bool) or not isinstance(resolved_rank, int):
+            raise TypeError(f"rank must be an int or None, got {type(resolved_rank).__name__}.")
+        if resolved_rank < 1 or resolved_rank >= channels:
+            raise ValueError(
+                f"CointegrationRootNode requires 1 <= rank < channels ({channels}), "
+                f"got rank={resolved_rank}."
+            )
+        gamma_low, gamma_high = validate_range(
+            spread_ratio_range, name="spread_ratio_range", positive=True
+        )
+        phi_low, phi_high = validate_range(
+            spread_phi_range, name="spread_phi_range", positive=True
+        )
+        if phi_high >= 0.99:
+            raise ValueError(f"spread_phi_range high must be < 0.99, got {phi_high}.")
+        self.seq_len = seq_len
+        self.history_len = history_len
+        self.channels = channels
+        self.rank = resolved_rank
+        self.spread_ratio_range = (gamma_low, gamma_high)
+        self.spread_phi_range = (phi_low, phi_high)
+        self.out_key = out_key
+        self.contract_out_key = contract_out_key
+        self.node_name = node_name
+
+    @_fp32_no_autocast
+    def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+        """Emit joint cointegrated ``[B, C, H + L]`` paths and ``cointegration_root`` meta."""
+        self._record_seed(state, rng)
+        batch_size = state.batch_size
+        device = state.device
+        loadings = _random_orthogonal_batch(
+            batch_size, self.channels, self.rank, rng=rng, device=device
+        )  # [B, C, r]
+        factor_innov = torch.randn(
+            (batch_size, self.rank, self.total_len),
+            generator=rng,
+            device=device,
+            dtype=torch.float32,
+        )  # [B, r, H + L]
+        common_trends = torch.cumsum(factor_innov, dim=-1) / math.sqrt(float(self.total_len))
+        trend_part = torch.einsum("bcr,brt->bct", loadings, common_trends)  # [B, C, H + L]
+
+        raw_spread_innov = torch.randn(
+            (batch_size, self.channels, self.total_len),
+            generator=rng,
+            device=device,
+            dtype=torch.float32,
+        )  # [B, C, H + L]
+        proj_back = torch.einsum(
+            "bcr,brt->bct",
+            loadings,
+            torch.einsum("bcr,bct->brt", loadings, raw_spread_innov),
+        )  # [B, C, H + L]
+        orth_innov = raw_spread_innov - proj_back  # [B, C, H + L]
+        phi = sample_uniform_range(
+            self.spread_phi_range, (batch_size, 1, 1), rng=rng, device=device
+        )  # [B, 1, 1]
+        innov_gain = torch.sqrt((1.0 - phi * phi).clamp(min=1e-4))  # [B, 1, 1]
+        spread = blelloch_affine_scan(
+            phi.expand(batch_size, self.channels, self.total_len),
+            innov_gain * orth_innov,
+        )  # [B, C, H + L]
+        spread_ratio = sample_uniform_range(
+            self.spread_ratio_range, (batch_size, 1, 1), rng=rng, device=device
+        )  # [B, 1, 1]
+        out = trend_part + spread_ratio * spread  # [B, C, H + L]
+
+        emit_root_outputs(
+            state,
+            latent=out,
+            out_key=self.out_key,
+            contract_out_key=self.contract_out_key,
+        )
+        record_tier1_meta(
+            state,
+            node_key=self.node_name,
+            payload={"rank": self.rank, "history_len": self.history_len, "seq_len": self.seq_len},
+        )
+        state.meta["cointegration_root"] = {
+            "loadings": loadings,
+            "rank": self.rank,
+            "spread_ratio": spread_ratio.squeeze(-1).squeeze(-1),
+            "spread_phi": phi.squeeze(-1).squeeze(-1),
+        }
+        return state
+
+
 class CointegrationCouplingNode(ProcessNode):
     """Low-rank common I(1) trends + stationary Blelloch-OU error-correction spreads."""
 
@@ -1288,6 +1407,8 @@ class CointegrationCouplingNode(ProcessNode):
         rank: int | None = None,
         spread_ratio_range: tuple[float, float] = (0.15, 0.6),
         spread_phi_range: tuple[float, float] = (0.65, 0.94),
+        preserve_residuals: bool = False,
+        history_len: int = 0,
         in_key: str = "latent",
         out_key: str = "latent",
         contract_key: str | None = "channel_contract",
@@ -1296,6 +1417,13 @@ class CointegrationCouplingNode(ProcessNode):
         super().__init__()
         if rank is not None and rank < 1:
             raise ValueError(f"rank must be >= 1 when provided, got {rank}.")
+        if isinstance(history_len, bool) or not isinstance(history_len, int) or history_len < 0:
+            raise ValueError(f"history_len must be a non-negative int, got {history_len!r}.")
+        if preserve_residuals and history_len < 2:
+            raise ValueError(
+                "CointegrationCouplingNode(preserve_residuals=True) requires history_len >= 2, "
+                f"got {history_len}."
+            )
         gamma_low, gamma_high = validate_range(
             spread_ratio_range, name="spread_ratio_range", positive=True
         )
@@ -1307,6 +1435,8 @@ class CointegrationCouplingNode(ProcessNode):
         self.rank = rank
         self.spread_ratio_range = (gamma_low, gamma_high)
         self.spread_phi_range = (phi_low, phi_high)
+        self.preserve_residuals = bool(preserve_residuals)
+        self.history_len = history_len
         self.in_key = in_key
         self.out_key = out_key
         self.contract_key = contract_key
@@ -1314,12 +1444,14 @@ class CointegrationCouplingNode(ProcessNode):
 
     @_fp32_no_autocast
     def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
-        """Generate joint cointegrated series (rank < C I(1) trends + stationary OU spreads).
+        """Apply cointegration coupling with per-row ``effective_rank = min(rank, V_b - 1)``.
 
-        Uses fresh i.i.d. Gaussian innovations for both the common stochastic
-        trends (scaled analytically by ``1 / sqrt(H + L)``) and the orthogonal
-        stationary Blelloch-OU spreads so cointegration holds regardless of
-        whether the upstream root family is stationary or already integrated.
+        When ``preserve_residuals=False`` (default), synthesizes fresh i.i.d.
+        common I(1) trends and orthogonal stationary Blelloch-OU spreads.
+        When ``preserve_residuals=True``, projects the upstream root onto the
+        trend subspace, takes strictly causal first differences ``dx_t = x_t - x_{t-1}``
+        scaled by prefix-``H`` std, projects them orthogonal to ``loadings``,
+        and drives the stationary OU scan while propagating upstream ``obs_mask``.
         """
         self._record_seed(state, rng)
         signal, contract = _extract_coupling_input(
@@ -1346,54 +1478,156 @@ class CointegrationCouplingNode(ProcessNode):
             if contract is not None
             else torch.ones((batch_size, channels), dtype=torch.bool, device=device)
         )  # [B, C]
+        obs_in = (
+            contract.obs_mask
+            if contract is not None
+            else torch.ones((batch_size, channels, total_len), dtype=torch.bool, device=device)
+        )  # [B, C, H + L]
 
-        # Orthonormal common-trend loading matrix [B, C, rank] supported only on valid channels.
+        active_count = valid_src.sum(dim=1)  # [B]
+        coupled_row = active_count >= 2  # [B]
+        effective_rank = torch.minimum(
+            torch.full_like(active_count, rank),
+            (active_count - 1).clamp(min=0),
+        )  # [B]
+        rank_slot_active = (
+            torch.arange(rank, device=device, dtype=torch.int64)[None, :]
+            < effective_rank[:, None]
+        )  # [B, r]
+
+        # Orthonormal common-trend loading matrix [B, C, rank] supported only on valid channels & active rank slots.
         loadings = _random_orthogonal_batch(
             batch_size, channels, rank, rng=rng, device=device, row_mask=valid_src
         )  # [B, C, r]
-        factor_innov = torch.randn(
-            (batch_size, rank, total_len), generator=rng, device=device, dtype=torch.float32
-        )  # [B, r, H + L]
-        # Analytical random-walk scale 1 / sqrt(H + L) (zero whole-window standardization!).
-        common_trends = torch.cumsum(factor_innov, dim=-1) / math.sqrt(float(total_len))  # [B, r, H + L]
-        trend_part = torch.einsum("bcr,brt->bct", loadings, common_trends)  # [B, C, H + L]
-
-        # Dedicated orthogonal stationary OU error-correction spread (shared phi keeps nullspace exact).
-        raw_spread_innov = torch.randn(
-            (batch_size, channels, total_len), generator=rng, device=device, dtype=torch.float32
-        )  # [B, C, H + L]
-        raw_spread_innov = torch.where(
-            valid_src[:, :, None], raw_spread_innov, torch.zeros_like(raw_spread_innov)
-        )
-        proj_back = torch.einsum(
-            "bcr,brt->bct",
+        loadings = torch.where(
+            rank_slot_active[:, None, :] & valid_src[:, :, None],
             loadings,
-            torch.einsum("bcr,bct->brt", loadings, raw_spread_innov),
-        )  # [B, C, H + L]
-        orth_innov = raw_spread_innov - proj_back  # [B, C, H + L]
+            torch.zeros_like(loadings),
+        )  # [B, C, r]
+
         phi = sample_uniform_range(self.spread_phi_range, (batch_size, 1, 1), rng=rng, device=device)  # [B, 1, 1]
         innov_gain = torch.sqrt((1.0 - phi * phi).clamp(min=1e-4))  # [B, 1, 1]
+        spread_ratio = sample_uniform_range(
+            self.spread_ratio_range, (batch_size, 1, 1), rng=rng, device=device
+        )  # [B, 1, 1]
+
+        dx_obs: torch.Tensor | None = None
+        if self.preserve_residuals:
+            if total_len < self.history_len:
+                raise ValueError(
+                    f"{self.node_name} signal length {total_len} must be >= history_len={self.history_len}."
+                )
+            safe_signal = torch.where(
+                obs_in & valid_src[:, :, None], signal, torch.zeros_like(signal)
+            )  # [B, C, H + L]
+            trend_part = torch.einsum(
+                "bcr,brt->bct",
+                loadings,
+                torch.einsum("bcr,bct->brt", loadings, safe_signal),
+            )  # [B, C, H + L]
+
+            dx = torch.zeros_like(safe_signal)  # [B, C, H + L]
+            dx[:, :, 1:] = safe_signal[:, :, 1:] - safe_signal[:, :, :-1]
+            prev_obs = _causal_shift_bool(obs_in, 1, fill=True)  # [B, C, H + L]
+            dx_obs = obs_in & prev_obs & valid_src[:, :, None]  # [B, C, H + L]
+            dx = torch.where(dx_obs, dx, torch.zeros_like(dx))
+
+            p_start = 1 if self.history_len >= 4 else 0
+            p_dx = dx[:, :, p_start : self.history_len]  # [B, C, Hp]
+            p_mask = dx_obs[:, :, p_start : self.history_len]  # [B, C, Hp]
+            p_cnt = p_mask.sum(dim=-1, keepdim=True)  # [B, C, 1]
+            safe_cnt = p_cnt.clamp(min=1).to(dtype=dx.dtype)
+            p_zero = torch.where(p_mask, p_dx, torch.zeros_like(p_dx))
+            p_mean = p_zero.sum(dim=-1, keepdim=True) / safe_cnt
+            p_diff = torch.where(p_mask, p_dx - p_mean, torch.zeros_like(p_dx))
+            p_std = (p_diff.square().sum(dim=-1, keepdim=True) / safe_cnt).sqrt()  # [B, C, 1]
+            dx_scaled = torch.where(
+                (p_cnt >= 2) & (p_std > 1e-4),
+                dx / p_std.clamp(min=1e-4),
+                dx,
+            )  # [B, C, H + L]
+            proj_dx = torch.einsum(
+                "bcr,brt->bct",
+                loadings,
+                torch.einsum("bcr,bct->brt", loadings, dx_scaled),
+            )  # [B, C, H + L]
+            orth_innov = torch.where(
+                valid_src[:, :, None],
+                dx_scaled - proj_dx,
+                torch.zeros_like(dx_scaled),
+            )  # [B, C, H + L]
+        else:
+            factor_innov = torch.randn(
+                (batch_size, rank, total_len), generator=rng, device=device, dtype=torch.float32
+            )  # [B, r, H + L]
+            factor_innov = torch.where(
+                rank_slot_active[:, :, None], factor_innov, torch.zeros_like(factor_innov)
+            )
+            # Analytical random-walk scale 1 / sqrt(H + L) (zero whole-window standardization!).
+            common_trends = torch.cumsum(factor_innov, dim=-1) / math.sqrt(float(total_len))  # [B, r, H + L]
+            trend_part = torch.einsum("bcr,brt->bct", loadings, common_trends)  # [B, C, H + L]
+
+            raw_spread_innov = torch.randn(
+                (batch_size, channels, total_len), generator=rng, device=device, dtype=torch.float32
+            )  # [B, C, H + L]
+            raw_spread_innov = torch.where(
+                valid_src[:, :, None], raw_spread_innov, torch.zeros_like(raw_spread_innov)
+            )
+            proj_back = torch.einsum(
+                "bcr,brt->bct",
+                loadings,
+                torch.einsum("bcr,bct->brt", loadings, raw_spread_innov),
+            )  # [B, C, H + L]
+            orth_innov = raw_spread_innov - proj_back  # [B, C, H + L]
+
         spread = blelloch_affine_scan(
             phi.expand(batch_size, channels, total_len),
             innov_gain * orth_innov,
         )  # [B, C, H + L]
 
-        spread_ratio = sample_uniform_range(
-            self.spread_ratio_range, (batch_size, 1, 1), rng=rng, device=device
-        )  # [B, 1, 1]
-        out = trend_part + spread_ratio * spread  # [B, C, H + L]
-        out = torch.where(valid_src[:, :, None], out, torch.zeros_like(out))
+        out_mixed = trend_part + spread_ratio * spread  # [B, C, H + L]
+        out_mixed = torch.where(valid_src[:, :, None], out_mixed, torch.zeros_like(out_mixed))
+        out = torch.where(coupled_row[:, None, None], out_mixed, signal)  # [B, C, H + L]
 
         state.data[self.out_key] = out
         if contract is not None and self.contract_key is not None:
-            out_contract = contract.replace(
-                is_binary=torch.zeros_like(contract.is_binary),
-                obs_mask=torch.ones_like(contract.obs_mask) & valid_src[:, :, None],
-            )
-            state.data[self.contract_key] = out_contract
+            if self.preserve_residuals and dx_obs is not None:
+                active_weights = valid_src[:, :, None] & valid_src[:, None, :]  # [B, C, C]
+                mixed_contract = _propagate_contract_linear_mix(
+                    contract, active_weights, obs_mask_source=dx_obs
+                )
+                state.data[self.contract_key] = ChannelContract._construct_unchecked(
+                    channel_mask=torch.where(coupled_row[:, None], mixed_contract.channel_mask, contract.channel_mask),
+                    target_mask=torch.where(coupled_row[:, None], mixed_contract.target_mask, contract.target_mask),
+                    known_future_mask=torch.where(
+                        coupled_row[:, None], mixed_contract.known_future_mask, contract.known_future_mask
+                    ),
+                    is_binary=torch.where(coupled_row[:, None], mixed_contract.is_binary, contract.is_binary),
+                    obs_mask=torch.where(coupled_row[:, None, None], mixed_contract.obs_mask, contract.obs_mask),
+                    origin=contract.origin,
+                    future_cutoff=torch.where(
+                        coupled_row[:, None], mixed_contract.future_cutoff, contract.future_cutoff
+                    ),
+                )
+            else:
+                out_contract = contract.replace(
+                    is_binary=torch.where(
+                        coupled_row[:, None],
+                        torch.zeros_like(contract.is_binary),
+                        contract.is_binary,
+                    ),
+                    obs_mask=torch.where(
+                        coupled_row[:, None, None],
+                        torch.ones_like(contract.obs_mask) & valid_src[:, :, None],
+                        contract.obs_mask,
+                    ),
+                )
+                state.data[self.contract_key] = out_contract
         state.meta["cointegration"] = {
             "loadings": loadings,
             "rank": rank,
+            "effective_rank": effective_rank,
+            "preserve_residuals": self.preserve_residuals,
             "spread_ratio": spread_ratio.squeeze(-1).squeeze(-1),
             "spread_phi": phi.squeeze(-1).squeeze(-1),
         }

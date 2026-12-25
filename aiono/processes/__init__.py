@@ -31,6 +31,7 @@ from .nodes import (
 from .coupling import (
     CausalLaggedSCMNode,
     CointegrationCouplingNode,
+    CointegrationRootNode,
     FunctionalCouplingNode,
     HistoryCropNode,
     IdentityCouplingNode,
@@ -88,6 +89,7 @@ __all__ = [
     "COVARIATE_ROLE_TO_ID",
     "CausalLaggedSCMNode",
     "CointegrationCouplingNode",
+    "CointegrationRootNode",
     "CounterResetNode",
     "CovariateDriversNode",
     "CovariateEffectsNode",

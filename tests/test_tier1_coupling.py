@@ -541,3 +541,110 @@ def test_active_subspace_noncontiguous_masks_scm_v2_and_variable_width() -> None
     assert bool((vc.target_mask.sum(dim=1) >= 1).all().item())
     assert torch.all(v_out.data["latent"][~vc.channel_mask] == 0.0)
     assert v_out.meta["oracle_valid"] is False
+
+
+def test_cointegration_root_and_preserve_residuals_stationarity() -> None:
+    from aiono import CointegrationRootNode, JumpDiffusionNode
+
+    device = torch.device("cpu")
+    # 1. CointegrationRootNode rejects channels < 2 and generates guaranteed I(1) trends + I(0) spreads.
+    with pytest.raises(ValueError, match="channels >= 2"):
+        CointegrationRootNode(seq_len=64, channels=1)
+
+    root = CointegrationRootNode(seq_len=256, history_len=32, channels=4, rank=2)
+    st_root = root(
+        ProcessState(batch_size=64, device=device, data={}, y={}, meta={}),
+        rng=torch.Generator().manual_seed(17),
+    )
+    xr = st_root.data["latent"]
+    loadings_r = st_root.meta["cointegration_root"]["loadings"]
+    proj_r = torch.einsum("bcr,bct->brt", loadings_r, xr)
+    orth_r = xr - torch.einsum("bcr,brt->bct", loadings_r, proj_r)
+    assert float(orth_r[:, :, 200:].var().item()) < 2.0 * float(orth_r[:, :, 32:100].var().item())
+    assert float(proj_r[:, :, 220:].var().item()) > 2.5 * float(proj_r[:, :, 16:48].var().item())
+
+    # 2. preserve_residuals=True keeps spreads stationary I(0) on integrated JumpDiffusionNode roots,
+    #    preserves upstream root dependence, propagates obs_mask, and passes V_b <= 1 unchanged.
+    with pytest.raises(ValueError, match="history_len >= 2"):
+        CointegrationCouplingNode(preserve_residuals=True, history_len=0)
+
+    jd = JumpDiffusionNode(seq_len=512, history_len=64, channels=4, integrate=True)
+    st_jd = jd(
+        ProcessState(batch_size=64, device=device, data={}, y={}, meta={}),
+        rng=torch.Generator().manual_seed(23),
+    )
+    sig_jd = st_jd.data["latent"].clone()
+    obs_mask = torch.ones_like(sig_jd, dtype=torch.bool)
+    obs_mask[:, 0, 100] = False
+    ch_mask = torch.ones((64, 4), dtype=torch.bool)
+    ch_mask[0] = torch.tensor([True, False, False, False])  # V_b == 1 passthrough
+    ch_mask[1] = torch.tensor([True, False, True, False])  # V_b == 2 -> effective_rank == 1
+    is_bin = torch.zeros((64, 4), dtype=torch.bool)
+    is_bin[0, 0] = True
+    c_in = ChannelContract.default_univariate(64, 4, 576, device).replace(
+        channel_mask=ch_mask,
+        target_mask=ch_mask.clone(),
+        obs_mask=obs_mask,
+        is_binary=is_bin,
+    )
+    node = CointegrationCouplingNode(
+        rank=2,
+        preserve_residuals=True,
+        history_len=64,
+        spread_ratio_range=(0.2, 0.4),
+        spread_phi_range=(0.7, 0.85),
+    )
+    out_a = node(
+        ProcessState(
+            batch_size=64,
+            device=device,
+            data={"latent": sig_jd, "channel_contract": c_in},
+            y={},
+            meta={},
+        ),
+        rng=torch.Generator().manual_seed(29),
+    )
+    assert out_a.meta["cointegration"]["effective_rank"][0].item() == 0
+    assert out_a.meta["cointegration"]["effective_rank"][1].item() == 1
+    assert out_a.meta["cointegration"]["effective_rank"][2].item() == 2
+    # V_b == 1 row bit-unchanged (signal & contract).
+    torch.testing.assert_close(out_a.data["latent"][0], sig_jd[0], rtol=0.0, atol=0.0)
+    assert bool(out_a.data["channel_contract"].is_binary[0, 0].item())
+    # obs_mask missingness at t=100 (and diff neighbor t=101) propagated on coupled rows (never reset all-True).
+    assert not bool(out_a.data["channel_contract"].obs_mask[2, :, 100].any().item())
+    assert not bool(out_a.data["channel_contract"].obs_mask[2, :, 101].any().item())
+    # Stationary I(0) orthogonal spread even on integrated jump-diffusion roots.
+    x_c = out_a.data["latent"][2:]
+    l_c = out_a.meta["cointegration"]["loadings"][2:]
+    orth_c = x_c - torch.einsum("bcr,brt->bct", l_c, torch.einsum("bcr,bct->brt", l_c, x_c))
+    assert float(orth_c[:, :, 440:].var().item()) < 2.0 * float(orth_c[:, :, 64:180].var().item())
+
+    # Upstream root survival: perturbing sig_jd changes output.
+    sig_jd_alt = sig_jd + 2.0 * torch.randn_like(sig_jd)
+    out_b = node(
+        ProcessState(
+            batch_size=64,
+            device=device,
+            data={"latent": sig_jd_alt, "channel_contract": c_in},
+            y={},
+            meta={},
+        ),
+        rng=torch.Generator().manual_seed(29),
+    )
+    assert float((out_b.data["latent"][2:] - out_a.data["latent"][2:]).abs().max().item()) > 0.5
+    # Strict causality for origin >= history_len.
+    assert_causal_operator(
+        lambda t, rng: node(
+            ProcessState(
+                batch_size=t.shape[0],
+                device=t.device,
+                data={"latent": t, "channel_contract": c_in},
+                y={},
+                meta={},
+            ),
+            rng=rng,
+        ).data["latent"],
+        sig_jd,
+        origins=[64, 256],
+        seed=29,
+    )

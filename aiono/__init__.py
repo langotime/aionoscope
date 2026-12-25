@@ -54,6 +54,7 @@ from .kernels.ptbxl import make_ptbxl_kernel_bank, ptbxl_kernel_size
 from .processes.coupling import (
     CausalLaggedSCMNode,
     CointegrationCouplingNode,
+    CointegrationRootNode,
     FunctionalCouplingNode,
     HistoryCropNode,
     IdentityCouplingNode,
@@ -186,6 +187,7 @@ __all__ = [
     "ChoiceSampler",
     "ClippingView",
     "CointegrationCouplingNode",
+    "CointegrationRootNode",
     "ColoredNoiseView",
     "ConstantLatentNode",
     "ConstantProcess",
