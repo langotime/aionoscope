@@ -118,6 +118,41 @@ def test_channel_contract_validation_and_helpers() -> None:
         contract.replace(origin=torch.zeros((4,), dtype=torch.int32))
 
 
+def test_channel_contract_permute_channels_and_validation() -> None:
+    device = torch.device("cpu")
+    obs_mask = torch.ones((2, 3, 4), dtype=torch.bool, device=device)
+    obs_mask[0, 0, 1] = False
+    obs_mask[1, 2, 3] = False
+    contract = ChannelContract(
+        channel_mask=torch.tensor([[True, True, False], [True, False, True]], device=device),
+        target_mask=torch.tensor([[True, False, False], [False, False, True]], device=device),
+        known_future_mask=torch.tensor([[False, True, False], [True, False, False]], device=device),
+        is_binary=torch.tensor([[False, True, False], [True, False, False]], device=device),
+        obs_mask=obs_mask,
+        origin=torch.tensor([2, 3], dtype=torch.int64, device=device),
+        future_cutoff=torch.tensor([[2, 4, 0], [4, 0, 3]], dtype=torch.int64, device=device),
+    )
+    perm = torch.tensor([[2, 0, 1], [1, 2, 0]], dtype=torch.int64, device=device)
+    permuted = contract.permute_channels(perm)
+    assert permuted.channel_mask.tolist() == [[False, True, True], [False, True, True]]
+    assert permuted.target_mask.tolist() == [[False, True, False], [False, True, False]]
+    assert permuted.known_future_mask.tolist() == [[False, False, True], [False, False, True]]
+    assert permuted.is_binary.tolist() == [[False, False, True], [False, False, True]]
+    assert permuted.future_cutoff.tolist() == [[0, 2, 4], [0, 3, 4]]
+    assert torch.equal(permuted.origin, contract.origin)
+    assert not bool(permuted.obs_mask[0, 1, 1].item())
+    assert not bool(permuted.obs_mask[1, 1, 3].item())
+
+    with pytest.raises(ValueError, match="permutation"):
+        contract.permute_channels(torch.tensor([[0, 0, 1], [0, 1, 2]], dtype=torch.int64))
+    with pytest.raises(ValueError, match="permutation"):
+        contract.permute_channels(torch.tensor([[0, 1, 3], [0, 1, 2]], dtype=torch.int64))
+    with pytest.raises(ValueError, match="int64"):
+        contract.permute_channels(torch.tensor([[0, 1, 2], [0, 1, 2]], dtype=torch.int32))
+    with pytest.raises(ValueError, match="shape"):
+        contract.permute_channels(torch.tensor([0, 1, 2], dtype=torch.int64))
+
+
 def test_model_input_allowlist_firewall_and_availability_masking() -> None:
     device = torch.device("cpu")
     x = torch.arange(1, 2 * 3 * 12 + 1, device=device, dtype=torch.float32).reshape(2, 3, 12)
@@ -141,10 +176,26 @@ def test_model_input_allowlist_firewall_and_availability_masking() -> None:
         contract=contract,
     )
     model_input = ModelInput.from_observation(obs)
-    assert tuple(model_input.__dataclass_fields__.keys()) == ("x", "contract", "event_mask")
+    assert tuple(model_input.__dataclass_fields__.keys()) == (
+        "x",
+        "contract",
+        "event_mask",
+        "available_mask",
+    )
     assert not hasattr(model_input, "meta")
     assert not hasattr(model_input, "y")
-    assert model_input.contract is contract
+    assert model_input.available_mask is not None
+    assert model_input.contract is not None
+    assert model_input.contract is not contract
+    assert torch.equal(model_input.contract.obs_mask, model_input.available_mask)
+    # Masked future target & post-cutoff known-future must NOT appear observed in ModelInput.contract
+    assert not bool(model_input.contract.obs_mask[0, 0, 6:].any().item())
+    assert not bool(model_input.contract.obs_mask[0, 1, 10:].any().item())
+    assert not bool(model_input.contract.obs_mask[0, 2].any().item())
+    # Original observation.contract.obs_mask stays intact for supervision
+    assert bool(obs.contract.obs_mask[0, 0, 6:].all().item())
+    assert bool(obs.contract.obs_mask[0, 1, 10:].all().item())
+    assert bool(obs.contract.obs_mask[0, 2].all().item())
 
     # Post-origin target, missing NaN, padded channel, and post-cutoff known-future are zero-filled
     assert torch.all(model_input.x[0, 0, 6:] == 0.0)
@@ -154,6 +205,42 @@ def test_model_input_allowlist_firewall_and_availability_masking() -> None:
     assert torch.all(model_input.x[0, 1, 10:] == 0.0)
     # Original observation remains untouched for supervision
     assert torch.equal(obs.x[0, 0, 6:], x[0, 0, 6:])
+
+    # unavailable_fill="nan" marks unavailable positions as NaN while preserving observed entries
+    nan_input = ModelInput.from_observation(obs, unavailable_fill="nan")
+    assert nan_input.available_mask is not None
+    assert torch.isnan(nan_input.x[~nan_input.available_mask]).all()
+    assert torch.equal(nan_input.x[nan_input.available_mask], x[nan_input.available_mask])
+
+    # Non-finite float value marked unavailable even when raw obs_mask is True
+    x_inf = x.clone()
+    x_inf[1, 0, 1] = float("inf")
+    inf_input = ModelInput.from_observation(
+        Observation(x=x_inf, y={}, meta={}, contract=contract)
+    )
+    assert inf_input.available_mask is not None
+    assert not bool(inf_input.available_mask[1, 0, 1].item())
+    assert inf_input.x[1, 0, 1].item() == 0.0
+    assert inf_input.contract is not None and not bool(inf_input.contract.obs_mask[1, 0, 1].item())
+
+    # Explicit mask_unavailable=False keeps raw x and raw contract while exposing available_mask
+    unmasked = ModelInput.from_observation(obs, mask_unavailable=False)
+    assert unmasked.contract is contract
+    assert unmasked.x is x
+    assert unmasked.available_mask is not None
+    assert torch.equal(unmasked.available_mask, model_input.available_mask)
+
+    # Validation for unavailable_fill
+    with pytest.raises(ValueError, match="unavailable_fill"):
+        ModelInput.from_observation(obs, unavailable_fill="bad")  # type: ignore[arg-type]
+    int_obs = Observation(
+        x=torch.tensor([[[1, 0, 1, 0]]], dtype=torch.int64, device=device),
+        y={},
+        meta={},
+        contract=ChannelContract.default_univariate(1, 1, 4, device),
+    )
+    with pytest.raises(ValueError, match="floating-point"):
+        ModelInput.from_observation(int_obs, unavailable_fill="nan")
 
     # Reject non-tensor x and ChannelContract subclasses
     with pytest.raises(TypeError, match="torch.Tensor"):
@@ -379,7 +466,47 @@ def test_normalize_view_is_causal_and_skips_padded_binary_missing_constant() -> 
     assert torch.isnan(out_a.x[0, 0, 1])
     torch.testing.assert_close(out_a.x[0, 1], x_a[0, 1])
     torch.testing.assert_close(out_a.x[0, 2], x_a[0, 2])
-    torch.testing.assert_close(out_a.x[0, 3], x_a[0, 3])
+    # Default center_constant_channels=True centers constant history (0.1) to 0.0 while preserving future deviations.
+    torch.testing.assert_close(out_a.x[0, 3, :4], torch.zeros(4, device=device))
+    assert "samples" in out_a.meta
+    assert out_a.meta["samples"]["loc"][0, 3].item() == pytest.approx(0.1)
+    assert out_a.meta["samples"]["scale"][0, 3].item() == pytest.approx(1.0)
+    assert out_a.meta["samples"]["use_arcsinh"] is False
+    assert out_a.meta["samples"]["scope"] == "history"
+
+    # center_constant_channels=False preserves 0.1 untouched.
+    out_noconst = NormalizeView(center_constant_channels=False)(
+        Observation(x=x_a, y={}, meta={"process": {"process": "D"}}, contract=contract)
+    )
+    torch.testing.assert_close(out_noconst.x[0, 3], x_a[0, 3])
+
+    # Future deviation on constant-history channel preserved when centered.
+    x_dev = x_a.clone()
+    x_dev[0, 3, 6] = 2.6
+    out_dev = NormalizeView(center_constant_channels=True)(
+        Observation(x=x_dev, y={}, meta={"process": {"process": "D"}}, contract=contract)
+    )
+    torch.testing.assert_close(out_dev.x[0, 3, 6], torch.tensor(2.5, device=device))
+
+    # use_arcsinh=True applies asinh after affine scaling on continuous channels only.
+    out_asinh = NormalizeView(use_arcsinh=True)(
+        Observation(x=x_a, y={}, meta={"process": {"process": "D"}}, contract=contract)
+    )
+    torch.testing.assert_close(out_asinh.x[0, 0, [0, 2, 3]], torch.asinh(expected))
+    torch.testing.assert_close(out_asinh.x[0, 2], x_a[0, 2])
+    assert out_asinh.meta["samples"]["use_arcsinh"] is True
+
+    # scope="all_available" includes known_future up to future_cutoff while keeping targets pre-origin.
+    x_kf = x_a.clone()
+    x_kf[0, 2, :] = torch.tensor([1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0], device=device)
+    c_kf = contract.replace(is_binary=torch.zeros((1, 4), dtype=torch.bool, device=device))
+    out_all = NormalizeView(scope="all_available")(
+        Observation(x=x_kf, y={}, meta={"process": {"process": "D"}}, contract=c_kf)
+    )
+    kf_vals = x_kf[0, 2, :8]
+    assert out_all.meta["samples"]["loc"][0, 2].item() == pytest.approx(float(kf_vals.mean().item()))
+    assert out_all.meta["samples"]["loc"][0, 0].item() == pytest.approx(float(hist_vals.mean().item()))
+    assert out_all.meta["samples"]["scope"] == "all_available"
 
 
 def test_ecg_leads_view_nan_isolation_padded_sources_and_delay_cutoffs() -> None:
@@ -511,6 +638,7 @@ def test_event_views_invalidate_dense_contract_and_mask_events_in_model_input() 
     ):
         mi = ModelInput.from_observation(obs)
         assert mi.event_mask is not None
+        assert mi.available_mask is None
         assert mi.event_mask.tolist() == [[True, False]]
         assert torch.all(mi.x[0, 1] == 0.0)
         assert mi.x[0, 0, 2].item() == 1.0
@@ -557,3 +685,20 @@ def test_event_views_invalidate_dense_contract_and_mask_events_in_model_input() 
         Observation(x=int_binary, y={}, meta={"process": {"process": "D"}}, contract=int_contract)
     )
     assert torch.equal(int_out.x, int_binary)
+
+    # Codex H2 regression: dropped-contract firewall survives nested ViewChain and standalone views,
+    # and NormalizeView/ColoredNoiseView reject EventStreamView inputs cleanly.
+    from aiono import ColoredNoiseView
+
+    nested_dropped = ViewChain(ViewChain(EventStreamView()))(contracted_state)
+    with pytest.raises(ValueError, match="dropped ChannelContract"):
+        ModelInput.from_observation(nested_dropped)
+    with pytest.raises(TypeError, match="EventStreamView"):
+        ColoredNoiseView(alpha=1.0, noise_std=0.0)(EventStreamView()(contracted_state))
+    with pytest.raises(TypeError, match="EventStreamView"):
+        NormalizeView()(EventStreamView()(contracted_state))
+    clipped_dropped = ClippingView(min_value=-10.0, max_value=10.0)(
+        EventStreamView()(contracted_state)
+    )
+    with pytest.raises(ValueError, match="dropped ChannelContract"):
+        ModelInput.from_observation(clipped_dropped)

@@ -529,4 +529,161 @@ def test_cuda_phase3_hybrid_shards_and_oracle_hygiene(tmp_path) -> None:
     assert torch.isfinite(off_obs.x).all()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device not available")
+def test_cuda_phase5_v21_p0_correctness_and_hygiene() -> None:
+    from aiono import (
+        AdditiveETSNode,
+        CointegrationCouplingNode,
+        CointegrationRootNode,
+        ColoredNoiseView,
+        DiscretizationView,
+        FunctionalCouplingNode,
+        InterventionSpec,
+        JumpDiffusionNode,
+        LinearFactorCouplingNode,
+        ModelInput,
+        NonSinusoidalWaveNode,
+        NormalizeView,
+        RegimeCouplingNode,
+        SpectralGPNode,
+        TSINode,
+        VariableChannelCountNode,
+        ViewChain,
+        build_v21_covariate_pipeline,
+        shuffle_covariates_matched,
+    )
+
+    device = torch.device("cuda:0")
+    batch_size, seq_len, history_len = 16, 128, 32
+    total_len = history_len + seq_len
+
+    # 1. v2.1 preset + shared VariatePermutationView + sanitized ModelInput + counterfactual + shuffle
+    pipe = build_v21_covariate_pipeline(
+        seq_len=seq_len,
+        history_len=history_len,
+        num_targets=4,
+        active_channels_range=(2, 4),
+        permute_channels=True,
+        p_future_cut=0.8,
+        origin_frac_range=(0.5, 0.5),
+    ).to(device)
+    batch = pipe(batch_size=batch_size, device=device, batch_seed=9090)
+    clean_obs = batch["clean"]
+    cut_obs = batch["cutoff"]
+    torch.testing.assert_close(
+        clean_obs.view_meta("VariatePermutationView")["perm"],
+        cut_obs.view_meta("VariatePermutationView")["perm"],
+        rtol=0,
+        atol=0,
+    )
+    assert "channel_roles" in clean_obs.y and "covariate_roles" not in clean_obs.y
+    mi_zero = ModelInput.from_observation(cut_obs, unavailable_fill="zero")
+    mi_nan = ModelInput.from_observation(cut_obs, unavailable_fill="nan")
+    assert mi_zero.available_mask is not None and mi_zero.contract is not None
+    assert torch.equal(mi_zero.contract.obs_mask, mi_zero.available_mask)
+    assert torch.isnan(mi_nan.x[~mi_zero.available_mask]).all()
+    assert torch.isfinite(mi_zero.x).all()
+
+    cf_obs = pipe(
+        batch_size=batch_size,
+        device=device,
+        batch_seed=9090,
+        interventions=(InterventionSpec(target_channel=9, mode="constant", value=11.0),),
+    )["clean"]
+    inv_perm = clean_obs.view_meta("VariatePermutationView")["inv_perm"]
+    inv_3d = inv_perm[:, :, None].expand_as(clean_obs.x)
+    assert float(
+        (
+            torch.gather(cf_obs.x, 1, inv_3d)[:, :4, :]
+            - torch.gather(clean_obs.x, 1, inv_3d)[:, :4, :]
+        )
+        .abs()
+        .max()
+        .item()
+    ) == 0.0
+
+    shuf = shuffle_covariates_matched(
+        clean_obs,
+        rng=torch.Generator(device=device).manual_seed(7),
+        mode="covariates_only_stratified",
+    )
+    assert shuf.meta["control"]["unpermuted_for_shuffle"] is True
+
+    # 2. Non-contiguous active-subspace couplings + FunctionalCouplingNode + VariableChannelCountNode
+    mask_nc = torch.tensor(
+        [[True, False, True, False, True]] * batch_size, dtype=torch.bool, device=device
+    )
+    sig_nc = torch.randn(
+        (batch_size, 5, total_len), generator=torch.Generator(device=device).manual_seed(11), device=device
+    )
+    c_nc = ChannelContract.default_univariate(batch_size, 5, total_len, device).replace(
+        channel_mask=mask_nc, target_mask=mask_nc.clone()
+    )
+    for op in (
+        LinearFactorCouplingNode(mode="uniform"),
+        LinearFactorCouplingNode(mode="power_law"),
+        LinearFactorCouplingNode(mode="dipole"),
+        RegimeCouplingNode(lag=2),
+        FunctionalCouplingNode(max_lag=4, history_len=history_len),
+    ):
+        res = op(
+            ProcessState(
+                batch_size=batch_size,
+                device=device,
+                data={"latent": sig_nc.clone(), "channel_contract": c_nc},
+                y={},
+                meta={},
+            ),
+            rng=torch.Generator(device=device).manual_seed(12),
+        )
+        assert torch.isfinite(res.data["latent"]).all()
+        assert torch.all(res.data["latent"][:, [1, 3], :] == 0.0)
+
+    v_res = VariableChannelCountNode(min_channels=1, max_channels=3, contiguous=False)(
+        ProcessState(batch_size=batch_size, device=device, data={"latent": sig_nc}, y={}, meta={}),
+        rng=torch.Generator(device=device).manual_seed(13),
+    )
+    assert bool((v_res.data["channel_contract"].channel_mask.sum(dim=1) <= 3).all().item())
+
+    # 3. CointegrationRootNode & preserve_residuals=True on integrated JumpDiffusionNode
+    cr = CointegrationRootNode(seq_len=seq_len, history_len=history_len, channels=4, rank=2)(
+        ProcessState(batch_size=batch_size, device=device, data={}, y={}, meta={}),
+        rng=torch.Generator(device=device).manual_seed(14),
+    )
+    assert torch.isfinite(cr.data["latent"]).all()
+    jd = JumpDiffusionNode(seq_len=seq_len, history_len=history_len, channels=4, integrate=True)(
+        ProcessState(batch_size=batch_size, device=device, data={}, y={}, meta={}),
+        rng=torch.Generator(device=device).manual_seed(15),
+    )
+    cp = CointegrationCouplingNode(rank=2, preserve_residuals=True, history_len=history_len)(
+        jd, rng=torch.Generator(device=device).manual_seed(16)
+    )
+    assert torch.isfinite(cp.data["latent"]).all()
+
+    # 4. Hygiene views & roots under .bfloat16()
+    hyg = ViewChain(
+        ColoredNoiseView(alpha=1.0, noise_std=0.2),
+        NormalizeView(use_arcsinh=True, center_constant_channels=True),
+        DiscretizationView(mode="causal_quantile", num_levels=8),
+    )(clean_obs, rng=torch.Generator(device=device).manual_seed(17))
+    assert torch.isfinite(hyg.x).all()
+
+    for cls, kwargs in (
+        (SpectralGPNode, {"seq_len": seq_len, "history_len": history_len, "channels": 2, "lengthscale_frac_range": (0.05, 0.25)}),
+        (TSINode, {"seq_len": seq_len, "history_len": history_len, "channels": 2}),
+        (NonSinusoidalWaveNode, {"seq_len": seq_len, "history_len": history_len, "channels": 2}),
+        (AdditiveETSNode, {"seq_len": seq_len, "history_len": history_len, "channels": 2, "seasonal_period_range": (4, 16)}),
+    ):
+        node = cls(**kwargs).to(device=device).bfloat16()
+        out = node(
+            ProcessState(batch_size=8, device=device, data={}, y={}, meta={}),
+            rng=torch.Generator(device=device).manual_seed(18),
+        ).data["latent"]
+        assert out.dtype == torch.float32
+        assert torch.isfinite(out).all()
+        if hasattr(node, "time_idx"):
+            assert node.time_idx.dtype == torch.int64
+
+
+
 

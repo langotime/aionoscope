@@ -146,19 +146,126 @@ def test_discretization_causal_quantile_requires_contract() -> None:
 
 
 def test_discretization_causal_quantile_strict_causality_with_origin_eq_len() -> None:
-    # Default contract has origin == seq_len; perturbing t >= 2 must NOT alter out[:, :, :2].
+    # Default contract has origin == seq_len; verify both causal_minmax and dyadic causal_quantile.
     device = torch.device("cpu")
-    sig = torch.tensor([[[0.0, 1.0, 2.0, 3.0, 4.0, 5.0]]], dtype=torch.float32)
-    contract = ChannelContract.default_univariate(1, 1, 6, device)
-    view = DiscretizationView(mode="causal_quantile", num_levels=3)
+    sig_short = torch.tensor([[[0.0, 1.0, 2.0, 3.0, 4.0, 5.0]]], dtype=torch.float32)
+    contract_short = ChannelContract.default_univariate(1, 1, 6, device)
+    for mode in ("causal_minmax", "causal_quantile"):
+        view = DiscretizationView(mode=mode, num_levels=3)
+        assert_causal_operator(
+            lambda t, rng, v=view: v(
+                Observation(x=t, y={}, meta={"process": {"process": "D"}}, contract=contract_short),
+                rng=rng,
+            ).x,
+            sig_short,
+            origins=[1, 2, 3, 4, 5],
+            seed=0,
+        )
+
+    # Longer sequence covering multiple dyadic checkpoints (8, 16, 32) with origin == seq_len.
+    sig_long = torch.randn((4, 2, 48), generator=torch.Generator().manual_seed(17))
+    contract_long = ChannelContract.default_univariate(4, 2, 48, device)
+    q_view = DiscretizationView(mode="causal_quantile", num_levels=4)
+    mm_view = DiscretizationView(mode="causal_minmax", num_levels=4)
     assert_causal_operator(
-        lambda t, rng: view(
-            Observation(x=t, y={}, meta={"process": {"process": "D"}}, contract=contract), rng=rng
+        lambda t, rng: q_view(
+            Observation(x=t, y={}, meta={"process": {"process": "D"}}, contract=contract_long),
+            rng=rng,
         ).x,
-        sig,
-        origins=[1, 2, 3, 4, 5],
-        seed=0,
+        sig_long,
+        origins=[4, 8, 15, 16, 31, 32, 47],
+        seed=5,
     )
+    out_q = q_view(
+        Observation(x=sig_long, y={}, meta={"process": {"process": "D"}}, contract=contract_long),
+        rng=torch.Generator().manual_seed(5),
+    ).x
+    out_mm = mm_view(
+        Observation(x=sig_long, y={}, meta={"process": {"process": "D"}}, contract=contract_long),
+        rng=torch.Generator().manual_seed(5),
+    ).x
+    # For t < 8, causal_quantile falls back identically to causal_minmax.
+    torch.testing.assert_close(out_q[:, :, :8], out_mm[:, :, :8], rtol=0.0, atol=0.0)
+    # Past checkpoint 8, empirical quantiles genuinely differ from uniform minmax grid.
+    assert float((out_q[:, :, 8:] - out_mm[:, :, 8:]).abs().max().item()) > 1e-3
+
+
+def test_colored_noise_view_oversampled_parseval_no_boundary_wrap() -> None:
+    from aiono import ColoredNoiseView
+    from tests.test_causality_harness import assert_no_periodic_boundary_leak
+
+    device = torch.device("cpu")
+    batch_size, channels, seq_len = 256, 2, 128
+    zeros = torch.zeros((batch_size, channels, seq_len), device=device)
+    contract = ChannelContract.default_univariate(batch_size, channels, seq_len, device)
+    # Weakly decaying alpha=0.5 passes strict boundary correlation check with zero circular wrap.
+    out_half = ColoredNoiseView(alpha=0.5, noise_std=0.8)(
+        Observation(x=zeros, y={}, meta={"process": {"process": "D"}}, contract=contract),
+        rng=torch.Generator().manual_seed(42),
+    )
+    assert out_half.meta["oversampled"] is True
+    assert out_half.meta["fft_len"] >= 2 * seq_len
+    assert_no_periodic_boundary_leak(out_half.x, max_expected_corr=0.22)
+
+    # Steep alpha=1.5 eliminates v1 positive circular wrap (~+0.88) and restores stochastic per-row std.
+    view = ColoredNoiseView(alpha=1.5, noise_std=0.8)
+    out_legacy = view(
+        Observation(x=zeros, y={}, meta={"process": {"process": "D"}}, contract=None),
+        rng=torch.Generator().manual_seed(42),
+    )
+    out = view(
+        Observation(x=zeros, y={}, meta={"process": {"process": "D"}}, contract=contract),
+        rng=torch.Generator().manual_seed(42),
+    )
+    legacy_corr = float(torch.corrcoef(torch.stack([out_legacy.x[:, 0, 0], out_legacy.x[:, 0, -1]]))[0, 1].item())
+    new_corr = float(torch.corrcoef(torch.stack([out.x[:, 0, 0], out.x[:, 0, -1]]))[0, 1].item())
+    assert legacy_corr > 0.6
+    assert new_corr < 0.0 or abs(new_corr) < 0.45
+    assert float(out_legacy.x.std(dim=-1).std().item()) < 1e-5
+    assert float(out.x.std(dim=-1).std().item()) > 0.05
+    emp_std = float(out.x.std().item())
+    assert 0.65 <= emp_std <= 0.95, f"Expected Parseval std ~0.8, got {emp_std:.3f}"
+
+    # seq_len == 1 guard works without FFT crash.
+    out_len1 = view(
+        Observation(
+            x=torch.zeros((4, 1, 1), device=device),
+            y={},
+            meta={"process": {"process": "D"}},
+            contract=ChannelContract.default_univariate(4, 1, 1, device),
+        ),
+        rng=torch.Generator().manual_seed(1),
+    )
+    assert out_len1.x.shape == (4, 1, 1)
+    assert torch.isfinite(out_len1.x).all()
+
+
+def test_discretization_nonfinite_and_bf16_causal_quantile() -> None:
+    device = torch.device("cpu")
+    # Codex L2: observed +inf stays non-finite (unavailable in ModelInput) across all modes.
+    sig = torch.tensor([[[0.1, float("inf"), -0.2, 0.5]]], dtype=torch.float32)
+    contract = ChannelContract.default_univariate(1, 1, 4, device)
+    for mode in ("uniform", "power_law", "fixed_quantile", "causal_minmax", "causal_quantile"):
+        out = DiscretizationView(mode=mode, num_levels=4)(
+            Observation(x=sig, y={}, meta={"process": {"process": "D"}}, contract=contract),
+            rng=torch.Generator().manual_seed(0),
+        )
+        assert not torch.isfinite(out.x[0, 0, 1])
+        mi = ModelInput.from_observation(out)
+        assert mi.available_mask is not None and not bool(mi.available_mask[0, 0, 1].item())
+
+    # Claude L3: bfloat16 input works cleanly with causal_quantile (no searchsorted dtype mismatch).
+    sig_bf16 = torch.randn((2, 2, 24), generator=torch.Generator().manual_seed(3)).to(torch.bfloat16)
+    out_bf16 = DiscretizationView(mode="causal_quantile", num_levels=4)(
+        Observation(
+            x=sig_bf16,
+            y={},
+            meta={"process": {"process": "D"}},
+            contract=ChannelContract.default_univariate(2, 2, 24, device),
+        ),
+        rng=torch.Generator().manual_seed(0),
+    )
+    assert torch.isfinite(out_bf16.x).all()
 
 
 def test_discretization_preserves_binary_values_and_fixed_quantile_nan() -> None:

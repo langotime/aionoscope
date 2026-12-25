@@ -336,7 +336,7 @@ def test_factual_scale_and_gate_freezing_plus_model_input_firewall() -> None:
 
     # Verify strict ModelInput firewall hides causal roles & intervention specs.
     mi = ModelInput.from_observation(cf)
-    assert set(mi.__dataclass_fields__.keys()) == {"x", "contract", "event_mask"}
+    assert set(mi.__dataclass_fields__.keys()) == {"x", "contract", "event_mask", "available_mask"}
     assert set(mi.contract.__dataclass_fields__.keys()) == {
         "channel_mask",
         "target_mask",
@@ -554,7 +554,153 @@ def test_review_regressions_binary_invalidation_scm_guard_packed_link_and_equali
     assert not bool(cf_nonbin.contract.is_binary[:, 1].any().item())
     assert bool(cf_nonbin.contract.is_binary[:, 2].all().item())
 
-    # 3. do(target) fails fast downstream of CausalLaggedSCMNode.
+    # 3. do(target) fails fast downstream of CausalLaggedSCMNode / Functional / Linear / Regime / Cointegration / Nested PackedMixtureNode.
+    from aiono import (
+        CointegrationCouplingNode,
+        CointegrationRootNode,
+        FunctionalCouplingNode,
+        LinearFactorCouplingNode,
+        RegimeCouplingNode,
+    )
+
+    for coupling_node in (
+        FunctionalCouplingNode(tail_shock_prob=0.0),
+        LinearFactorCouplingNode(mode="power_law"),
+        RegimeCouplingNode(lag=1),
+        CointegrationCouplingNode(),
+        CointegrationCouplingNode(preserve_residuals=True, history_len=32),
+    ):
+        class _TargetRoot(ProcessOp):
+            def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+                x = torch.randn((state.batch_size, 2, 96), generator=rng, device=state.device)
+                state.data["latent"] = x
+                state.data["channel_contract"] = ChannelContract.default_univariate(
+                    state.batch_size, 2, 96, state.device
+                )
+                return state
+
+        c_pipe = SynthPipeline(
+            process=ProcessGraph(
+                name=f"Guard_{coupling_node.__class__.__name__}",
+                outputs={"latent", "channel_contract"},
+                graph=[
+                    _TargetRoot(),
+                    coupling_node,
+                    LinkedDriversNode(seq_len=64, history_len=32, roles=SUPPORTED_COVARIATE_ROLES),
+                    CovariateEffectsNode(history_len=32),
+                ],
+            ),
+            views={"clean": DenseLatentView()},
+        )
+        with pytest.raises(ValueError, match="target-target coupling"):
+            c_pipe(
+                batch_size=8,
+                device=torch.device("cpu"),
+                batch_seed=7,
+                interventions=(InterventionSpec(target_channel=0, mode="shift", value=5.0),),
+            )
+
+    # CointegrationRootNode and nested PackedMixtureNode also trigger the do(target) guard.
+    root_coint_pipe = SynthPipeline(
+        process=ProcessGraph(
+            name="Guard_CointRoot",
+            outputs={"latent", "channel_contract"},
+            graph=[
+                CointegrationRootNode(seq_len=64, history_len=32, channels=2, rank=1),
+                LinkedDriversNode(seq_len=64, history_len=32, roles=SUPPORTED_COVARIATE_ROLES),
+                CovariateEffectsNode(history_len=32),
+            ],
+        ),
+        views={"clean": DenseLatentView()},
+    )
+    with pytest.raises(ValueError, match="target-target coupling"):
+        root_coint_pipe(
+            batch_size=8,
+            device=torch.device("cpu"),
+            batch_seed=7,
+            interventions=(InterventionSpec(target_channel=0, mode="shift", value=5.0),),
+        )
+
+    class _NestedRoot(ProcessOp):
+        def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+            x = torch.randn((state.batch_size, 2, 96), generator=rng, device=state.device)
+            state.data["latent"] = x
+            state.data["channel_contract"] = ChannelContract.default_univariate(
+                state.batch_size, 2, 96, state.device
+            )
+            return state
+
+    nested_pipe = SynthPipeline(
+        process=ProcessGraph(
+            name="Guard_NestedPacked",
+            outputs={"latent", "channel_contract"},
+            graph=[
+                _NestedRoot(),
+                PackedMixtureNode(
+                    families={
+                        "outer": PackedMixtureNode(
+                            families={"inner": FunctionalCouplingNode(tail_shock_prob=0.0)},
+                            family_key="inner_fam",
+                            output_keys={"latent", "channel_contract"},
+                        )
+                    },
+                    family_key="outer_fam",
+                    output_keys={"latent", "channel_contract"},
+                ),
+                LinkedDriversNode(seq_len=64, history_len=32, roles=SUPPORTED_COVARIATE_ROLES),
+                CovariateEffectsNode(history_len=32),
+            ],
+        ),
+        views={"clean": DenseLatentView()},
+    )
+    with pytest.raises(ValueError, match="target-target coupling"):
+        nested_pipe(
+            batch_size=8,
+            device=torch.device("cpu"),
+            batch_seed=7,
+            interventions=(InterventionSpec(target_channel=0, mode="shift", value=5.0),),
+        )
+
+    # Codex H1 regression: future-only replace_tensor values must NOT leak via is_binary into NormalizeView history!
+    from aiono import NormalizeView, build_v21_covariate_pipeline
+
+    v21 = build_v21_covariate_pipeline(
+        seq_len=64, history_len=32, num_targets=4, active_channels_range=(2, 4),
+        permute_channels=False, origin_frac_range=(0.5, 0.5),
+    )
+    rep_zero = torch.zeros((64, 96), dtype=torch.float32)
+    rep_two = rep_zero.clone()
+    rep_two[6, -1] = 2.0
+    obs_z = v21(
+        batch_size=64,
+        device=torch.device("cpu"),
+        batch_seed=2026,
+        interventions=(InterventionSpec(target_channel=9, mode="replace_tensor", replacement=rep_zero, t_start=64),),
+    )["clean"]
+    obs_t = v21(
+        batch_size=64,
+        device=torch.device("cpu"),
+        batch_seed=2026,
+        interventions=(InterventionSpec(target_channel=9, mode="replace_tensor", replacement=rep_two, t_start=64),),
+    )["clean"]
+    assert torch.equal(obs_z.contract.is_binary, obs_t.contract.is_binary)
+    mi_z = ModelInput.from_observation(NormalizeView()(obs_z))
+    mi_t = ModelInput.from_observation(NormalizeView()(obs_t))
+    torch.testing.assert_close(mi_z.x, mi_t.x, rtol=0.0, atol=0.0)
+
+    # permute_batch propagates donor is_binary per destination row (no binary-declared nonbinary rows).
+    obs_pb = v21(
+        batch_size=64,
+        device=torch.device("cpu"),
+        batch_seed=2026,
+        interventions=(InterventionSpec(target_channel=9, mode="permute_batch"),),
+    )["clean"]
+    assert obs_pb.contract is not None
+    bin_rows = obs_pb.contract.is_binary[:, 9]
+    if bool(bin_rows.any().item()):
+        bin_vals = obs_pb.x[bin_rows, 9, :]
+        assert bool(torch.all((bin_vals == 0.0) | (bin_vals == 1.0)).item())
+
     pipe_scm = build_tier1_covariate_pipeline(seq_len=64, history_len=32, num_targets=2, num_covariates=5, with_coupling=True)
     with pytest.raises(ValueError, match="CausalLaggedSCMNode"):
         # Use a batch_seed where at least one row selects scm coupling family.

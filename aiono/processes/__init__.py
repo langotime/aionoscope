@@ -31,11 +31,13 @@ from .nodes import (
 from .coupling import (
     CausalLaggedSCMNode,
     CointegrationCouplingNode,
+    CointegrationRootNode,
     FunctionalCouplingNode,
     HistoryCropNode,
     IdentityCouplingNode,
     LinearFactorCouplingNode,
     RegimeCouplingNode,
+    VariableChannelCountNode,
 )
 from .covariates import (
     BINARY_DRIVER_FAMILIES,
@@ -50,6 +52,7 @@ from .covariates import (
     LinkedDriversNode,
     SUPPORTED_EFFECT_MODES,
     build_tier1_covariate_pipeline,
+    build_v21_covariate_pipeline,
 )
 from .ecg import ECGProcess, ECGRhythmParams, ECGMorphologyParams
 from .gp import SpectralGPNode
@@ -87,6 +90,7 @@ __all__ = [
     "COVARIATE_ROLE_TO_ID",
     "CausalLaggedSCMNode",
     "CointegrationCouplingNode",
+    "CointegrationRootNode",
     "CounterResetNode",
     "CovariateDriversNode",
     "CovariateEffectsNode",
@@ -145,8 +149,10 @@ __all__ = [
     "TimeShiftNode",
     "TrendSeasonAnomalyProcess",
     "UnionEventsNode",
+    "VariableChannelCountNode",
     "apply_prefix_h_normalization",
     "build_hybrid_multivariate_pipeline",
     "build_tier1_covariate_pipeline",
     "build_tier1_root_mixture",
+    "build_v21_covariate_pipeline",
 ]

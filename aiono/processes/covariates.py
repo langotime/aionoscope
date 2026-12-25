@@ -64,7 +64,7 @@ CONTINUOUS_DRIVER_FAMILIES: tuple[str, ...] = (
     "setpoint",
     "calendar",
 )
-EXACT_FORECAST_FAMILIES: tuple[str, ...] = ("schedule", "price", "setpoint")
+EXACT_FORECAST_FAMILIES: tuple[str, ...] = ("schedule", "price", "setpoint", "calendar")
 _DRIVER_ANALYTICAL_SCALES: dict[str, float] = {
     "step": 1.0,
     "gauss": 1.0,
@@ -513,11 +513,11 @@ def _gen_calendar_driver(
     device: torch.device,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Emit recoverable unit-RMS Fourier calendar harmonics (``period <= L / 2``)."""
-    period_table = torch.tensor(periods, device=device, dtype=torch.float32)  # [P]
+    period_table = torch.tensor(periods, device=device, dtype=torch.int64)  # [P]
     p_idx = torch.randint(
         0, len(periods), (batch_size, channels), generator=rng, device=device
     )  # [B, C]
-    chosen_p = period_table[p_idx]  # [B, C]
+    chosen_p = period_table[p_idx]  # [B, C] int64
     coeff_sin = torch.randn((batch_size, channels), generator=rng, device=device)
     coeff_cos = torch.randn((batch_size, channels), generator=rng, device=device)
     # Analytical RMS normalization: E[(a sin + b cos)^2] = 0.5 * (a^2 + b^2).
@@ -525,15 +525,21 @@ def _gen_calendar_driver(
     coeff_sin = coeff_sin / norm
     coeff_cos = coeff_cos / norm
     # At Nyquist period=2, sin(pi*t) == 0 identically; emit exact unit-amplitude cosine.
-    is_nyquist = chosen_p == 2.0
+    is_nyquist = chosen_p == 2
     nyq_sign = torch.where(coeff_cos >= 0.0, torch.ones_like(coeff_cos), -torch.ones_like(coeff_cos))
     coeff_sin = torch.where(is_nyquist, torch.zeros_like(coeff_sin), coeff_sin)
     coeff_cos = torch.where(is_nyquist, nyq_sign, coeff_cos)
 
-    t = torch.arange(total_len, device=device, dtype=torch.float32)[None, None, :]  # [1, 1, T]
-    angle = (2.0 * math.pi) * t / chosen_p[:, :, None]  # [B, C, T]
+    # Exact integer modulo + fp64 phase division prevents fp32 phase collapse at large t.
+    t_int = torch.arange(total_len, device=device, dtype=torch.int64)[None, None, :]  # [1, 1, T]
+    phase_int = torch.remainder(t_int, chosen_p[:, :, None])  # [B, C, T] int64
+    angle = (
+        (2.0 * math.pi)
+        * phase_int.to(dtype=torch.float64)
+        / chosen_p.to(dtype=torch.float64)[:, :, None]
+    ).to(dtype=torch.float32)  # [B, C, T]
     signal = coeff_sin[:, :, None] * torch.sin(angle) + coeff_cos[:, :, None] * torch.cos(angle)
-    return signal, chosen_p.to(dtype=torch.int64)
+    return signal, chosen_p
 
 
 def _generate_drivers_by_family_ids(
@@ -691,8 +697,8 @@ def _causal_shift_const(signal: torch.Tensor, lag: int) -> torch.Tensor:
 
 
 def _intervention_preserves_binary(spec: InterventionSpec) -> bool:
-    """Return True only when ``spec`` is guaranteed to preserve ``{0, 1}`` support."""
-    if spec.mode in ("zero", "permute_batch"):
+    """Return True only when ``spec`` preserves ``{0, 1}`` support without inspecting future values."""
+    if spec.mode == "zero":
         return True
     if spec.mode == "constant":
         return spec.value in (0.0, 1.0)
@@ -700,13 +706,37 @@ def _intervention_preserves_binary(spec: InterventionSpec) -> bool:
         return spec.value == 0.0
     if spec.mode == "scale":
         return spec.value in (0.0, 1.0)
-    # mode == "replace_tensor"
-    rep = spec.replacement
-    if rep is None:
+    if spec.mode == "permute_batch":
+        # Handled per destination row using donor's is_binary flag.
         return False
-    if rep.dtype == torch.bool:
-        return True
-    return bool(torch.all((rep == 0.0) | (rep == 1.0)).item())
+    # mode == "replace_tensor": never inspect floating-point replacement values across time/batch.
+    rep = spec.replacement
+    return rep is not None and rep.dtype == torch.bool
+
+
+def _update_is_binary_after_intervention(
+    is_binary: torch.Tensor,
+    spec: InterventionSpec,
+    *,
+    channel_mask: torch.Tensor,
+    batch_perm: torch.Tensor | None,
+) -> torch.Tensor:
+    """Update ``is_binary [B, C]`` safely without leaking future/cross-row replacement values."""
+    ch = spec.target_channel
+    ch_valid = channel_mask[:, ch]  # [B]
+    if spec.mode == "permute_batch":
+        assert batch_perm is not None
+        donor_bin = is_binary.index_select(0, batch_perm)[:, ch]  # [B]
+        full_window = spec.t_start is None and spec.t_end is None
+        next_col = donor_bin if full_window else (is_binary[:, ch] & donor_bin)
+        out = is_binary.clone()
+        out[:, ch] = torch.where(ch_valid, next_col, is_binary[:, ch])
+        return out
+    if _intervention_preserves_binary(spec):
+        return is_binary
+    out = is_binary.clone()
+    out[:, ch] = torch.where(ch_valid, torch.zeros_like(is_binary[:, ch]), is_binary[:, ch])
+    return out
 
 
 class CovariateDriversNode(ProcessNode):
@@ -1199,6 +1229,10 @@ class LinkedDriversNode(ProcessNode):
             device=device,
         )
 
+        # Confounded proxies and consequences are never exact future forecasts.
+        for role_idx in (*self.proxy_indices, *self.consequence_indices):
+            exact_mask[:, role_idx] = False
+
         # Availability mask: matched between genuine_driver & paired decoy; HARD BAN on consequence.
         if self.known_future_override is not None:
             known_future = torch.tensor(
@@ -1211,7 +1245,17 @@ class LinkedDriversNode(ProcessNode):
             )  # [B, C_cov]
             if "calendar" in self.families:
                 cal_idx = self.families.index("calendar")
-                known_future = known_future | (ids == cal_idx)
+                # Force known_future=True ONLY for raw unmodified calendar roles (never proxy/consequence/intermediate).
+                raw_cal_allowed = torch.tensor(
+                    [
+                        (role == "genuine_driver" and c_idx not in intermediate_set)
+                        or role == "independent_decoy"
+                        for c_idx, role in enumerate(self.roles)
+                    ],
+                    dtype=torch.bool,
+                    device=device,
+                )  # [C_cov]
+                known_future = known_future | ((ids == cal_idx) & raw_cal_allowed[None, :])
         for conseq_idx in self.consequence_indices:
             known_future[:, conseq_idx] = False
 
@@ -1402,7 +1446,18 @@ class LinkedDriversNode(ProcessNode):
                     -torch.ones((1,), device=device),
                     torch.ones((1,), device=device),
                 )
-                conseq_weights = (conseq_sign * conseq_mag) / math.sqrt(float(num_tgt))  # [B, n_c, C_tgt]
+                if self.target_contract_key is not None and self.target_contract_key in state.data:
+                    tgt_ch_mask = state.data[self.target_contract_key].channel_mask  # [B, C_tgt]
+                    active_tgt_count = tgt_ch_mask.sum(dim=1).clamp(min=1).to(dtype=torch.float32)  # [B]
+                    tgt_valid_w = tgt_ch_mask[:, None, :].to(dtype=conseq_mag.dtype)
+                else:
+                    active_tgt_count = torch.full(
+                        (batch_size,), float(num_tgt), device=device, dtype=torch.float32
+                    )
+                    tgt_valid_w = 1.0
+                conseq_weights = (
+                    (conseq_sign * conseq_mag) / active_tgt_count[:, None, None].sqrt()
+                ) * tgt_valid_w  # [B, n_c, C_tgt]
                 shifted_tgt = _shift_causal_per_pair(
                     tgt_tensor, conseq_lags, self.consequence_lag_range[1]
                 )  # [B, n_c, C_tgt, T]
@@ -1576,20 +1631,40 @@ def _compute_prefix_driver_stats(
     return thresh, std
 
 
+_UPSTREAM_TARGET_COUPLING_KEYS: tuple[str, ...] = (
+    "causal_dag",
+    "functional_coupling",
+    "linear_coupling",
+    "regime_coupling",
+    "cointegration",
+    "cointegration_root",
+)
+
+
+def _upstream_target_coupling_keys(meta: dict[str, Any]) -> list[str]:
+    found: list[str] = []
+
+    def _visit(node_meta: dict[str, Any]) -> None:
+        for key in _UPSTREAM_TARGET_COUPLING_KEYS:
+            if key in node_meta and key not in found:
+                found.append(key)
+        packed = node_meta.get("packed_mixtures")
+        if isinstance(packed, dict):
+            for entry in packed.values():
+                if not isinstance(entry, dict):
+                    continue
+                fam_meta = entry.get("family_meta")
+                if isinstance(fam_meta, dict):
+                    for payload in fam_meta.values():
+                        if isinstance(payload, dict):
+                            _visit(payload)
+
+    _visit(meta)
+    return found
+
+
 def _has_upstream_scm_dag(meta: dict[str, Any]) -> bool:
-    if "causal_dag" in meta:
-        return True
-    packed = meta.get("packed_mixtures")
-    if isinstance(packed, dict):
-        for entry in packed.values():
-            if not isinstance(entry, dict):
-                continue
-            fam_meta = entry.get("family_meta")
-            if isinstance(fam_meta, dict):
-                for payload in fam_meta.values():
-                    if isinstance(payload, dict) and "causal_dag" in payload:
-                        return True
-    return False
+    return bool(_upstream_target_coupling_keys(meta))
 
 
 def _evaluate_covariate_targets_vectorized(
@@ -1730,13 +1805,16 @@ def _evaluate_covariate_targets_vectorized(
 
     if "pairwise_gate" in modes:
         m_idx = modes.index("pairwise_gate")
-        pair_active_3d = active & (mode_ids == m_idx)  # [B, C_tgt, G]
-        p_valid = g_valid[:, partner_positions]  # [B, G]
-        pair_active_3d = pair_active_3d & p_valid[:, None, :]  # [B, C_tgt, G]
+        is_pair_mode = mode_ids == m_idx  # [B, C_tgt, G]
+        p_valid = torch.gather(g_valid, dim=1, index=partner_positions)  # [B, G]
+        g_ids = torch.arange(num_genuine, device=device, dtype=torch.int64)[None, :]  # [1, G]
+        not_self = partner_positions != g_ids  # [B, G]
+        pair_active_3d = active & is_pair_mode & p_valid[:, None, :] & not_self[:, None, :]  # [B, C_tgt, G]
         sel = pair_active_3d[:, :, :, None]
 
-        # Record partner positions as effective causal edges too.
-        partner_exp = partner_positions[None, None, :].expand(batch_size, num_targets, num_genuine)
+        # Exclude unexecuted pairwise_gate edges, then union in active partner edges.
+        effective_edge_mask = torch.where(is_pair_mode, pair_active_3d, effective_edge_mask)
+        partner_exp = partner_positions[:, None, :].expand(batch_size, num_targets, num_genuine)
         effective_edge_mask = effective_edge_mask | torch.zeros_like(effective_edge_mask).scatter_(
             dim=2, index=partner_exp, src=pair_active_3d
         )
@@ -1748,10 +1826,11 @@ def _evaluate_covariate_targets_vectorized(
         )
         gate_a = torch.where(eff_valid, gate_a_raw, torch.zeros_like(gate_a_raw))
 
-        p_drivers = g_drivers[:, partner_positions, :]  # [B, G, T]
-        p_bin = g_bin[:, partner_positions]  # [B, G]
-        p_thresh = g_thresh[:, partner_positions]  # [B, G]
-        p_std = g_std[:, partner_positions]  # [B, G]
+        p_idx_3d = partner_positions[:, :, None].expand(batch_size, num_genuine, total_len)  # [B, G, T]
+        p_drivers = torch.gather(g_drivers, dim=1, index=p_idx_3d)  # [B, G, T]
+        p_bin = torch.gather(g_bin, dim=1, index=partner_positions)  # [B, G]
+        p_thresh = torch.gather(g_thresh, dim=1, index=partner_positions)  # [B, G]
+        p_std = torch.gather(g_std, dim=1, index=partner_positions)  # [B, G]
         p_padded = F.pad(p_drivers, (max_lag, 0))  # [B, G, T + max_lag]
         p_exp = p_padded[:, None, :, :].expand(batch_size, num_targets, num_genuine, total_len + max_lag)
         eff_p = torch.gather(p_exp, dim=-1, index=lag_idx)  # [B, C_tgt, G, T]
@@ -2019,12 +2098,23 @@ class CovariateEffectsNode(ProcessNode):
                 < self.edge_prob
             )  # [B, C_tgt, n_gen]
             if self.ensure_genuine_connected:
-                forced_tgt = torch.randint(
-                    0, num_targets, (batch_size, num_genuine), generator=rng, device=device
-                )  # [B, n_gen]
-                forced_mask = F.one_hot(forced_tgt, num_classes=num_targets).permute(0, 2, 1).to(
-                    dtype=torch.bool
-                )  # [B, C_tgt, n_gen]
+                tgt_valid_f = tgt_contract.channel_mask  # [B, C_tgt]
+                tgt_has_active = tgt_valid_f.any(dim=1, keepdim=True)  # [B, 1]
+                tgt_scores = torch.rand(
+                    (batch_size, num_targets, num_genuine), generator=rng, device=device
+                )  # [B, C_tgt, G]
+                masked_tgt_scores = torch.where(
+                    tgt_valid_f[:, :, None],
+                    tgt_scores,
+                    torch.full_like(tgt_scores, -1.0),
+                )  # [B, C_tgt, G]
+                forced_tgt = masked_tgt_scores.argmax(dim=1)  # [B, G]
+                forced_mask = (
+                    F.one_hot(forced_tgt, num_classes=num_targets)
+                    .permute(0, 2, 1)
+                    .to(dtype=torch.bool)
+                    & tgt_has_active[:, :, None]
+                )  # [B, C_tgt, G]
                 edge_mask = edge_mask | forced_mask
             edge_mask = (
                 edge_mask
@@ -2032,7 +2122,16 @@ class CovariateEffectsNode(ProcessNode):
                 & cov_contract.channel_mask[:, None, genuine_indices]
             )
 
-            mode_ids = torch.randint(
+            has_pairwise = "pairwise_gate" in self.modes
+            non_pair_indices = [i for i, m in enumerate(self.modes) if m != "pairwise_gate"]
+            active_gen_counts = cov_contract.channel_mask[:, genuine_indices].sum(dim=1)  # [B]
+            if has_pairwise and not non_pair_indices:
+                if num_genuine < 2 or bool((active_gen_counts < 2).any().item()):
+                    raise ValueError(
+                        "CovariateEffectsNode(modes=('pairwise_gate',)) requires at least "
+                        "2 active genuine_driver channels per row."
+                    )
+            raw_mode_ids = torch.randint(
                 0,
                 len(self.modes),
                 (batch_size, num_targets, num_genuine),
@@ -2040,6 +2139,26 @@ class CovariateEffectsNode(ProcessNode):
                 device=device,
                 dtype=torch.int64,
             )  # [B, C_tgt, n_gen]
+            if has_pairwise and non_pair_indices:
+                non_pair_table = torch.tensor(
+                    non_pair_indices, device=device, dtype=torch.int64
+                )  # [M_alt]
+                alt_pick = torch.randint(
+                    0,
+                    len(non_pair_indices),
+                    (batch_size, num_targets, num_genuine),
+                    generator=rng,
+                    device=device,
+                    dtype=torch.int64,
+                )  # [B, C_tgt, n_gen]
+                alt_mode_ids = non_pair_table[alt_pick]  # [B, C_tgt, n_gen]
+                mode_ids = torch.where(
+                    (active_gen_counts < 2)[:, None, None],
+                    alt_mode_ids,
+                    raw_mode_ids,
+                )  # [B, C_tgt, n_gen]
+            else:
+                mode_ids = raw_mode_ids
             w_mag = sample_uniform_range(
                 self.weight_range, (batch_size, num_targets, num_genuine), rng=rng, device=device
             )
@@ -2088,13 +2207,23 @@ class CovariateEffectsNode(ProcessNode):
             rebound_frac = sample_uniform_range(
                 self.rebound_frac_range, (batch_size, num_targets, num_genuine), rng=rng, device=device
             )
-            partner_pos_list = [
-                (g_pos + 1) % num_genuine if num_genuine >= 2 else g_pos
-                for g_pos in range(num_genuine)
-            ]
-            partner_positions = torch.tensor(partner_pos_list, device=device, dtype=torch.int64)  # [G]
+            gen_valid = cov_contract.channel_mask[:, genuine_indices]  # [B, G]
+            g_arange = torch.arange(num_genuine, device=device, dtype=torch.int64)[None, :].expand(
+                batch_size, num_genuine
+            )  # [B, G]
+            sort_key = torch.where(gen_valid, g_arange, g_arange + num_genuine)  # [B, G]
+            active_order = torch.argsort(sort_key, dim=1)  # [B, G]
+            pos_in_active = torch.empty_like(active_order)  # [B, G]
+            pos_in_active.scatter_(dim=1, index=active_order, src=g_arange)
+            next_pos = (pos_in_active + 1) % active_gen_counts.clamp(min=1)[:, None]  # [B, G]
+            cyclic_partner = torch.gather(active_order, dim=1, index=next_pos)  # [B, G]
+            partner_positions = torch.where(
+                gen_valid & (active_gen_counts >= 2)[:, None],
+                cyclic_partner,
+                g_arange,
+            )  # [B, G]
             partner_indices = {
-                genuine_indices[g_pos]: genuine_indices[partner_pos_list[g_pos]]
+                genuine_indices[g_pos]: genuine_indices[int(partner_positions[0, g_pos].item())]
                 for g_pos in range(num_genuine)
             }
         else:
@@ -2107,7 +2236,7 @@ class CovariateEffectsNode(ProcessNode):
             closure_alpha = torch.zeros((batch_size, num_targets, 0), dtype=torch.float32, device=device)
             rebound_rho = torch.zeros((batch_size, num_targets, 0), dtype=torch.float32, device=device)
             rebound_frac = torch.zeros((batch_size, num_targets, 0), dtype=torch.float32, device=device)
-            partner_positions = torch.zeros((0,), dtype=torch.int64, device=device)
+            partner_positions = torch.zeros((batch_size, 0), dtype=torch.int64, device=device)
             partner_indices = {}
 
         if conseq_indices and conseq_base is not None and (conseq_lags is None or conseq_weights is None):
@@ -2128,7 +2257,10 @@ class CovariateEffectsNode(ProcessNode):
                 -torch.ones((1,), device=device),
                 torch.ones((1,), device=device),
             )
-            conseq_weights = (c_sign * c_mag) / math.sqrt(float(num_targets))
+            active_tgt_count = tgt_contract.channel_mask.sum(dim=1).clamp(min=1).to(
+                dtype=torch.float32
+            )  # [B]
+            conseq_weights = (c_sign * c_mag) / active_tgt_count[:, None, None].sqrt()
 
         # Step 0: Freeze factual prefix-H / analytical statistics (ZERO whole-window stats, ZERO drift under do()).
         drv_thresh, drv_std = _compute_prefix_driver_stats(
@@ -2166,10 +2298,13 @@ class CovariateEffectsNode(ProcessNode):
                 "InterventionSpec(mode='permute_batch') cannot execute inside a "
                 "PackedMixtureNode sub-batch."
             )
-        if tgt_specs and _has_upstream_scm_dag(state.meta):
+        upstream_couplings = _upstream_target_coupling_keys(state.meta) if tgt_specs else []
+        if tgt_specs and upstream_couplings:
             raise ValueError(
                 "Target-channel do(target) intervention is not supported downstream of "
-                "CausalLaggedSCMNode because target-target edges already executed upstream. "
+                f"upstream target-target coupling ({upstream_couplings}, e.g. "
+                "CausalLaggedSCMNode, FunctionalCouplingNode, LinearFactorCouplingNode, "
+                "or RegimeCouplingNode) because target-target edges already executed upstream. "
                 "Use with_coupling=False (or an uncoupled target root) for do(target), "
                 "or intervene on covariate channels."
             )
@@ -2199,8 +2334,12 @@ class CovariateEffectsNode(ProcessNode):
                     channel_mask=cov_contract.channel_mask,
                     batch_perm=batch_perm,
                 )
-                if not _intervention_preserves_binary(spec):
-                    cov_is_binary_out[:, spec.target_channel] = False
+                cov_is_binary_out = _update_is_binary_after_intervention(
+                    cov_is_binary_out,
+                    spec,
+                    channel_mask=cov_contract.channel_mask,
+                    batch_perm=batch_perm,
+                )
 
         # Step 2: Recompute intermediate genuine_driver ONLY if a parent indirect_cause or dst itself was intervened.
         if indirect_specs and intervened_cov_channels:
@@ -2228,8 +2367,12 @@ class CovariateEffectsNode(ProcessNode):
                             channel_mask=cov_contract.channel_mask,
                             batch_perm=batch_perm,
                         )
-                        if not _intervention_preserves_binary(spec):
-                            cov_is_binary_out[:, dst_idx] = False
+                        cov_is_binary_out = _update_is_binary_after_intervention(
+                            cov_is_binary_out,
+                            spec,
+                            channel_mask=cov_contract.channel_mask,
+                            batch_perm=batch_perm,
+                        )
 
         # Step 3: Vectorized target evaluation using FROZEN factual stats, then do(target).
         targets_out, affected_tgt, effective_edge_mask = _evaluate_covariate_targets_vectorized(
@@ -2268,8 +2411,12 @@ class CovariateEffectsNode(ProcessNode):
                 channel_mask=tgt_contract.channel_mask,
                 batch_perm=batch_perm,
             )
-            if not _intervention_preserves_binary(spec):
-                tgt_is_binary_out[:, spec.target_channel] = False
+            tgt_is_binary_out = _update_is_binary_after_intervention(
+                tgt_is_binary_out,
+                spec,
+                channel_mask=tgt_contract.channel_mask,
+                batch_perm=batch_perm,
+            )
 
         # Step 4: Recompute consequence channels strictly causally from updated targets_out, then do(consequence).
         if conseq_indices and conseq_base is not None and conseq_lags is not None and conseq_weights is not None:
@@ -2293,8 +2440,12 @@ class CovariateEffectsNode(ProcessNode):
                         channel_mask=cov_contract.channel_mask,
                         batch_perm=batch_perm,
                     )
-                    if not _intervention_preserves_binary(spec):
-                        cov_is_binary_out[:, spec.target_channel] = False
+                    cov_is_binary_out = _update_is_binary_after_intervention(
+                        cov_is_binary_out,
+                        spec,
+                        channel_mask=cov_contract.channel_mask,
+                        batch_perm=batch_perm,
+                    )
 
         # Combine [targets, covariates] tensor and ChannelContract.
         out_x = torch.cat([targets_out, cov_work], dim=1)  # [B, C_tgt + C_cov, H + L]
@@ -2406,8 +2557,9 @@ class CovariateForecastNode(ProcessNode):
     where ``e[t]`` is a lead-growing AR(1) error generated via
     ``blelloch_affine_scan`` starting at ``e[origin - 1] = 0``. Pre-origin
     history (``t < origin``), target channels, declared ``is_binary=True``
-    channels, and optional exact families (``schedule``, ``price``, ``setpoint``)
-    remain bit-identically untouched.
+    channels, and optional exact families (``schedule``, ``price``, ``setpoint``, ``calendar``)
+    remain bit-identically untouched (excluding ``confounded_proxy``, ``consequence``,
+    indirectly modified intermediates, and decoys paired with modified intermediates).
     """
 
     def __init__(
@@ -2484,23 +2636,38 @@ class CovariateForecastNode(ProcessNode):
                 fam_names = list(drv_meta.get("driver_family_names", []))
                 fam_ids = cand_ids
 
+        def _clear_non_raw_roles(mask: torch.Tensor, num_cov: int) -> None:
+            if not isinstance(link_state, dict):
+                return
+            cov_start = channels - num_cov
+            excluded_cols: set[int] = {
+                int(i) for i in link_state.get("proxy_indices", [])
+            }
+            excluded_cols.update(int(i) for i in link_state.get("consequence_indices", []))
+            intermediate_dsts = {
+                int(s["dst"]) for s in link_state.get("indirect_specs", [])
+            }
+            excluded_cols.update(intermediate_dsts)
+            for dec_idx, gen_idx in link_state.get("matched_decoy_pairs", {}).items():
+                if int(gen_idx) in intermediate_dsts:
+                    excluded_cols.add(int(dec_idx))
+            for col_idx in excluded_cols:
+                mask[:, cov_start + col_idx] = False
+
         if isinstance(raw_exact, torch.Tensor) and raw_exact.shape == (batch_size, channels):
-            # When using default EXACT_FORECAST_FAMILIES, raw_exact already excludes modified intermediates.
+            # When using default EXACT_FORECAST_FAMILIES, raw_exact already excludes non-raw roles.
             if self.keep_exact_families == EXACT_FORECAST_FAMILIES or fam_ids is None:
-                return raw_exact
-            cov_exempt = raw_exact[:, channels - fam_ids.shape[1] :].clone()
-            # Recompute custom subset, while never exempting channels whose raw_exact was cleared
-            # (i.e. modified intermediates).
-            custom = torch.zeros((batch_size, fam_ids.shape[1]), dtype=torch.bool, device=device)
+                out_mask = raw_exact.clone()
+                if fam_ids is not None:
+                    _clear_non_raw_roles(out_mask, int(fam_ids.shape[1]))
+                return out_mask
+            num_cov = int(fam_ids.shape[1])
+            custom = torch.zeros((batch_size, num_cov), dtype=torch.bool, device=device)
             for name in self.keep_exact_families:
                 if name in fam_names:
                     custom = custom | (fam_ids == fam_names.index(name))
-            # Allow adding non-EXACT families only if they weren't cleared as intermediates.
-            exempt[:, channels - fam_ids.shape[1] :] = custom
-            if isinstance(link_state, dict) and link_state.get("indirect_specs"):
-                modified_dsts = {int(s["dst"]) for s in link_state["indirect_specs"]}
-                for dst_idx in modified_dsts:
-                    exempt[:, channels - fam_ids.shape[1] + dst_idx] = False
+            exempt[:, channels - num_cov :] = custom
+            _clear_non_raw_roles(exempt, num_cov)
             return exempt
 
         if fam_ids is not None and fam_ids.shape[1] <= channels:
@@ -2509,7 +2676,6 @@ class CovariateForecastNode(ProcessNode):
             for name in self.keep_exact_families:
                 if name in fam_names:
                     cov_exempt = cov_exempt | (fam_ids == fam_names.index(name))
-            # Respect exact_mask if present in drv_meta/link_state when matching defaults.
             src_dict = link_state if isinstance(link_state, dict) else drv_meta
             if (
                 self.keep_exact_families == EXACT_FORECAST_FAMILIES
@@ -2519,6 +2685,7 @@ class CovariateForecastNode(ProcessNode):
             ):
                 cov_exempt = src_dict["exact_mask"]
             exempt[:, channels - num_cov :] = cov_exempt
+            _clear_non_raw_roles(exempt, num_cov)
             return exempt
 
         raise ValueError(
@@ -2611,6 +2778,7 @@ def build_tier1_covariate_pipeline(
     origin_frac_range: tuple[float, float] = (0.35, 0.75),
     enable_lead: bool = True,
     with_coupling: bool = True,
+    active_channels_range: tuple[int, int] | None = None,
     p_future_cut: float = 0.0,
 ) -> Any:
     """Build a complete Phase 2 Tier-1 covariate + causal intervention ``SynthPipeline``.
@@ -2640,6 +2808,7 @@ def build_tier1_covariate_pipeline(
         IdentityCouplingNode,
         LinearFactorCouplingNode,
         RegimeCouplingNode,
+        VariableChannelCountNode,
     )
     from .graph import PackedMixtureNode, ProcessGraph
     from .stochastic import build_tier1_root_mixture
@@ -2654,6 +2823,11 @@ def build_tier1_covariate_pipeline(
             channels=num_targets,
         )
     ]
+    if active_channels_range is not None:
+        min_v, max_v = active_channels_range
+        ops.append(
+            VariableChannelCountNode(min_channels=min_v, max_channels=max_v)
+        )
     if with_coupling and num_targets > 1:
         ops.append(
             PackedMixtureNode(
@@ -2708,4 +2882,138 @@ def build_tier1_covariate_pipeline(
             DenseLatentView(),
             FutureCutoffView(p_future_cut=p_future_cut),
         )
+    return SynthPipeline(process=process, views=views)
+
+
+def build_v21_covariate_pipeline(
+    *,
+    seq_len: int = 256,
+    history_len: int = 128,
+    num_targets: int = 4,
+    roles: Sequence[str] = (
+        "genuine_driver",
+        "genuine_driver",
+        "confounded_proxy",
+        "consequence",
+        "indirect_cause",
+        "independent_decoy",
+    ),
+    driver_families: Sequence[str] = SUPPORTED_DRIVER_FAMILIES,
+    effect_modes: Sequence[str] = SUPPORTED_EFFECT_MODES,
+    origin_frac_range: tuple[float, float] = (0.35, 0.75),
+    enable_lead: bool = True,
+    with_coupling: bool = True,
+    active_channels_range: tuple[int, int] | None = None,
+    permute_channels: bool = True,
+    p_future_cut: float = 0.0,
+) -> Any:
+    """Build the Aionoscope v2.1 covariate ``SynthPipeline`` preset.
+
+    Uses 6 covariates by default (2 ``genuine_driver`` channels so direct binary
+    drivers work alongside ``indirect_cause``), variable active target width,
+    updated Phase 5 couplings (shared-source ``FunctionalCouplingNode`` and
+    root-preserving ``CointegrationCouplingNode``), and optional shared
+    ``VariatePermutationView`` across ``clean`` and ``cutoff`` views.
+    """
+    from ..core.pipeline import SynthPipeline
+    from ..views.artifacts import FutureCutoffView, VariatePermutationView
+    from ..views.base import ViewChain
+    from ..views.dense import DenseLatentView
+    from .coupling import (
+        CausalLaggedSCMNode,
+        CointegrationCouplingNode,
+        FunctionalCouplingNode,
+        HistoryCropNode,
+        IdentityCouplingNode,
+        LinearFactorCouplingNode,
+        RegimeCouplingNode,
+        VariableChannelCountNode,
+    )
+    from .graph import PackedMixtureNode, ProcessGraph
+    from .stochastic import build_tier1_root_mixture
+
+    if p_future_cut < 0.0 or p_future_cut > 1.0:
+        raise ValueError(f"p_future_cut must lie in [0, 1], got {p_future_cut}.")
+
+    eff_active_range = (
+        active_channels_range if active_channels_range is not None else (1, num_targets)
+    )
+    ops: list[Any] = [
+        build_tier1_root_mixture(
+            seq_len=seq_len,
+            history_len=history_len,
+            channels=num_targets,
+        ),
+        VariableChannelCountNode(
+            min_channels=eff_active_range[0],
+            max_channels=eff_active_range[1],
+        ),
+    ]
+    if with_coupling and num_targets > 1:
+        ops.append(
+            PackedMixtureNode(
+                families={
+                    "identity": IdentityCouplingNode(),
+                    "linear": LinearFactorCouplingNode(mode="power_law"),
+                    "functional": FunctionalCouplingNode(max_lag=4, history_len=history_len),
+                    "scm": CausalLaggedSCMNode(
+                        history_len=history_len, num_hops=2, min_lag=1, max_lag=8
+                    ),
+                    "coint": CointegrationCouplingNode(
+                        preserve_residuals=True, history_len=history_len
+                    ),
+                    "regime": RegimeCouplingNode(lag=2),
+                },
+                output_keys={"latent", "channel_contract"},
+                family_key="coupling_family_id",
+                history_len=history_len,
+            )
+        )
+    ops.extend(
+        [
+            LinkedDriversNode(
+                seq_len=seq_len,
+                history_len=history_len,
+                roles=roles,
+                families=driver_families,
+                origin_frac_range=origin_frac_range,
+            ),
+            CovariateEffectsNode(
+                history_len=history_len,
+                modes=effect_modes,
+                enable_lead=enable_lead,
+            ),
+            HistoryCropNode(history_len=history_len),
+            CovariateForecastNode(),
+        ]
+    )
+    process = ProcessGraph(
+        name="V21CovariateProcess",
+        outputs={"latent", "channel_contract"},
+        base_meta={
+            "seq_len": seq_len,
+            "history_len": history_len,
+            "num_targets": num_targets,
+            "num_covariates": len(roles),
+            "active_channels_range": list(eff_active_range),
+            "permute_channels": bool(permute_channels),
+        },
+        graph=ops,
+    )
+    if permute_channels:
+        clean_view: Any = ViewChain(
+            DenseLatentView(),
+            VariatePermutationView(share_across_views=True),
+        )
+    else:
+        clean_view = DenseLatentView()
+    views: dict[str, Any] = {"clean": clean_view}
+    if p_future_cut > 0.0:
+        cutoff_steps: list[Any] = [
+            DenseLatentView(),
+            FutureCutoffView(p_future_cut=p_future_cut),
+        ]
+        if permute_channels:
+            cutoff_steps.append(VariatePermutationView(share_across_views=True))
+        views["cutoff"] = ViewChain(*cutoff_steps)
     return SynthPipeline(process=process, views=views)

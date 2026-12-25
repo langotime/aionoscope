@@ -716,3 +716,338 @@ def test_review_regressions_flat_prefix_indirect_causality_decoy_matching_and_de
         history_len=32, modes=("additive_shift",), enable_lead=True, lead_prob=1.0, max_lead=1
     )(st_lead, rng=torch.Generator().manual_seed(1))
     assert float(st_lead.data["latent"][0, 0, -1].item()) == 0.0
+
+
+def test_variable_width_forced_target_connectivity_and_hybrid_placement() -> None:
+    from aiono import VariableChannelCountNode, build_hybrid_multivariate_pipeline
+
+    device = torch.device("cpu")
+    # 1. With only targets [2, 4] active out of 5, ensure_genuine_connected ALWAYS hits active targets.
+    batch_size, num_tgt, total_len, history_len = 64, 5, 96, 32
+    tgt_mask = torch.zeros((batch_size, num_tgt), dtype=torch.bool)
+    tgt_mask[:, [2, 4]] = True
+    tgt_c = ChannelContract.default_univariate(batch_size, num_tgt, total_len, device).replace(
+        channel_mask=tgt_mask,
+        target_mask=tgt_mask.clone(),
+        origin=torch.full((batch_size,), 64, dtype=torch.int64),
+        future_cutoff=torch.full((batch_size, num_tgt), 64, dtype=torch.int64),
+    )
+    st = ProcessState(
+        batch_size=batch_size,
+        device=device,
+        data={"latent": torch.randn(batch_size, num_tgt, total_len), "channel_contract": tgt_c},
+        y={},
+        meta={},
+    )
+    LinkedDriversNode(
+        seq_len=64,
+        history_len=history_len,
+        roles=("genuine_driver", "consequence"),
+        families=("gauss",),
+        channel_families=("gauss", "gauss"),
+        origin_frac_range=(0.5, 0.5),
+    )(st, rng=torch.Generator().manual_seed(11))
+    conseq_w = st.data["_covariate_link_state"]["consequence_weights"]  # [B, 1, 5]
+    # Active target count is 2 -> inactive targets zeroed and active scale uses sqrt(2), not sqrt(5).
+    assert torch.all(conseq_w[:, :, [0, 1, 3]] == 0.0)
+    assert float(conseq_w[:, :, [2, 4]].abs().max().item()) <= (1.0 / (2.0 ** 0.5)) + 1e-5
+    assert float(conseq_w[:, :, [2, 4]].abs().min().item()) >= (0.5 / (2.0 ** 0.5)) - 1e-5
+
+    CovariateEffectsNode(
+        history_len=history_len,
+        edge_prob=1e-6,
+        ensure_genuine_connected=True,
+    )(st, rng=torch.Generator().manual_seed(12))
+    edge_mask = st.meta["covariate_effects"]["edge_mask"]  # [B, 5, 1]
+    assert bool(edge_mask[:, [2, 4], 0].any(dim=1).all().item())
+    assert not bool(edge_mask[:, [0, 1, 3], 0].any().item())
+
+    # 2. Hybrid pipeline places VariableChannelCountNode ONCE after online/offline routing and before coupling.
+    hybrid_pipe = build_hybrid_multivariate_pipeline(
+        seq_len=64,
+        history_len=32,
+        channels=4,
+        online_weight=1.0,
+        offline_weight=0.0,
+        active_channels_range=(2, 3),
+        with_coupling=True,
+    )
+    node_types = [type(op) for op in hybrid_pipe.process.graph.ops]
+    assert node_types.count(VariableChannelCountNode) == 1
+    assert node_types.index(VariableChannelCountNode) == 1
+    obs = hybrid_pipe(batch_size=16, device=device, batch_seed=123)["clean"]
+    assert obs.contract is not None
+    active = obs.contract.channel_mask.sum(dim=1)
+    assert bool(((active >= 2) & (active <= 3)).all().item())
+
+
+def test_variate_permutation_view_roles_shuffle_and_v21_preset() -> None:
+    from aiono import (
+        COVARIATE_ROLE_TO_ID,
+        InterventionSpec,
+        VariatePermutationView,
+        build_v21_covariate_pipeline,
+    )
+
+    device = torch.device("cpu")
+    pipe = build_v21_covariate_pipeline(
+        seq_len=64,
+        history_len=32,
+        num_targets=4,
+        active_channels_range=(2, 4),
+        permute_channels=True,
+        p_future_cut=0.8,
+        origin_frac_range=(0.5, 0.5),
+    )
+    fact_batch = pipe(batch_size=64, device=device, batch_seed=2026)
+    clean_obs = fact_batch["clean"]
+    cut_obs = fact_batch["cutoff"]
+    clean_vm = clean_obs.view_meta("VariatePermutationView")
+    cut_vm = cut_obs.view_meta("VariatePermutationView")
+
+    # 1. clean and cutoff share the exact same permutation per batch, while different seeds differ.
+    torch.testing.assert_close(clean_vm["perm"], cut_vm["perm"], rtol=0, atol=0)
+    other_batch = pipe(batch_size=64, device=device, batch_seed=2027)
+    assert not torch.equal(
+        clean_vm["perm"], other_batch["clean"].view_meta("VariatePermutationView")["perm"]
+    )
+
+    # 2. y emits permuted channel_roles with -1 sentinel for targets/inactive, drops covariate_roles.
+    assert "channel_roles" in clean_obs.y
+    assert "covariate_roles" not in clean_obs.y
+    assert clean_obs.y["channel_roles"].shape == clean_obs.x.shape[:2]
+    assert clean_obs.meta["process"]["channel_coordinates"] == "canonical"
+    assert clean_vm["channel_coordinates"] == "permuted"
+
+    # 3. Role-from-index stays near empirical prevalence (no fixed slot leakage).
+    roles = clean_obs.y["channel_roles"]
+    c_total = roles.shape[1]
+    gen_id = COVARIATE_ROLE_TO_ID["genuine_driver"]
+    base_rate = float((roles == gen_id).float().mean().item())
+    per_idx_rates = [(roles[:, idx] == gen_id).float().mean().item() for idx in range(c_total)]
+    assert max(abs(r - base_rate) for r in per_idx_rates) < 0.16
+
+    # 4. Counterfactual replay under shared permutation changes only permuted descendants.
+    cf_obs = pipe(
+        batch_size=64,
+        device=device,
+        batch_seed=2026,
+        interventions=(InterventionSpec(target_channel=9, mode="constant", value=12.0),),  # canonical decoy=4+5
+    )["clean"]
+    torch.testing.assert_close(
+        cf_obs.view_meta("VariatePermutationView")["perm"], clean_vm["perm"], rtol=0, atol=0
+    )
+    inv_perm = clean_vm["inv_perm"]  # [B, C]
+    inv_3d = inv_perm[:, :, None].expand_as(clean_obs.x)
+    fact_canon = torch.gather(clean_obs.x, dim=1, index=inv_3d)
+    cf_canon = torch.gather(cf_obs.x, dim=1, index=inv_3d)
+    torch.testing.assert_close(cf_canon[:, :4, :], fact_canon[:, :4, :], rtol=0.0, atol=0.0)
+    assert float((cf_canon[:, 9, :] - fact_canon[:, 9, :]).abs().max().item()) > 0.0
+
+    # 5. shuffle_covariates_matched un-permutes -> shuffles in canonical order -> re-permutes.
+    shuf = shuffle_covariates_matched(
+        clean_obs, rng=torch.Generator().manual_seed(7), mode="covariates_only_stratified"
+    )
+    assert shuf.meta["control"]["unpermuted_for_shuffle"] is True
+    assert shuf.contract is not None and clean_obs.contract is not None
+    tgt_positions = clean_obs.contract.target_mask
+    assert torch.equal(shuf.x[tgt_positions], clean_obs.x[tgt_positions])
+    # Stacked VariatePermutationView fails fast in shuffle_covariates_matched.
+    double_perm = VariatePermutationView()(clean_obs, rng=torch.Generator().manual_seed(1))
+    with pytest.raises(ValueError, match="multiple stacked"):
+        shuffle_covariates_matched(
+            double_perm, rng=torch.Generator().manual_seed(2), mode="per_channel_independent"
+        )
+
+
+def test_calendar_proxy_nonexact_and_pairwise_gate_single_driver() -> None:
+    # 1. Raw calendar genuine_driver & independent_decoy get known_future=True & exact_mask=True;
+    #    calendar confounded_proxy & consequence get known_future NOT forced True & exact_mask=False!
+    st = ProcessState(
+        batch_size=32,
+        device=torch.device("cpu"),
+        data={"latent": torch.randn(32, 1, 96)},
+        y={},
+        meta={},
+    )
+    LinkedDriversNode(
+        seq_len=64,
+        history_len=32,
+        roles=("genuine_driver", "confounded_proxy", "consequence", "independent_decoy"),
+        families=("calendar",),
+        channel_families=("calendar", "calendar", "calendar", "calendar"),
+        known_future_prob=0.0,
+        origin_frac_range=(0.5, 0.5),
+    )(st, rng=torch.Generator().manual_seed(17))
+    cov_c = st.data["covariate_contract"]
+    exact_m = st.data["_covariate_link_state"]["exact_mask"]
+    assert bool(cov_c.known_future_mask[:, 0].all().item())
+    assert bool(cov_c.known_future_mask[:, 3].all().item())
+    assert not bool(cov_c.known_future_mask[:, 1].any().item())
+    assert not bool(cov_c.known_future_mask[:, 2].any().item())
+    assert bool(exact_m[:, 0].all().item())
+    assert bool(exact_m[:, 3].all().item())
+    assert not bool(exact_m[:, 1].any().item())
+    assert not bool(exact_m[:, 2].any().item())
+
+    # Even with known_future_override=(True, True, False, True) AND custom keep_exact_families=("calendar",),
+    # confounded_proxy STILL receives forecast error (never exempt!).
+    st_override = ProcessState(
+        batch_size=16,
+        device=torch.device("cpu"),
+        data={"latent": torch.randn(16, 1, 96)},
+        y={},
+        meta={},
+    )
+    LinkedDriversNode(
+        seq_len=64,
+        history_len=32,
+        roles=("genuine_driver", "confounded_proxy", "consequence", "independent_decoy"),
+        families=("calendar",),
+        channel_families=("calendar", "calendar", "calendar", "calendar"),
+        known_future_override=(True, True, False, True),
+        origin_frac_range=(0.5, 0.5),
+    )(st_override, rng=torch.Generator().manual_seed(21))
+    CovariateEffectsNode(history_len=32)(st_override, rng=torch.Generator().manual_seed(22))
+    HistoryCropNode(history_len=32)(st_override, rng=torch.Generator().manual_seed(23))
+    before = st_override.data["latent"].clone()
+    CovariateForecastNode(
+        keep_exact_families=("calendar",),
+        sigma_base_range=(0.5, 0.5),
+        gain_range=(1.0, 1.0),
+        offset_range=(0.0, 0.0),
+    )(st_override, rng=torch.Generator().manual_seed(24))
+    after = st_override.data["latent"]
+    # Raw calendar genuine_driver (idx 1) and decoy (idx 4) stay bit-exact; proxy (idx 2) gets noise!
+    torch.testing.assert_close(after[:, [1, 4], 32:], before[:, [1, 4], 32:], rtol=0.0, atol=0.0)
+    assert float((after[:, 2, 32:] - before[:, 2, 32:]).abs().max().item()) > 0.1
+
+    # 2. pairwise_gate with num_genuine == 1 samples from original non-pairwise_gate indices.
+    st_pg = ProcessState(
+        batch_size=16,
+        device=torch.device("cpu"),
+        data={"latent": torch.randn(16, 2, 96)},
+        y={},
+        meta={},
+    )
+    LinkedDriversNode(
+        seq_len=64,
+        history_len=32,
+        roles=("genuine_driver", "independent_decoy"),
+        families=("gauss",),
+        channel_families=("gauss", "gauss"),
+    )(st_pg, rng=torch.Generator().manual_seed(31))
+    CovariateEffectsNode(
+        history_len=32,
+        modes=("additive_shift", "pairwise_gate", "rebound"),
+    )(st_pg, rng=torch.Generator().manual_seed(32))
+    m_ids = st_pg.meta["covariate_effects"]["mode_ids"]
+    assert not bool((m_ids == 1).any().item())
+    assert bool(((m_ids == 0) | (m_ids == 2)).all().item())
+
+    # Only pairwise_gate with num_genuine == 1 fails fast.
+    with pytest.raises(ValueError, match="2 active genuine_driver"):
+        CovariateEffectsNode(history_len=32, modes=("pairwise_gate",))(
+            st_pg, rng=torch.Generator().manual_seed(33)
+        )
+
+    # Codex M1 + Claude L4 + Neon M3: decoy paired with modified intermediate stays non-exact under custom keep_exact_families.
+    st_dec = ProcessState(
+        batch_size=16,
+        device=torch.device("cpu"),
+        data={"latent": torch.randn(16, 1, 96)},
+        y={},
+        meta={},
+    )
+    LinkedDriversNode(
+        seq_len=64,
+        history_len=32,
+        roles=("genuine_driver", "indirect_cause", "independent_decoy"),
+        families=("calendar",),
+        channel_families=("calendar", "calendar", "calendar"),
+        known_future_override=(True, True, True),
+        origin_frac_range=(0.5, 0.5),
+    )(st_dec, rng=torch.Generator().manual_seed(41))
+    CovariateEffectsNode(history_len=32)(st_dec, rng=torch.Generator().manual_seed(42))
+    HistoryCropNode(history_len=32)(st_dec, rng=torch.Generator().manual_seed(43))
+    before_dec = st_dec.data["latent"].clone()
+    CovariateForecastNode(
+        keep_exact_families=("calendar",),
+        sigma_base_range=(0.5, 0.5),
+        gain_range=(1.0, 1.0),
+        offset_range=(0.0, 0.0),
+    )(st_dec, rng=torch.Generator().manual_seed(44))
+    after_dec = st_dec.data["latent"]
+    # Both intermediate genuine_driver (1) and paired modified decoy (3) get noise; raw indirect_cause (2) stays exact!
+    assert float((after_dec[:, 1, 32:] - before_dec[:, 1, 32:]).abs().max().item()) > 0.1
+    assert float((after_dec[:, 3, 32:] - before_dec[:, 3, 32:]).abs().max().item()) > 0.1
+    torch.testing.assert_close(after_dec[:, 2, 32:], before_dec[:, 2, 32:], rtol=0.0, atol=0.0)
+
+    # Codex M3: alternating active genuine drivers [True, False, True, False] still execute pairwise_gate cleanly.
+    batch_size = 8
+    origin = torch.full((batch_size,), 64, dtype=torch.int64)
+    tgt_base = torch.zeros((batch_size, 1, 96))
+    cov_sig = torch.ones((batch_size, 4, 96))
+    cov_c = ChannelContract(
+        channel_mask=torch.tensor([[True, False, True, False]] * batch_size, dtype=torch.bool),
+        target_mask=torch.zeros((batch_size, 4), dtype=torch.bool),
+        known_future_mask=torch.zeros((batch_size, 4), dtype=torch.bool),
+        is_binary=torch.zeros((batch_size, 4), dtype=torch.bool),
+        obs_mask=torch.ones((batch_size, 4, 96), dtype=torch.bool),
+        origin=origin,
+        future_cutoff=origin[:, None].expand(batch_size, 4),
+    )
+    st_alt = ProcessState(
+        batch_size=batch_size,
+        device=torch.device("cpu"),
+        data={
+            "latent": tgt_base.clone(),
+            "channel_contract": ChannelContract.default_univariate(batch_size, 1, 96, "cpu").replace(
+                origin=origin, future_cutoff=origin[:, None]
+            ),
+            "covariates": cov_sig,
+            "covariate_contract": cov_c,
+        },
+        y={},
+        meta={},
+    )
+    CovariateEffectsNode(
+        history_len=32, modes=("pairwise_gate",), edge_prob=1.0, enable_lead=False
+    )(st_alt, rng=torch.Generator().manual_seed(51))
+    assert float((st_alt.data["latent"][:, 0, :] - tgt_base[:, 0, :]).abs().max().item()) > 0.0
+    assert bool(st_alt.meta["covariate_effects"]["effective_edge_mask"][:, 0, [0, 2]].all().item())
+    assert not bool(st_alt.meta["covariate_effects"]["effective_edge_mask"][:, 0, [1, 3]].any().item())
+
+    # Codex M2 + Claude M3 + Codex L3: standalone NormalizeView preserves perm metadata; lost perm or invalid inv_perm fails fast.
+    from aiono import NormalizeView, build_v21_covariate_pipeline
+
+    v21 = build_v21_covariate_pipeline(
+        seq_len=64, history_len=32, num_targets=4, active_channels_range=(2, 4),
+        permute_channels=True, origin_frac_range=(0.5, 0.5),
+    )
+    clean_p = v21(batch_size=32, device=torch.device("cpu"), batch_seed=99)["clean"]
+    norm_p = NormalizeView()(clean_p)
+    shuf_p = shuffle_covariates_matched(
+        norm_p, rng=torch.Generator().manual_seed(3), mode="covariates_only_stratified"
+    )
+    assert shuf_p.meta["control"]["unpermuted_for_shuffle"] is True
+
+    corrupted_meta = {**clean_p.meta, "views": []}
+    with pytest.raises(ValueError, match="permutation metadata"):
+        shuffle_covariates_matched(
+            clean_p.with_updates(meta=corrupted_meta),
+            rng=torch.Generator().manual_seed(3),
+            mode="per_channel_independent",
+        )
+    bad_inv = clean_p.view_meta("VariatePermutationView")["inv_perm"].clone()
+    bad_inv[0, 0] = -1
+    bad_meta = {
+        **clean_p.meta,
+        "views": [{**clean_p.view_meta("VariatePermutationView"), "inv_perm": bad_inv}],
+    }
+    with pytest.raises(ValueError, match="valid permutations"):
+        shuffle_covariates_matched(
+            clean_p.with_updates(meta=bad_meta),
+            rng=torch.Generator().manual_seed(3),
+            mode="per_channel_independent",
+        )

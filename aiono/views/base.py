@@ -107,10 +107,15 @@ class ViewChain(View):
                     name=f"ViewChain({view.__class__.__name__})",
                 )
             process_meta = utils_extract_process_meta(output.meta)
-            view_meta = dict(output.meta)
-            view_meta.pop("process", None)
-            view_meta.pop("views", None)
-            views_trace.append(view_meta)
+            if isinstance(view, ViewChain) and isinstance(output.meta.get("views"), list):
+                views_trace.extend(
+                    entry for entry in output.meta["views"] if isinstance(entry, dict)
+                )
+            else:
+                view_meta = dict(output.meta)
+                view_meta.pop("process", None)
+                view_meta.pop("views", None)
+                views_trace.append(view_meta)
             output = output.with_updates(meta={**output.meta, "views": views_trace})
         if not isinstance(output, Observation):
             raise TypeError("ViewChain must end with an Observation.")

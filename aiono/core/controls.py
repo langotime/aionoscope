@@ -46,6 +46,80 @@ def _derangement_perm_cpu(
     return pairs
 
 
+def _extract_variate_permutation(
+    obs: Observation,
+    *,
+    batch_size: int,
+    channels: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Return ``(perm, inv_perm)`` if ``obs.meta`` came through one ``VariatePermutationView``."""
+    meta = obs.meta
+    entries: list[dict[str, object]] = []
+    views = meta.get("views")
+    if isinstance(views, list):
+        entries = [
+            entry
+            for entry in views
+            if isinstance(entry, dict) and entry.get("view") == "VariatePermutationView"
+        ]
+    elif meta.get("view") == "VariatePermutationView":
+        entries = [meta]
+    if not entries:
+        proc_meta = meta.get("process")
+        proc_canon = (
+            isinstance(proc_meta, dict)
+            and proc_meta.get("channel_coordinates") == "canonical"
+        )
+        if "channel_roles" in obs.y or proc_canon:
+            raise ValueError(
+                "Observation appears to have been permuted by VariatePermutationView "
+                "(y['channel_roles'] or canonical process tag present), but permutation "
+                "metadata ('perm'/'inv_perm') was lost by an intermediate view. "
+                "Wrap views in ViewChain so permutation metadata is preserved."
+            )
+        return None
+    if len(entries) > 1 or any(entry.get("stacked_permutation") is True for entry in entries):
+        raise ValueError(
+            "shuffle_covariates_matched cannot invert multiple stacked "
+            "VariatePermutationView entries."
+        )
+    entry = entries[0]
+    perm = entry.get("perm")
+    inv_perm = entry.get("inv_perm")
+    if not isinstance(perm, torch.Tensor) or not isinstance(inv_perm, torch.Tensor):
+        raise ValueError(
+            "VariatePermutationView metadata must provide int64 'perm' and 'inv_perm' tensors."
+        )
+    if (
+        perm.shape != (batch_size, channels)
+        or inv_perm.shape != (batch_size, channels)
+        or perm.dtype != torch.int64
+        or inv_perm.dtype != torch.int64
+        or perm.device != device
+        or inv_perm.device != device
+    ):
+        raise ValueError(
+            "VariatePermutationView 'perm'/'inv_perm' tensors do not match observation "
+            f"shape {(batch_size, channels)}, dtype int64, or device {device}."
+        )
+    expected = torch.arange(channels, device=device, dtype=torch.int64)[None, :].expand(
+        batch_size, channels
+    )
+    sorted_p, _ = torch.sort(perm, dim=1)
+    sorted_inv, _ = torch.sort(inv_perm, dim=1)
+    if bool(torch.any((sorted_p != expected) | (sorted_inv != expected)).item()):
+        raise ValueError(
+            "VariatePermutationView 'perm' and 'inv_perm' must each be valid permutations "
+            f"of 0..{channels - 1}."
+        )
+    if bool(torch.any(torch.gather(perm, dim=1, index=inv_perm) != expected).item()):
+        raise ValueError(
+            "VariatePermutationView 'perm' and 'inv_perm' are not mutual inverses."
+        )
+    return perm, inv_perm
+
+
 def shuffle_covariates_matched(
     obs: Observation,
     *,
@@ -81,23 +155,36 @@ def shuffle_covariates_matched(
         raise ValueError(
             f"min_shuffled_fraction must lie in [0, 1], got {min_shuffled_fraction}."
         )
-    contract = obs.contract
-    if contract is None:
+    raw_contract = obs.contract
+    if raw_contract is None:
         raise ValueError("shuffle_covariates_matched requires Observation.contract to be present.")
-    signal = obs.x  # [B, C, L]
-    if signal.ndim != 3:
+    raw_signal = obs.x  # [B, C, L]
+    if raw_signal.ndim != 3:
         raise ValueError(
-            f"shuffle_covariates_matched expects x with shape [B, C, L], got {tuple(signal.shape)}."
+            f"shuffle_covariates_matched expects x with shape [B, C, L], got {tuple(raw_signal.shape)}."
         )
-    contract.validate_for_signal(signal, name="shuffle_covariates_matched")
-    device = signal.device
+    raw_contract.validate_for_signal(raw_signal, name="shuffle_covariates_matched")
+    device = raw_signal.device
     _validate_rng_device(rng, device)
 
-    batch_size, channels, seq_len = signal.shape
+    batch_size, channels, seq_len = raw_signal.shape
     if batch_size < 2:
         raise ValueError(
             f"shuffle_covariates_matched requires batch_size >= 2, got {batch_size}."
         )
+
+    perm_pair = _extract_variate_permutation(
+        obs, batch_size=batch_size, channels=channels, device=device
+    )
+    if perm_pair is not None:
+        view_perm, view_inv_perm = perm_pair
+        inv_3d = view_inv_perm[:, :, None].expand(batch_size, channels, seq_len)  # [B, C, L]
+        signal = torch.gather(raw_signal, dim=1, index=inv_3d)  # [B, C, L]
+        contract = raw_contract.permute_channels(view_inv_perm)
+    else:
+        view_perm = None
+        signal = raw_signal
+        contract = raw_contract
 
     origins_cpu = contract.origin.detach().cpu().tolist()
     out_origin = contract.origin.clone()  # [B]
@@ -158,6 +245,7 @@ def shuffle_covariates_matched(
             "num_strata": len(origin_strata),
             "num_singleton_strata": singleton_strata,
             "origin_stratified": True,
+            "unpermuted_for_shuffle": view_perm is not None,
         }
     else:
         is_cov = contract.channel_mask & ~contract.target_mask  # [B, C]
@@ -246,6 +334,7 @@ def shuffle_covariates_matched(
             "num_strata": len(strata),
             "num_singleton_strata": num_singleton_strata,
             "origin_stratified": True,
+            "unpermuted_for_shuffle": view_perm is not None,
         }
 
     out_contract = ChannelContract(
@@ -257,5 +346,9 @@ def shuffle_covariates_matched(
         origin=out_origin,
         future_cutoff=out_cutoff,
     )
+    if view_perm is not None:
+        perm_3d = view_perm[:, :, None].expand(batch_size, channels, seq_len)  # [B, C, L]
+        out_x = torch.gather(out_x, dim=1, index=perm_3d)  # [B, C, L]
+        out_contract = out_contract.permute_channels(view_perm)
     out_meta = {**obs.meta, "control": control_meta}
     return obs.with_updates(x=out_x, meta=out_meta, contract=out_contract)
