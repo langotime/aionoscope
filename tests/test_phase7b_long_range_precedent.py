@@ -217,10 +217,10 @@ def test_chunk_size_invariance_signal_events_and_contract() -> None:
 
 def test_zero_4d_allocations_in_forward() -> None:
     node = LongRangePrecedentNode(
-        seq_len=2048,
+        seq_len=4096,
         horizon=256,
-        chunk_size=512,
-        distance_range=(64, 1800),
+        chunk_size=256,
+        distance_range=(64, 3600),
         width_range=(1, 32),
         extra_hist_events_range=(0, 1),
     )
@@ -229,23 +229,28 @@ def test_zero_4d_allocations_in_forward() -> None:
         outputs={"latent", "channel_contract"},
         graph=node,
     )
-    # No temporary op (incl. finiteness checks) may materialize full [B, C, L] beyond chunk_size.
-    max_temp = 2 * 6 * 512
+    # No temporary op (incl. finiteness checks) may materialize full-L tensors: max_temp=3072 < seq_len=4096.
+    max_temp = 2 * 6 * 256
     with _MaxRankDispatchMode(max_temp_numel=max_temp) as mode:
         graph(batch_size=2, device=torch.device("cpu"), rng=_make_gen(11))
     assert mode.max_ndim <= 3, f"Found 4D+ allocations: {mode.high_rank_ops[:10]}"
     assert not mode.oversized_temps, f"Found full-L temporaries: {mode.oversized_temps[:10]}"
-    # Also audit rank<=3 and chunk-bounded working memory with active replace_tensor intervention.
-    rep_full = torch.zeros((2, 2048), dtype=torch.float32)
+    # Construct InterventionSpec outside dispatch auditing so only forward() allocations are measured.
+    rep_full = torch.zeros((2, 4096), dtype=torch.float32)
     rep_full[:, 100:700] = 0.5
+    rep_spec = InterventionSpec(
+        target_channel=2,
+        mode="replace_tensor",
+        replacement=rep_full,
+        t_start=100,
+        t_end=700,
+    )
     with _MaxRankDispatchMode(max_temp_numel=max_temp) as mode_int:
         graph(
             batch_size=2,
             device=torch.device("cpu"),
             rng=_make_gen(11),
-            interventions=(
-                InterventionSpec(target_channel=2, mode="replace_tensor", replacement=rep_full, t_start=100, t_end=700),
-            ),
+            interventions=(rep_spec,),
         )
     assert mode_int.max_ndim <= 3, f"Found 4D+ intervention allocations: {mode_int.high_rank_ops[:10]}"
     assert not mode_int.oversized_temps, f"Found full-L intervention temps: {mode_int.oversized_temps[:10]}"
@@ -744,6 +749,33 @@ def test_contract_omitted_guard_and_mode_vocab_and_edge_shapes() -> None:
             ModelInput.from_observation(
                 packed_nc_pipe(batch_size=2, device=torch.device("cpu"), rng=_make_gen(12))["clean"]
             )
+
+    # Non-long-range family emitting channel_contract wrapped in PackedMixtureNode omitting it
+    # must fail closed for mask_unavailable=True while mask_unavailable=False still succeeds.
+    from aiono.processes.stochastic import RegimeOUNode
+
+    non_lr_packed_pipe = SynthPipeline(
+        process=ProcessGraph(
+            name="NonLRPackedNoContract",
+            outputs={"latent"},
+            graph=PackedMixtureNode(
+                families={
+                    "ou": RegimeOUNode(seq_len=64, history_len=32, channels=2),
+                },
+                weights=(1.0,),
+                output_keys=("latent",),
+                history_len=32,
+            ),
+        ),
+        views={"clean": DenseLatentView()},
+    )
+    obs_non_lr = non_lr_packed_pipe(batch_size=2, device=torch.device("cpu"), rng=_make_gen(12))["clean"]
+    assert obs_non_lr.contract is None
+    assert obs_non_lr.meta["process"].get("contract_omitted") is True
+    with pytest.raises(ValueError, match="ChannelContract"):
+        ModelInput.from_observation(obs_non_lr, mask_unavailable=True)
+    unmasked_mi = ModelInput.from_observation(obs_non_lr, mask_unavailable=False)
+    assert unmasked_mi.x.shape == obs_non_lr.x.shape
 
     # Codex M2 / Claude M2 / Seat 1 M1: canonical effect_mode_names matches effect_mode_ids.
     for subset in (("multiplicative_dip",), ("exp_decay", "step_shift")):

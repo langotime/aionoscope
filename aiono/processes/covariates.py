@@ -2490,8 +2490,15 @@ def _partition_interventions_for_effects(
     num_targets: int,
     num_covariates: int,
     node_name: str,
+    preserve_replace_tensor_without_revalidation: bool = False,
 ) -> tuple[list[InterventionSpec], list[InterventionSpec], list[str]]:
-    """Split specs matching this node into target-local, covariate-local, and matched node names."""
+    """Split specs matching this node into target-local, covariate-local, and matched node names.
+
+    When ``preserve_replace_tensor_without_revalidation=True``, remapping a
+    ``mode='replace_tensor'`` spec's ``target_channel`` bypasses
+    ``InterventionSpec.__post_init__`` so full-``L`` finiteness scans are not
+    re-allocated for already-validated specs.
+    """
     if not interventions:
         return [], [], []
     total_channels = num_targets + num_covariates
@@ -2527,6 +2534,16 @@ def _partition_interventions_for_effects(
                 matched_names.append(spec.node_name)
             if spec.target_channel < num_targets:
                 tgt_specs.append(spec)
+            elif preserve_replace_tensor_without_revalidation and spec.mode == "replace_tensor":
+                remapped = object.__new__(InterventionSpec)
+                object.__setattr__(remapped, "target_channel", spec.target_channel - num_targets)
+                object.__setattr__(remapped, "mode", spec.mode)
+                object.__setattr__(remapped, "value", spec.value)
+                object.__setattr__(remapped, "replacement", spec.replacement)
+                object.__setattr__(remapped, "t_start", spec.t_start)
+                object.__setattr__(remapped, "t_end", spec.t_end)
+                object.__setattr__(remapped, "node_name", spec.node_name)
+                cov_specs.append(remapped)
             else:
                 cov_specs.append(
                     InterventionSpec(
