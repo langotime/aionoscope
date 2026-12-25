@@ -195,18 +195,97 @@ _STRUCTURAL_ROLE_KEYS: tuple[str, ...] = (
 )
 
 
+def _has_tensor(val: Any) -> bool:
+    if isinstance(val, torch.Tensor):
+        return True
+    if isinstance(val, dict):
+        return any(_has_tensor(v) for v in val.values())
+    if isinstance(val, (list, tuple)):
+        return any(_has_tensor(v) for v in val)
+    return False
+
+
+def _has_non_calendar_special_roles(entry: dict[str, Any]) -> bool:
+    return bool(
+        entry.get("proxy_indices")
+        or entry.get("consequence_indices")
+        or entry.get("indirect_indices")
+        or entry.get("decoy_indices")
+    )
+
+
 def _cov_meta_structural_sig(entry: dict[str, Any]) -> tuple[Any, ...]:
     items: list[Any] = []
     for k in _STRUCTURAL_ROLE_KEYS:
         if k in entry:
             v = entry[k]
-            if isinstance(v, list):
-                items.append((k, tuple(sorted(v.items()) if isinstance(v, dict) else (tuple(sorted(x.items())) if isinstance(x, dict) else x for x in v))))
+            if k in ("indirect_specs", "indirect_edges") and isinstance(v, list):
+                items.append(
+                    (
+                        k,
+                        tuple(
+                            (int(sp.get("src", -1)), int(sp.get("dst", -1)))
+                            for sp in v
+                            if isinstance(sp, dict)
+                        ),
+                    )
+                )
+            elif _has_tensor(v):
+                continue
+            elif isinstance(v, list):
+                items.append(
+                    (
+                        k,
+                        tuple(
+                            tuple(sorted(x.items())) if isinstance(x, dict) else x
+                            for x in v
+                        ),
+                    )
+                )
             elif isinstance(v, dict):
                 items.append((k, tuple(sorted(v.items()))))
             else:
                 items.append((k, v))
     return tuple(items)
+
+
+def _assemble_indirect_specs_packed(
+    out_key: str,
+    field: str,
+    entries: list[tuple[torch.Tensor, dict[str, Any]]],
+    *,
+    batch_size: int,
+    device: torch.device,
+    inv_perm: torch.Tensor | None,
+) -> list[dict[str, Any]] | None:
+    lists = [d.get(field) for _, d in entries]
+    if not all(isinstance(lst, list) for lst in lists):
+        return None
+    n = len(lists[0])
+    if any(len(lst) != n for lst in lists):
+        return None
+    out: list[dict[str, Any]] = []
+    for i in range(n):
+        sps = [lst[i] for lst in lists]
+        if not all(isinstance(sp, dict) for sp in sps):
+            return None
+        sp_out: dict[str, Any] = {}
+        for sk in sps[0].keys():
+            svals = [sp.get(sk) for sp in sps]
+            if all(isinstance(v, torch.Tensor) and v.ndim >= 1 and int(v.shape[0]) == int(r_idx.shape[0]) for (r_idx, _), v in zip(entries, svals, strict=True)):
+                if len({tuple(v.shape[1:]) for v in svals}) == 1:
+                    sp_out[sk] = _assemble_packed_values(
+                        f"_cm_{out_key}:{field}_{i}_{sk}",
+                        [(r_idx, v) for (r_idx, _), v in zip(entries, svals, strict=True)],
+                        batch_size=batch_size,
+                        device=device,
+                        tensor_only=True,
+                        inv_perm=inv_perm,
+                    )
+            elif not any(_has_tensor(v) for v in svals) and all(v == svals[0] for v in svals):
+                sp_out[sk] = svals[0]
+        out.append(sp_out)
+    return out
 
 
 def _assemble_cov_meta_dict(
@@ -217,11 +296,11 @@ def _assemble_cov_meta_dict(
     device: torch.device,
     inv_perm: torch.Tensor | None,
 ) -> dict[str, Any] | None:
-    """Assemble per-key covariate metadata dicts row-wise across packed families (H2 / M2)."""
+    """Assemble per-key covariate metadata dicts row-wise across packed families (H2 / M2 / H1)."""
     if not entries:
         return None
     dicts = [d for _, d in entries]
-    if len(dicts) == 1 and int(entries[0][0].shape[0]) == batch_size:
+    if len(dicts) == 1 and int(entries[0][0].shape[0]) == batch_size and inv_perm is None:
         out = dict(dicts[0])
         out["out_key"] = out_key
         return out
@@ -258,6 +337,12 @@ def _assemble_cov_meta_dict(
                 tensor_only=True,
                 inv_perm=inv_perm,
             )
+        elif field in ("indirect_specs", "indirect_edges"):
+            asm_ind = _assemble_indirect_specs_packed(
+                out_key, field, entries, batch_size=batch_size, device=device, inv_perm=inv_perm
+            )
+            if asm_ind is not None:
+                merged[field] = asm_ind
         elif all(isinstance(v, torch.Tensor) and v.ndim >= 1 and int(v.shape[0]) == int(r_idx.shape[0]) for (r_idx, _), v in zip(entries, vals, strict=True)):
             trail_shapes = {tuple(v.shape[1:]) for v in vals}
             if len(trail_shapes) == 1:
@@ -286,7 +371,7 @@ def _assemble_cov_meta_dict(
                                 inv_perm=inv_perm,
                             )
                 merged[field] = ib_out
-        elif all(v == vals[0] for v in vals):
+        elif not any(_has_tensor(v) for v in vals) and all(v == vals[0] for v in vals):
             merged[field] = vals[0]
     return merged
 
@@ -406,6 +491,37 @@ def _propagate_signal_lineage(
             meta["_calendar_exempt_cov_mask_by_key"] = cal_map
             if meta.get("_calendar_exempt_cov_mask_out_key") == out_key:
                 meta["_calendar_exempt_cov_mask_out_key"] = "__stale__"
+    # Propagate structural covariate roles independently of forecast exactness so cross-key
+    # couplings (e.g. SCM(covariates -> c2)) preserve decoy/proxy/consequence roles while
+    # clearing exactness (Codex H3 / Claude M2).
+    for cov_map_key, tombstone in (
+        ("_covariate_link_state_by_key", None),
+        ("_covariate_driver_meta_by_key", {}),
+        ("_covariate_roles_by_key", {}),
+    ):
+        raw_cm = meta.get(cov_map_key)
+        if not isinstance(raw_cm, dict):
+            continue
+        if in_key in raw_cm:
+            cm_copy = dict(raw_cm)
+            entry_cm = raw_cm[in_key]
+            if isinstance(entry_cm, dict) and entry_cm:
+                e_copy = dict(entry_cm)
+                e_copy["out_key"] = out_key
+                if len(merged_out) == 1 and merged_out[0][0] == "id":
+                    e_copy["source_id"] = int(merged_out[0][1])
+                else:
+                    e_copy.pop("source_id", None)
+                if not carry_forecast_meta and isinstance(e_copy.get("exact_mask"), torch.Tensor):
+                    e_copy["exact_mask"] = torch.zeros_like(e_copy["exact_mask"])
+                cm_copy[out_key] = e_copy
+            else:
+                cm_copy[out_key] = entry_cm
+            meta[cov_map_key] = cm_copy
+        elif out_key in raw_cm:
+            cm_copy = dict(raw_cm)
+            cm_copy[out_key] = tombstone
+            meta[cov_map_key] = cm_copy
     if carry_forecast_meta:
         ev_in = set(meta.get("_forecast_exact_evicted_keys", ()))
         if in_key in ev_in:
@@ -414,26 +530,6 @@ def _propagate_signal_lineage(
             ev_in.discard(out_key)
         if ev_in or "_forecast_exact_evicted_keys" in meta:
             meta["_forecast_exact_evicted_keys"] = sorted(ev_in)
-        for cov_map_key in (
-            "_covariate_link_state_by_key",
-            "_covariate_driver_meta_by_key",
-            "_covariate_roles_by_key",
-        ):
-            raw_cm = meta.get(cov_map_key)
-            if isinstance(raw_cm, dict) and in_key in raw_cm:
-                cm_copy = dict(raw_cm)
-                entry_cm = raw_cm[in_key]
-                if isinstance(entry_cm, dict) and entry_cm:
-                    e_copy = dict(entry_cm)
-                    e_copy["out_key"] = out_key
-                    if len(merged_out) == 1 and merged_out[0][0] == "id":
-                        e_copy["source_id"] = int(merged_out[0][1])
-                    else:
-                        e_copy.pop("source_id", None)
-                    cm_copy[out_key] = e_copy
-                else:
-                    cm_copy[out_key] = entry_cm
-                meta[cov_map_key] = cm_copy
 
 
 def _propagate_role_firewall_meta(
@@ -2123,6 +2219,16 @@ class Switch(ProcessOp):
                 )
 
         # Merge newly added label_names across branches, requiring identical class mappings.
+        # Exclude zero-row unselected branches when reconciling per-key metadata and source IDs (H1).
+        any_case_mask = torch.zeros((state.batch_size,), dtype=torch.bool, device=state.device)
+        for m_c in masks.values():
+            any_case_mask = any_case_mask | m_c
+        active_branches = [
+            cand for case_id, cand in candidates.items() if bool(masks[case_id].any().item())
+        ]
+        if self.default is not None and bool((~any_case_mask).any().item()):
+            active_branches.append(base_state)
+        active_branch_ids = {id(br) for br in active_branches}
         all_branches = list(candidates.values()) + (
             [base_state] if self.default is not None else []
         )
@@ -2230,9 +2336,10 @@ class Switch(ProcessOp):
                 target_ck = merged_meta.setdefault("_consumed_preloaded_shards", [])
                 if ck not in target_ck:
                     target_ck.append(ck)
-            _propagate_role_firewall_meta(
-                merged_meta, branch.meta, parent_meta=state.meta, propagate_fx_meta=False
-            )
+            if id(branch) in active_branch_ids:
+                _propagate_role_firewall_meta(
+                    merged_meta, branch.meta, parent_meta=state.meta, propagate_fx_meta=False
+                )
         _merge_oracle_and_shard_meta(
             merged_meta=merged_meta,
             parent_meta=state.meta,
@@ -2528,7 +2635,7 @@ class Switch(ProcessOp):
                     dst_fn_sw[fk] = {"mask": asm_fn_sw}
             merged_meta["_forecast_noised_mask_by_key"] = dst_fn_sw
 
-        # Merge _covariate_{link_state,driver_meta,roles}_by_key across Switch branches (H2 / M2 / M3).
+        # Merge _covariate_{link_state,driver_meta,roles}_by_key across active Switch branches (H1 / H2 / M1).
         for snap_idx, (cov_mk, tombstone) in enumerate(
             (
                 ("_covariate_link_state_by_key", None),
@@ -2540,7 +2647,7 @@ class Switch(ProcessOp):
             par_cm_sw = state.meta.get(cov_mk)
             par_cm_sw_d = par_cm_sw if isinstance(par_cm_sw, dict) else {}
             sw_cm_keys: set[str] = set()
-            for br in all_branches:
+            for br in active_branches:
                 bef_cm = br_extra_snaps[id(br)][snap_idx]
                 bcm = br.meta.get(cov_mk)
                 bcm_d = bcm if isinstance(bcm, dict) else {}
@@ -2552,7 +2659,7 @@ class Switch(ProcessOp):
                 for ck in sorted(sw_cm_keys):
                     present_cm = [
                         br.meta[cov_mk][ck]
-                        for br in all_branches
+                        for br in active_branches
                         if isinstance(br.meta.get(cov_mk), dict)
                         and isinstance(br.meta[cov_mk].get(ck), dict)
                         and br.meta[cov_mk][ck]
@@ -2560,12 +2667,12 @@ class Switch(ProcessOp):
                     if not present_cm:
                         dst_cm_sw[ck] = tombstone
                         continue
-                    if len(present_cm) == 1 and len(all_branches) == 1:
+                    if len(present_cm) == 1 and len(active_branches) == 1:
                         out_cm = dict(present_cm[0])
                         out_cm["out_key"] = ck
                         dst_cm_sw[ck] = out_cm
                     elif (
-                        len(present_cm) == len(all_branches)
+                        len(present_cm) == len(active_branches)
                         and len({_cov_meta_structural_sig(d) for d in present_cm}) == 1
                     ):
                         first_cm = dict(present_cm[0])
@@ -2579,7 +2686,49 @@ class Switch(ProcessOp):
                             if field in ("out_key", "source_id", "driver_family_names"):
                                 continue
                             val0 = first_cm[field]
-                            if isinstance(val0, torch.Tensor) and val0.ndim >= 1 and val0.shape[0] == state.batch_size:
+                            if field in ("indirect_specs", "indirect_edges") and isinstance(val0, list):
+                                merged_ind: list[dict[str, Any]] = []
+                                ok_ind = all(isinstance(d.get(field), list) and len(d[field]) == len(val0) for d in present_cm)
+                                if ok_ind:
+                                    for i_sp, sp0 in enumerate(val0):
+                                        if not isinstance(sp0, dict):
+                                            continue
+                                        sp_m = dict(sp0)
+                                        for sk, sv0 in list(sp_m.items()):
+                                            if isinstance(sv0, torch.Tensor) and sv0.ndim >= 1 and sv0.shape[0] == state.batch_size:
+                                                base_cm_d = base_state.meta.get(cov_mk, {}).get(ck) if isinstance(base_state.meta.get(cov_mk), dict) else None
+                                                base_ind = base_cm_d.get(field) if isinstance(base_cm_d, dict) else None
+                                                bt = base_ind[i_sp].get(sk) if (isinstance(base_ind, list) and i_sp < len(base_ind) and isinstance(base_ind[i_sp], dict)) else None
+                                                asm_st = (bt if isinstance(bt, torch.Tensor) and bt.shape == sv0.shape else sv0).clone()
+                                                for case_id, candidate in candidates.items():
+                                                    m_sw = masks[case_id]
+                                                    cc_d = candidate.meta.get(cov_mk, {}).get(ck) if isinstance(candidate.meta.get(cov_mk), dict) else None
+                                                    c_ind = cc_d.get(field) if isinstance(cc_d, dict) else None
+                                                    ct = c_ind[i_sp].get(sk) if (isinstance(c_ind, list) and i_sp < len(c_ind) and isinstance(c_ind[i_sp], dict)) else None
+                                                    if isinstance(ct, torch.Tensor) and ct.shape == sv0.shape:
+                                                        asm_st[m_sw] = ct[m_sw]
+                                                sp_m[sk] = asm_st
+                                        merged_ind.append(sp_m)
+                                    first_cm[field] = merged_ind
+                            elif field == "intermediate_base" and isinstance(val0, dict):
+                                if all(isinstance(d.get(field), dict) and set(d[field].keys()) == set(val0.keys()) for d in present_cm):
+                                    ib_m: dict[Any, Any] = {}
+                                    for ib_k, ib_v0 in val0.items():
+                                        if isinstance(ib_v0, torch.Tensor) and ib_v0.ndim >= 1 and ib_v0.shape[0] == state.batch_size:
+                                            base_cm_d = base_state.meta.get(cov_mk, {}).get(ck) if isinstance(base_state.meta.get(cov_mk), dict) else None
+                                            bt = base_cm_d.get(field, {}).get(ib_k) if (isinstance(base_cm_d, dict) and isinstance(base_cm_d.get(field), dict)) else None
+                                            asm_ib = (bt if isinstance(bt, torch.Tensor) and bt.shape == ib_v0.shape else ib_v0).clone()
+                                            for case_id, candidate in candidates.items():
+                                                m_sw = masks[case_id]
+                                                cc_d = candidate.meta.get(cov_mk, {}).get(ck) if isinstance(candidate.meta.get(cov_mk), dict) else None
+                                                ct = cc_d.get(field, {}).get(ib_k) if (isinstance(cc_d, dict) and isinstance(cc_d.get(field), dict)) else None
+                                                if isinstance(ct, torch.Tensor) and ct.shape == ib_v0.shape:
+                                                    asm_ib[m_sw] = ct[m_sw]
+                                            ib_m[ib_k] = asm_ib
+                                        else:
+                                            ib_m[ib_k] = ib_v0
+                                    first_cm[field] = ib_m
+                            elif isinstance(val0, torch.Tensor) and val0.ndim >= 1 and val0.shape[0] == state.batch_size:
                                 if all(isinstance(d.get(field), torch.Tensor) and d[field].shape == val0.shape for d in present_cm):
                                     base_cm_d = base_state.meta.get(cov_mk, {}).get(ck) if isinstance(base_state.meta.get(cov_mk), dict) else None
                                     base_t = base_cm_d.get(field) if isinstance(base_cm_d, dict) else None
@@ -2598,6 +2747,10 @@ class Switch(ProcessOp):
                                     first_cm[field] = asm_t
                         first_cm.pop("source_id", None)
                         dst_cm_sw[ck] = first_cm
+                    elif cov_mk == "_covariate_link_state_by_key" and any(_has_non_calendar_special_roles(d) for d in present_cm):
+                        raise ValueError(
+                            f"Switch active branches have incompatible covariate structural role layouts for '{ck}'."
+                        )
                     else:
                         dst_cm_sw[ck] = tombstone
                 merged_meta[cov_mk] = dst_cm_sw
@@ -3971,11 +4124,30 @@ class PackedMixtureNode(ProcessOp):
                     if asm_cm is not None:
                         dst_cm_pk[out_key] = asm_cm
                         changed_cm = True
+                    elif cov_mk == "_covariate_link_state_by_key" and any(
+                        _has_non_calendar_special_roles(d) for _, d in d_entries
+                    ):
+                        raise ValueError(
+                            f"PackedMixtureNode active families have incompatible covariate structural role layouts for '{out_key}'."
+                        )
+                elif d_entries and cov_mk == "_covariate_link_state_by_key" and any(
+                    _has_non_calendar_special_roles(d) for _, d in d_entries
+                ):
+                    raise ValueError(
+                        f"PackedMixtureNode active families have incompatible covariate structural role layouts for '{out_key}'."
+                    )
             if changed_cm:
                 merged_meta[cov_mk] = dst_cm_pk
-        if collected_evicted_keys:
-            par_ev_out = set(merged_meta.get("_forecast_exact_evicted_keys", ()))
-            merged_meta["_forecast_exact_evicted_keys"] = sorted(par_ev_out | collected_evicted_keys)
+        # Reconcile _forecast_exact_evicted_keys against freshly assembled replacement outputs (M3).
+        par_ev_out = set(merged_meta.get("_forecast_exact_evicted_keys", ())) | collected_evicted_keys
+        for out_key in self.output_keys:
+            if out_key in par_ev_out and out_key not in collected_evicted_keys:
+                has_fresh_fx = sum(1 for _, e in collected_fx[out_key] if e is not None) == num_active_families and num_active_families > 0
+                has_fresh_dm = len(collected_cov_dicts["_covariate_driver_meta_by_key"][out_key]) == num_active_families and num_active_families > 0
+                if has_fresh_fx or has_fresh_dm:
+                    par_ev_out.discard(out_key)
+        if par_ev_out or "_forecast_exact_evicted_keys" in merged_meta:
+            merged_meta["_forecast_exact_evicted_keys"] = sorted(par_ev_out)
         for out_key, fn_entries in collected_fn.items():
             present_fn = [t for _, t in fn_entries if t is not None]
             if not present_fn:

@@ -989,11 +989,6 @@ class CalendarCovariateMergeNode(ProcessNode):
         cal_ex_map[self.covariate_key] = cal_ex_m
         state.meta["_calendar_exempt_cov_mask_by_key"] = cal_ex_map
         state.meta["_calendar_exempt_cov_mask_out_key"] = self.covariate_key
-        if isinstance(state.meta.get("_forecast_noised_mask_by_key"), dict):
-            fn_ev_c = dict(state.meta["_forecast_noised_mask_by_key"])
-            fn_ev_c.pop(self.covariate_key, None)
-            state.meta["_forecast_noised_mask_by_key"] = fn_ev_c
-
         src_map_cal = dict(state.meta.get("_signal_source_id", {})) if isinstance(state.meta.get("_signal_source_id"), dict) else {}
         cur_cal_src = src_map_cal.get(self.covariate_key)
         tok_map_cal = dict(state.meta.get("_signal_source_tokens", {})) if isinstance(state.meta.get("_signal_source_tokens"), dict) else {}
@@ -1014,6 +1009,36 @@ class CalendarCovariateMergeNode(ProcessNode):
             if self.covariate_key in tok_map_cal
             else None
         )
+        # Preserve prior forecast_noised_mask entries on pre-existing channels when appending calendar cols (M2 / L2).
+        raw_fn_cal = state.meta.get("_forecast_noised_mask_by_key")
+        if isinstance(raw_fn_cal, dict) and self.covariate_key in raw_fn_cal:
+            fn_ev_c = dict(raw_fn_cal)
+            old_fn_e = raw_fn_cal[self.covariate_key]
+            if (
+                isinstance(old_fn_e, dict)
+                and isinstance(old_fn_e.get("mask"), torch.Tensor)
+                and old_fn_e["mask"].shape == (batch_size, num_cov)
+                and (
+                    "source_tokens" not in old_fn_e
+                    or cur_cal_toks is None
+                    or sorted(set(old_fn_e["source_tokens"])) == cur_cal_toks
+                )
+            ):
+                new_fn_e: dict[str, Any] = {
+                    "mask": torch.cat(
+                        [
+                            old_fn_e["mask"].to(device=device, dtype=torch.bool),
+                            torch.zeros((batch_size, num_cal), dtype=torch.bool, device=device),
+                        ],
+                        dim=1,
+                    )
+                }
+                if cur_cal_toks is not None:
+                    new_fn_e["source_tokens"] = list(cur_cal_toks)
+                fn_ev_c[self.covariate_key] = new_fn_e
+            else:
+                fn_ev_c.pop(self.covariate_key, None)
+            state.meta["_forecast_noised_mask_by_key"] = fn_ev_c
 
         def _cal_meta_valid(entry: Any, *, role_check: bool = False) -> bool:
             if not isinstance(entry, dict):

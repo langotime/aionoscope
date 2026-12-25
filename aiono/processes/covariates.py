@@ -2427,14 +2427,6 @@ class LinkedDriversNode(ProcessNode):
         if self.emit_role_label:
             state.y["covariate_roles"] = role_ids
             state.meta["_covariate_roles_y_source_id"] = next_src_id
-        if isinstance(state.meta.get("_forecast_noised_mask_by_key"), dict):
-            fn_ev_l = dict(state.meta["_forecast_noised_mask_by_key"])
-            fn_ev_l.pop(self.out_key, None)
-            state.meta["_forecast_noised_mask_by_key"] = fn_ev_l
-        if state.meta.get("_forecast_exact_evicted_keys"):
-            state.meta["_forecast_exact_evicted_keys"] = sorted(
-                set(state.meta["_forecast_exact_evicted_keys"]) - {self.out_key}
-            )
         gen_map = dict(state.meta.get("_covariate_key_gen", {}))
         gen_map[self.out_key] = int(gen_map.get(self.out_key, 0)) + 1
         state.meta["_covariate_key_gen"] = gen_map
@@ -3469,9 +3461,14 @@ class CovariateEffectsNode(ProcessNode):
             if cal_exempt_bool is not None:
                 edge_mask = edge_mask & ~cal_exempt_bool[:, None, genuine_indices]
 
+            cov_eff_valid = (
+                cov_contract.channel_mask & ~cal_exempt_bool
+                if cal_exempt_bool is not None
+                else cov_contract.channel_mask
+            )
             has_pairwise = "pairwise_gate" in self.modes
             non_pair_indices = [i for i, m in enumerate(self.modes) if m != "pairwise_gate"]
-            active_gen_counts = cov_contract.channel_mask[:, genuine_indices].sum(dim=1)  # [B]
+            active_gen_counts = cov_eff_valid[:, genuine_indices].sum(dim=1)  # [B]
             if has_pairwise and not non_pair_indices:
                 if num_genuine < 2 or bool((active_gen_counts < 2).any().item()):
                     raise ValueError(
@@ -3554,7 +3551,11 @@ class CovariateEffectsNode(ProcessNode):
             rebound_frac = sample_uniform_range(
                 self.rebound_frac_range, (batch_size, num_targets, num_genuine), rng=rng, device=device
             )
-            gen_valid = cov_contract.channel_mask[:, genuine_indices]  # [B, G]
+            gen_valid = (
+                cov_contract.channel_mask[:, genuine_indices] & ~cal_exempt_bool[:, genuine_indices]
+                if cal_exempt_bool is not None
+                else cov_contract.channel_mask[:, genuine_indices]
+            )  # [B, G]
             g_arange = torch.arange(num_genuine, device=device, dtype=torch.int64)[None, :].expand(
                 batch_size, num_genuine
             )  # [B, G]
@@ -3900,7 +3901,11 @@ class CovariateEffectsNode(ProcessNode):
         multi_effect_mask: torch.Tensor | None = None
         mode2_ids: torch.Tensor | None = None
         if self.multi_effect_prob > 0.0 and num_genuine > 0:
-            active_g = cov_contract.channel_mask[:, genuine_indices].sum(dim=1)  # [B]
+            active_g = (
+                (cov_contract.channel_mask[:, genuine_indices] & ~cal_exempt_bool[:, genuine_indices]).sum(dim=1)
+                if cal_exempt_bool is not None
+                else cov_contract.channel_mask[:, genuine_indices].sum(dim=1)
+            )  # [B]
             raw_m_on = (
                 torch.rand((batch_size, num_targets, num_genuine), generator=rng, device=device)
                 < self.multi_effect_prob
@@ -3946,7 +3951,11 @@ class CovariateEffectsNode(ProcessNode):
             confound_term=confound_term,
             drivers=cov_work,
             tgt_valid=tgt_contract.channel_mask,
-            cov_valid=cov_contract.channel_mask,
+            cov_valid=(
+                cov_contract.channel_mask & ~cal_exempt_bool
+                if cal_exempt_bool is not None
+                else cov_contract.channel_mask
+            ),
             is_binary=cov_contract.is_binary,
             is_categorical=cov_contract.is_categorical,
             cat_embed=cat_embed,
@@ -4382,13 +4391,40 @@ class CovariateEffectsNode(ProcessNode):
         _record_required_history_len(state.meta, self.history_len)
         state.data[self.out_key] = out_x
         state.data[self.contract_out_key] = out_contract
+        # Respect upstream exactness eviction (e.g. SCM on covariate_key) and prior noised masks
+        # without altering CovariateEffectsNode's own structural output (Codex M2 / Claude M1 & L2).
+        cov_exact_evicted = self.covariate_key in state.meta.get("_forecast_exact_evicted_keys", ())
+        exact_mask_fx = (
+            torch.zeros_like(exact_mask_work) if cov_exact_evicted else exact_mask_work
+        )
         full_exact_mask = torch.cat(
             [
                 torch.zeros((batch_size, num_targets), dtype=torch.bool, device=device),
-                exact_mask_work,
+                exact_mask_fx,
             ],
             dim=1,
         )
+        inherited_noised: torch.Tensor | None = None
+        fn_in_map = state.meta.get("_forecast_noised_mask_by_key")
+        if isinstance(fn_in_map, dict) and self.covariate_key in fn_in_map:
+            fn_in_e = fn_in_map[self.covariate_key]
+            if (
+                isinstance(fn_in_e, dict)
+                and isinstance(fn_in_e.get("mask"), torch.Tensor)
+                and fn_in_e["mask"].shape == (batch_size, num_cov)
+                and (
+                    "source_tokens" not in fn_in_e
+                    or cur_cov_toks is None
+                    or sorted(set(fn_in_e["source_tokens"])) == cur_cov_toks
+                )
+            ):
+                inherited_noised = torch.cat(
+                    [
+                        torch.zeros((batch_size, num_targets), dtype=torch.bool, device=device),
+                        fn_in_e["mask"].to(device=device, dtype=torch.bool),
+                    ],
+                    dim=1,
+                )
         full_always_exempt: torch.Tensor | None = None
         if isinstance(cal_exempt_work, torch.Tensor):
             if cal_exempt_work.shape != (batch_size, num_cov):
@@ -4428,9 +4464,10 @@ class CovariateEffectsNode(ProcessNode):
             "num_cov": num_cov,
             "driver_family_names": list(drv_fam_names),
             "driver_family_ids": drv_fam_ids,
-            "exact_mask": exact_mask_work,
+            "exact_mask": exact_mask_fx,
             "full_exact_mask": full_exact_mask,
             "always_exempt": full_always_exempt,
+            "forecast_noised_mask": inherited_noised,
             "non_raw_role_mask": non_raw_role_mask,
             "link_state": link_state,
             "source_tokens": list(out_toks),
