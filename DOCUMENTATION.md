@@ -103,6 +103,7 @@ Recommended reading order:
 *   `examples/13_tier1_gpu_multivariate.py`: Phase 1 Tier-1 online GPU root mixture + causal couplings + `HistoryCropNode` + artifact views.
 *   `examples/14_covariates_and_interventions.py`: Phase 2 covariates, 5 hidden causal roles, `CovariateForecastNode`, `FutureCutoffView`, structural `do(channel)` interventions, and matched shuffle null controls.
 *   `examples/15_hybrid_online_offline.py`: Phase 3 Tier-2 ODE/GP shard banks, allowlist guards, 3-stage hybrid online+offline prefetch pipeline, and automatic `oracle_valid` invalidation.
+*   `examples/16_v21_correctness_and_variable_width.py`: Phase 5 (Wave P0) `build_v21_covariate_pipeline`, `VariableChannelCountNode`, shared `VariatePermutationView`, `ModelInput.available_mask` / `unavailable_fill="nan"`, `NormalizeView(use_arcsinh=True)`, dyadic `causal_quantile`, oversampled `ColoredNoiseView`, `CointegrationRootNode`, `CointegrationCouplingNode(preserve_residuals=True)`, relative-lengthscale `SpectralGPNode`, and variable-period `AdditiveETSNode`.
 
 ### Component selection examples (06–08)
 

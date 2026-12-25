@@ -11,10 +11,12 @@ No third-party source code is vendored verbatim in v0.1, Phase 0, Phase 1,
 Phase 2, or Phase 3.
 
 Phase 1 (Tier-1 Online GPU Core), Phase 2 (Covariates, Causal Roles &
-Interventions), and Phase 3 (Tier-2 Offline Shard Banks & Hybrid Prefetch
-Pipeline) consist of clean-room PyTorch implementations informed by algorithms
-and designs from the following permissively licensed projects (strictly
-excluding NX-AI/tirex, continuousintelligence/ci, and CauKerV2):
+Interventions), Phase 3 (Tier-2 Offline Shard Banks & Hybrid Prefetch
+Pipeline), and Phase 5 (Aionoscope v2.1 Wave P0 Correctness, Contract
+Semantics & Hygiene Fixes) consist of clean-room PyTorch implementations
+informed by algorithms and designs from the following permissively licensed
+projects (strictly excluding NX-AI/tirex, continuousintelligence/ci, and
+CauKerV2):
 
 - Abel-ai-lab/Simons (pinned commit 6e90b7ed)
   URL: https://github.com/Abel-ai-lab/Simons
