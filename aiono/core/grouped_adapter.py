@@ -96,6 +96,7 @@ class GroupedForecastBatch:
     streaming: bool
     source_channel_mask: torch.Tensor  # bool[B, C]
     source_target_mask: torch.Tensor  # bool[B, C]
+    source_alignment_token: str | None = None
 
     def inverse_transform(
         self,
@@ -106,15 +107,21 @@ class GroupedForecastBatch:
     ) -> torch.Tensor:
         """Invert ``asinh`` + affine scaling cleanly for ``[N, horizon]`` or ``[N, Q, horizon]``.
 
-        Applies ``sinh(clamp(pred, -bound, bound))`` strictly to rows with
-        ``transformed_mask == True`` when ``use_arcsinh=True`` so binary and
-        categorical rows are never warped. ``bound`` is capped against the
-        output dtype's finite range to prevent ``inf`` overflow on extreme inputs
-        (e.g. saturating smoothly in ``float16``/``bfloat16``).
+        Applies ``sinh(clamp(pred, -sinh_clamp, sinh_clamp)) * scale + loc`` in
+        ``float64`` strictly to rows with ``transformed_mask == True``, promotes
+        ``float16``/``bfloat16`` inputs to ``float32`` to preserve precision, and
+        saturates restored values to the output dtype's finite range **after**
+        the affine step (preserving any input ``NaN``s) so extreme scales or
+        locations never overflow to ``inf``.
         """
         if not isinstance(pred, torch.Tensor) or not pred.is_floating_point():
             raise TypeError(
                 f"inverse_transform expects a floating-point Tensor, got {type(pred).__name__}."
+            )
+        if pred.device != self.loc.device:
+            raise ValueError(
+                f"inverse_transform pred device {pred.device} does not match "
+                f"batch device {self.loc.device}."
             )
         if pred.ndim not in (2, 3):
             raise ValueError(
@@ -147,14 +154,17 @@ class GroupedForecastBatch:
                 f"inverse_transform pred row count {pred.shape[0]} does not match "
                 f"expected {expected_rows} (targets_only={targets_only})."
             )
+        out_dtype = (
+            torch.float32
+            if pred.dtype in (torch.float16, torch.bfloat16)
+            else pred.dtype
+        )
         if expected_rows == 0:
-            return pred.clone()
+            return pred.to(dtype=out_dtype).clone()
 
-        out_dtype = pred.dtype
         work = pred.to(dtype=torch.float64)
-        # Keep sinh output representable in out_dtype when extreme predictions are passed.
+        nan_mask = torch.isnan(work)
         dtype_max = float(torch.finfo(out_dtype).max)
-        safe_bound = min(clamp_val, math.asinh(dtype_max * 0.5))
         if pred.ndim == 2:
             lo_b = loc_sel[:, None]
             sc_b = scale_sel[:, None]
@@ -164,9 +174,15 @@ class GroupedForecastBatch:
             sc_b = scale_sel[:, None, None]
             tm_b = tmask_sel[:, None, None]
         if self.use_arcsinh:
-            clamped = work.clamp(min=-safe_bound, max=safe_bound)
+            clamped = work.clamp(min=-clamp_val, max=clamp_val)
             work = torch.where(tm_b, torch.sinh(clamped), work)
         restored = torch.where(tm_b, work * sc_b + lo_b, work)
+        # Saturate AFTER affine restoration (preserving NaNs) so scale/loc cannot overflow out_dtype.
+        restored = torch.where(
+            tm_b & ~nan_mask,
+            restored.clamp(min=-dtype_max, max=dtype_max),
+            restored,
+        )
         return restored.to(dtype=out_dtype)
 
     def to_patches(self, patch_size: int = 32) -> torch.Tensor:
@@ -275,6 +291,12 @@ def to_grouped_forecast_batch(
         )
     assert contract.is_categorical is not None
 
+    if norm_scope == "none" and use_arcsinh:
+        raise ValueError(
+            "to_grouped_forecast_batch(norm_scope='none', use_arcsinh=True) is unsupported "
+            "because arcsinh warping requires a normalization transform; pass use_arcsinh=False "
+            "or norm_scope='history'/'all_available'."
+        )
     if streaming:
         if model_input.has_origin_fitted_transform:
             raise ValueError(
@@ -311,6 +333,7 @@ def to_grouped_forecast_batch(
     )  # [B, C]
     strict_avail = (
         model_input.available_mask
+        & contract.obs_mask
         & contract.channel_mask[:, :, None]
         & (time_idx < eff_cutoff[:, :, None])
         & torch.isfinite(raw_x)
@@ -349,6 +372,7 @@ def to_grouped_forecast_batch(
             streaming=streaming,
             source_channel_mask=contract.channel_mask.clone(),
             source_target_mask=contract.target_mask.clone(),
+            source_alignment_token=model_input.alignment_token,
         )
 
     row_b = active_idx[:, 0]  # [N_rows]
@@ -424,10 +448,20 @@ def to_grouped_forecast_batch(
         normed = (work_x - loc[:, None]) / scale[:, None]
         if use_arcsinh:
             normed = torch.asinh(normed)
+        # Promote fp16/bf16 normalized values to fp32 so extreme outliers never overflow to inf
+        # and get silently zeroed with present_mask=True in to_patches().
+        out_dtype = (
+            torch.float32
+            if win_x.dtype in (torch.float16, torch.bfloat16)
+            else win_x.dtype
+        )
+        out_max = float(torch.finfo(out_dtype).max)
+        normed_safe = normed.clamp(min=-out_max, max=out_max).to(dtype=out_dtype)
+        win_base = win_x.to(dtype=out_dtype)
         out_x = torch.where(
             transformed_mask[:, None],
-            normed.to(dtype=win_x.dtype),
-            win_x,
+            normed_safe,
+            win_base,
         )
 
     fill_val = float("nan") if unavailable_fill == "nan" else 0.0
@@ -458,6 +492,7 @@ def to_grouped_forecast_batch(
         streaming=streaming,
         source_channel_mask=contract.channel_mask.clone(),
         source_target_mask=contract.target_mask.clone(),
+        source_alignment_token=model_input.alignment_token,
     )
 
 
@@ -508,6 +543,14 @@ def extract_grouped_supervision(
     if raw_x.device != batch.x.device:
         raise ValueError(
             f"Observation device {raw_x.device} does not match batch device {batch.x.device}."
+        )
+    if (
+        batch.source_alignment_token is not None
+        and observation.alignment_token != batch.source_alignment_token
+    ):
+        raise ValueError(
+            "Observation alignment_token does not match GroupedForecastBatch "
+            "(mismatched, sliced, or permuted Observation)."
         )
     if not torch.equal(contract.origin, batch.origin):
         raise ValueError("Observation origin does not match GroupedForecastBatch.origin.")

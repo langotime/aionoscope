@@ -43,6 +43,7 @@ def main() -> None:
         "event_mask",
         "available_mask",
         "has_origin_fitted_transform",
+        "alignment_token",
     }
 
     # 2. True structural do(independent_decoy): targets stay bit-identically untouched (0.0 diff).

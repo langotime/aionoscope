@@ -1,5 +1,6 @@
 from .base import Process
 from .calendar import (
+    ALL_COVARIATE_ROLES,
     CALENDAR_FREQS,
     CALENDAR_FREQ_TO_ID,
     CALENDAR_ID_TO_FREQ,
@@ -103,6 +104,7 @@ from .stochastic import (
 from .trend_season import TrendSeasonAnomalyProcess
 
 __all__ = [
+    "ALL_COVARIATE_ROLES",
     "AdditiveETSNode",
     "AnalyticMorphPulseNode",
     "BINARY_DRIVER_FAMILIES",

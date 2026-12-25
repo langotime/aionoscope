@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 from typing import Any, Literal
+import uuid
 
 import torch
 
@@ -402,11 +403,8 @@ def sanitize_category_codes(
         )
     unknown_bucket = max_valid_code + 1
     if values.is_floating_point():
-        work = (
-            values.to(dtype=torch.float64)
-            if values.dtype in (torch.float16, torch.bfloat16)
-            else values
-        )
+        # Compare in float64 so float32 rounding never lets values > max_valid_code pass.
+        work = values.to(dtype=torch.float64) if values.dtype != torch.float64 else values
         is_finite = torch.isfinite(work)
         is_int = work == torch.floor(work)
         in_range = (work >= 0.0) & (work <= float(max_valid_code))
@@ -872,6 +870,7 @@ class ModelInput:
     event_mask: torch.Tensor | None = None  # bool[B, E] for EventStreamView
     available_mask: torch.Tensor | None = None  # bool[B, C, L] for dense contracts
     has_origin_fitted_transform: bool = False
+    alignment_token: str | None = None  # opaque random UUID linking raw Observation for supervision checks
 
     @classmethod
     def from_observation(
@@ -1022,6 +1021,11 @@ class ModelInput:
             )  # [B, E, 2+P]
 
         if require_streaming:
+            if not mask_unavailable:
+                raise ValueError(
+                    "ModelInput.from_observation(require_streaming=True) requires "
+                    "mask_unavailable=True so future targets cannot remain exposed in x."
+                )
             if has_origin_fitted_transform:
                 raise ValueError(
                     "ModelInput.from_observation(require_streaming=True) rejects observations "
@@ -1045,6 +1049,7 @@ class ModelInput:
             event_mask=event_mask,
             available_mask=available_mask,
             has_origin_fitted_transform=has_origin_fitted_transform,
+            alignment_token=observation.alignment_token,
         )
 
 
@@ -1617,6 +1622,15 @@ def _slice_view_entry(
                 for prob_key in ("dropout_prob", "gap_prob", "hold_prob")
                 if prob_key in entry
             }
+    # Keep TargetEncodeCategoricalView pooled counts aligned with sliced rows.
+    if view_name == "TargetEncodeCategoricalView":
+        sliced_samples = out.get("samples")
+        if isinstance(sliced_samples, dict) and isinstance(
+            sliced_samples.get("encoded_channel_counts"), torch.Tensor
+        ):
+            out["num_encoded_channels"] = int(
+                sliced_samples["encoded_channel_counts"].sum().item()
+            )
     return out
 
 
@@ -1678,6 +1692,12 @@ class Observation:
     y: dict[str, torch.Tensor]  # label tensors, e.g. {"shape": [B]}
     meta: dict[str, Any]
     contract: ChannelContract | None = None
+    alignment_token: str = field(
+        default_factory=lambda: uuid.uuid4().hex,
+        init=False,
+        repr=False,
+        compare=False,
+    )
 
     def with_updates(
         self,

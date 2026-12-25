@@ -342,6 +342,7 @@ def test_factual_scale_and_gate_freezing_plus_model_input_firewall() -> None:
         "event_mask",
         "available_mask",
         "has_origin_fitted_transform",
+        "alignment_token",
     }
     assert set(mi.contract.__dataclass_fields__.keys()) == {
         "channel_mask",

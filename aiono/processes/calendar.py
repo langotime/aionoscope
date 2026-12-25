@@ -38,6 +38,14 @@ _SUBDAILY_STEP_SECONDS: dict[str, int] = {
 MAX_CALENDAR_CHANNELS: int = 4
 CALENDAR_KNOWN_FUTURE_ROLE: str = "calendar_known_future"
 CALENDAR_ROLE_ID: int = 5  # Follows the 5 roles in SUPPORTED_COVARIATE_ROLES (0..4).
+ALL_COVARIATE_ROLES: tuple[str, ...] = (
+    "genuine_driver",
+    "confounded_proxy",
+    "consequence",
+    "indirect_cause",
+    "independent_decoy",
+    CALENDAR_KNOWN_FUTURE_ROLE,
+)
 
 _SECONDS_PER_DAY: int = 86_400
 _NS_PER_SECOND: int = 1_000_000_000
@@ -63,7 +71,7 @@ def days_from_civil(
     m = month.to(dtype=torch.int64)
     d = day.to(dtype=torch.int64)
     y_adj = y - (m <= 2).to(dtype=torch.int64)
-    era = _floor_div(torch.where(y_adj >= 0, y_adj, y_adj - 399), 400)
+    era = _floor_div(y_adj, 400)
     yoe = y_adj - era * 400
     m_adj = m + torch.where(m > 2, torch.full_like(m, -3), torch.full_like(m, 9))
     doy = _floor_div(153 * m_adj + 2, 5) + d - 1
@@ -74,7 +82,7 @@ def days_from_civil(
 def civil_from_days(days_since_epoch: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Convert ``int64`` days since 1970-01-01 to Gregorian ``(year, month[1..12], day[1..31])``."""
     z = days_since_epoch.to(dtype=torch.int64) + 719_468
-    era = _floor_div(torch.where(z >= 0, z, z - 146_096), 146_097)
+    era = _floor_div(z, 146_097)
     doe = z - era * 146_097
     yoe = _floor_div(
         doe - _floor_div(doe, 1460) + _floor_div(doe, 36_524) - _floor_div(doe, 146_096),
@@ -814,11 +822,14 @@ class CalendarCovariateMergeNode(ProcessNode):
         )
 
         if self.covariate_key not in state.data:
-            origin = state.data.get("_shared_origin", cal_c.origin)
-            if "channel_contract" in state.data and isinstance(
+            if "_shared_origin" in state.data and isinstance(state.data["_shared_origin"], torch.Tensor):
+                origin = state.data["_shared_origin"]
+            elif "channel_contract" in state.data and isinstance(
                 state.data["channel_contract"], ChannelContract
             ):
                 origin = state.data["channel_contract"].origin
+            else:
+                origin = cal_c.origin
             aligned_cal_c = ChannelContract._construct_unchecked(
                 channel_mask=cal_c.channel_mask,
                 target_mask=cal_c.target_mask,
@@ -862,7 +873,7 @@ class CalendarCovariateMergeNode(ProcessNode):
             }
             state.meta["covariate_roles"] = {
                 "role_names": [CALENDAR_KNOWN_FUTURE_ROLE] * num_cal,
-                "role_vocab": [CALENDAR_KNOWN_FUTURE_ROLE],
+                "role_vocab": list(ALL_COVARIATE_ROLES),
                 "role_ids": cal_role_ids,
                 "calendar_covariate_names": cal_names,
                 "calendar_indices": list(range(num_cal)),
@@ -976,7 +987,7 @@ class CalendarCovariateMergeNode(ProcessNode):
                 [torch.zeros((batch_size, num_cov), dtype=torch.int64, device=device), cal_role_ids],
                 dim=1,
             )
-            state.data[self.link_state_key] = {
+            synth_link: dict[str, Any] = {
                 "roles": [*["genuine_driver"] * num_cov, *([CALENDAR_KNOWN_FUTURE_ROLE] * num_cal)],
                 "role_ids": role_ids_all,
                 "driver_family_ids": torch.cat(
@@ -1014,9 +1025,13 @@ class CalendarCovariateMergeNode(ProcessNode):
                 "consequence_weights": None,
                 "consequence_max_lag": 0,
             }
+            if "cat_max_classes" in drv_meta:
+                synth_link["cat_max_classes"] = int(drv_meta["cat_max_classes"])
+            state.data[self.link_state_key] = synth_link
 
         roles_meta = dict(state.meta.get("covariate_roles", {}))
         if roles_meta:
+            roles_meta["role_vocab"] = list(ALL_COVARIATE_ROLES)
             roles_meta["role_names"] = [
                 *list(roles_meta.get("role_names", [])),
                 *([CALENDAR_KNOWN_FUTURE_ROLE] * num_cal),
@@ -1057,7 +1072,21 @@ class CalendarCovariateMergeNode(ProcessNode):
             roles_meta["calendar_indices"] = cal_indices
             roles_meta["calendar_covariate_names"] = cal_names
             state.meta["covariate_roles"] = roles_meta
+        else:
+            synth_roles_ids = torch.cat(
+                [torch.zeros((batch_size, num_cov), dtype=torch.int64, device=device), cal_role_ids],
+                dim=1,
+            )
+            state.meta["covariate_roles"] = {
+                "role_names": [*["genuine_driver"] * num_cov, *([CALENDAR_KNOWN_FUTURE_ROLE] * num_cal)],
+                "role_vocab": list(ALL_COVARIATE_ROLES),
+                "role_ids": synth_roles_ids,
+                "calendar_indices": cal_indices,
+                "calendar_covariate_names": cal_names,
+            }
 
         if "covariate_roles" in state.y and isinstance(state.y["covariate_roles"], torch.Tensor):
             state.y["covariate_roles"] = torch.cat([state.y["covariate_roles"], cal_role_ids], dim=1)
+        elif "covariate_roles" not in state.y:
+            state.y["covariate_roles"] = state.meta["covariate_roles"]["role_ids"]
         return state

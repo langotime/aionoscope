@@ -1098,9 +1098,12 @@ class VariatePermutationView(View):
 
 def _exclusive_cumsum_fp64(tensor: torch.Tensor, *, dim: int = -1) -> torch.Tensor:
     """Return strictly exclusive cumulative sum (``out[..., t] = sum_{s < t} tensor[..., s]``)."""
-    cs = torch.cumsum(tensor, dim=dim)
-    pad_spec = (1, 0)
-    return F.pad(cs[..., :-1], pad_spec)
+    if dim not in (-1, tensor.ndim - 1):
+        raise ValueError(f"_exclusive_cumsum_fp64 supports last dim only, got dim={dim} for ndim={tensor.ndim}.")
+    if tensor.shape[-1] == 0:
+        return tensor.clone()
+    cs = torch.cumsum(tensor, dim=-1)
+    return F.pad(cs[..., :-1], (1, 0))
 
 
 class TargetEncodeCategoricalView(View):
@@ -1194,22 +1197,31 @@ class TargetEncodeCategoricalView(View):
         batch_size, channels, seq_len = signal.shape
         device = signal.device
         is_cat = contract.channel_mask & contract.is_categorical  # [B, C]
+        encoded_counts_per_row = is_cat.sum(dim=1).to(dtype=torch.int64)  # [B]
         out_dtype = signal.dtype if signal.is_floating_point() else torch.float32
-        if not bool(is_cat.any().item()):
+        if seq_len == 0 or not bool(is_cat.any().item()):
             meta: dict[str, Any] = {
                 "view": "TargetEncodeCategoricalView",
                 "mode": self.mode,
                 "prior_weight": self.prior_weight,
                 "max_valid_code": self.max_valid_code,
                 "standardize_targets": self.standardize_targets,
-                "num_encoded_channels": 0,
+                "num_encoded_channels": int(encoded_counts_per_row.sum().item()),
+                "samples": {"encoded_channel_counts": encoded_counts_per_row},
                 "firewall_has_origin_fitted_transform": self.mode == "history_only",
                 "process": process_meta,
             }
             if contract_dropped:
                 meta["contract_dropped"] = True
             views_propagate_firewall_meta(input_state, meta)
-            return input_state.with_updates(meta=meta, contract=contract)
+            return input_state.with_updates(
+                meta=meta,
+                contract=(
+                    contract.replace(is_categorical=torch.zeros_like(contract.is_categorical))
+                    if seq_len == 0
+                    else contract
+                ),
+            )
 
         y_f64 = signal.to(dtype=torch.float64)  # [B, C, L]
         finite_sig = torch.isfinite(y_f64)  # [B, C, L]
@@ -1248,26 +1260,12 @@ class TargetEncodeCategoricalView(View):
             & (time_idx < eff_cutoff[:, :, None])
         )  # [B, C, L]
 
-        samples_meta: dict[str, Any] = {}
+        samples_meta: dict[str, Any] = {"encoded_channel_counts": encoded_counts_per_row}
         if self.mode == "history_only":
             y_safe = torch.where(tgt_allowed, y_f64, torch.zeros_like(y_f64))  # [B, C, L]
-            t_cnt = tgt_allowed.sum(dim=-1, keepdim=True)  # [B, C, 1]
-            t_safe_cnt = t_cnt.clamp(min=1).to(dtype=torch.float64)  # [B, C, 1]
-            t_mean = y_safe.sum(dim=-1, keepdim=True) / t_safe_cnt  # [B, C, 1]
-            t_diff = torch.where(tgt_allowed, y_f64 - t_mean, torch.zeros_like(y_f64))
-            t_var = t_diff.pow(2).sum(dim=-1, keepdim=True) / t_safe_cnt  # [B, C, 1]
-            t_std = t_var.sqrt()  # [B, C, 1]
-            t_max_abs = y_safe.abs().amax(dim=-1, keepdim=True)  # [B, C, 1]
-            t_min_std = 16.0 * torch.finfo(torch.float64).eps * t_max_abs
-            t_scale = torch.where(t_std > t_min_std, t_std, torch.ones_like(t_std))
-            y_std_all = torch.where(
-                tgt_allowed, (y_f64 - t_mean) / t_scale, torch.zeros_like(y_f64)
-            )
-            y_for_agg = torch.where(use_std_row[:, None, None], y_std_all, y_safe)  # [B, C, L]
-
             step_cnt = tgt_allowed.sum(dim=1)  # [B, L]
             step_valid = step_cnt > 0  # [B, L]
-            step_val = y_for_agg.sum(dim=1) / step_cnt.clamp(min=1).to(dtype=torch.float64)  # [B, L]
+            step_val = y_safe.sum(dim=1) / step_cnt.clamp(min=1).to(dtype=torch.float64)  # [B, L]
 
             hist_cnt = step_valid.sum(dim=-1)  # [B]
             hist_sum = torch.where(step_valid, step_val, torch.zeros_like(step_val)).sum(dim=-1)  # [B]
@@ -1296,73 +1294,133 @@ class TargetEncodeCategoricalView(View):
             encoded_table = torch.where(
                 has_hist[:, None, None], encoded_table, torch.zeros_like(encoded_table)
             )  # [B, C, K_max + 2]
+
+            # Unified multi-target weighting matching causal_expanding at t == origin:
+            # standardize each active target over its permitted history, smooth with global mean 0.0,
+            # and average per-target encodings across active targets that have >= 1 permitted obs.
+            if bool(use_std_row.any().item()):
+                tgt_col_indices = (
+                    torch.nonzero(tgt_active.any(dim=0), as_tuple=False).flatten().tolist()
+                )
+                eps64 = torch.finfo(torch.float64).eps
+                std_table_acc = torch.zeros_like(encoded_table)
+                std_tgt_present = torch.zeros((batch_size,), dtype=torch.float64, device=device)
+                for tc in tgt_col_indices:
+                    tc_mask = tgt_allowed[:, tc, :]  # [B, L]
+                    tc_cnt = tc_mask.sum(dim=-1)  # [B]
+                    has_tc = tc_cnt > 0
+                    tc_safe_cnt = tc_cnt.clamp(min=1).to(dtype=torch.float64)
+                    tc_y = torch.where(tc_mask, y_f64[:, tc, :], torch.zeros((batch_size, seq_len), dtype=torch.float64, device=device))
+                    tc_mean = tc_y.sum(dim=-1) / tc_safe_cnt  # [B]
+                    tc_diff = torch.where(tc_mask, y_f64[:, tc, :] - tc_mean[:, None], torch.zeros_like(tc_y))
+                    tc_var = tc_diff.pow(2).sum(dim=-1) / tc_safe_cnt
+                    tc_std = tc_var.sqrt()
+                    tc_max_abs = tc_y.abs().amax(dim=-1)
+                    tc_scale = torch.where(
+                        (tc_cnt > 1) & (tc_std > 16.0 * eps64 * tc_max_abs),
+                        tc_std,
+                        torch.ones_like(tc_std),
+                    )
+                    tc_z = torch.where(tc_mask, (y_f64[:, tc, :] - tc_mean[:, None]) / tc_scale[:, None], torch.zeros_like(tc_y))
+                    c_tc = cat_obs_allowed & tc_mask[:, None, :]
+                    z_sum_tc = torch.zeros_like(encoded_table)
+                    z_cnt_tc = torch.zeros_like(encoded_table)
+                    z_sum_tc.scatter_add_(
+                        dim=2,
+                        index=codes_all,
+                        src=torch.where(c_tc, tc_z[:, None, :], torch.zeros_like(y_f64)),
+                    )
+                    z_cnt_tc.scatter_add_(
+                        dim=2,
+                        index=codes_all,
+                        src=c_tc.to(dtype=torch.float64),
+                    )
+                    enc_tc_table = z_sum_tc / (pw + z_cnt_tc)
+                    enc_tc_table[:, :, unknown_bucket] = 0.0
+                    std_table_acc = std_table_acc + torch.where(
+                        has_tc[:, None, None], enc_tc_table, torch.zeros_like(enc_tc_table)
+                    )
+                    std_tgt_present = std_tgt_present + has_tc.to(dtype=torch.float64)
+
+                std_table = torch.where(
+                    (std_tgt_present > 0.0)[:, None, None],
+                    std_table_acc / std_tgt_present.clamp(min=1.0)[:, None, None],
+                    torch.zeros_like(std_table_acc),
+                )
+                encoded_table = torch.where(use_std_row[:, None, None], std_table, encoded_table)
+
             enc_f64 = torch.gather(encoded_table, dim=2, index=codes_all)  # [B, C, L]
-            samples_meta = {
-                "encoded_table": encoded_table,
-                "global_mean": global_mean,
-                "hist_count": hist_cnt,
-            }
+            samples_meta.update(
+                {
+                    "encoded_table": encoded_table,
+                    "global_mean": global_mean,
+                    "hist_count": hist_cnt,
+                }
+            )
         else:
             # mode == "causal_expanding": strictly s < min(t, origin[b], target_future_cutoff[b, c]).
-            # Only materialize one-hot counts for channels flagged categorical in at least one row.
-            cat_col_indices = torch.nonzero(is_cat.any(dim=0), as_tuple=False).flatten().tolist()
+            # Pack strictly active (b, c) categorical pairs so post-permutation memory stays O(N_cat * L * K).
+            cat_pairs = torch.nonzero(is_cat, as_tuple=False)  # [N_cat, 2]
             tgt_col_indices = (
                 torch.nonzero(tgt_active.any(dim=0), as_tuple=False).flatten().tolist()
             )
             enc_f64 = torch.zeros((batch_size, channels, seq_len), dtype=torch.float64, device=device)
-            if cat_col_indices and tgt_col_indices:
-                cat_codes = codes_all[:, cat_col_indices, :]  # [B, C_cat, L]
-                cat_contrib_base = cat_obs_allowed[:, cat_col_indices, :]  # [B, C_cat, L]
+            if cat_pairs.shape[0] > 0 and tgt_col_indices:
+                cat_b = cat_pairs[:, 0]  # [N_cat]
+                cat_c = cat_pairs[:, 1]  # [N_cat]
+                cat_codes = codes_all[cat_b, cat_c, :]  # [N_cat, L]
+                cat_contrib_base = cat_obs_allowed[cat_b, cat_c, :]  # [N_cat, L]
+                cat_valid_p = code_valid_all[cat_b, cat_c, :]  # [N_cat, L]
                 oh = F.one_hot(cat_codes, num_classes=num_buckets).to(
                     dtype=torch.float64
-                )  # [B, C_cat, L, K]
+                )  # [N_cat, L, K]
 
-                # Single-target exact branch (and standardize_targets=False branch).
                 raw_sum_tgt = torch.zeros((batch_size, seq_len), dtype=torch.float64, device=device)
                 raw_cnt_tgt = torch.zeros((batch_size, seq_len), dtype=torch.float64, device=device)
                 for tc in tgt_col_indices:
                     tc_mask = tgt_allowed[:, tc, :]  # [B, L]
                     raw_cnt_tgt = raw_cnt_tgt + tc_mask.to(dtype=torch.float64)
                     raw_sum_tgt = raw_sum_tgt + torch.where(
-                        tc_mask, y_f64[:, tc, :], torch.zeros((batch_size, seq_len), dtype=torch.float64, device=device)
+                        tc_mask,
+                        y_f64[:, tc, :],
+                        torch.zeros((batch_size, seq_len), dtype=torch.float64, device=device),
                     )
                 raw_step_valid = raw_cnt_tgt > 0.0  # [B, L]
                 raw_step_val = raw_sum_tgt / raw_cnt_tgt.clamp(min=1.0)  # [B, L]
-                excl_g_cnt = _exclusive_cumsum_fp64(raw_step_valid.to(dtype=torch.float64), dim=1)  # [B, L]
-                excl_g_sum = _exclusive_cumsum_fp64(raw_step_val, dim=1)  # [B, L]
+                excl_g_cnt = _exclusive_cumsum_fp64(raw_step_valid.to(dtype=torch.float64), dim=-1)  # [B, L]
+                excl_g_sum = _exclusive_cumsum_fp64(raw_step_val, dim=-1)  # [B, L]
                 has_g_hist = excl_g_cnt > 0.0  # [B, L]
                 g_mean_t = torch.where(
                     has_g_hist, excl_g_sum / excl_g_cnt.clamp(min=1.0), torch.zeros_like(excl_g_sum)
                 )  # [B, L]
 
-                mask_raw_oh = (cat_contrib_base & raw_step_valid[:, None, :]).to(dtype=torch.float64)[:, :, :, None]
+                step_valid_p = raw_step_valid[cat_b, :]  # [N_cat, L]
+                step_val_p = raw_step_val[cat_b, :]  # [N_cat, L]
+                g_mean_p = g_mean_t[cat_b, :]  # [N_cat, L]
+                has_hist_p = has_g_hist[cat_b, :]  # [N_cat, L]
+
+                mask_raw_oh = (cat_contrib_base & step_valid_p).to(dtype=torch.float64)[:, :, None]
                 excl_sum_raw = _exclusive_cumsum_fp64(
-                    (oh * mask_raw_oh * raw_step_val[:, None, :, None]).permute(0, 1, 3, 2),
+                    (oh * mask_raw_oh * step_val_p[:, :, None]).permute(0, 2, 1),
                     dim=-1,
-                ).permute(0, 1, 3, 2)  # [B, C_cat, L, K]
+                ).permute(0, 2, 1)  # [N_cat, L, K]
                 excl_cnt_raw = _exclusive_cumsum_fp64(
-                    (oh * mask_raw_oh).permute(0, 1, 3, 2),
+                    (oh * mask_raw_oh).permute(0, 2, 1),
                     dim=-1,
-                ).permute(0, 1, 3, 2)  # [B, C_cat, L, K]
-                sum_k_raw = torch.gather(excl_sum_raw, dim=3, index=cat_codes[:, :, :, None]).squeeze(-1)
-                cnt_k_raw = torch.gather(excl_cnt_raw, dim=3, index=cat_codes[:, :, :, None]).squeeze(-1)
-                raw_enc = (pw * g_mean_t[:, None, :] + sum_k_raw) / (pw + cnt_k_raw)
-                raw_enc = torch.where(
-                    code_valid_all[:, cat_col_indices, :],
-                    raw_enc,
-                    g_mean_t[:, None, :].expand_as(raw_enc),
-                )
-                raw_enc = torch.where(
-                    has_g_hist[:, None, :], raw_enc, torch.zeros_like(raw_enc)
-                )  # [B, C_cat, L]
+                ).permute(0, 2, 1)  # [N_cat, L, K]
+                sum_k_raw = torch.gather(excl_sum_raw, dim=2, index=cat_codes[:, :, None]).squeeze(-1)
+                cnt_k_raw = torch.gather(excl_cnt_raw, dim=2, index=cat_codes[:, :, None]).squeeze(-1)
+                raw_enc = (pw * g_mean_p + sum_k_raw) / (pw + cnt_k_raw)
+                raw_enc = torch.where(cat_valid_p, raw_enc, g_mean_p)
+                raw_enc = torch.where(has_hist_p, raw_enc, torch.zeros_like(raw_enc))  # [N_cat, L]
 
                 # Multi-target strictly causal per-target standardization (only when >1 active target).
-                if bool(use_std_row.any().item()):
+                use_std_p = use_std_row[cat_b]  # [N_cat]
+                if bool(use_std_p.any().item()):
                     eps64 = torch.finfo(torch.float64).eps
-                    std_enc_acc = torch.zeros_like(raw_enc)  # [B, C_cat, L]
-                    std_tgt_present = torch.zeros(
-                        (batch_size, seq_len), dtype=torch.float64, device=device
-                    )  # [B, L]
+                    std_enc_acc = torch.zeros_like(raw_enc)  # [N_cat, L]
+                    std_tgt_present = torch.zeros_like(raw_enc)  # [N_cat, L]
+                    tc_idx_t = torch.arange(seq_len, device=device, dtype=torch.int64)[None, :]
                     for tc in tgt_col_indices:
                         tc_mask = tgt_allowed[:, tc, :]  # [B, L]
                         tc_w = tc_mask.to(dtype=torch.float64)
@@ -1371,8 +1429,6 @@ class TargetEncodeCategoricalView(View):
                             y_f64[:, tc, :],
                             torch.zeros((batch_size, seq_len), dtype=torch.float64, device=device),
                         )
-                        # Anchor strictly on the first permitted observed value to avoid cancellation.
-                        tc_idx_t = torch.arange(seq_len, device=device, dtype=torch.int64)[None, :]
                         first_pos = torch.where(
                             tc_mask, tc_idx_t, torch.full_like(tc_idx_t, seq_len)
                         ).amin(dim=1)  # [B]
@@ -1384,9 +1440,9 @@ class TargetEncodeCategoricalView(View):
                             torch.zeros((batch_size,), dtype=torch.float64, device=device),
                         )  # [B]
                         tc_yc = torch.where(tc_mask, tc_y - anchor[:, None], torch.zeros_like(tc_y))
-                        excl_n = _exclusive_cumsum_fp64(tc_w, dim=1)  # [B, L]
-                        excl_s1 = _exclusive_cumsum_fp64(tc_yc, dim=1)  # [B, L]
-                        excl_s2 = _exclusive_cumsum_fp64(tc_yc.square(), dim=1)  # [B, L]
+                        excl_n = _exclusive_cumsum_fp64(tc_w, dim=-1)  # [B, L]
+                        excl_s1 = _exclusive_cumsum_fp64(tc_yc, dim=-1)  # [B, L]
+                        excl_s2 = _exclusive_cumsum_fp64(tc_yc.square(), dim=-1)  # [B, L]
                         excl_maxabs = torch.cummax(
                             F.pad(tc_yc.abs()[:, :-1], (1, 0)), dim=1
                         ).values  # [B, L]
@@ -1400,41 +1456,43 @@ class TargetEncodeCategoricalView(View):
                             std_c,
                             torch.ones_like(std_c),
                         )  # [B, L]
-                        # For any step t, sum_k((y[s]-anchor - mu_t)/scale_t) uses ONLY s < t!
-                        m_oh = (cat_contrib_base & tc_mask[:, None, :]).to(dtype=torch.float64)[:, :, :, None]
+                        tc_mask_p = tc_mask[cat_b, :]  # [N_cat, L]
+                        tc_yc_p = tc_yc[cat_b, :]  # [N_cat, L]
+                        m_oh = (cat_contrib_base & tc_mask_p).to(dtype=torch.float64)[:, :, None]
                         ex_sc = _exclusive_cumsum_fp64(
-                            (oh * m_oh * tc_yc[:, None, :, None]).permute(0, 1, 3, 2), dim=-1
-                        ).permute(0, 1, 3, 2)
+                            (oh * m_oh * tc_yc_p[:, :, None]).permute(0, 2, 1), dim=-1
+                        ).permute(0, 2, 1)
                         ex_nc = _exclusive_cumsum_fp64(
-                            (oh * m_oh).permute(0, 1, 3, 2), dim=-1
-                        ).permute(0, 1, 3, 2)
-                        sc_k = torch.gather(ex_sc, dim=3, index=cat_codes[:, :, :, None]).squeeze(-1)
-                        nc_k = torch.gather(ex_nc, dim=3, index=cat_codes[:, :, :, None]).squeeze(-1)
-                        z_sum_k = (sc_k - nc_k * mu_c[:, None, :]) / scale_c[:, None, :]
+                            (oh * m_oh).permute(0, 2, 1), dim=-1
+                        ).permute(0, 2, 1)
+                        sc_k = torch.gather(ex_sc, dim=2, index=cat_codes[:, :, None]).squeeze(-1)
+                        nc_k = torch.gather(ex_nc, dim=2, index=cat_codes[:, :, None]).squeeze(-1)
+                        z_sum_k = (sc_k - nc_k * mu_c[cat_b, :]) / scale_c[cat_b, :]
                         enc_tc = torch.where(
-                            code_valid_all[:, cat_col_indices, :],
+                            cat_valid_p,
                             z_sum_k / (pw + nc_k),
                             torch.zeros_like(z_sum_k),
                         )
-                        has_tc_hist = excl_n > 0.0  # [B, L]
+                        has_tc_hist_p = excl_n[cat_b, :] > 0.0  # [N_cat, L]
                         std_enc_acc = std_enc_acc + torch.where(
-                            has_tc_hist[:, None, :], enc_tc, torch.zeros_like(enc_tc)
+                            has_tc_hist_p, enc_tc, torch.zeros_like(enc_tc)
                         )
-                        std_tgt_present = std_tgt_present + has_tc_hist.to(dtype=torch.float64)
+                        std_tgt_present = std_tgt_present + has_tc_hist_p.to(dtype=torch.float64)
 
                     std_enc = torch.where(
-                        (std_tgt_present > 0.0)[:, None, :],
-                        std_enc_acc / std_tgt_present.clamp(min=1.0)[:, None, :],
+                        std_tgt_present > 0.0,
+                        std_enc_acc / std_tgt_present.clamp(min=1.0),
                         torch.zeros_like(std_enc_acc),
                     )
-                    cat_enc = torch.where(use_std_row[:, None, None], std_enc, raw_enc)
+                    cat_enc = torch.where(use_std_p[:, None], std_enc, raw_enc)
                 else:
                     cat_enc = raw_enc
 
-                enc_f64[:, cat_col_indices, :] = cat_enc
+                enc_f64[cat_b, cat_c, :] = cat_enc
 
         out_x_base = signal if signal.is_floating_point() else signal.to(dtype=out_dtype)
-        replace_mask = is_cat[:, :, None] & contract.obs_mask  # [B, C, L]
+        # Preserve unmasked NaN/inf entries (finite invalid/OOB codes still get finite_sig=True).
+        replace_mask = is_cat[:, :, None] & contract.obs_mask & finite_sig  # [B, C, L]
         out_x = torch.where(replace_mask, enc_f64.to(dtype=out_dtype), out_x_base)  # [B, C, L]
         out_contract = contract.replace(is_categorical=torch.zeros_like(contract.is_categorical))
 
@@ -1444,7 +1502,7 @@ class TargetEncodeCategoricalView(View):
             "prior_weight": self.prior_weight,
             "max_valid_code": self.max_valid_code,
             "standardize_targets": self.standardize_targets,
-            "num_encoded_channels": int(is_cat.sum().item()),
+            "num_encoded_channels": int(encoded_counts_per_row.sum().item()),
             "firewall_has_origin_fitted_transform": self.mode == "history_only",
             "process": process_meta,
         }

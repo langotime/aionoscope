@@ -1575,11 +1575,17 @@ class LinkedDriversNode(ProcessNode):
             unknown_cf = [name for name in cf if name not in fam_tuple]
             if unknown_cf:
                 raise ValueError(f"channel_families entries {unknown_cf} must be in families={fam_tuple}.")
-            for idx in (*self.proxy_indices, *self.consequence_indices, *self.indirect_indices):
+            for idx in (*self.proxy_indices, *self.consequence_indices):
                 if cf[idx] not in CONTINUOUS_DRIVER_FAMILIES:
                     raise ValueError(
                         f"Role '{resolved_roles[idx]}' at channel {idx} must use a continuous "
                         f"driver family, got '{cf[idx]}'."
+                    )
+            for idx in self.indirect_indices:
+                if cf[idx] in CATEGORICAL_DRIVER_FAMILIES:
+                    raise ValueError(
+                        f"Role '{resolved_roles[idx]}' at channel {idx} cannot use categorical "
+                        f"driver family '{cf[idx]}'."
                     )
             self.channel_families: tuple[str, ...] | None = cf
         else:
@@ -2921,6 +2927,7 @@ class CovariateEffectsNode(ProcessNode):
             drv_fam_ids = link_state["driver_family_ids"]
             exact_mask = link_state["exact_mask"]
             analytical_scales: torch.Tensor | None = link_state.get("driver_scales")
+            has_explicit_cat_max = "cat_max_classes" in link_state
             cat_max_classes = int(
                 link_state.get("cat_max_classes", _DEFAULT_CAT_NUM_CLASSES_RANGE[1])
             )
@@ -2947,6 +2954,7 @@ class CovariateEffectsNode(ProcessNode):
                 torch.zeros((batch_size, num_cov), dtype=torch.bool, device=device),
             )
             analytical_scales = drv_meta.get("driver_scales")
+            has_explicit_cat_max = "cat_max_classes" in drv_meta
             cat_max_classes = int(
                 drv_meta.get("cat_max_classes", _DEFAULT_CAT_NUM_CLASSES_RANGE[1])
             )
@@ -3158,11 +3166,18 @@ class CovariateEffectsNode(ProcessNode):
 
         assert cov_contract.is_categorical is not None
         assert tgt_contract.is_categorical is not None
-        has_categorical_effects = (
-            "categorical" in drv_fam_names
-            if drv_fam_names
-            else bool(cov_contract.is_categorical.any().item())
-        )
+        if "categorical" in drv_fam_names:
+            has_categorical_effects = True
+        elif not drv_fam_names or set(drv_fam_names) <= {"calendar_timeline"}:
+            has_categorical_effects = bool(cov_contract.is_categorical.any().item())
+            if has_categorical_effects and not has_explicit_cat_max:
+                raise ValueError(
+                    f"{self.node_name} detected is_categorical channels without driver "
+                    "cardinality metadata ('cat_max_classes'). Preserve '_covariate_driver_meta' "
+                    "or pass 'cat_max_classes' inside link_state."
+                )
+        else:
+            has_categorical_effects = False
         # Allocate and draw categorical effect lookup tables ONLY when categorical is configured
         # so existing 9-family RNG streams remain 100% bit-identical.
         cat_embed: torch.Tensor | None = None
@@ -3463,12 +3478,18 @@ class CovariateEffectsNode(ProcessNode):
         roles_meta = dict(state.meta.get("covariate_roles", {}))
         if not roles_meta:
             role_names = [
-                "independent_decoy" if c in uncoupled_calendar else "genuine_driver"
+                "calendar_known_future"
+                if c in calendar_set
+                else ("independent_decoy" if c in uncoupled_calendar else "genuine_driver")
                 for c in range(num_cov)
             ]
             roles_meta = {
                 "role_names": role_names,
-                "role_vocab": list(SUPPORTED_COVARIATE_ROLES),
+                "role_vocab": (
+                    [*SUPPORTED_COVARIATE_ROLES, "calendar_known_future"]
+                    if calendar_indices
+                    else list(SUPPORTED_COVARIATE_ROLES)
+                ),
                 "driver_family_names": drv_fam_names,
                 "driver_family_ids": drv_fam_ids,
             }

@@ -2072,6 +2072,10 @@ class PackedMixtureNode(ProcessOp):
         collected_outputs: dict[str, list[tuple[torch.Tensor, Any]]] = {
             key: [] for key in self.output_keys
         }
+        collected_exempt_masks: dict[str, list[tuple[torch.Tensor, torch.Tensor | None]]] = {
+            "_covariate_exempt_always_mask": [],
+            "_calendar_exempt_cov_mask": [],
+        }
         collected_y: dict[str, list[tuple[torch.Tensor, Any]]] = {}
         expected_new_y_keys: set[str] | None = None
 
@@ -2257,6 +2261,12 @@ class PackedMixtureNode(ProcessOp):
 
             for out_key in self.output_keys:
                 collected_outputs[out_key].append((row_indices, candidate.data[out_key]))
+            for ex_key in ("_covariate_exempt_always_mask", "_calendar_exempt_cov_mask"):
+                raw_ex = candidate.data.get(ex_key)
+                if isinstance(raw_ex, torch.Tensor) and raw_ex.dtype == torch.bool:
+                    collected_exempt_masks[ex_key].append((row_indices, raw_ex))
+                else:
+                    collected_exempt_masks[ex_key].append((row_indices, None))
 
             if self.validate_branch_isolation:
                 assert sub_y_snapshot is not None
@@ -2376,6 +2386,31 @@ class PackedMixtureNode(ProcessOp):
                 device=device,
                 inv_perm=active_inv_perm,
             )
+        # Preserve mandatory calendar forecast exemption masks even when not listed in output_keys.
+        for ex_key, ex_entries in collected_exempt_masks.items():
+            present_ex = [t for _, t in ex_entries if t is not None]
+            if not present_ex:
+                continue
+            target_width = int(present_ex[0].shape[1])
+            ref_latent = merged_data.get("latent")
+            if isinstance(ref_latent, torch.Tensor) and ref_latent.ndim == 3 and int(ref_latent.shape[1]) == target_width:
+                filled_entries = [
+                    (
+                        r_idx,
+                        t
+                        if t is not None
+                        else torch.zeros((int(r_idx.shape[0]), target_width), dtype=torch.bool, device=device),
+                    )
+                    for r_idx, t in ex_entries
+                ]
+                merged_data[ex_key] = _assemble_packed_values(
+                    ex_key,
+                    filled_entries,
+                    batch_size=batch_size,
+                    device=device,
+                    tensor_only=True,
+                    inv_perm=active_inv_perm,
+                )
 
         merged_y = dict(state.y)
         for key, entries in collected_y.items():

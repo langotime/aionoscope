@@ -15,6 +15,7 @@ from ..core.samplers import (
 from ..core.rng import rng_make_generator
 from ..core.types import ChannelContract, LatentState, Observation
 from ..core.utils import utils_extract_process_meta
+from ._signal import views_propagate_firewall_meta
 from .base import View
 
 
@@ -377,4 +378,5 @@ class ECGLeadsView(View):
             "process": process_meta,
         }
 
+        views_propagate_firewall_meta(input_state, meta)
         return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)

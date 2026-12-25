@@ -240,7 +240,8 @@ def test_default_nine_families_unchanged_and_opt_in_categorical_driver() -> None
     for bad_role in ("confounded_proxy", "consequence", "indirect_cause"):
         roles = ("genuine_driver", bad_role) if bad_role == "indirect_cause" else (bad_role,)
         cf = ("step", "categorical") if bad_role == "indirect_cause" else ("categorical",)
-        with pytest.raises(ValueError, match="continuous"):
+        expected_msg = "cannot use categorical" if bad_role == "indirect_cause" else "continuous"
+        with pytest.raises(ValueError, match=expected_msg):
             LinkedDriversNode(
                 seq_len=64,
                 history_len=32,
@@ -1136,5 +1137,336 @@ def test_grouped_adapter_alignment_masking_inverse_patches_and_streaming() -> No
     sup_p = extract_grouped_supervision(out, gb_p)
     assert torch.isfinite(gb_p.to_patches(patch_size=8)).all()
     assert int(sup_p.num_valid_targets.item()) > 0
+
+
+def test_round1_review_regressions_firewall_supervision_precision_packed_and_math() -> None:
+    from aiono import (
+        ALL_COVARIATE_ROLES,
+        CALENDAR_ROLE_ID,
+        CalendarCovariateMergeNode,
+        CalendarProfileNode,
+        DenseLatentView,
+        ECGLeadsView,
+        HistoryCropNode,
+        ProcessGraph,
+        Seq,
+        SynthPipeline,
+        build_v21_ciproto_compatible_pipeline,
+        civil_from_days,
+        days_from_civil,
+        extract_grouped_supervision,
+        to_grouped_forecast_batch,
+    )
+
+    # 1. C1/H1/Neon H1: sticky firewall propagation across standalone views, disabled early-returns, ECGLeadsView, ViewChain.
+    c_fw = _make_contract(2, 2, 12, target_cols=(0,), known_future_cols=(), cat_cols=(1,), origin=8)
+    x_fw = torch.stack(
+        [
+            torch.linspace(1.0, 12.0, 12)[None, :].expand(2, 12),
+            (torch.arange(12) % 3)[None, :].expand(2, 12).float(),
+        ],
+        dim=1,
+    )
+    obs_fw = Observation(
+        x=x_fw,
+        y={},
+        meta={"process": {"sample_rate_hz": 1.0, "enabled": {"off": torch.zeros(2, dtype=torch.bool)}}},
+        contract=c_fw,
+    )
+    for upstream in (TargetEncodeCategoricalView(mode="history_only"), NormalizeView()):
+        up_obs = upstream(obs_fw)
+        for downstream in (
+            LinearTrendView(seq_len=12, slope=0.0, intercept=0.0),
+            SineWaveView(seq_len=12, amplitude=0.0, frequency_hz=0.1, phase=0.0, offset=0.0),
+            GaussianNoiseView(noise_std=0.1, enabled_key="off"),
+            ECGLeadsView(A0=torch.eye(2), jitter_std=0.0, max_delay=0, causal_only=True),
+            ViewChain(LinearTrendView(seq_len=12, slope=0.0, intercept=0.0)),
+        ):
+            out_d = downstream(up_obs)
+            mi_d = ModelInput.from_observation(out_d)
+            assert mi_d.has_origin_fitted_transform is True, f"{upstream.__class__.__name__}->{downstream.__class__.__name__}"
+            with pytest.raises(ValueError, match="origin-fitted"):
+                ModelInput.from_observation(out_d, require_streaming=True)
+
+    # Codex M1: require_streaming=True with mask_unavailable=False fails fast.
+    c_str = _make_contract(2, 2, 12, target_cols=(0,), known_future_cols=(), origin=6)
+    obs_str = Observation(x=x_fw.clone(), y={}, meta={"process": {}}, contract=c_str)
+    with pytest.raises(ValueError, match="mask_unavailable=True"):
+        ModelInput.from_observation(obs_str, require_streaming=True, mask_unavailable=False)
+
+    # 2. Codex H1/Claude M1: supervision rejects target-to-target and batch-row swaps even with identical histories/masks.
+    x_sw = torch.zeros((2, 2, 8), dtype=torch.float32)
+    x_sw[0, 0, 4:] = 55.0
+    x_sw[0, 1, 4:] = 88.0
+    x_sw[1, 0, 4:] = 11.0
+    x_sw[1, 1, 4:] = 22.0
+    c_sw = _make_contract(2, 2, 8, target_cols=(0, 1), origin=4)
+    obs_sw = Observation(x=x_sw, y={}, meta={"process": {}}, contract=c_sw)
+    gb_sw = to_grouped_forecast_batch(
+        ModelInput.from_observation(obs_sw, unavailable_fill="nan"),
+        context_len=4,
+        horizon=4,
+    )
+    obs_tgt_swapped = VariatePermutationView(fixed_perm=torch.tensor([1, 0], dtype=torch.int64))(obs_sw)
+    with pytest.raises(ValueError, match="alignment_token"):
+        extract_grouped_supervision(obs_tgt_swapped, gb_sw)
+    obs_row_swapped = obs_sw.slice_batch(torch.tensor([1, 0], dtype=torch.int64))
+    with pytest.raises(ValueError, match="alignment_token"):
+        extract_grouped_supervision(obs_row_swapped, gb_sw)
+
+    # 3. Codex H2/Claude H3/Neon M3 + Codex M2 + Neon L7: forward & inverse precision/saturation + guards.
+    c_pr = _make_contract(3, 1, 10, target_cols=(0,), origin=4)
+    x_pr = torch.tensor(
+        [
+            [[0.0, 10.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]],
+            [[0.0, 1.0e6, 0.0, 1.0e6, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]],
+            [[5000.0, 5100.0, 4950.0, 5050.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]],
+        ],
+        dtype=torch.float32,
+    )
+    gb_pr = to_grouped_forecast_batch(
+        ModelInput.from_observation(Observation(x=x_pr, y={}, meta={"process": {}}, contract=c_pr)),
+        context_len=4,
+        horizon=4,
+        use_arcsinh=True,
+    )
+    with pytest.raises(ValueError, match="norm_scope='none'"):
+        to_grouped_forecast_batch(
+            ModelInput.from_observation(Observation(x=x_pr, y={}, meta={"process": {}}, contract=c_pr)),
+            context_len=4,
+            horizon=4,
+            norm_scope="none",
+            use_arcsinh=True,
+        )
+    ext_pred = torch.full((3, 4), 1000.0, dtype=torch.float32)
+    assert torch.isfinite(gb_pr.inverse_transform(ext_pred)).all()
+    assert torch.isfinite(gb_pr.inverse_transform(ext_pred.half())).all()
+    # NaN preserved in inverse_transform.
+    nan_pred = torch.zeros((3, 4), dtype=torch.float32)
+    nan_pred[2, 1] = float("nan")
+    inv_nan = gb_pr.inverse_transform(nan_pred.bfloat16())
+    assert inv_nan.dtype == torch.float32
+    assert torch.isnan(inv_nan[2, 1])
+    assert abs(float(inv_nan[2, 0].item()) - float(gb_pr.loc[2].item())) < 1e-3
+
+    # Forward fp16 outlier promotes to fp32 (no fabricated 0.0 with present_mask=True in to_patches).
+    c_ov = _make_contract(1, 1, 6, target_cols=(), known_future_cols=(0,), origin=2)
+    x_ov = torch.tensor([[[0.0, 0.001, 100.0, 0.0, 0.0, 0.0]]], dtype=torch.float16)
+    gb_ov = to_grouped_forecast_batch(
+        ModelInput.from_observation(Observation(x=x_ov, y={}, meta={"process": {}}, contract=c_ov)),
+        context_len=2,
+        horizon=4,
+    )
+    assert gb_ov.x.dtype == torch.float32
+    assert torch.isfinite(gb_ov.x[gb_ov.present_mask]).all()
+    assert float(gb_ov.x[0, 2].item()) > 1000.0
+
+    # 4. Codex H3 + Codex M3/Claude M3/Neon H2: PackedMixtureNode preserves calendar exemption AND HistoryCropNode crops nested timelines.
+    seq_len_p, hist_len_p = 16, 32
+    fam_d = Seq(
+        [
+            CalendarProfileNode(
+                seq_len=seq_len_p, history_len=hist_len_p, channels=2, freq="D", pad_to_max_channels=True
+            ),
+            CalendarCovariateMergeNode(),
+            CovariateEffectsNode(history_len=hist_len_p),
+        ]
+    )
+    fam_h = Seq(
+        [
+            CalendarProfileNode(
+                seq_len=seq_len_p, history_len=hist_len_p, channels=2, freq="h", pad_to_max_channels=True
+            ),
+            CalendarCovariateMergeNode(),
+            CovariateEffectsNode(history_len=hist_len_p),
+        ]
+    )
+    pm_proc = ProcessGraph(
+        name="PackedCalTest",
+        outputs={"latent", "channel_contract"},
+        graph=[
+            PackedMixtureNode(
+                families={"daily": fam_d, "hourly": fam_h},
+                output_keys={"latent", "channel_contract"},
+                history_len=hist_len_p,
+            ),
+            HistoryCropNode(history_len=hist_len_p),
+        ],
+    )
+    st_pre_fc = pm_proc.graph(
+        ProcessState(batch_size=8, device=torch.device("cpu"), data={}, y={}, meta={"_rng_owned_by_graph": True}),
+        rng=torch.Generator().manual_seed(77),
+    )
+    assert "_covariate_exempt_always_mask" in st_pre_fc.data
+    pm_entry = st_pre_fc.meta["packed_mixtures"]["family_id"]["family_meta"]
+    for f_name, f_payload in pm_entry.items():
+        tl_f = f_payload["calendar_timeline"]
+        assert tl_f["days_since_epoch"].shape[1] == seq_len_p, f"{f_name} timeline not cropped!"
+        assert tl_f["timestamps_ns"].shape[1] == seq_len_p
+    fc_node = CovariateForecastNode(keep_exact_families=())
+    st_post_fc = fc_node(
+        ProcessState(
+            batch_size=8,
+            device=torch.device("cpu"),
+            data=dict(st_pre_fc.data),
+            y=dict(st_pre_fc.y),
+            meta=dict(st_pre_fc.meta),
+        ),
+        rng=torch.Generator().manual_seed(88),
+    )
+    # Calendar columns [2:6] must be 0.0 diff even with keep_exact_families=().
+    torch.testing.assert_close(
+        st_post_fc.data["latent"][:, 2:6, :], st_pre_fc.data["latent"][:, 2:6, :], rtol=0.0, atol=0.0
+    )
+
+    # 5. Claude H2 + Codex M5/M4 + Claude M4: CovariateDriversNode -> CalendarCovariateMergeNode preserves cat_max_classes=20 & 6-entry role_vocab.
+    cd_proc = ProcessGraph(
+        name="CovDrvCalTest",
+        outputs={"latent", "channel_contract"},
+        graph=[
+            CalendarProfileNode(seq_len=32, history_len=16, channels=1, freq="D"),
+            CovariateDriversNode(
+                seq_len=32,
+                history_len=16,
+                num_covariates=1,
+                families=("categorical",),
+                channel_families=("categorical",),
+                cat_num_classes_range=(18, 20),
+                cat_unseen_prob=1.0,
+            ),
+            CalendarCovariateMergeNode(),
+            CovariateEffectsNode(history_len=16, edge_prob=1.0, min_lag=0, max_lag=0, enable_lead=False),
+            HistoryCropNode(history_len=16),
+        ],
+    )
+    cd_pipe = SynthPipeline(process=cd_proc, views={"clean": DenseLatentView()})
+    cd_obs = cd_pipe(batch_size=16, device=torch.device("cpu"), batch_seed=9)["clean"]
+    assert cd_obs.meta["process"]["covariate_roles"]["role_vocab"] == list(ALL_COVARIATE_ROLES)
+    assert len(ALL_COVARIATE_ROLES) == 6 and ALL_COVARIATE_ROLES[CALENDAR_ROLE_ID] == "calendar_known_future"
+    assert "covariate_roles" in cd_obs.y
+    assert int((cd_obs.y["covariate_roles"][:, 1:] == CALENDAR_ROLE_ID).sum().item()) == 16 * 3
+    # Confirm CovariateEffectsNode retained cat_max_classes=20 (codes > 12 produce distinct non-zero effects).
+    assert bool((cd_obs.x[:, 1, :] > 12.0).any().item())
+    # Missing cat_max_classes without driver metadata fails fast instead of ordinal leakage.
+    with pytest.raises(ValueError, match="cat_max_classes"):
+        eff_strict = CovariateEffectsNode(history_len=16, edge_prob=1.0)
+        eff_strict(
+            ProcessState(
+                batch_size=4,
+                device=torch.device("cpu"),
+                data={
+                    "latent": torch.zeros((4, 1, 32)),
+                    "channel_contract": _make_contract(4, 1, 32, target_cols=(0,), origin=24),
+                    "covariates": torch.full((4, 1, 32), 3.0),
+                    "covariate_contract": _make_contract(4, 1, 32, target_cols=(), cat_cols=(0,), origin=24),
+                },
+                y={},
+                meta={},
+            ),
+            rng=torch.Generator().manual_seed(1),
+        )
+
+    # 6. Codex M6: multi-target history_only and causal_expanding match at t == origin under staggered missingness.
+    x_mt2 = torch.tensor(
+        [
+            [
+                [1.0, 3.0, 5.0, 99.0, 99.0],
+                [10.0, 20.0, 30.0, 99.0, 99.0],
+                [0.0, 1.0, 0.0, 0.0, 2.0],
+            ]
+        ],
+        dtype=torch.float32,
+    )
+    om_mt2 = torch.ones((1, 3, 5), dtype=torch.bool)
+    om_mt2[0, 1, 1] = False  # staggered missingness on target 1
+    c_mt2 = _make_contract(1, 3, 5, target_cols=(0, 1), known_future_cols=(2,), cat_cols=(2,), origin=3).replace(
+        obs_mask=om_mt2
+    )
+    obs_mt2 = Observation(x=x_mt2, y={}, meta={"process": {}}, contract=c_mt2)
+    h_mt2 = TargetEncodeCategoricalView(prior_weight=2.0, mode="history_only")(obs_mt2)
+    e_mt2 = TargetEncodeCategoricalView(prior_weight=2.0, mode="causal_expanding")(obs_mt2)
+    torch.testing.assert_close(h_mt2.x[0, 2, 3:], e_mt2.x[0, 2, 3:], rtol=1e-6, atol=1e-6)
+    assert float(h_mt2.x[0, 2, 4].item()) == 0.0  # unseen category == standardized global mean 0.0
+
+    # 7. Neon M6: unmasked NaN preserved + seq_len==0 safe + Codex L3 pooled encoded_channel_counts.
+    x_nan = x_mt2.clone()
+    x_nan[0, 2, 1] = float("nan")  # obs_mask=True on cat channel!
+    obs_nan = Observation(x=x_nan, y={}, meta={"process": {}}, contract=c_mt2)
+    out_nan = TargetEncodeCategoricalView(mode="causal_expanding")(obs_nan)
+    assert torch.isnan(out_nan.x[0, 2, 1])
+
+    empty_t = Observation(
+        x=torch.empty((2, 2, 0)),
+        y={},
+        meta={"process": {}},
+        contract=_make_contract(2, 2, 0, target_cols=(0,), cat_cols=(1,), origin=0),
+    )
+    assert TargetEncodeCategoricalView(mode="causal_expanding")(empty_t).x.shape == (2, 2, 0)
+
+    c_pool = _make_contract(8, 2, 8, target_cols=(0,), cat_cols=(1,), origin=4)
+    obs_pool = TargetEncodeCategoricalView(mode="causal_expanding")(
+        Observation(x=torch.randn((8, 2, 8)), y={}, meta={"process": {}}, contract=c_pool)
+    )
+    assert obs_pool.meta["num_encoded_channels"] == 8
+    assert obs_pool.slice_batch(slice(0, 2)).meta["num_encoded_channels"] == 2
+
+    # 8. Codex L1 (fp32 sanitizer boundary), Codex L2/Claude L5 (negative years), Claude M2 (binary indirect_cause).
+    bad_f32_codes, bad_f32_valid = sanitize_category_codes(
+        torch.tensor([33_554_440.0], dtype=torch.float32), max_valid_code=33_554_438
+    )
+    assert bad_f32_codes.tolist() == [33_554_439]
+    assert bad_f32_valid.tolist() == [False]
+
+    neg_d = days_from_civil(torch.tensor(-400), torch.tensor(3), torch.tensor(1))
+    ny, nm, nd = civil_from_days(neg_d)
+    assert (int(ny.item()), int(nm.item()), int(nd.item())) == (-400, 3, 1)
+
+    # Binary indirect_cause remains allowed (matching main & random sampling).
+    ld_bin_ind = LinkedDriversNode(
+        seq_len=32,
+        history_len=16,
+        roles=("genuine_driver", "indirect_cause"),
+        families=("gauss", "promo"),
+        channel_families=("gauss", "promo"),
+    )
+    assert ld_bin_ind.channel_families == ("gauss", "promo")
+
+    # 9. Neon L11: daily padded calendar pipeline end-to-end + multi-target causal_expanding sweep.
+    pipe_d_pad = build_v21_ciproto_compatible_pipeline(
+        seq_len=48,
+        history_len=24,
+        num_targets=2,
+        freq="D",
+        pad_calendar_channels=True,
+        p_future_cut=0.5,
+        target_encode_mode="causal_expanding",
+    )
+    obs_dp = pipe_d_pad(batch_size=4, device=torch.device("cpu"), batch_seed=12)["cutoff"]
+    gb_dp = to_grouped_forecast_batch(
+        ModelInput.from_observation(obs_dp, unavailable_fill="nan"),
+        context_len=24,
+        horizon=12,
+    )
+    assert torch.isfinite(gb_dp.to_patches(patch_size=8)).all()
+    assert int(extract_grouped_supervision(obs_dp, gb_dp).num_valid_targets.item()) > 0
+    assert_causal_operator(
+        lambda sig, _rng: TargetEncodeCategoricalView(mode="causal_expanding")(
+            Observation(
+                x=torch.cat(
+                    [
+                        sig[:, :2, :],
+                        torch.remainder(torch.round(sig[:, 2:3, :]), 4.0).abs(),
+                    ],
+                    dim=1,
+                ),
+                y={},
+                meta={"process": {}},
+                contract=_make_contract(2, 3, 16, target_cols=(0, 1), cat_cols=(2,), origin=16),
+            )
+        ).x[:, 2:3, :],
+        torch.randn((2, 3, 16), generator=torch.Generator().manual_seed(91)),
+        origins=(1, 5, 11, 15),
+    )
+
 
 

@@ -124,4 +124,7 @@ class ViewChain(View):
             "process": process_meta,
             "views": views_trace,
         }
+        from ._signal import views_propagate_firewall_meta
+
+        views_propagate_firewall_meta(input_state, meta)
         return output.with_updates(meta=meta)

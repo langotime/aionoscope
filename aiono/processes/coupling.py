@@ -1956,20 +1956,56 @@ class HistoryCropNode(ProcessNode):
             )
         cropped_len = total_len - self.history_len
         state.data[self.out_key] = signal[:, :, self.history_len :]  # [B, C, L]
-        cal_tl = state.meta.get("calendar_timeline")
-        if isinstance(cal_tl, dict):
+
+        def _crop_calendar_tl(tl: dict[str, object]) -> dict[str, object]:
             cropped_tl: dict[str, object] = {}
-            for tl_key, tl_val in cal_tl.items():
+            for tl_key, tl_val in tl.items():
                 if (
                     tl_key in ("days_since_epoch", "seconds_of_day", "timestamps_ns")
                     and isinstance(tl_val, torch.Tensor)
                     and tl_val.ndim == 2
                     and tl_val.shape[1] == total_len
                 ):
-                    cropped_tl[tl_key] = tl_val[:, self.history_len :]  # [B, L]
+                    cropped_tl[tl_key] = tl_val[:, self.history_len :]  # [B', L]
                 else:
                     cropped_tl[tl_key] = tl_val
-            state.meta["calendar_timeline"] = cropped_tl
+            return cropped_tl
+
+        def _crop_meta_timelines(node_meta: dict[str, object]) -> dict[str, object]:
+            updated = node_meta
+            cal_tl = node_meta.get("calendar_timeline")
+            if isinstance(cal_tl, dict):
+                updated = {**updated, "calendar_timeline": _crop_calendar_tl(cal_tl)}
+            packed = node_meta.get("packed_mixtures")
+            if isinstance(packed, dict):
+                new_packed: dict[str, object] = {}
+                changed = False
+                for mix_key, mix_entry in packed.items():
+                    if isinstance(mix_entry, dict) and isinstance(mix_entry.get("family_meta"), dict):
+                        new_fm: dict[str, object] = {}
+                        fm_changed = False
+                        for fam_name, fam_payload in mix_entry["family_meta"].items():
+                            if isinstance(fam_payload, dict):
+                                cropped_payload = _crop_meta_timelines(fam_payload)
+                                if cropped_payload is not fam_payload:
+                                    fm_changed = True
+                                new_fm[fam_name] = cropped_payload
+                            else:
+                                new_fm[fam_name] = fam_payload
+                        if fm_changed:
+                            new_packed[mix_key] = {**mix_entry, "family_meta": new_fm}
+                            changed = True
+                        else:
+                            new_packed[mix_key] = mix_entry
+                    else:
+                        new_packed[mix_key] = mix_entry
+                if changed:
+                    updated = {**updated, "packed_mixtures": new_packed}
+            return updated
+
+        new_meta = _crop_meta_timelines(state.meta)
+        if new_meta is not state.meta:
+            state.meta.update(new_meta)
         if contract is not None and self.contract_key is not None:
             new_obs = contract.obs_mask[:, :, self.history_len :]  # [B, C, L]
             new_origin = (contract.origin - self.history_len).clamp(min=0, max=cropped_len)  # [B]

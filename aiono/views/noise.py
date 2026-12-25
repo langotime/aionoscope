@@ -86,6 +86,7 @@ class GaussianNoiseView(View):
                 "enabled_key": self.enabled_key,
                 "process": process_meta,
             }
+            views_propagate_firewall_meta(input_state, meta)
             return Observation(x=signal, y=labels, meta=meta, contract=contract)
 
         generator, seed, _ = rng_make_generator(rng=rng, device=signal.device)
@@ -167,6 +168,7 @@ class UniformNoiseView(View):
                 "enabled_key": self.enabled_key,
                 "process": process_meta,
             }
+            views_propagate_firewall_meta(input_state, meta)
             return Observation(x=signal, y=labels, meta=meta, contract=contract)
 
         generator, seed, _ = rng_make_generator(rng=rng, device=signal.device)
@@ -250,6 +252,7 @@ class LaplaceNoiseView(View):
                 "enabled_key": self.enabled_key,
                 "process": process_meta,
             }
+            views_propagate_firewall_meta(input_state, meta)
             return Observation(x=signal, y=labels, meta=meta, contract=contract)
 
         generator, seed, _ = rng_make_generator(rng=rng, device=signal.device)
@@ -353,6 +356,7 @@ class RandomWalkNoiseView(View):
                 "enabled_key": self.enabled_key,
                 "process": process_meta,
             }
+            views_propagate_firewall_meta(input_state, meta)
             return Observation(x=signal, y=labels, meta=meta, contract=contract)
 
         generator, seed, _ = rng_make_generator(rng=rng, device=signal.device)
@@ -447,6 +451,7 @@ class ColoredNoiseView(View):
                 "enabled_key": self.enabled_key,
                 "process": process_meta,
             }
+            views_propagate_firewall_meta(input_state, meta)
             return Observation(x=signal, y=labels, meta=meta, contract=contract)
 
         generator, seed, _ = rng_make_generator(rng=rng, device=signal.device)
@@ -637,6 +642,7 @@ class BaselineWanderView(View):
                 "enabled_key": self.enabled_key,
                 "process": process_meta,
             }
+            views_propagate_firewall_meta(input_state, meta)
             return Observation(x=signal, y=labels, meta=meta, contract=contract)
 
         if "sample_rate_hz" not in process_meta:

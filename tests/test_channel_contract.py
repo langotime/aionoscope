@@ -182,6 +182,7 @@ def test_model_input_allowlist_firewall_and_availability_masking() -> None:
         "event_mask",
         "available_mask",
         "has_origin_fitted_transform",
+        "alignment_token",
     )
     assert not hasattr(model_input, "meta")
     assert not hasattr(model_input, "y")

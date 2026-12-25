@@ -63,6 +63,7 @@ from .datasets.pool import SuperBatchPool
 from .kernels.pqrst import make_pqrst_kernel_bank, pqrst_kernel_size
 from .kernels.ptbxl import make_ptbxl_kernel_bank, ptbxl_kernel_size
 from .processes.calendar import (
+    ALL_COVARIATE_ROLES,
     CALENDAR_FREQS,
     CALENDAR_FREQ_TO_ID,
     CALENDAR_ID_TO_FREQ,
@@ -207,6 +208,7 @@ from .views.base import View, ViewChain
 from .processes.base import Process
 
 __all__ = [
+    "ALL_COVARIATE_ROLES",
     "AdditiveETSNode",
     "AnalyticMorphPulseNode",
     "BINARY_DRIVER_FAMILIES",
