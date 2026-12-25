@@ -77,6 +77,7 @@ from .processes.covariates import (
     SUPPORTED_EFFECT_MODES,
     build_tier1_covariate_pipeline,
     build_v21_covariate_pipeline,
+    build_v21_fast_pipeline,
 )
 from .processes.curriculum import CurriculumProcess
 from .processes.constant import ConstantLatentNode, ConstantProcess
@@ -324,6 +325,7 @@ __all__ = [
     "build_tier1_covariate_pipeline",
     "build_tier1_root_mixture",
     "build_v21_covariate_pipeline",
+    "build_v21_fast_pipeline",
     "compute_plan_digest",
     "make_hybrid_dataloader",
     "make_ptbxl_kernel_bank",

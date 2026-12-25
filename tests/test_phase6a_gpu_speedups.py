@@ -719,3 +719,238 @@ def test_super_batch_pool_resume_ddp_parity_and_guards(tmp_path) -> None:
         assert batch["clean"].x.shape == (4, 2, 40)
         assert torch.isfinite(batch["clean"].x).all()
 
+
+def test_packed_subfamilies_rare_origin_bf16_and_legacy_state_dict() -> None:
+    import pickle
+
+    from aiono import (
+        CovariateDriversNode,
+        HeavyTailNode,
+        LinkedDriversNode,
+        SpectralGPNode,
+        build_v21_fast_pipeline,
+    )
+    from aiono.processes.covariates import SUPPORTED_DRIVER_FAMILIES
+
+    device = torch.device("cpu")
+    seq_len, history_len = 64, 32
+    total_len = seq_len + history_len
+
+    # 1. SpectralGPNode(pack_kernels=True): finite, deterministic, handles partial/empty groups, survives bf16 & pickle
+    gp_unpacked = SpectralGPNode(seq_len=seq_len, history_len=history_len, channels=4)
+    legacy_sd = dict(gp_unpacked.state_dict())
+    gp_packed = SpectralGPNode(
+        seq_len=seq_len, history_len=history_len, channels=4, pack_kernels=True
+    )
+    gp_packed.load_state_dict(legacy_sd, strict=True)
+    gp_packed_bf16 = pickle.loads(pickle.dumps(gp_packed)).bfloat16()
+    s1 = gp_packed_bf16(
+        ProcessState(batch_size=8, device=device, data={}, y={}, meta={"_rng_owned_by_graph": True}),
+        rng=torch.Generator(device=device).manual_seed(111),
+    )
+    s2 = gp_packed_bf16(
+        ProcessState(batch_size=8, device=device, data={}, y={}, meta={"_rng_owned_by_graph": True}),
+        rng=torch.Generator(device=device).manual_seed(111),
+    )
+    assert s1.data["latent"].dtype == torch.float32
+    assert s1.data["latent"].shape == (8, 4, total_len)
+    assert torch.isfinite(s1.data["latent"]).all()
+    torch.testing.assert_close(s1.data["latent"], s2.data["latent"], rtol=0.0, atol=0.0)
+
+    # Zero-weight groups must be skipped without crashing (periodic-only & fbm-only)
+    for only_k in ("rbf", "periodic", "fbm"):
+        node = SpectralGPNode(
+            seq_len=seq_len,
+            history_len=history_len,
+            channels=3,
+            kernels=(only_k,),
+            pack_kernels=True,
+        )
+        out = node(
+            ProcessState(batch_size=4, device=device, data={}, y={}, meta={"_rng_owned_by_graph": True}),
+            rng=torch.Generator(device=device).manual_seed(7),
+        ).data["latent"]
+        assert out.shape == (4, 3, total_len) and torch.isfinite(out).all()
+
+    # 2. HeavyTailNode(pack_distributions=True): distributional sanity, strict legacy state_dict, bf16 & pickle
+    ht_ref = HeavyTailNode(seq_len=seq_len, history_len=history_len, channels=4)
+    ht_legacy_sd = dict(ht_ref.state_dict())
+    ht_packed = HeavyTailNode(
+        seq_len=seq_len, history_len=history_len, channels=4, pack_distributions=True
+    )
+    ht_packed.load_state_dict(ht_legacy_sd, strict=True)
+    ht_packed_bf16 = pickle.loads(pickle.dumps(ht_packed)).bfloat16()
+    ht_out = ht_packed_bf16(
+        ProcessState(batch_size=12, device=device, data={}, y={}, meta={"_rng_owned_by_graph": True}),
+        rng=torch.Generator(device=device).manual_seed(222),
+    )
+    assert ht_out.data["latent"].dtype == torch.float32
+    assert ht_out.data["latent"].shape == (12, 4, total_len)
+    assert torch.isfinite(ht_out.data["latent"]).all()
+
+    # Rare distribution with zero weight excluded completely
+    ht_sparse = HeavyTailNode(
+        seq_len=seq_len,
+        history_len=history_len,
+        channels=2,
+        distributions=("student_t", "poisson"),
+        weights=[0.0, 1.0],
+        pack_distributions=True,
+    )
+    ht_s_out = ht_sparse(
+        ProcessState(batch_size=6, device=device, data={}, y={}, meta={"_rng_owned_by_graph": True}),
+        rng=torch.Generator(device=device).manual_seed(333),
+    )
+    assert torch.all(ht_s_out.meta["tier1_params"]["HeavyTailNode"]["dist_ids"] == 1)
+
+    # 3. CovariateDriversNode(pack_families=True) rare_precedent per-slot origin accuracy!
+    cov_ref = CovariateDriversNode(
+        seq_len=seq_len,
+        history_len=history_len,
+        num_covariates=4,
+        families=SUPPORTED_DRIVER_FAMILIES,
+    )
+    cov_sd = dict(cov_ref.state_dict())
+    assert not any(k.endswith("_buf") for k in cov_sd)
+
+    cov_rare = CovariateDriversNode(
+        seq_len=seq_len,
+        history_len=history_len,
+        num_covariates=4,
+        families=("step", "rare_precedent"),
+        weights=[0.2, 0.8],
+        rare_count_range=(1, 1),
+        rare_width_range=(2, 2),
+        rare_post_prob=0.0,  # STRICTLY NO events at t >= origin[b]!
+        pack_families=True,
+    )
+    cov_rare.load_state_dict(cov_rare.state_dict(), strict=True)
+    cov_rare_bf16 = pickle.loads(pickle.dumps(cov_rare)).bfloat16()
+    distinct_origins = torch.tensor([36, 42, 50, 58, 66, 74, 82, 90], dtype=torch.int64)
+    tgt_contract = ChannelContract.default_univariate(8, 2, total_len, device).replace(
+        origin=distinct_origins
+    )
+    st_rare = ProcessState(
+        batch_size=8,
+        device=device,
+        data={"channel_contract": tgt_contract},
+        y={},
+        meta={"origin_sampled": True, "_rng_owned_by_graph": True},
+    )
+    res_rare = cov_rare_bf16(st_rare, rng=torch.Generator(device=device).manual_seed(444))
+    drv = res_rare.data["covariates"]
+    fids = res_rare.meta["covariate_drivers"]["CovariateDriversNode"]["driver_family_ids"]
+    for b_idx in range(8):
+        orig_b = int(distinct_origins[b_idx].item())
+        for c_idx in range(4):
+            if int(fids[b_idx, c_idx].item()) == 1:
+                assert float(drv[b_idx, c_idx, orig_b:].abs().max().item()) == 0.0
+                assert float(drv[b_idx, c_idx, history_len:orig_b].sum().item()) == pytest.approx(2.0)
+
+    # 4. LinkedDriversNode(pack_families=True): strict legacy state_dict, bf16, pickle, paired decoys & fast pipeline
+    ld_ref = LinkedDriversNode(seq_len=seq_len, history_len=history_len, num_covariates=6)
+    ld_sd = dict(ld_ref.state_dict())
+    assert not any(k.endswith("_buf") for k in ld_sd)
+    ld_packed = LinkedDriversNode(
+        seq_len=seq_len, history_len=history_len, num_covariates=6, pack_families=True
+    )
+    ld_packed.load_state_dict(ld_sd, strict=True)
+    _ = pickle.loads(pickle.dumps(ld_packed)).bfloat16()
+
+    fast_pipe = build_v21_fast_pipeline(
+        seq_len=seq_len,
+        history_len=history_len,
+        num_targets=4,
+        p_future_cut=0.5,
+    )
+    fast_obs_a = fast_pipe(batch_size=12, device=device, batch_seed=555)["cutoff"]
+    fast_obs_b = fast_pipe(batch_size=12, device=device, batch_seed=555)["cutoff"]
+    torch.testing.assert_close(fast_obs_a.x, fast_obs_b.x, rtol=0.0, atol=0.0)
+    assert fast_obs_a.x.dtype == torch.float32
+    assert torch.isfinite(fast_obs_a.x).all()
+
+
+def test_covariate_effects_edge_chunking_exact_parity_and_interventions() -> None:
+    from aiono import CovariateEffectsNode, LinkedDriversNode
+
+    device = torch.device("cpu")
+    batch_size, seq_len, history_len, num_targets = 6, 48, 32, 3
+    total_len = seq_len + history_len
+
+    for num_genuine in (5, 8):
+        roles = tuple(["genuine_driver"] * num_genuine + ["consequence", "independent_decoy"])
+        num_cov = len(roles)
+        targets = torch.randn(
+            (batch_size, num_targets, total_len),
+            generator=torch.Generator(device=device).manual_seed(10 + num_genuine),
+        )
+        tgt_contract = ChannelContract.default_univariate(batch_size, num_targets, total_len, device).replace(
+            origin=torch.full((batch_size,), history_len + seq_len // 2, dtype=torch.int64)
+        )
+        ld = LinkedDriversNode(
+            seq_len=seq_len,
+            history_len=history_len,
+            roles=roles,
+            origin_frac_range=(0.5, 0.5),
+            pack_families=True,
+        )
+        base_state = ld(
+            ProcessState(
+                batch_size=batch_size,
+                device=device,
+                data={"latent": targets.clone(), "channel_contract": tgt_contract},
+                y={},
+                meta={"origin_sampled": True, "_rng_owned_by_graph": True},
+            ),
+            rng=torch.Generator(device=device).manual_seed(20 + num_genuine),
+        )
+
+        interventions = (
+            InterventionSpec(target_channel=num_targets + 1, mode="shift", value=3.5),
+        )
+        for do_specs in (None, interventions):
+            def _run_with_chunk(chunk_size: int | None):
+                import copy
+
+                node = CovariateEffectsNode(
+                    history_len=history_len,
+                    edge_chunk_size=chunk_size,
+                    edge_prob=1.0,
+                )
+                st = ProcessState(
+                    batch_size=batch_size,
+                    device=device,
+                    data={
+                        k: (v.clone() if isinstance(v, torch.Tensor) else copy.deepcopy(v))
+                        for k, v in base_state.data.items()
+                    },
+                    y=dict(base_state.y),
+                    meta=copy.deepcopy(base_state.meta),
+                    interventions=do_specs,
+                )
+                return node(st, rng=torch.Generator(device=device).manual_seed(999))
+
+            ref = _run_with_chunk(None)
+            for chunk_size in (1, 2, 3):
+                cand = _run_with_chunk(chunk_size)
+                torch.testing.assert_close(
+                    cand.data["latent"], ref.data["latent"], atol=1e-6, rtol=1e-5
+                )
+                torch.testing.assert_close(
+                    cand.meta["covariate_effects"]["effective_edge_mask"],
+                    ref.meta["covariate_effects"]["effective_edge_mask"],
+                    rtol=0,
+                    atol=0,
+                )
+                torch.testing.assert_close(
+                    cand.data["channel_contract"].is_binary,
+                    ref.data["channel_contract"].is_binary,
+                    rtol=0,
+                    atol=0,
+                )
+                assert (
+                    cand.meta["covariate_effects"]["partner_indices"]
+                    == ref.meta["covariate_effects"]["partner_indices"]
+                )
+
+

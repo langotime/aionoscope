@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import torch
 
@@ -384,6 +384,7 @@ def build_hybrid_multivariate_pipeline(
     online_weight: float = 0.5,
     offline_weight: float = 0.5,
     balanced_offline_count: int | None = None,
+    balanced_offline_fraction: float | None = None,
     with_coupling: bool = True,
     active_channels_range: tuple[int, int] | None = None,
     with_covariates: bool = False,
@@ -395,6 +396,12 @@ def build_hybrid_multivariate_pipeline(
     allowed_splits: tuple[str, ...] = ("train",),
     allow_saw_text: bool = False,
     forbid_benchmark: bool = True,
+    schedule_mode: Literal["multinomial", "deterministic_quota"] = "multinomial",
+    validate_branch_isolation: bool = True,
+    pack_kernels: bool = False,
+    pack_distributions: bool = False,
+    pack_families: bool = False,
+    edge_chunk_size: int | None = None,
 ) -> Any:
     """Build a Stage-3 hybrid ``SynthPipeline`` mixing Tier-1 GPU + offline shards online.
 
@@ -441,6 +448,10 @@ def build_hybrid_multivariate_pipeline(
                 history_len=history_len,
                 channels=channels,
                 family_key="online_root_family_id",
+                schedule_mode=schedule_mode,
+                validate_branch_isolation=validate_branch_isolation,
+                pack_kernels=pack_kernels,
+                pack_distributions=pack_distributions,
             )
         )
     elif online_weight == 0.0:
@@ -458,10 +469,11 @@ def build_hybrid_multivariate_pipeline(
             )
         )
     else:
-        if balanced_offline_count is not None:
+        if balanced_offline_count is not None or balanced_offline_fraction is not None:
             ops.append(
                 BalancedHybridRouter(
                     offline_count=balanced_offline_count,
+                    offline_fraction=balanced_offline_fraction,
                     family_key=family_key,
                 )
             )
@@ -473,6 +485,10 @@ def build_hybrid_multivariate_pipeline(
                         history_len=history_len,
                         channels=channels,
                         family_key="online_root_family_id",
+                        schedule_mode=schedule_mode,
+                        validate_branch_isolation=validate_branch_isolation,
+                        pack_kernels=pack_kernels,
+                        pack_distributions=pack_distributions,
                     ),
                     offline_node_path: ShardPoolProcessNode(
                         node_path=offline_node_path,
@@ -490,6 +506,8 @@ def build_hybrid_multivariate_pipeline(
                 output_keys={"latent", "channel_contract"},
                 family_key=family_key,
                 history_len=history_len,
+                schedule_mode=schedule_mode,
+                validate_branch_isolation=validate_branch_isolation,
             )
         )
 
@@ -515,6 +533,8 @@ def build_hybrid_multivariate_pipeline(
                 output_keys={"latent", "channel_contract"},
                 family_key="coupling_family_id",
                 history_len=history_len,
+                schedule_mode=schedule_mode,
+                validate_branch_isolation=validate_branch_isolation,
             )
         )
 
@@ -527,8 +547,12 @@ def build_hybrid_multivariate_pipeline(
                     roles=covariate_roles,
                     num_covariates=num_covariates,
                     origin_frac_range=origin_frac_range,
+                    pack_families=pack_families,
                 ),
-                CovariateEffectsNode(history_len=history_len),
+                CovariateEffectsNode(
+                    history_len=history_len,
+                    edge_chunk_size=edge_chunk_size,
+                ),
                 HistoryCropNode(history_len=history_len),
                 CovariateForecastNode(),
             ]

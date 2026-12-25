@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from typing import Any, Literal
+import weakref
 
 import torch
 import torch.nn.functional as F
@@ -38,7 +40,14 @@ from ._tier1_common import (
     validate_unique_names,
 )
 from .gp import SpectralGPNode
-from .graph import PackedMixtureNode, ProcessNode, ProcessState
+from .graph import (
+    PackedMixtureNode,
+    ProcessNode,
+    ProcessState,
+    _derive_host_seed_from_rng,
+    _normalize_host_probs,
+    _stable_name_salt,
+)
 
 SUPPORTED_HEAVY_TAILS: tuple[str, ...] = (
     "student_t",
@@ -1027,6 +1036,7 @@ class HeavyTailNode(ProcessNode):
         distributions: Sequence[str] = SUPPORTED_HEAVY_TAILS,
         weights: Sequence[float] | None = None,
         clip_abs: float = 50.0,
+        pack_distributions: bool = False,
         out_key: str = "latent",
         contract_out_key: str | None = "channel_contract",
         node_name: str = "HeavyTailNode",
@@ -1039,19 +1049,133 @@ class HeavyTailNode(ProcessNode):
         )
         if clip_abs <= 0.0:
             raise ValueError(f"clip_abs must be positive, got {clip_abs}.")
+        if not isinstance(pack_distributions, bool):
+            raise TypeError(
+                f"pack_distributions must be a bool, got {type(pack_distributions).__name__}."
+            )
         self.seq_len = seq_len
         self.history_len = history_len
         self.total_len = total_len
         self.channels = channels
         self.distributions = dist_tuple
         self.clip_abs = float(clip_abs)
+        self.pack_distributions = pack_distributions
         self.out_key = out_key
         self.contract_out_key = contract_out_key
         self.node_name = node_name
-        self.register_buffer(
-            "dist_probs",
-            sample_normalized_probs(weights, len(dist_tuple), name="HeavyTailNode"),
+        self._pack_salt = _stable_name_salt(f"heavy_tail_pack:{node_name}")
+        probs = sample_normalized_probs(weights, len(dist_tuple), name="HeavyTailNode")
+        host_probs = (
+            tuple(1.0 / len(dist_tuple) for _ in dist_tuple)
+            if weights is None
+            else _normalize_host_probs(weights, name="HeavyTailNode")
         )
+        self.register_buffer("dist_probs", probs)
+        self._host_dist_probs: tuple[float, ...] = host_probs
+        self._probs_ref = weakref.ref(self.dist_probs)
+        self._probs_version = self.dist_probs._version
+
+    def _get_host_dist_probs(self) -> tuple[float, ...]:
+        ref = self._probs_ref()
+        if (
+            ref is self.dist_probs
+            and self.dist_probs._version != self._probs_version
+            and self.dist_probs.dtype in (torch.float32, torch.float64)
+        ):
+            self._host_dist_probs = _normalize_host_probs(self.dist_probs, name="HeavyTailNode")
+            self._probs_version = self.dist_probs._version
+        return self._host_dist_probs
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = dict(self.__dict__)
+        state["_probs_ref"] = None
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        if hasattr(self, "dist_probs") and isinstance(self.dist_probs, torch.Tensor):
+            self._probs_ref = weakref.ref(self.dist_probs)
+            self._probs_version = self.dist_probs._version
+
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        local_metadata: dict[str, Any],
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        raw_probs = state_dict.get(prefix + "dist_probs")
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
+        if isinstance(raw_probs, torch.Tensor):
+            self._host_dist_probs = _normalize_host_probs(raw_probs, name="HeavyTailNode")
+            self._probs_ref = weakref.ref(self.dist_probs)
+            self._probs_version = self.dist_probs._version
+
+    def _sample_distribution(
+        self,
+        dist_name: str,
+        param_shape: tuple[int, ...],
+        out_shape: tuple[int, ...],
+        *,
+        rng: torch.Generator,
+        device: torch.device,
+    ) -> torch.Tensor:
+        if dist_name == "student_t":
+            df = sample_uniform_range((2.5, 6.0), param_shape, rng=rng, device=device)
+            return _sample_standardized_student_t(
+                out_shape, df, rng=rng, device=device, clip_abs=self.clip_abs
+            )
+        if dist_name == "levy":
+            alpha = sample_uniform_range((1.25, 1.9), param_shape, rng=rng, device=device)
+            v = sample_uniform_range(
+                (-0.5 * math.pi + 1e-4, 0.5 * math.pi - 1e-4), out_shape, rng=rng, device=device
+            )
+            u_w = torch.rand(out_shape, generator=rng, device=device).clamp(min=1e-6, max=1.0 - 1e-6)
+            w_exp = -torch.log(1.0 - u_w)
+            cos_v = torch.cos(v).clamp(min=1e-6)
+            term1 = torch.sin(alpha * v) / cos_v.pow(1.0 / alpha)
+            cos_rem = torch.cos((1.0 - alpha) * v).clamp(min=1e-6)
+            term2 = (cos_rem / w_exp).pow((1.0 - alpha) / alpha)
+            return (term1 * term2).clamp(-self.clip_abs, self.clip_abs)
+        if dist_name == "pareto":
+            shape_p = sample_uniform_range((1.5, 4.0), param_shape, rng=rng, device=device)
+            u = torch.rand(out_shape, generator=rng, device=device).clamp(min=1e-6, max=1.0 - 1e-6)
+            return (u.pow(-1.0 / shape_p) - 1.0).clamp(max=self.clip_abs)
+        if dist_name == "gamma":
+            conc = sample_log_uniform_range((0.4, 5.0), param_shape, rng=rng, device=device)
+            draw = torch._standard_gamma(
+                conc.expand(out_shape).contiguous(), generator=rng
+            ) / torch.sqrt(conc)
+            return draw.clamp(max=self.clip_abs)
+        if dist_name == "poisson":
+            rate = sample_log_uniform_range((0.3, 12.0), param_shape, rng=rng, device=device)
+            return torch.poisson(rate.expand(out_shape), generator=rng).clamp(max=self.clip_abs)
+        if dist_name == "negbin":
+            r_disp = sample_log_uniform_range((0.5, 6.0), param_shape, rng=rng, device=device)
+            mean_nb = sample_log_uniform_range((0.5, 10.0), param_shape, rng=rng, device=device)
+            gamma_rate = torch._standard_gamma(
+                r_disp.expand(out_shape).contiguous(), generator=rng
+            ) * (mean_nb / r_disp)
+            return torch.poisson(gamma_rate.clamp(min=0.0, max=200.0), generator=rng).clamp(
+                max=self.clip_abs
+            )
+        active_p = sample_uniform_range((0.02, 0.25), param_shape, rng=rng, device=device)
+        mask = torch.rand(out_shape, generator=rng, device=device) < active_p
+        size = torch.exp(torch.randn(out_shape, generator=rng, device=device) * 0.6).clamp(
+            max=self.clip_abs
+        )
+        return torch.where(mask, size, torch.zeros_like(size))
 
     @_fp32_no_autocast
     def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
@@ -1062,81 +1186,59 @@ class HeavyTailNode(ProcessNode):
         shape_bc = (batch_size, self.channels)
         shape_bcl = (batch_size, self.channels, self.total_len)
 
-        dist_ids = torch.multinomial(
-            self.dist_probs.to(device=device, dtype=torch.float32),
-            num_samples=batch_size * self.channels,
-            replacement=True,
-            generator=rng,
-        ).reshape(shape_bc)  # [B, C]
-        signal = torch.zeros(shape_bcl, device=device, dtype=torch.float32)  # [B, C, H + L]
-
-        if "student_t" in self.distributions:
-            idx = self.distributions.index("student_t")
-            df = sample_uniform_range((2.5, 6.0), shape_bc, rng=rng, device=device)[:, :, None]  # [B, C, 1]
-            draw = _sample_standardized_student_t(
-                shape_bcl, df, rng=rng, device=device, clip_abs=self.clip_abs
+        if self.pack_distributions:
+            host_seed = _derive_host_seed_from_rng(
+                rng, state, salt=self._pack_salt, device=device
             )
-            signal = torch.where((dist_ids == idx)[:, :, None], draw, signal)
-
-        if "levy" in self.distributions:
-            idx = self.distributions.index("levy")
-            alpha = sample_uniform_range((1.25, 1.9), shape_bc, rng=rng, device=device)[:, :, None]  # [B, C, 1]
-            v = sample_uniform_range(
-                (-0.5 * math.pi + 1e-4, 0.5 * math.pi - 1e-4), shape_bcl, rng=rng, device=device
-            )  # [B, C, H + L]
-            u_w = torch.rand(shape_bcl, generator=rng, device=device).clamp(min=1e-6, max=1.0 - 1e-6)  # [B, C, H + L]
-            w_exp = -torch.log(1.0 - u_w)  # [B, C, H + L]
-            # Chambers-Mallows-Stuck symmetric alpha-stable draw.
-            cos_v = torch.cos(v).clamp(min=1e-6)
-            term1 = torch.sin(alpha * v) / cos_v.pow(1.0 / alpha)
-            cos_rem = torch.cos((1.0 - alpha) * v).clamp(min=1e-6)
-            term2 = (cos_rem / w_exp).pow((1.0 - alpha) / alpha)
-            draw = (term1 * term2).clamp(-self.clip_abs, self.clip_abs)  # [B, C, H + L]
-            signal = torch.where((dist_ids == idx)[:, :, None], draw, signal)
-
-        if "pareto" in self.distributions:
-            idx = self.distributions.index("pareto")
-            shape_p = sample_uniform_range((1.5, 4.0), shape_bc, rng=rng, device=device)[:, :, None]  # [B, C, 1]
-            u = torch.rand(shape_bcl, generator=rng, device=device).clamp(min=1e-6, max=1.0 - 1e-6)  # [B, C, H + L]
-            draw = (u.pow(-1.0 / shape_p) - 1.0).clamp(max=self.clip_abs)  # [B, C, H + L]
-            signal = torch.where((dist_ids == idx)[:, :, None], draw, signal)
-
-        if "gamma" in self.distributions:
-            idx = self.distributions.index("gamma")
-            conc = sample_log_uniform_range((0.4, 5.0), shape_bc, rng=rng, device=device)[:, :, None]  # [B, C, 1]
-            draw = torch._standard_gamma(
-                conc.expand(shape_bcl).contiguous(), generator=rng
-            ) / torch.sqrt(conc)  # [B, C, H + L]
-            draw = draw.clamp(max=self.clip_abs)
-            signal = torch.where((dist_ids == idx)[:, :, None], draw, signal)
-
-        if "poisson" in self.distributions:
-            idx = self.distributions.index("poisson")
-            rate = sample_log_uniform_range((0.3, 12.0), shape_bc, rng=rng, device=device)[:, :, None]  # [B, C, 1]
-            draw = torch.poisson(rate.expand(shape_bcl), generator=rng).clamp(max=self.clip_abs)  # [B, C, H + L]
-            signal = torch.where((dist_ids == idx)[:, :, None], draw, signal)
-
-        if "negbin" in self.distributions:
-            idx = self.distributions.index("negbin")
-            r_disp = sample_log_uniform_range((0.5, 6.0), shape_bc, rng=rng, device=device)[:, :, None]  # [B, C, 1]
-            mean_nb = sample_log_uniform_range((0.5, 10.0), shape_bc, rng=rng, device=device)[:, :, None]  # [B, C, 1]
-            gamma_rate = torch._standard_gamma(
-                r_disp.expand(shape_bcl).contiguous(), generator=rng
-            ) * (mean_nb / r_disp)  # [B, C, H + L]
-            draw = torch.poisson(gamma_rate.clamp(min=0.0, max=200.0), generator=rng).clamp(
-                max=self.clip_abs
-            )  # [B, C, H + L]
-            signal = torch.where((dist_ids == idx)[:, :, None], draw, signal)
-
-        if "intermittent" in self.distributions:
-            idx = self.distributions.index("intermittent")
-            active_p = sample_uniform_range((0.02, 0.25), shape_bc, rng=rng, device=device)[:, :, None]  # [B, C, 1]
-            mask = torch.rand(shape_bcl, generator=rng, device=device) < active_p  # [B, C, H + L]
-            size = torch.exp(
-                torch.randn(shape_bcl, generator=rng, device=device) * 0.6
-            ).clamp(max=self.clip_abs)  # [B, C, H + L]
-            draw = torch.where(mask, size, torch.zeros_like(size))  # [B, C, H + L]
-            signal = torch.where((dist_ids == idx)[:, :, None], draw, signal)
+            cpu_gen = torch.Generator(device="cpu").manual_seed(host_seed)
+            host_probs = torch.tensor(self._get_host_dist_probs(), dtype=torch.float64)
+            dist_ids_cpu = torch.multinomial(
+                host_probs,
+                num_samples=batch_size * self.channels,
+                replacement=True,
+                generator=cpu_gen,
+            )  # cpu int64[B * C]
+            slots_by_dist: list[list[int]] = [[] for _ in self.distributions]
+            for flat_pos, did in enumerate(dist_ids_cpu.tolist()):
+                slots_by_dist[did].append(flat_pos)
+            dist_ids = (
+                dist_ids_cpu.reshape(shape_bc)
+                if device.type == "cpu"
+                else dist_ids_cpu.reshape(shape_bc).to(device=device)
+            )  # [B, C]
+            signal_flat = torch.zeros(
+                (batch_size * self.channels, self.total_len),
+                device=device,
+                dtype=torch.float32,
+            )  # [B*C, H + L]
+            for dist_idx, dist_name in enumerate(self.distributions):
+                slots = slots_by_dist[dist_idx]
+                if not slots:
+                    continue
+                d_idx = torch.tensor(slots, device=device, dtype=torch.int64)  # [M_d]
+                draw = self._sample_distribution(
+                    dist_name,
+                    (len(slots), 1),
+                    (len(slots), self.total_len),
+                    rng=rng,
+                    device=device,
+                )  # [M_d, H + L]
+                signal_flat[d_idx] = draw
+            signal = signal_flat.reshape(shape_bcl)  # [B, C, H + L]
+        else:
+            dist_ids = torch.multinomial(
+                self.dist_probs.to(device=device, dtype=torch.float32),
+                num_samples=batch_size * self.channels,
+                replacement=True,
+                generator=rng,
+            ).reshape(shape_bc)  # [B, C]
+            signal = torch.zeros(shape_bcl, device=device, dtype=torch.float32)  # [B, C, H + L]
+            param_shape = (batch_size, self.channels, 1)
+            for idx, dist_name in enumerate(self.distributions):
+                draw = self._sample_distribution(
+                    dist_name, param_shape, shape_bcl, rng=rng, device=device
+                )
+                signal = torch.where((dist_ids == idx)[:, :, None], draw, signal)
 
         emit_root_outputs(
             state,
@@ -1745,6 +1847,10 @@ def build_tier1_root_mixture(
     family_key: str = "root_family_id",
     out_key: str = "latent",
     contract_out_key: str = "channel_contract",
+    schedule_mode: Literal["multinomial", "deterministic_quota"] = "multinomial",
+    validate_branch_isolation: bool = True,
+    pack_kernels: bool = False,
+    pack_distributions: bool = False,
 ) -> PackedMixtureNode:
     """Assemble all Tier-1 GPU root families inside a ``PackedMixtureNode``."""
     families: dict[str, ProcessNode] = {
@@ -1752,6 +1858,7 @@ def build_tier1_root_mixture(
             seq_len=seq_len,
             history_len=history_len,
             channels=channels,
+            pack_kernels=pack_kernels,
             out_key=out_key,
             contract_out_key=contract_out_key,
         ),
@@ -1809,6 +1916,7 @@ def build_tier1_root_mixture(
             seq_len=seq_len,
             history_len=history_len,
             channels=channels,
+            pack_distributions=pack_distributions,
             out_key=out_key,
             contract_out_key=contract_out_key,
         ),
@@ -1855,4 +1963,6 @@ def build_tier1_root_mixture(
         output_keys=output_keys,
         family_key=family_key,
         history_len=history_len,
+        schedule_mode=schedule_mode,
+        validate_branch_isolation=validate_branch_isolation,
     )
