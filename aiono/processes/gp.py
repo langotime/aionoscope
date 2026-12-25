@@ -233,6 +233,17 @@ class SpectralGPNode(ProcessNode):
         self.register_buffer("time_rel", t_rel)
         dh_lags = torch.arange(self.dh_pad_len + 1, dtype=torch.int64)  # [pad + 1]
         self.register_buffer("dh_lags", dh_lags)
+        # Non-persistent extended circulant grid for long-lengthscale RQ kernels (zero impact on legacy state_dict).
+        rq_pad_len = next_7_smooth(
+            min(max(8 * total_len, 8 * int(math.ceil(resolved_ls[1]))), 16384)
+        )
+        self.rq_pad_len = rq_pad_len
+        if "rq" in self.kernels:
+            self.register_buffer(
+                "rq_lags",
+                torch.arange(rq_pad_len + 1, dtype=torch.int64),
+                persistent=False,
+            )
 
     def _get_host_kernel_probs(self) -> tuple[float, ...]:
         return self._probs_cache.get(self.kernel_probs, name="SpectralGPNode")
@@ -420,8 +431,8 @@ class SpectralGPNode(ProcessNode):
         rng: torch.Generator,
         device: torch.device,
     ) -> torch.Tensor:
-        """Exact circulant embedding of ``k_RQ(tau) = (1 + tau^2 / (2 alpha ell^2))^(-alpha)``."""
-        lags = self.dh_lags.to(device=device, dtype=torch.float64)[None, None, :]  # [1, 1, pad + 1]
+        """Circulant embedding of ``k_RQ(tau) = (1 + tau^2 / (2 alpha ell^2))^(-alpha)`` on an extended grid."""
+        lags = self.rq_lags.to(device=device, dtype=torch.float64)[None, None, :]  # [1, 1, rq_pad + 1]
         alpha_f64 = alpha.to(dtype=torch.float64)[:, :, None]  # [B, C, 1]
         ls_f64 = lengthscales.to(dtype=torch.float64)[:, :, None]  # [B, C, 1]
         denom = 2.0 * alpha_f64 * ls_f64 * ls_f64  # [B, C, 1]

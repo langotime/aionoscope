@@ -798,10 +798,14 @@ class DiscretizationView(View):
                 my_on = torch.gather(c_on, dim=-1, index=c_id)
                 active = (t_exp - my_start) < my_on  # [B, C, L]
             else:
-                mean_on = max(1.0, self.duty_cycle * float(self.duty_period))
-                mean_off = max(1.0, (1.0 - self.duty_cycle) * float(self.duty_period))
-                stay_on = max(0.0, min(1.0, 1.0 - 1.0 / mean_on))
-                stay_off = max(0.0, min(1.0, 1.0 - 1.0 / mean_off))
+                # Exact stationary duty_cycle for all duty_period >= 1 and duty_cycle in (0, 1).
+                alpha_m = min(
+                    self.duty_cycle,
+                    1.0 - self.duty_cycle,
+                    1.0 / max(float(self.duty_period), 1.0),
+                )
+                stay_on = 1.0 - alpha_m / self.duty_cycle
+                stay_off = 1.0 - alpha_m / (1.0 - self.duty_cycle)
                 trans = torch.tensor(
                     [[stay_off, 1.0 - stay_off], [1.0 - stay_on, stay_on]],
                     dtype=torch.float32,

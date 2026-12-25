@@ -35,8 +35,9 @@ continuousintelligence/ci, and CauKerV2):
   chaotic/physical ODE bank design inspired by mech.py in
   aiono/offline/ode_bank.py; Lindley queueing observables in FluidQueueNode
   (aiono/processes/roots_v21.py, inspired by
-  src/simons/synth/mech.py::queue_family at 6e90b7ed; preserves applicable
-  Apache-2.0 NOTICE attribution from Abel-ai-lab/Simons); super-batch pooling
+  src/simons/synth/mech.py::queue_family at 6e90b7ed; Copyright 2026 Abel AI
+  Lab — this product includes software developed at Abel AI Lab,
+  https://abel.ai); super-batch pooling
   and quota-scheduling concepts in aiono/datasets/pool.py and
   aiono/processes/graph.py.
   (Chunked exp/log OU scans are replaced with clean-room parallel affine scans

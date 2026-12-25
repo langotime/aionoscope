@@ -163,6 +163,10 @@ class FluidQueueNode(ProcessNode):
         self.init_backlog_range = validate_range(
             init_backlog_range, name="init_backlog_range", positive=False
         )
+        if self.init_backlog_range[0] < 0.0:
+            raise ValueError(
+                f"init_backlog_range low must be >= 0.0, got {self.init_backlog_range[0]}."
+            )
         self.out_key = out_key
         self.contract_out_key = contract_out_key
         self.node_name = node_name
@@ -911,15 +915,24 @@ class PerChannelRootMixtureNode(ProcessNode):
                     and origin_flat is not None
                 )
                 row_origin = origin_flat.reshape(batch_size, self.channels).amin(dim=1)  # [B]
+                cm_bc = ch_mask_flat.reshape(batch_size, self.channels)
+                tm_bc = tgt_mask_flat.reshape(batch_size, self.channels) & cm_bc
+                kf_bc = kf_mask_flat.reshape(batch_size, self.channels) & cm_bc & ~tm_bc
+                fc_bc = cutoff_flat.reshape(batch_size, self.channels)
+                fc_bc = torch.where(
+                    cm_bc,
+                    torch.where(kf_bc, fc_bc, torch.minimum(fc_bc, row_origin[:, None])),
+                    torch.zeros_like(fc_bc),
+                )
                 state.data[self.contract_out_key] = ChannelContract._construct_unchecked(
-                    channel_mask=ch_mask_flat.reshape(batch_size, self.channels),
-                    target_mask=tgt_mask_flat.reshape(batch_size, self.channels),
-                    known_future_mask=kf_mask_flat.reshape(batch_size, self.channels),
-                    is_binary=bin_mask_flat.reshape(batch_size, self.channels),
-                    obs_mask=obs_mask_flat.reshape(batch_size, self.channels, total_len),
+                    channel_mask=cm_bc,
+                    target_mask=tm_bc,
+                    known_future_mask=kf_bc,
+                    is_binary=bin_mask_flat.reshape(batch_size, self.channels) & cm_bc,
+                    obs_mask=obs_mask_flat.reshape(batch_size, self.channels, total_len) & cm_bc[:, :, None],
                     origin=row_origin,
-                    future_cutoff=cutoff_flat.reshape(batch_size, self.channels),
-                    is_categorical=cat_mask_flat.reshape(batch_size, self.channels),
+                    future_cutoff=fc_bc,
+                    is_categorical=cat_mask_flat.reshape(batch_size, self.channels) & cm_bc & ~tm_bc,
                 )
             else:
                 state.data[self.contract_out_key] = ChannelContract.default_univariate(
@@ -1085,30 +1098,48 @@ class RootDirichletMixupNode(ProcessNode):
             fc_k = raw_contract.future_cutoff.reshape(batch_size, k_max, channels)
             ori_k = raw_contract.origin.reshape(batch_size, k_max)
 
-            safe_comp_x = torch.where(obs_k, comp_x, torch.zeros_like(comp_x))
+            safe_comp_x = torch.where(
+                slot_active[:, :, None, None] & obs_k & torch.isfinite(comp_x),
+                comp_x,
+                torch.zeros_like(comp_x),
+            )
             mixed = (w_norm[:, :, None, :] * safe_comp_x).sum(dim=1)  # [B, C, T]
 
-            out_obs = torch.where(
-                slot_active[:, :, None, None], obs_k, torch.ones_like(obs_k)
-            ).all(dim=1)
             out_cm = torch.where(
                 slot_active[:, :, None], cm_k, torch.ones_like(cm_k)
             ).all(dim=1)
-            out_tm = torch.where(
-                slot_active[:, :, None], tm_k, torch.zeros_like(tm_k)
-            ).any(dim=1)
+            out_obs = (
+                torch.where(slot_active[:, :, None, None], obs_k, torch.ones_like(obs_k)).all(dim=1)
+                & out_cm[:, :, None]
+            )
+            out_tm = (
+                torch.where(slot_active[:, :, None], tm_k, torch.zeros_like(tm_k)).any(dim=1)
+                & out_cm
+            )
             out_kf = (
                 out_cm
                 & ~out_tm
                 & torch.where(slot_active[:, :, None], kf_k, torch.ones_like(kf_k)).all(dim=1)
             )
             is_single = (k_b == 1)[:, None]
-            out_bin = torch.where(is_single, bin_k[:, 0, :], torch.zeros_like(bin_k[:, 0, :]))
-            out_cat = torch.where(is_single, cat_k[:, 0, :], torch.zeros_like(cat_k[:, 0, :]))
-            out_fc = torch.where(
+            out_bin = (
+                torch.where(is_single, bin_k[:, 0, :], torch.zeros_like(bin_k[:, 0, :])) & out_cm
+            )
+            out_cat = (
+                torch.where(is_single, cat_k[:, 0, :], torch.zeros_like(cat_k[:, 0, :]))
+                & out_cm
+                & ~out_tm
+                & ~out_bin
+            )
+            out_ori = torch.where(slot_active, ori_k, torch.full_like(ori_k, total_len)).amin(dim=1)
+            raw_fc = torch.where(
                 slot_active[:, :, None], fc_k, torch.full_like(fc_k, total_len)
             ).amin(dim=1)
-            out_ori = torch.where(slot_active, ori_k, torch.full_like(ori_k, total_len)).amin(dim=1)
+            out_fc = torch.where(
+                out_cm,
+                torch.where(out_kf, raw_fc, torch.minimum(raw_fc, out_ori[:, None])),
+                torch.zeros_like(raw_fc),
+            )
             out_contract = ChannelContract._construct_unchecked(
                 channel_mask=out_cm,
                 target_mask=out_tm,

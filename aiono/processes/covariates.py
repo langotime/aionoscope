@@ -3496,7 +3496,8 @@ class CovariateEffectsNode(ProcessNode):
         multi_effect_mask: torch.Tensor | None = None
         mode2_ids: torch.Tensor | None = None
         if self.multi_effect_prob > 0.0 and num_genuine > 0:
-            multi_effect_mask = (
+            active_g = cov_contract.channel_mask[:, genuine_indices].sum(dim=1)  # [B]
+            raw_m_on = (
                 torch.rand((batch_size, num_targets, num_genuine), generator=rng, device=device)
                 < self.multi_effect_prob
             ) & edge_mask  # [B, C_tgt, G]
@@ -3509,12 +3510,30 @@ class CovariateEffectsNode(ProcessNode):
                 dtype=torch.int64,
             )  # [B, C_tgt, G] guaranteed distinct!
             mode2_ids = (mode_ids + offset) % len(self.modes)
-            if "pairwise_gate" in self.modes:
+            if has_pairwise:
                 pg_id = self.modes.index("pairwise_gate")
-                active_g = cov_contract.channel_mask[:, genuine_indices].sum(dim=1)  # [B]
-                multi_effect_mask = multi_effect_mask & ~(
-                    (active_g < 2)[:, None, None] & (mode2_ids == pg_id)
-                )
+                if len(non_pair_indices) >= 2:
+                    # Resample secondary mode uniformly from distinct eligible non-pairwise modes.
+                    np_table = torch.tensor(non_pair_indices, device=device, dtype=torch.int64)  # [M_np]
+                    np_pos = (mode_ids[:, :, :, None] == np_table[None, None, None, :]).to(torch.int64).argmax(dim=-1)
+                    np_off = torch.randint(
+                        1,
+                        len(non_pair_indices),
+                        (batch_size, num_targets, num_genuine),
+                        generator=rng,
+                        device=device,
+                        dtype=torch.int64,
+                    )
+                    np_alt = np_table[(np_pos + np_off) % len(non_pair_indices)]
+                    need_alt = (active_g < 2)[:, None, None] & (mode2_ids == pg_id)
+                    mode2_ids = torch.where(need_alt, np_alt, mode2_ids)
+                    multi_effect_mask = raw_m_on
+                else:
+                    multi_effect_mask = raw_m_on & ~(
+                        (active_g < 2)[:, None, None] & (mode2_ids == pg_id)
+                    )
+            else:
+                multi_effect_mask = raw_m_on
 
         # Step 3: Vectorized target evaluation using FROZEN factual stats, then do(target).
         targets_out, affected_tgt, effective_edge_mask = _evaluate_covariate_targets_vectorized(
@@ -3806,6 +3825,10 @@ class PostCouplingRolePlanner(ProcessNode):
         contract.validate_for_signal(signal, name=self.node_name)
         batch_size, channels, total_len = signal.shape
         device = signal.device
+        if state.meta.get("_history_cropped") is True:
+            raise ValueError(
+                f"{self.node_name} cannot run after HistoryCropNode; place it before HistoryCropNode."
+            )
         if total_len != self.total_len:
             raise ValueError(
                 f"{self.node_name} expects uncropped length {self.total_len} "
@@ -3833,6 +3856,11 @@ class PostCouplingRolePlanner(ProcessNode):
         assert contract.is_categorical is not None
         active_ch = contract.channel_mask  # [B, C]
         eligible_target = active_ch & ~contract.is_categorical  # [B, C]
+        if bool((active_ch.any(dim=1) & ~eligible_target.any(dim=1)).any().item()):
+            raise ValueError(
+                f"{self.node_name} encountered an active row with no eligible non-categorical "
+                "target channel."
+            )
         target_draw = (
             torch.rand((batch_size, channels), generator=rng, device=device) < self.target_prob
         ) & eligible_target
@@ -3850,8 +3878,20 @@ class PostCouplingRolePlanner(ProcessNode):
 
         # Strict structural eligibility for known_future_mask (zero future target leakage).
         coupling_keys = set(_upstream_target_coupling_keys(state.meta))
+        has_disqualifying_meta = (
+            "covariate_effects" in state.meta
+            or "covariate_roles" in state.meta
+            or "shard_provenance" in state.meta
+            or "causal_dag_stacked" in state.meta.get("_upstream_coupling_keys", [])
+            or isinstance(state.meta.get("packed_mixtures"), dict)
+        )
         kf_eligible = torch.zeros((batch_size, channels), dtype=torch.bool, device=device)
-        if coupling_keys == {"causal_dag"} and isinstance(state.meta.get("causal_dag"), dict):
+        if (
+            not has_disqualifying_meta
+            and coupling_keys == {"causal_dag"}
+            and isinstance(state.meta.get("causal_dag"), dict)
+            and state.meta["causal_dag"].get("composed_over_prior_dag") is not True
+        ):
             dag = state.meta["causal_dag"]
             adj = dag.get("adjacency")
             if isinstance(adj, torch.Tensor) and adj.shape == (batch_size, channels, channels):
@@ -3880,11 +3920,15 @@ class PostCouplingRolePlanner(ProcessNode):
                 lat_adj = dag.get("latent_adjacency")
                 if isinstance(lat_adj, torch.Tensor) and lat_adj.ndim == 3 and lat_adj.shape[:2] == (batch_size, channels):
                     lat_bool = lat_adj.to(device=device) != 0.0  # [B, C, U]
-                    tgt_lat = (lat_bool & target_mask[:, :, None]).any(dim=1, keepdim=True)  # [B, 1, U]
-                    shared_latent = (lat_bool & tgt_lat).any(dim=2)
+                    # Transitive latent reachability catches indirect U -> A -> cov or U -> A -> target.
+                    lat_reach = torch.bmm(reach.float(), lat_bool.float()) > 0.0  # [B, C, U]
+                    tgt_lat = (lat_reach & target_mask[:, :, None]).any(dim=1, keepdim=True)  # [B, 1, U]
+                    shared_latent = (lat_reach & tgt_lat).any(dim=2)
                 kf_eligible = cov_active & ~descendant & ~shared_latent
-        elif coupling_keys == {"fluid_queue_coupled"} and isinstance(
-            state.meta.get("fluid_queue_coupled"), dict
+        elif (
+            not has_disqualifying_meta
+            and coupling_keys == {"fluid_queue_coupled"}
+            and isinstance(state.meta.get("fluid_queue_coupled"), dict)
         ):
             fq = state.meta["fluid_queue_coupled"]
             obs_names = fq.get("observable_names", [])
@@ -3902,7 +3946,8 @@ class PostCouplingRolePlanner(ProcessNode):
                     ((oids == obs_names.index("served")) | (oids == obs_names.index("utilization")))
                     & active_ch
                 ).any(dim=1, keepdim=True)
-                kf_eligible = cov_active & is_speed & ~has_served_or_util
+                has_speed_target = (is_speed & target_mask).any(dim=1, keepdim=True)
+                kf_eligible = cov_active & is_speed & ~has_served_or_util & ~has_speed_target
 
         known_future_mask = kf_eligible & (
             torch.rand((batch_size, channels), generator=rng, device=device) < self.known_future_prob

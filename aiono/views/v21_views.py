@@ -139,7 +139,7 @@ class LeadingHistoryPadView(View):
         pos_bound = (origin - self.min_history_len).clamp(min=0)
         max_pad = torch.minimum(frac_bound, pos_bound)  # [B]
 
-        if self.require_observed and self.min_history_len > 0:
+        if self.require_observed and self.min_history_len > 0 and seq_len > 0:
             in_hist = time_idx < origin[:, None, None]  # [B, 1, L]
             valid_hist = contract.obs_mask & contract.channel_mask[:, :, None] & in_hist  # [B, C, L]
             suffix_obs = torch.flip(
@@ -162,12 +162,13 @@ class LeadingHistoryPadView(View):
         pad_len = torch.where(apply_pad, torch.minimum(raw_pad, max_pad), torch.zeros_like(max_pad))  # [B]
 
         pad_mask = time_idx < pad_len[:, None, None]  # [B, 1, L]
+        fill_mask = pad_mask & contract.channel_mask[:, :, None] & contract.obs_mask
         fill_val = (
             torch.full_like(signal, float("nan"))
             if self.fill_mode == "nan"
             else torch.zeros_like(signal)
         )
-        out_x = torch.where(pad_mask, fill_val, signal)
+        out_x = torch.where(fill_mask, fill_val, signal)
         out_obs = contract.obs_mask & ~pad_mask
         out_contract = contract.replace(obs_mask=out_obs)
 
@@ -260,6 +261,14 @@ class CovariateDropoutView(View):
                     torch.full_like(roles, -1),
                     roles,
                 )
+        if "channel_root_family" in y_out:
+            root_fam = y_out["channel_root_family"]
+            if isinstance(root_fam, torch.Tensor) and root_fam.shape == (batch_size, channels):
+                y_out["channel_root_family"] = torch.where(
+                    drop_ch.to(device=root_fam.device),
+                    torch.full_like(root_fam, -1),
+                    root_fam,
+                )
         if "covariate_roles" in y_out:
             cov_roles = y_out["covariate_roles"]
             if isinstance(cov_roles, torch.Tensor) and cov_roles.ndim == 2 and cov_roles.shape[0] == batch_size:
@@ -309,7 +318,8 @@ class PatchMaskingView(View):
     """Mask complete ``patch_size`` blocks anchored relative to ``origin[b]``.
 
     Anchors patches at ``origin[b]`` so masked blocks align exactly with
-    ``GroupedForecastBatch.to_patches(patch_size)``. Only newly masked observed
+    ``GroupedForecastBatch.to_patches(patch_size)`` whenever
+    ``horizon % patch_size == 0``. Only newly masked observed
     positions are filled (pre-existing ``~obs_mask`` values remain untouched).
 
     Note:
@@ -454,8 +464,10 @@ class ObservationLinkView(View):
         bc_lo, bc_hi = validate_range(boxcox_lambda_range, name="boxcox_lambda_range", positive=False)
         if bc_lo < 0.0:
             raise ValueError(f"boxcox_lambda_range low must be >= 0.0, got {bc_lo}.")
-        if float(max_rate) <= 0.0 or not math.isfinite(float(max_rate)):
-            raise ValueError(f"max_rate must be finite and positive, got {max_rate}.")
+        if float(max_rate) <= 0.0 or float(max_rate) > 700.0 or not math.isfinite(float(max_rate)):
+            raise ValueError(
+                f"max_rate must be finite in (0, 700] to prevent float64 exp(-rate) underflow, got {max_rate}."
+            )
         self.boxcox_prob = float(boxcox_prob)
         self.boxcox_lambda_range = (bc_lo, bc_hi)
         self.mult_noise_prob = float(mult_noise_prob)
@@ -614,7 +626,13 @@ class ObservationLinkView(View):
                 cur = torch.where(cnt_on[:, :, None], counts_f64.to(dtype=torch.float32), cur)
                 any_applied = any_applied | cnt_on
 
-            out_x = torch.where(valid_pt & any_applied[:, :, None], cur.to(dtype=out_dtype), signal)
+            finfo_max = float(torch.finfo(out_dtype).max)
+            cur_safe = cur.clamp(min=-finfo_max, max=finfo_max)
+            out_x = torch.where(
+                valid_pt & any_applied[:, :, None],
+                cur_safe.to(dtype=out_dtype),
+                signal,
+            )
 
         updated_process_meta = dict(process_meta)
         invalidated = utils_invalidate_oracle_meta(
@@ -730,7 +748,7 @@ class PrefixCensorAmpModView(View):
                 (torch.rand((batch_size, channels), generator=generator, device=device) < self.censor_prob)
                 & eligible
             )
-            if self.censor_prob > 0.0:
+            if self.censor_prob > 0.0 and seq_len > 0:
                 if self.floor_mode == "fixed":
                     floor_val = torch.full_like(cur, self.fixed_floor)
                 elif self.floor_mode == "origin_prefix":
@@ -789,7 +807,9 @@ class PrefixCensorAmpModView(View):
                 env = 1.0 + depth * torch.tanh(ar1)
                 cur = torch.where(amp_on[:, :, None] & valid_pt, cur * env, cur)
 
-            out_x = torch.where(valid_pt, cur.to(dtype=signal.dtype if signal.is_floating_point() else torch.float32), signal)
+            out_dtype = signal.dtype if signal.is_floating_point() else torch.float32
+            applied_any = (censor_on | amp_on)[:, :, None]
+            out_x = torch.where(valid_pt & applied_any, cur.to(dtype=out_dtype), signal)
 
         updated_process_meta = dict(process_meta)
         invalidated = utils_invalidate_oracle_meta(
@@ -820,7 +840,7 @@ class PrefixCensorAmpModView(View):
 class CausalTimeWarpView(View):
     """Strictly backward-only causal time warp using exclusive sum ``tau[0] = 0``.
 
-    Computes ``tau[0] = 0.0`` and ``tau[t] = clamp(sum_{s=1..t} dtau[s],
+    Computes ``tau[0] = 0.0`` and ``tau[t] = clamp(sum_{s=0..t-1} dtau[s],
     min=max(0, t - max_lag), max=t)`` in ``float64`` with ``dtau[s] in
     [min_speed, 1.0]``. Guarantees exact identity at ``dtau == 1.0`` and zero
     future reads at ``t = 0``. Shares one warp trajectory across a row's
@@ -890,7 +910,7 @@ class CausalTimeWarpView(View):
             )  # [B, L]
             speed = self.min_speed + (1.0 - self.min_speed) * torch.sigmoid(ar_s.to(dtype=torch.float64))
             speed = torch.where(warp_row[:, None], speed, torch.ones_like(speed))
-            # Strictly backward-only exclusive sum: tau[0] = 0.0, tau[t] = sum_{s=1..t} speed[s].
+            # Strictly backward-only exclusive sum: tau[0] = 0.0, tau[t] = sum_{s=0..t-1} speed[s].
             raw_tau = torch.cumsum(speed, dim=-1) - speed  # [B, L]
             if seq_len > 0:
                 raw_tau[:, 0] = 0.0
@@ -908,14 +928,19 @@ class CausalTimeWarpView(View):
                 if contract is not None
                 else torch.ones_like(signal, dtype=torch.bool)
             )
-            safe_x = torch.where(obs_in & torch.isfinite(signal), signal.to(dtype=torch.float64), torch.zeros((batch_size, channels, seq_len), dtype=torch.float64, device=device))
+            valid_in = obs_in & torch.isfinite(signal)
+            safe_x = torch.where(
+                valid_in,
+                signal.to(dtype=torch.float64),
+                torch.zeros((batch_size, channels, seq_len), dtype=torch.float64, device=device),
+            )
 
             f_exp = floor_idx[:, None, :].expand(batch_size, channels, seq_len)
             c_exp = ceil_idx[:, None, :].expand(batch_size, channels, seq_len)
             x_floor = torch.gather(safe_x, dim=-1, index=f_exp)
             x_ceil = torch.gather(safe_x, dim=-1, index=c_exp)
-            obs_floor = torch.gather(obs_in, dim=-1, index=f_exp)
-            obs_ceil = torch.gather(obs_in, dim=-1, index=c_exp)
+            obs_floor = torch.gather(valid_in, dim=-1, index=f_exp)
+            obs_ceil = torch.gather(valid_in, dim=-1, index=c_exp)
 
             frac_3d = frac[:, None, :]
             warped_cont = (1.0 - frac_3d) * x_floor + frac_3d * x_ceil
@@ -932,11 +957,13 @@ class CausalTimeWarpView(View):
                 out_obs_warped = obs_floor & ((frac_3d == 0.0) | obs_ceil)
 
             out_dtype = signal.dtype if signal.is_floating_point() else torch.float32
-            out_x = torch.where(warp_row[:, None, None], warped_vals.to(dtype=out_dtype), signal)
-            out_obs = torch.where(warp_row[:, None, None], out_obs_warped, obs_in)
+            write_mask = warp_row[:, None, None] & out_obs_warped
+            out_x = torch.where(write_mask, warped_vals.to(dtype=out_dtype), signal)
+            out_obs = torch.where(warp_row[:, None, None], obs_in & out_obs_warped, obs_in)
 
         out_contract = contract.replace(obs_mask=out_obs) if contract is not None else None
-        if self.warp_prob > 0.0:
+        did_warp = bool(warp_row.any().item()) if self.warp_prob > 0.0 else False
+        if did_warp:
             updated_process_meta = _strip_calendar_timeline_recursive(process_meta)
         else:
             updated_process_meta = dict(process_meta)
@@ -1031,11 +1058,12 @@ class RandomCausalFilterView(View):
 
         with torch.amp.autocast(device_type=_autocast_device_type(device), enabled=False):
             work = signal.to(dtype=torch.float32)
-            safe_x = torch.where(obs_in & torch.isfinite(work), work, torch.zeros_like(work))
+            valid_in = obs_in & torch.isfinite(work)
+            safe_x = torch.where(valid_in, work, torch.zeros_like(work))
             out_f = safe_x.clone()
             out_obs = obs_in.clone()
 
-            if "fir" in self.modes:
+            if "fir" in self.modes and seq_len > 0:
                 idx_m = self.modes.index("fir")
                 sel = apply_ch & (mode_ids == idx_m)
                 k_len = self.max_taps
@@ -1044,27 +1072,26 @@ class RandomCausalFilterView(View):
                 x_win = F.pad(safe_x, (k_len - 1, 0)).unfold(-1, k_len, 1)  # [B, C, L, K]
                 fir_out = torch.einsum("bctk,bck->bct", x_win, fir_w)  # [B, C, L]
                 out_f = torch.where(sel[:, :, None], fir_out, out_f)
-                # Mark valid when current and available history tap entries within [0..t] are observed.
-                obs_win = F.pad(obs_in.to(dtype=torch.int8), (k_len - 1, 0), value=1).unfold(
+                # Mark valid when current and available history tap entries within [0..t] are observed and finite.
+                obs_win = F.pad(valid_in.to(dtype=torch.int8), (k_len - 1, 0), value=1).unfold(
                     -1, k_len, 1
                 )
                 fir_obs = obs_win.all(dim=-1)
                 out_obs = torch.where(sel[:, :, None], fir_obs, out_obs)
 
-            if "diff" in self.modes:
+            if "diff" in self.modes and seq_len > 0:
                 idx_m = self.modes.index("diff")
                 sel = apply_ch & (mode_ids == idx_m)
                 prev_x = F.pad(safe_x[:, :, :-1], (1, 0)) if seq_len > 1 else torch.zeros_like(safe_x)
                 diff_out = safe_x - prev_x
-                if seq_len > 0:
-                    diff_out[:, :, 0] = 0.0
-                diff_obs = obs_in.clone()
+                diff_out[:, :, 0] = 0.0
+                diff_obs = valid_in.clone()
                 if seq_len > 1:
-                    diff_obs[:, :, 1:] = obs_in[:, :, 1:] & obs_in[:, :, :-1]
+                    diff_obs[:, :, 1:] = valid_in[:, :, 1:] & valid_in[:, :, :-1]
                 out_f = torch.where(sel[:, :, None], diff_out, out_f)
                 out_obs = torch.where(sel[:, :, None], diff_obs, out_obs)
 
-            if "damped_cumsum" in self.modes:
+            if "damped_cumsum" in self.modes and seq_len > 0:
                 idx_m = self.modes.index("damped_cumsum")
                 sel = apply_ch & (mode_ids == idx_m)
                 damp_a = sample_uniform_range(
@@ -1076,7 +1103,7 @@ class RandomCausalFilterView(View):
                 out_f = torch.where(sel[:, :, None], cs_out, out_f)
 
             out_dtype = signal.dtype if signal.is_floating_point() else torch.float32
-            out_x = torch.where(apply_ch[:, :, None], out_f.to(dtype=out_dtype), signal)
+            out_x = torch.where(apply_ch[:, :, None] & out_obs, out_f.to(dtype=out_dtype), signal)
 
         out_contract = contract.replace(obs_mask=out_obs) if contract is not None else None
         updated_process_meta = dict(process_meta)

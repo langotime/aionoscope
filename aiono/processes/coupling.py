@@ -1141,10 +1141,17 @@ class CausalKernelCouplingNode(ProcessNode):
             state.data[self.out_key] = signal
             if contract is not None and self.contract_key is not None:
                 state.data[self.contract_key] = contract
+            return state
+        if total_len == 0:
+            state.data[self.out_key] = signal
+            if contract is not None and self.contract_key is not None:
+                state.data[self.contract_key] = contract
             state.meta["kernel_coupling"] = {
                 "modes": list(self.modes),
                 "mode_ids": torch.zeros((batch_size,), dtype=torch.int64, device=device),
-                "edge_mask": torch.zeros((batch_size, 1, 1), dtype=torch.bool, device=device),
+                "edge_mask": torch.zeros(
+                    (batch_size, channels, channels), dtype=torch.bool, device=device
+                ),
                 "effectively_coupled": torch.zeros((batch_size,), dtype=torch.bool, device=device),
                 "max_lag": self.max_lag,
             }
@@ -1191,6 +1198,7 @@ class CausalKernelCouplingNode(ProcessNode):
         parent_beta = math.sqrt(1.0 - self.self_weight * self.self_weight)
         out = safe_signal.clone()
         out_obs = obs_in.clone()
+        modified_ch = torch.zeros((batch_size, channels), dtype=torch.bool, device=device)
         edge_mask = torch.zeros((batch_size, channels, channels), dtype=torch.bool, device=device)
         t_idx = torch.arange(total_len, device=device, dtype=torch.int64)[None, None, :]  # [1, 1, T]
         pad_sig = F.pad(safe_signal, (self.max_lag, 0))  # [B, C, T + max_lag]
@@ -1250,9 +1258,11 @@ class CausalKernelCouplingNode(ProcessNode):
 
             norm_taps = tap_sum / tap_active_cnt.sqrt().clamp(min=1.0)[:, :, None]
             cand_out = self.self_weight * safe_signal + parent_beta * norm_taps
-            upd_row = in_mode[:, None, None] & (tap_active_cnt > 0)[:, :, None]
+            upd_ch = in_mode[:, None] & (tap_active_cnt > 0)
+            upd_row = upd_ch[:, :, None]
             out = torch.where(upd_row, cand_out, out)
             out_obs = torch.where(upd_row, out_obs & ~tap_miss, out_obs)
+            modified_ch = modified_ch | upd_ch
             edge_mask = torch.where(in_mode[:, None, None], mode_edges, edge_mask)
 
         if "adstock" in self.modes:
@@ -1278,10 +1288,14 @@ class CausalKernelCouplingNode(ProcessNode):
             # Scale analytically for stationary unit-var input: std = sqrt((1 - lam) / (1 + lam)).
             ad_gain = torch.sqrt((1.0 + lam) / (1.0 - lam).clamp(min=1e-4))[:, :, None].clamp(max=4.0)
             cand_out = self.self_weight * safe_signal + parent_beta * (adstock_resp * ad_gain)
-            upd = (in_mode[:, None] & has_parent_cand)[:, :, None]
+            upd_ch = in_mode[:, None] & has_parent_cand
+            upd = upd_ch[:, :, None]
             out = torch.where(upd, cand_out, out)
+            # Propagate missingness across the full infinite-support adstock recurrence.
             in_range = t_idx >= d_lag[:, :, None]
-            out_obs = torch.where(upd & in_range, out_obs & delayed_obs, out_obs)
+            miss_any_past = torch.cummax((in_range & ~delayed_obs).to(dtype=torch.int8), dim=-1).values > 0
+            out_obs = torch.where(upd, out_obs & ~miss_any_past, out_obs)
+            modified_ch = modified_ch | upd_ch
             e_oh = F.one_hot(p_idx, num_classes=channels).to(dtype=torch.bool)
             edge_mask = torch.where(
                 in_mode[:, None, None], e_oh & has_parent_cand[:, :, None], edge_mask
@@ -1308,20 +1322,21 @@ class CausalKernelCouplingNode(ProcessNode):
             z_win = F.pad(z_imp, (k_len - 1, 0)).unfold(-1, k_len, 1)  # [B, T, K]
             imp_resp = torch.einsum("btk,bck->bct", z_win, fir_rev)  # [B, C, T]
             cand_out = self.self_weight * safe_signal + parent_beta * imp_resp
-            upd = (in_mode[:, None] & valid_ch)[:, :, None]
+            upd_ch = in_mode[:, None] & valid_ch
+            upd = upd_ch[:, :, None]
             out = torch.where(upd, cand_out, out)
+            modified_ch = modified_ch | upd_ch
 
         out = torch.where(coupled_row[:, None, None], out, signal)
         state.data[self.out_key] = out
         if contract is not None and self.contract_key is not None:
-            reach = torch.eye(channels, device=device, dtype=torch.bool)[None, :, :].expand(
-                batch_size, -1, -1
-            ).clone()
-            for _ in range(channels - 1):
-                next_reach = reach | (torch.bmm(reach.float(), edge_mask.float()) > 0.0)
-                if torch.equal(next_reach, reach):
-                    break
-                reach = next_reach
+            # arbitrary_lag and adstock read input safe_signal directly (strictly 1-hop).
+            reach = (
+                torch.eye(channels, device=device, dtype=torch.bool)[None, :, :].expand(
+                    batch_size, -1, -1
+                )
+                | edge_mask
+            )
             out_target = (reach & contract.target_mask[:, None, :]).any(dim=2)
             all_known = (~reach | contract.known_future_mask[:, None, :]).all(dim=2)
             out_known = valid_ch & ~out_target & all_known
@@ -1341,11 +1356,7 @@ class CausalKernelCouplingNode(ProcessNode):
                 known_future_mask=torch.where(
                     coupled_row[:, None], out_known, contract.known_future_mask
                 ),
-                is_binary=torch.where(
-                    coupled_row[:, None],
-                    torch.zeros_like(contract.is_binary),
-                    contract.is_binary,
-                ),
+                is_binary=contract.is_binary & ~modified_ch,
                 obs_mask=torch.where(
                     coupled_row[:, None, None],
                     out_obs & valid_ch[:, :, None],
@@ -1354,11 +1365,7 @@ class CausalKernelCouplingNode(ProcessNode):
                 future_cutoff=torch.where(
                     coupled_row[:, None], out_cutoff, contract.future_cutoff
                 ),
-                is_categorical=torch.where(
-                    coupled_row[:, None],
-                    torch.zeros_like(contract.is_categorical),
-                    contract.is_categorical,
-                ),
+                is_categorical=contract.is_categorical & ~modified_ch,
             )
 
         state.meta["kernel_coupling"] = {
@@ -1437,6 +1444,12 @@ class CausalLaggedSCMNode(ProcessNode):
                 f"CausalLaggedSCMNode requires history_len ({history_len}) >= "
                 f"num_hops * max_lag ({num_hops * max_lag}) so visible timestamps have mature history."
             )
+        if num_latent_roots > 0 and history_len < (num_hops + 1) * max_lag:
+            raise ValueError(
+                f"CausalLaggedSCMNode with num_latent_roots={num_latent_roots} requires "
+                f"history_len ({history_len}) >= (num_hops + 1) * max_lag "
+                f"({(num_hops + 1) * max_lag}) so latent roots have mature history."
+            )
         self.history_len = history_len
         self.num_hops = num_hops
         self.min_lag = min_lag
@@ -1485,6 +1498,7 @@ class CausalLaggedSCMNode(ProcessNode):
             if contract is not None
             else torch.ones((batch_size, channels, total_len), dtype=torch.bool, device=device)
         )  # [B, C, H + L]
+        finite_obs = obs_in & valid_ch[:, :, None] & torch.isfinite(signal)  # [B, C, H + L]
 
         # Random per-sample topological order strictly over active channels (0..V_b-1).
         active_count = valid_ch.sum(dim=1)  # [B]
@@ -1649,7 +1663,7 @@ class CausalLaggedSCMNode(ProcessNode):
             total_len=total_len,
             device=device,
         )  # [B, C, H + L]
-        safe_signal = torch.where(obs_in & valid_ch[:, :, None], signal, torch.zeros_like(signal))
+        safe_signal = torch.where(finite_obs, signal, torch.zeros_like(signal))
         p_in = safe_signal[:, :, : self.history_len]  # [B, C, H]
         p_in_mask = avail_in[:, :, : self.history_len] & torch.isfinite(p_in)  # [B, C, H]
         p_in_cnt = p_in_mask.sum(dim=-1, keepdim=True)  # [B, C, 1]
@@ -1658,17 +1672,18 @@ class CausalLaggedSCMNode(ProcessNode):
         p_in_diff = torch.where(p_in_mask, p_in - p_in_mean, torch.zeros_like(p_in))
         in_std = (p_in_diff.square().sum(dim=-1, keepdim=True) / safe_in_cnt).sqrt()  # [B, C, 1]
 
-        out = safe_signal.clone()  # [B, C, H + L]
+        # Compute latent root contributions separately so depth>=1 child updates preserve them.
+        latent_drive = torch.zeros_like(safe_signal)  # [B, C, H + L]
         if latent_signals is not None and latent_weights is not None and latent_lags is not None:
-            pad_u = F.pad(latent_signals, (self.max_lag, 0))  # [B, U, T + max_lag]
+            pad_u = F.pad(latent_signals.to(dtype=safe_signal.dtype), (self.max_lag, 0))  # [B, U, T + max_lag]
+            lw_typed = latent_weights.to(dtype=safe_signal.dtype)
             for lag in range(self.min_lag, self.max_lag + 1):
                 ul_mask = (latent_lags == lag) & (latent_weights != 0.0)  # [B, C, U]
-                if not bool(ul_mask.any().item()):
-                    continue
-                uw_lag = torch.where(ul_mask, latent_weights, torch.zeros_like(latent_weights))
+                uw_lag = torch.where(ul_mask, lw_typed, torch.zeros_like(lw_typed))
                 u_slice = pad_u[:, :, self.max_lag - lag : self.max_lag - lag + total_len]  # [B, U, T]
-                out = out + torch.bmm(uw_lag, u_slice)
-        out_obs = obs_in.clone()  # [B, C, H + L]
+                latent_drive = latent_drive + torch.bmm(uw_lag, u_slice)
+        out = safe_signal + latent_drive  # [B, C, H + L]
+        out_obs = finite_obs.clone()  # [B, C, H + L]
         parent_beta = math.sqrt(1.0 - self.self_weight * self.self_weight)
         has_gate = "gate" in self.mechanisms
         track_obs = contract is not None
@@ -1699,9 +1714,10 @@ class CausalLaggedSCMNode(ProcessNode):
             is_gate_child = (mech_ids == gate_idx) if has_gate else None
 
             # Lag-bucketed batched GEMM over zero-copy slices eliminates per-parent gather traffic.
+            w_typed = weights.to(dtype=out.dtype)
             for lag in range(self.min_lag, self.max_lag + 1):
                 lag_mask = edge_mask & (lags == lag)  # [B, C, C]
-                w_lag = torch.where(lag_mask, weights, torch.zeros_like(weights))  # [B, C, C]
+                w_lag = torch.where(lag_mask, w_typed, torch.zeros_like(w_typed))  # [B, C, C]
                 out_slice = padded_out[:, :, self.max_lag - lag : self.max_lag - lag + total_len]  # [B, C, H + L]
                 if self.per_edge_activations and edge_act_ids is not None:
                     # Evaluate 6 activations on [B, C, T] slices and reduce via 6 masked bmm calls (O(BCT) memory).
@@ -1720,8 +1736,8 @@ class CausalLaggedSCMNode(ProcessNode):
                     for act_id, act_sl in enumerate(act_slices):
                         w_act = torch.where(
                             lag_mask & (edge_act_ids == act_id),
-                            weights,
-                            torch.zeros_like(weights),
+                            w_typed,
+                            torch.zeros_like(w_typed),
                         )
                         weighted_sum = weighted_sum + torch.bmm(w_act, act_sl)
                 elif has_gate and gate_edge_mask is None:
@@ -1783,7 +1799,7 @@ class CausalLaggedSCMNode(ProcessNode):
                 gated = weighted_sum * gate_prob  # [B, C, H + L]
                 transformed = torch.where((mech_ids == idx)[:, :, None], gated, transformed)
 
-            raw_child = self.self_weight * safe_signal + parent_beta * transformed  # [B, C, H + L]
+            raw_child = self.self_weight * safe_signal + parent_beta * transformed + latent_drive  # [B, C, H + L]
             # Stabilize variance strictly using available mature prefix H stats, clamped to prevent
             # amplification of constant-prefix channels (e.g. step/plateau roots).
             c_prefix = raw_child[:, :, mature_start : self.history_len]  # [B, C, Hm]
@@ -1859,6 +1875,10 @@ class CausalLaggedSCMNode(ProcessNode):
             )
 
         # Strictly process-side DAG provenance (never enters ModelInput).
+        had_prior_dag = (
+            "causal_dag" in state.meta
+            or "causal_dag" in state.meta.get("_upstream_coupling_keys", [])
+        )
         dag_meta: dict[str, Any] = {
             "adjacency": weights,
             "lags": lags,
@@ -1868,6 +1888,11 @@ class CausalLaggedSCMNode(ProcessNode):
             "history_len": self.history_len,
             "num_hops": self.num_hops,
         }
+        if had_prior_dag:
+            dag_meta["composed_over_prior_dag"] = True
+            uck = state.meta.setdefault("_upstream_coupling_keys", [])
+            if "causal_dag_stacked" not in uck:
+                uck.append("causal_dag_stacked")
         if latent_weights is not None and latent_lags is not None:
             dag_meta["latent_adjacency"] = latent_weights
             dag_meta["latent_lags"] = latent_lags
@@ -2515,6 +2540,7 @@ class HistoryCropNode(ProcessNode):
         new_meta = _crop_meta_timelines(state.meta)
         if new_meta is not state.meta:
             state.meta.update(new_meta)
+        state.meta["_history_cropped"] = True
         if contract is not None and self.contract_key is not None:
             new_obs = contract.obs_mask[:, :, self.history_len :]  # [B, C, L]
             new_origin = (contract.origin - self.history_len).clamp(min=0, max=cropped_len)  # [B]
