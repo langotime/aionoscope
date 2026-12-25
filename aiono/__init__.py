@@ -9,7 +9,7 @@ from .core.grouped_adapter import (
     GroupedForecastBatch,
     GroupedForecastSupervision,
     GroupedNormScope,
-    build_v21_ciproto_compatible_pipeline,
+    build_v2_ciproto_compatible_pipeline,
     extract_grouped_supervision,
     to_grouped_forecast_batch,
 )
@@ -113,8 +113,8 @@ from .processes.covariates import (
     PostCouplingRolePlanner,
     SUPPORTED_EFFECT_MODES,
     build_tier1_covariate_pipeline,
-    build_v21_covariate_pipeline,
-    build_v21_fast_pipeline,
+    build_v2_covariate_pipeline,
+    build_v2_fast_pipeline,
 )
 from .processes.curriculum import CurriculumProcess
 from .processes.constant import ConstantLatentNode, ConstantProcess
@@ -125,10 +125,10 @@ from .processes.long_range import (
     LONG_RANGE_ROLE_GENUINE,
     LongRangePrecedentNode,
     SUPPORTED_LONG_RANGE_EFFECT_MODES,
-    build_v21_long_range_precedent_pipeline,
+    build_v2_long_range_precedent_pipeline,
 )
 from .processes.pulse_train import PulseTrainProcess
-from .processes.roots_v21 import (
+from .processes.roots_v2 import (
     FluidQueueNode,
     ForecastPFNNode,
     IntermittentDemandNode,
@@ -226,7 +226,7 @@ from .views.trend import (
     SigmoidTrendView,
 )
 from .views.units import ClippingView, NormalizeView, UnitsAbsoluteView, UnitsPercentOfCapacityView
-from .views.v21_views import (
+from .views.v2_views import (
     CausalTimeWarpView,
     CovariateDropoutView,
     LeadingHistoryPadView,
@@ -433,10 +433,10 @@ __all__ = [
     "build_hybrid_multivariate_pipeline",
     "build_tier1_covariate_pipeline",
     "build_tier1_root_mixture",
-    "build_v21_ciproto_compatible_pipeline",
-    "build_v21_covariate_pipeline",
-    "build_v21_fast_pipeline",
-    "build_v21_long_range_precedent_pipeline",
+    "build_v2_ciproto_compatible_pipeline",
+    "build_v2_covariate_pipeline",
+    "build_v2_fast_pipeline",
+    "build_v2_long_range_precedent_pipeline",
     "calendar_channel_names",
     "civil_from_days",
     "days_from_civil",

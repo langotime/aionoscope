@@ -339,7 +339,7 @@ def _phase7b_long_range_smoke(device: torch.device) -> SmokeResult:
     import importlib.util
     from pathlib import Path
 
-    script_path = Path(__file__).resolve().parent.parent / "examples" / "21_v21_long_range_precedent_and_summary.py"
+    script_path = Path(__file__).resolve().parent.parent / "examples" / "21_v2_long_range_precedent_and_summary.py"
     spec = importlib.util.spec_from_file_location("example_21_phase7b", script_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)

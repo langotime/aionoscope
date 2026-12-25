@@ -1416,7 +1416,7 @@ class LongRangePrecedentNode(ProcessNode):
         return state
 
 
-def build_v21_long_range_precedent_pipeline(
+def build_v2_long_range_precedent_pipeline(
     *,
     seq_len: int = 65536,
     horizon: int | None = 512,
@@ -1444,7 +1444,7 @@ def build_v21_long_range_precedent_pipeline(
     p_future_cut: float = 0.0,
     emit_role_label: bool = True,
 ) -> SynthPipeline:
-    """Build the Aionoscope v2.1 ``O(L)`` long-range precedent retrieval ``SynthPipeline``.
+    """Build the Aionoscope v2 ``O(L)`` long-range precedent retrieval ``SynthPipeline``.
 
     Chains ``DenseLatentView -> [FutureCutoffView] -> [VariatePermutationView]``
     with shared variate permutation across views, zero ``NormalizeView``, and
@@ -1482,7 +1482,7 @@ def build_v21_long_range_precedent_pipeline(
         emit_role_label=emit_role_label,
     )
     process = ProcessGraph(
-        name="V21LongRangePrecedentProcess",
+        name="V2LongRangePrecedentProcess",
         outputs={"latent", "channel_contract"},
         base_meta={
             "seq_len": seq_len,

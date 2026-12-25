@@ -783,16 +783,16 @@ def test_variable_width_forced_target_connectivity_and_hybrid_placement() -> Non
     assert bool(((active >= 2) & (active <= 3)).all().item())
 
 
-def test_variate_permutation_view_roles_shuffle_and_v21_preset() -> None:
+def test_variate_permutation_view_roles_shuffle_and_v2_preset() -> None:
     from aiono import (
         COVARIATE_ROLE_TO_ID,
         InterventionSpec,
         VariatePermutationView,
-        build_v21_covariate_pipeline,
+        build_v2_covariate_pipeline,
     )
 
     device = torch.device("cpu")
-    pipe = build_v21_covariate_pipeline(
+    pipe = build_v2_covariate_pipeline(
         seq_len=64,
         history_len=32,
         num_targets=4,
@@ -1021,13 +1021,13 @@ def test_calendar_proxy_nonexact_and_pairwise_gate_single_driver() -> None:
     assert not bool(st_alt.meta["covariate_effects"]["effective_edge_mask"][:, 0, [1, 3]].any().item())
 
     # Codex M2 + Claude M3 + Codex L3: standalone NormalizeView preserves perm metadata; lost perm or invalid inv_perm fails fast.
-    from aiono import NormalizeView, build_v21_covariate_pipeline
+    from aiono import NormalizeView, build_v2_covariate_pipeline
 
-    v21 = build_v21_covariate_pipeline(
+    v2 = build_v2_covariate_pipeline(
         seq_len=64, history_len=32, num_targets=4, active_channels_range=(2, 4),
         permute_channels=True, origin_frac_range=(0.5, 0.5),
     )
-    clean_p = v21(batch_size=32, device=torch.device("cpu"), batch_seed=99)["clean"]
+    clean_p = v2(batch_size=32, device=torch.device("cpu"), batch_seed=99)["clean"]
     norm_p = NormalizeView()(clean_p)
     shuf_p = shuffle_covariates_matched(
         norm_p, rng=torch.Generator().manual_seed(3), mode="covariates_only_stratified"

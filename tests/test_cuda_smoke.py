@@ -530,7 +530,7 @@ def test_cuda_phase3_hybrid_shards_and_oracle_hygiene(tmp_path) -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device not available")
-def test_cuda_phase5_v21_p0_correctness_and_hygiene() -> None:
+def test_cuda_phase5_v2_p0_correctness_and_hygiene() -> None:
     from aiono import (
         AdditiveETSNode,
         CointegrationCouplingNode,
@@ -549,7 +549,7 @@ def test_cuda_phase5_v21_p0_correctness_and_hygiene() -> None:
         TSINode,
         VariableChannelCountNode,
         ViewChain,
-        build_v21_covariate_pipeline,
+        build_v2_covariate_pipeline,
         shuffle_covariates_matched,
     )
 
@@ -557,8 +557,8 @@ def test_cuda_phase5_v21_p0_correctness_and_hygiene() -> None:
     batch_size, seq_len, history_len = 16, 128, 32
     total_len = history_len + seq_len
 
-    # 1. v2.1 preset + shared VariatePermutationView + sanitized ModelInput + counterfactual + shuffle
-    pipe = build_v21_covariate_pipeline(
+    # 1. v2 preset + shared VariatePermutationView + sanitized ModelInput + counterfactual + shuffle
+    pipe = build_v2_covariate_pipeline(
         seq_len=seq_len,
         history_len=history_len,
         num_targets=4,
@@ -692,14 +692,14 @@ def test_cuda_phase6a_fast_pipeline_pooling_chunking_and_resume() -> None:
         LinkedDriversNode,
         ModelInput,
         SuperBatchPool,
-        build_v21_fast_pipeline,
+        build_v2_fast_pipeline,
     )
 
     device = torch.device("cuda:0")
     batch_size, seq_len, history_len = 16, 128, 32
     total_len = history_len + seq_len
 
-    pipe = build_v21_fast_pipeline(
+    pipe = build_v2_fast_pipeline(
         seq_len=seq_len,
         history_len=history_len,
         num_targets=4,
@@ -800,7 +800,7 @@ def test_cuda_phase6b_calendar_categorical_and_grouped_adapter() -> None:
         SuperBatchPool,
         TargetEncodeCategoricalView,
         build_calendar_features,
-        build_v21_ciproto_compatible_pipeline,
+        build_v2_ciproto_compatible_pipeline,
         extract_grouped_supervision,
         sample_calendar_timeline,
         to_grouped_forecast_batch,
@@ -866,9 +866,9 @@ def test_cuda_phase6b_calendar_categorical_and_grouped_adapter() -> None:
         torch.testing.assert_close(te_a.x, te_b.x, rtol=0.0, atol=0.0)
         assert te_a.x.device == device and torch.isfinite(te_a.x).all()
 
-    # 3. End-to-end build_v21_ciproto_compatible_pipeline + SuperBatchPool(pool_steps=4)
+    # 3. End-to-end build_v2_ciproto_compatible_pipeline + SuperBatchPool(pool_steps=4)
     #    + to_grouped_forecast_batch + extract_grouped_supervision on CUDA.
-    pipe = build_v21_ciproto_compatible_pipeline(
+    pipe = build_v2_ciproto_compatible_pipeline(
         seq_len=64,
         history_len=32,
         num_targets=3,

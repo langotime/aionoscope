@@ -303,7 +303,7 @@ def test_standalone_reused_rng_advances_under_deterministic_quota() -> None:
     assert "_rng_owned_by_graph" not in g1.meta
 
 
-def test_observation_slice_batch_v21_events_scalars_and_provenance() -> None:
+def test_observation_slice_batch_v2_events_scalars_and_provenance() -> None:
     from aiono import (
         BalancedHybridRouter,
         CorrelatedDropoutView,
@@ -313,14 +313,14 @@ def test_observation_slice_batch_v21_events_scalars_and_provenance() -> None:
         ModelInput,
         Observation,
         SynthPipeline,
-        build_v21_covariate_pipeline,
+        build_v2_covariate_pipeline,
         shuffle_covariates_matched,
     )
     from aiono.core.events import EventBatch
 
     device = torch.device("cpu")
-    # 1. build_v21_covariate_pipeline with VariatePermutationView + cutoff + ModelInput + shuffle
-    pipe = build_v21_covariate_pipeline(
+    # 1. build_v2_covariate_pipeline with VariatePermutationView + cutoff + ModelInput + shuffle
+    pipe = build_v2_covariate_pipeline(
         seq_len=64,
         history_len=32,
         num_targets=4,
@@ -356,7 +356,7 @@ def test_observation_slice_batch_v21_events_scalars_and_provenance() -> None:
     assert mi.x.shape == (20, 10, 64)
     assert torch.isfinite(mi.x).all()
     # Use a uniform channel_mask slice to verify matched stratified shuffle (and avoid random singleton strata).
-    shuf_full = build_v21_covariate_pipeline(
+    shuf_full = build_v2_covariate_pipeline(
         seq_len=64,
         history_len=32,
         num_targets=4,
@@ -729,7 +729,7 @@ def test_packed_subfamilies_rare_origin_bf16_and_legacy_state_dict() -> None:
         HeavyTailNode,
         LinkedDriversNode,
         SpectralGPNode,
-        build_v21_fast_pipeline,
+        build_v2_fast_pipeline,
     )
     from aiono.processes.covariates import SUPPORTED_DRIVER_FAMILIES
 
@@ -858,7 +858,7 @@ def test_packed_subfamilies_rare_origin_bf16_and_legacy_state_dict() -> None:
     ld_packed.load_state_dict(ld_sd, strict=True)
     _ = pickle.loads(pickle.dumps(ld_packed)).bfloat16()
 
-    fast_pipe = build_v21_fast_pipeline(
+    fast_pipe = build_v2_fast_pipeline(
         seq_len=seq_len,
         history_len=history_len,
         num_targets=4,
@@ -1007,7 +1007,7 @@ def test_legacy_8d72ef0_exact_rng_and_output_parity() -> None:
     """
     import hashlib
 
-    from aiono import HeavyTailNode, SpectralGPNode, build_tier1_root_mixture, build_v21_covariate_pipeline
+    from aiono import HeavyTailNode, SpectralGPNode, build_tier1_root_mixture, build_v2_covariate_pipeline
 
     def _rng_sha(g: torch.Generator) -> str:
         return hashlib.sha256(g.get_state().cpu().contiguous().numpy().tobytes()).hexdigest()
@@ -1083,7 +1083,7 @@ def test_legacy_8d72ef0_exact_rng_and_output_parity() -> None:
     )
     assert _rng_sha(rng_t1) == "2d12caf720955f2efddc6dd18a3c10928680412f28c4bdc04acce918c4bcd7a2"
 
-    vp = build_v21_covariate_pipeline(
+    vp = build_v2_covariate_pipeline(
         seq_len=64, history_len=32, num_targets=4, p_future_cut=0.5, permute_channels=True
     )
     out_vp = vp(batch_size=8, device=dev, batch_seed=42)["cutoff"]

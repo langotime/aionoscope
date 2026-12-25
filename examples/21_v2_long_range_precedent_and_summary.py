@@ -1,7 +1,7 @@
-"""Phase 7B (Wave P2-B): O(L) 3D sparse long-range precedent pipeline & v2.1 summary.
+"""Phase 7B (Wave P2-B): O(L) 3D sparse long-range precedent pipeline & v2 summary.
 
 Demonstrates:
-  - ``build_v21_long_range_precedent_pipeline`` (visible ``[B, C, L]`` contract,
+  - ``build_v2_long_range_precedent_pipeline`` (visible ``[B, C, L]`` contract,
     shared variate permutation, zero ``HistoryCropNode``, zero ``NormalizeView``)
   - Undistorted ``d``-first log-uniform precedent distance retrieval metadata
   - Causal check: ``do(distractor, zero) == 0.0`` vs ``do(genuine, zero) > 0``
@@ -29,7 +29,7 @@ from aiono import (
     LongRangePrecedentNode,
     ModelInput,
     ProcessGraph,
-    build_v21_long_range_precedent_pipeline,
+    build_v2_long_range_precedent_pipeline,
     extract_grouped_supervision,
     shuffle_covariates_matched,
     to_grouped_forecast_batch,
@@ -50,7 +50,7 @@ def run_demo(
     dist_hi = min(1_000_000, seq_len - 64)
 
     # 1. Pipeline with shared variate permutation (default retrieval preset).
-    pipeline = build_v21_long_range_precedent_pipeline(
+    pipeline = build_v2_long_range_precedent_pipeline(
         seq_len=seq_len,
         horizon=horizon,
         num_targets=2,
@@ -164,7 +164,7 @@ def run_demo(
         f"do_gen={summary['do_genuine_max_delta']:.3f} "
         f"grouped_ctx={summary['grouped_context_len']} sup={summary['supervision_shape']}"
     )
-    print("phase7b_v21_example_ok=True")
+    print("phase7b_v2_example_ok=True")
     return summary
 
 

@@ -9,7 +9,7 @@ from .grouped_adapter import (
     GroupedForecastBatch,
     GroupedForecastSupervision,
     GroupedNormScope,
-    build_v21_ciproto_compatible_pipeline,
+    build_v2_ciproto_compatible_pipeline,
     extract_grouped_supervision,
     to_grouped_forecast_batch,
 )
@@ -47,7 +47,7 @@ __all__ = [
     "ShuffleControlMode",
     "SynthPipeline",
     "apply_channel_intervention",
-    "build_v21_ciproto_compatible_pipeline",
+    "build_v2_ciproto_compatible_pipeline",
     "curriculum_sample_stage_id",
     "curriculum_stage_histogram",
     "extract_grouped_supervision",

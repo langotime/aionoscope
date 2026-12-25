@@ -38,7 +38,7 @@ from .trend import (
     SigmoidTrendView,
 )
 from .units import ClippingView, NormalizeView, UnitsAbsoluteView, UnitsPercentOfCapacityView
-from .v21_views import (
+from .v2_views import (
     CausalTimeWarpView,
     CovariateDropoutView,
     LeadingHistoryPadView,

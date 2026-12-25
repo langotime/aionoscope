@@ -25,7 +25,7 @@ from aiono import (
     SynthPipeline,
     VariatePermutationView,
     ViewChain,
-    build_v21_long_range_precedent_pipeline,
+    build_v2_long_range_precedent_pipeline,
     extract_grouped_supervision,
     shuffle_covariates_matched,
     to_grouped_forecast_batch,
@@ -114,7 +114,7 @@ def test_public_exports() -> None:
         "SUPPORTED_LONG_RANGE_EFFECT_MODES",
         "LONG_RANGE_ROLE_GENUINE",
         "LONG_RANGE_ROLE_DISTRACTOR",
-        "build_v21_long_range_precedent_pipeline",
+        "build_v2_long_range_precedent_pipeline",
     ):
         assert hasattr(aiono, name)
         assert name in aiono.__all__
@@ -827,7 +827,7 @@ def test_example_21_notebook_runs_under_jupyter_argv() -> None:
     import sys
     from pathlib import Path
 
-    nb_path = Path(__file__).resolve().parent.parent / "examples" / "21_v21_long_range_precedent_and_summary.ipynb"
+    nb_path = Path(__file__).resolve().parent.parent / "examples" / "21_v2_long_range_precedent_and_summary.ipynb"
     nb = json.loads(nb_path.read_text(encoding="utf-8"))
     code = "\n".join(
         "".join(cell["source"]) for cell in nb["cells"] if cell["cell_type"] == "code"
@@ -842,7 +842,7 @@ def test_example_21_notebook_runs_under_jupyter_argv() -> None:
 
 
 def test_end_to_end_pipeline_controls_adapter_mixture_slicing_and_pool() -> None:
-    pipeline = build_v21_long_range_precedent_pipeline(
+    pipeline = build_v2_long_range_precedent_pipeline(
         seq_len=2048,
         horizon=256,
         chunk_size=512,

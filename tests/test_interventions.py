@@ -670,22 +670,22 @@ def test_review_regressions_binary_invalidation_scm_guard_packed_link_and_equali
         )
 
     # Codex H1 regression: future-only replace_tensor values must NOT leak via is_binary into NormalizeView history!
-    from aiono import NormalizeView, build_v21_covariate_pipeline
+    from aiono import NormalizeView, build_v2_covariate_pipeline
 
-    v21 = build_v21_covariate_pipeline(
+    v2 = build_v2_covariate_pipeline(
         seq_len=64, history_len=32, num_targets=4, active_channels_range=(2, 4),
         permute_channels=False, origin_frac_range=(0.5, 0.5),
     )
     rep_zero = torch.zeros((64, 96), dtype=torch.float32)
     rep_two = rep_zero.clone()
     rep_two[6, -1] = 2.0
-    obs_z = v21(
+    obs_z = v2(
         batch_size=64,
         device=torch.device("cpu"),
         batch_seed=2026,
         interventions=(InterventionSpec(target_channel=9, mode="replace_tensor", replacement=rep_zero, t_start=64),),
     )["clean"]
-    obs_t = v21(
+    obs_t = v2(
         batch_size=64,
         device=torch.device("cpu"),
         batch_seed=2026,
@@ -697,7 +697,7 @@ def test_review_regressions_binary_invalidation_scm_guard_packed_link_and_equali
     torch.testing.assert_close(mi_z.x, mi_t.x, rtol=0.0, atol=0.0)
 
     # permute_batch propagates donor is_binary per destination row (no binary-declared nonbinary rows).
-    obs_pb = v21(
+    obs_pb = v2(
         batch_size=64,
         device=torch.device("cpu"),
         batch_seed=2026,

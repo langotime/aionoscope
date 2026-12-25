@@ -27,7 +27,7 @@ from aiono import (
     TargetEncodeCategoricalView,
     VariatePermutationView,
     ViewChain,
-    build_v21_covariate_pipeline,
+    build_v2_covariate_pipeline,
     sanitize_category_codes,
     shuffle_covariates_matched,
 )
@@ -231,8 +231,8 @@ def test_default_nine_families_unchanged_and_opt_in_categorical_driver() -> None
     assert "categorical" in SUPPORTED_DRIVER_FAMILIES
     assert set(SUPPORTED_DRIVER_FAMILIES) == {*DEFAULT_DRIVER_FAMILIES, "categorical"}
 
-    # Legacy v2.1 preset does not emit categorical covariates by default.
-    legacy = build_v21_covariate_pipeline(seq_len=64, history_len=32, permute_channels=False)
+    # Legacy v2 preset does not emit categorical covariates by default.
+    legacy = build_v2_covariate_pipeline(seq_len=64, history_len=32, permute_channels=False)
     leg_obs = legacy(batch_size=8, device=torch.device("cpu"), batch_seed=19)["clean"]
     assert leg_obs.contract is not None and not bool(leg_obs.contract.is_categorical.any().item())
 
@@ -926,7 +926,7 @@ def test_calendar_profile_node_coupling_merge_crop_pool_and_guards() -> None:
 
 def test_grouped_adapter_alignment_masking_inverse_patches_and_streaming() -> None:
     from aiono import (
-        build_v21_ciproto_compatible_pipeline,
+        build_v2_ciproto_compatible_pipeline,
         extract_grouped_supervision,
         to_grouped_forecast_batch,
     )
@@ -1121,8 +1121,8 @@ def test_grouped_adapter_alignment_masking_inverse_patches_and_streaming() -> No
     assert empty_sup.target_future.shape == (0, 3)
     assert int(empty_sup.num_valid_targets.item()) == 0
 
-    # End-to-end build_v21_ciproto_compatible_pipeline (omits NormalizeView) + adapter + supervision.
-    pipe = build_v21_ciproto_compatible_pipeline(
+    # End-to-end build_v2_ciproto_compatible_pipeline (omits NormalizeView) + adapter + supervision.
+    pipe = build_v2_ciproto_compatible_pipeline(
         seq_len=64,
         history_len=32,
         num_targets=3,
@@ -1151,7 +1151,7 @@ def test_round1_review_regressions_firewall_supervision_precision_packed_and_mat
         ProcessGraph,
         Seq,
         SynthPipeline,
-        build_v21_ciproto_compatible_pipeline,
+        build_v2_ciproto_compatible_pipeline,
         civil_from_days,
         days_from_civil,
         extract_grouped_supervision,
@@ -1432,7 +1432,7 @@ def test_round1_review_regressions_firewall_supervision_precision_packed_and_mat
     assert ld_bin_ind.channel_families == ("gauss", "promo")
 
     # 9. Neon L11: daily padded calendar pipeline end-to-end + multi-target causal_expanding sweep.
-    pipe_d_pad = build_v21_ciproto_compatible_pipeline(
+    pipe_d_pad = build_v2_ciproto_compatible_pipeline(
         seq_len=48,
         history_len=24,
         num_targets=2,
@@ -1479,7 +1479,7 @@ def test_round2_review_regressions_tokens_packed_keys_roles_and_stability() -> N
         ProcessGraph,
         Seq,
         SynthPipeline,
-        build_v21_ciproto_compatible_pipeline,
+        build_v2_ciproto_compatible_pipeline,
         extract_grouped_supervision,
         to_grouped_forecast_batch,
     )
@@ -1754,14 +1754,14 @@ def test_round2_review_regressions_tokens_packed_keys_roles_and_stability() -> N
     assert to_grouped_forecast_batch(mi_empty16, context_len=2, horizon=2, norm_scope="history").x.dtype == torch.float32
     assert to_grouped_forecast_batch(mi_empty16, context_len=2, horizon=2, norm_scope="none").x.dtype == torch.float16
 
-    # Smoke-check v2.1 preset remains green under new alignment & role checks.
-    obs_v21 = build_v21_ciproto_compatible_pipeline(
+    # Smoke-check v2 preset remains green under new alignment & role checks.
+    obs_v2 = build_v2_ciproto_compatible_pipeline(
         seq_len=32, history_len=24, num_targets=2, freq="D", target_encode_mode="causal_expanding"
     )(batch_size=4, device=torch.device("cpu"), batch_seed=15)["clean"]
-    gb_v21 = to_grouped_forecast_batch(
-        ModelInput.from_observation(obs_v21, unavailable_fill="nan"), context_len=16, horizon=8
+    gb_v2 = to_grouped_forecast_batch(
+        ModelInput.from_observation(obs_v2, unavailable_fill="nan"), context_len=16, horizon=8
     )
-    assert int(extract_grouped_supervision(obs_v21, gb_v21).num_valid_targets.item()) > 0
+    assert int(extract_grouped_supervision(obs_v2, gb_v2).num_valid_targets.item()) > 0
 
 
 def test_round3_review_regressions_custom_keys_mixed_splits_and_missing_roles_meta() -> None:

@@ -104,12 +104,12 @@ Recommended reading order:
 *   `examples/13_tier1_gpu_multivariate.py`: Phase 1 Tier-1 online GPU root mixture + causal couplings + `HistoryCropNode` + artifact views.
 *   `examples/14_covariates_and_interventions.py`: Phase 2 covariates, 5 hidden causal roles, `CovariateForecastNode`, `FutureCutoffView`, structural `do(channel)` interventions, and matched shuffle null controls.
 *   `examples/15_hybrid_online_offline.py`: Phase 3 Tier-2 ODE/GP shard banks, allowlist guards, 3-stage hybrid online+offline prefetch pipeline, and automatic `oracle_valid` invalidation.
-*   `examples/16_v21_correctness_and_variable_width.py`: Phase 5 (Wave P0) `build_v21_covariate_pipeline`, `VariableChannelCountNode`, shared `VariatePermutationView`, `ModelInput.available_mask` / `unavailable_fill="nan"`, `NormalizeView(use_arcsinh=True)`, dyadic `causal_quantile`, oversampled `ColoredNoiseView`, `CointegrationRootNode`, `CointegrationCouplingNode(preserve_residuals=True)`, relative-lengthscale `SpectralGPNode`, and variable-period `AdditiveETSNode`.
-*   `examples/17_v21_gpu_speedup_and_pooling.py`: Phase 6A (Wave P1-A) `build_v21_fast_pipeline`, `SuperBatchPool` with exact mid-pool `start_batch_idx` resume, and `CovariateEffectsNode(edge_chunk_size=...)`.
-*   `examples/18_v21_ciproto_adapter_and_calendar.py`: Phase 6B (Wave P1-B) clean-room `ci-proto`-compatible grouped adapter, calendar timeline, categorical covariates, and `TargetEncodeCategoricalView`.
-*   `examples/19_v21_roots_coupling_and_views.py`: Phase 6C (Wave P1-C) extended Tier-1 roots, `CausalKernelCouplingNode`, `PostCouplingRolePlanner`, and Phase 6C observation/augmentation views.
-*   `examples/20_v21_offline_banks_and_varx_oracle.py`: Phase 7A (Wave P2-A) structured exact GP bank, 30-family skew-coupled ODE bank, and verified `VARXTruth` conditional-mean oracle evaluation.
-*   `examples/21_v21_long_range_precedent_and_summary.py`: Phase 7B (Wave P2-B) `O(L)` 3D sparse `LongRangePrecedentNode` (`L = 64k..1M`), causal `do(distractor)` vs `do(genuine)` checks, matched shuffle control, and `norm_scope="none"` grouped adapter + supervision.
+*   `examples/16_v2_correctness_and_variable_width.py`: Phase 5 (Wave P0) `build_v2_covariate_pipeline`, `VariableChannelCountNode`, shared `VariatePermutationView`, `ModelInput.available_mask` / `unavailable_fill="nan"`, `NormalizeView(use_arcsinh=True)`, dyadic `causal_quantile`, oversampled `ColoredNoiseView`, `CointegrationRootNode`, `CointegrationCouplingNode(preserve_residuals=True)`, relative-lengthscale `SpectralGPNode`, and variable-period `AdditiveETSNode`.
+*   `examples/17_v2_gpu_speedup_and_pooling.py`: Phase 6A (Wave P1-A) `build_v2_fast_pipeline`, `SuperBatchPool` with exact mid-pool `start_batch_idx` resume, and `CovariateEffectsNode(edge_chunk_size=...)`.
+*   `examples/18_v2_ciproto_adapter_and_calendar.py`: Phase 6B (Wave P1-B) clean-room `ci-proto`-compatible grouped adapter, calendar timeline, categorical covariates, and `TargetEncodeCategoricalView`.
+*   `examples/19_v2_roots_coupling_and_views.py`: Phase 6C (Wave P1-C) extended Tier-1 roots, `CausalKernelCouplingNode`, `PostCouplingRolePlanner`, and Phase 6C observation/augmentation views.
+*   `examples/20_v2_offline_banks_and_varx_oracle.py`: Phase 7A (Wave P2-A) structured exact GP bank, 30-family skew-coupled ODE bank, and verified `VARXTruth` conditional-mean oracle evaluation.
+*   `examples/21_v2_long_range_precedent_and_summary.py`: Phase 7B (Wave P2-B) `O(L)` 3D sparse `LongRangePrecedentNode` (`L = 64k..1M`), causal `do(distractor)` vs `do(genuine)` checks, matched shuffle control, and `norm_scope="none"` grouped adapter + supervision.
 
 ### Component selection examples (06–08)
 
@@ -530,15 +530,15 @@ Notes: `offline_only` is **1.69–1.89× faster** than `online_only`, while `hyb
 *   MLP AUROC: mean **`0.495`** (range `0.481–0.504`, split 0 95% CI `[0.446, 0.517]`).
 *   Positive control (`+10%` scale shift): linear AUROC **`0.651`**, MLP AUROC **`0.601`**.
 
-## GPU Speedups & Super-Batch Pooling (v2.1 Phase 6A / Wave P1-A)
+## GPU Speedups & Super-Batch Pooling (v2 Phase 6A / Wave P1-A)
 
-Phase 6A cuts GPU dispatch and synchronization overhead on v2.1 pipelines while keeping `tests/test_v1_golden_regression.py` and frozen `8d72ef0` RNG parity fixtures exact:
+Phase 6A cuts GPU dispatch and synchronization overhead on v2 pipelines while keeping `tests/test_v1_golden_regression.py` and frozen `8d72ef0` RNG parity fixtures exact:
 
-*   **Fast preset (`build_v21_fast_pipeline`)**: Defaults to `schedule_mode="deterministic_quota"`, `validate_branch_isolation=False`, `pack_kernels=False`, `pack_distributions=False`, `pack_families=False`, and `edge_chunk_size=None` (shares `_build_v21_pipeline_impl` with `build_v21_covariate_pipeline`). All `pack_*` options remain opt-in, backed by `_HostProbsCache` (initialized from the authoritative fp32 buffer so strict fp32 reload matches exactly; saving after `.bfloat16()` rounds the saved buffer) and non-persistent static buffers for strict legacy `state_dict` compatibility.
+*   **Fast preset (`build_v2_fast_pipeline`)**: Defaults to `schedule_mode="deterministic_quota"`, `validate_branch_isolation=False`, `pack_kernels=False`, `pack_distributions=False`, `pack_families=False`, and `edge_chunk_size=None` (shares `_build_v2_pipeline_impl` with `build_v2_covariate_pipeline`). All `pack_*` options remain opt-in, backed by `_HostProbsCache` (initialized from the authoritative fp32 buffer so strict fp32 reload matches exactly; saving after `.bfloat16()` rounds the saved buffer) and non-persistent static buffers for strict legacy `state_dict` compatibility.
 *   **Super-batch pooling (`SuperBatchPool` / `SynthBatchIterableDataset(..., pool_steps=...)`)**: Runs `pool_steps * B` once and yields sliced `B`-row `Observation`s via `Observation.slice_batch` (preserving contracts, `VariatePermutationView` permutations, `EventStreamView.mask`, `MissingnessView` mask replay metadata, recursive `packed_mixtures`, leaf-first `shard_provenance` `plan_digest`s, and synced `samples[node]["plan_digest"]`). Supports exact mid-pool resume (`start_batch_idx`), rank-local DDP indexing, and hybrid `BalancedHybridRouter(offline_fraction=...)` pre-sliced shards; rejects `CurriculumProcess`, `permute_batch`, and `num_workers > 1`. Note: with `clone_slices=False`, yielded slices are views of the super-batch, and batch-level view scalar draws (`block_length`, `gap_length`, `num_levels`, `outage_length`, `staircase_stride`, `freeze_length`) are shared across all slices of a pool.
 *   **Edge chunking (`CovariateEffectsNode(edge_chunk_size=...)`)**: Chunks the `G` genuine-driver dimension to bound 4D `[B, C_tgt, g_c, T]` peak VRAM with full-`G` cross-chunk `pairwise_gate` partner lookup and single final clipping/masking. Duplicate `pairwise_gate` partners now accumulate `effective_edge_mask` via OR instead of overwriting with the last edge.
 
-Benchmark command: `uv run python -m scripts.bench_phase6a_speedup --device cuda:0 --json-output bench_phase6a.json`. See `examples/17_v21_gpu_speedup_and_pooling.py` and matching notebook `examples/17_v21_gpu_speedup_and_pooling.ipynb`.
+Benchmark command: `uv run python -m scripts.bench_phase6a_speedup --device cuda:0 --json-output bench_phase6a.json`. See `examples/17_v2_gpu_speedup_and_pooling.py` and matching notebook `examples/17_v2_gpu_speedup_and_pooling.ipynb`.
 
 ### Nebius H200 Spot & H100 Spot Benchmarks (v5 final, PyTorch `2.9.1+cu128`, CUDA `12.8`)
 
@@ -667,9 +667,9 @@ For the stable design rules, rendering paths, and metadata contracts, see `ARCHI
 
 ## Phase 6B Usage: Clean-Room `ci-proto`-Compatible Pipeline, Calendar & Categorical Covariates
 
-See `examples/18_v21_ciproto_adapter_and_calendar.py` (and matching `.ipynb`):
+See `examples/18_v2_ciproto_adapter_and_calendar.py` (and matching `.ipynb`):
 
-*   `build_v21_ciproto_compatible_pipeline(...)` combines `CalendarProfileNode` (`freq` in `("15min", "30min", "h", "2h", "6h", "D", "W", "ME", "QE")`), `VariableChannelCountNode`, optional target couplings, `LinkedDriversNode` with opt-in `"categorical"` drivers (`SUPPORTED_DRIVER_FAMILIES`; legacy 9-family `DEFAULT_DRIVER_FAMILIES` stays unchanged), `CalendarCovariateMergeNode`, `CovariateEffectsNode`, `HistoryCropNode`, `CovariateForecastNode`, optional `FutureCutoffView`, optional `TargetEncodeCategoricalView`, and optional `VariatePermutationView`. It deliberately omits `NormalizeView` so `to_grouped_forecast_batch` owns the single reversible `(loc, scale, use_arcsinh)` normalization.
+*   `build_v2_ciproto_compatible_pipeline(...)` combines `CalendarProfileNode` (`freq` in `("15min", "30min", "h", "2h", "6h", "D", "W", "ME", "QE")`), `VariableChannelCountNode`, optional target couplings, `LinkedDriversNode` with opt-in `"categorical"` drivers (`SUPPORTED_DRIVER_FAMILIES`; legacy 9-family `DEFAULT_DRIVER_FAMILIES` stays unchanged), `CalendarCovariateMergeNode`, `CovariateEffectsNode`, `HistoryCropNode`, `CovariateForecastNode`, optional `FutureCutoffView`, optional `TargetEncodeCategoricalView`, and optional `VariatePermutationView`. It deliberately omits `NormalizeView` so `to_grouped_forecast_batch` owns the single reversible `(loc, scale, use_arcsinh)` normalization.
 *   Forecasting vs streaming:
     *   Forecasting: call `TargetEncodeCategoricalView(mode="history_only")` (or `"causal_expanding"`, or leave categoricals raw with `reject_raw_categorical=False`), then `ModelInput.from_observation(obs, unavailable_fill="nan")` -> `to_grouped_forecast_batch(..., norm_scope="history", use_arcsinh=True)`.
     *   Strict step-wise streaming: use `TargetEncodeCategoricalView(mode="causal_expanding")` (no `NormalizeView`, no active `known_future_mask`), validate via `ModelInput.from_observation(..., require_streaming=True)` (enforces `mask_unavailable=True`), and call `to_grouped_forecast_batch(..., streaming=True, norm_scope="none", binary_mode="declared")`.
@@ -680,7 +680,7 @@ This documentation provides a starting point for using Aionoscope. For more deta
 
 ## Phase 6C Usage: Online Tier-1 Roots, Bit-Exact Causal Coupling, Safe Role Planning & Views
 
-See `examples/19_v21_roots_coupling_and_views.py` (and matching `.ipynb`):
+See `examples/19_v2_roots_coupling_and_views.py` (and matching `.ipynb`):
 
 *   Opt-in extended roots: pass `kernels=EXTENDED_GP_KERNELS` / `compositional_prob` to `SpectralGPNode`, `frac_diff_prob` / `real_pole_prob` / `seasonal_ma_prob` to `FFTArmaNode`, `secondary_seasonal_period_range` / `multiplicative_prob` to `AdditiveETSNode`, and `modes=("polyrhythm", "am_fm")` to `NonSinusoidalWaveNode`.
 *   Dedicated roots: `FluidQueueNode`, `IntermittentDemandNode`, `ForecastPFNNode`, `PerChannelRootMixtureNode` (use `schedule_mode="multinomial"` for unconditional row-wise i.i.d. draws; `"deterministic_quota"` gives balanced sampling with conditionally independent innovations), and `RootDirichletMixupNode`.
@@ -689,7 +689,7 @@ See `examples/19_v21_roots_coupling_and_views.py` (and matching `.ipynb`):
 
 ## Phase 7A Usage: Sealed Companions, Structured Exact GP, 30-Family ODE & `VARXTruth` Oracle
 
-See `examples/20_v21_offline_banks_and_varx_oracle.py` (and matching `.ipynb`):
+See `examples/20_v2_offline_banks_and_varx_oracle.py` (and matching `.ipynb`):
 
 *   **Structured exact GP bank (`build_exact_gp_bank`):** Pass `--max-fft-pad-factor` / `--max-fft-len` to `python -m aiono.offline.build_shards --builder gp`. Seals per-trajectory expressions and solver modes in `meta/kernel_expressions.json` (read via `ShardBankReader.read_companion_json("kernel_expressions")`) and records solver counts (`num_wood_chan`, `num_structured_wood_chan`, `num_structured_rank`, `num_periodic_fourier`, `num_cholesky_fallback`) in `manifest.extra`.
 *   **Extended 30-family ODE bank (`build_chaotic_ode_bank`):** Pass `catalog="extended"` and optional `skew_prob` (`--catalog extended --skew-prob 0.3` in CLI) for the locked 21/5/4 equivalence-class-disjoint pool with deterministic CUDA-reproducible `fp64` RK4 and sealed `meta/skew_partner_family_ids.bin`. `catalog="default"` (10 families, `skew_prob=0.0`) remains bit-exact compatible.
@@ -697,9 +697,9 @@ See `examples/20_v21_offline_banks_and_varx_oracle.py` (and matching `.ipynb`):
 
 ## Phase 7B Usage: `O(L)` 3D Sparse Long-Range Precedent Pipeline (`L = 64k..1M`)
 
-See `examples/21_v21_long_range_precedent_and_summary.py` (and Jupyter-safe matching `.ipynb`; `scripts/smoke_examples.py` imports and calls `run_demo()` directly):
+See `examples/21_v2_long_range_precedent_and_summary.py` (and Jupyter-safe matching `.ipynb`; `scripts/smoke_examples.py` imports and calls `run_demo()` directly):
 
-*   **Generator & preset:** `build_v21_long_range_precedent_pipeline(seq_len=..., horizon=512, chunk_size=32768, permute_channels=True, p_future_cut=0.0)` returns an uncut `"clean"` view (`DenseLatentView -> [VariatePermutationView(share_across_views=True)]`) plus a separate `"cutoff"` view (`DenseLatentView -> FutureCutoffView -> [VariatePermutationView]`) when `p_future_cut > 0.0`, with zero `HistoryCropNode` and zero `NormalizeView`. Set `horizon=None` with `origin_frac_range` for random origins (keep an explicit shared `horizon` when running `shuffle_covariates_matched`). Note:
+*   **Generator & preset:** `build_v2_long_range_precedent_pipeline(seq_len=..., horizon=512, chunk_size=32768, permute_channels=True, p_future_cut=0.0)` returns an uncut `"clean"` view (`DenseLatentView -> [VariatePermutationView(share_across_views=True)]`) plus a separate `"cutoff"` view (`DenseLatentView -> FutureCutoffView -> [VariatePermutationView]`) when `p_future_cut > 0.0`, with zero `HistoryCropNode` and zero `NormalizeView`. Set `horizon=None` with `origin_frac_range` for random origins (keep an explicit shared `horizon` when running `shuffle_covariates_matched`). Note:
     *   `extra_hist_events_range` is a **requested** count capped per row by space available strictly before `primary_hist_start` (`max_fit = primary_hist_start // (width + eff_tail)`) so `d` stays log-uniform; infeasible `(k_min, k_max)` bounds fail fast at construction.
     *   `max_effect_tail` acts as a **floor** on the effective sparse decay tail (`eff_tail = min(seq_len, max(max_effect_tail, ceil(18 * decay_tau_range[1])))`).
     *   `dip_alpha_range[1]` is capped at `0.7` (matching the negative dip clamp `-0.7` so dips never silently saturate).

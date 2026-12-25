@@ -5755,7 +5755,7 @@ def build_tier1_covariate_pipeline(
     return SynthPipeline(process=process, views=views)
 
 
-def _build_v21_pipeline_impl(
+def _build_v2_pipeline_impl(
     *,
     process_name: str,
     seq_len: int,
@@ -5902,7 +5902,7 @@ def _build_v21_pipeline_impl(
     return SynthPipeline(process=process, views=views)
 
 
-def build_v21_covariate_pipeline(
+def build_v2_covariate_pipeline(
     *,
     seq_len: int = 256,
     history_len: int = 128,
@@ -5924,7 +5924,7 @@ def build_v21_covariate_pipeline(
     permute_channels: bool = True,
     p_future_cut: float = 0.0,
 ) -> SynthPipeline:
-    """Build the Aionoscope v2.1 covariate ``SynthPipeline`` preset.
+    """Build the Aionoscope v2 covariate ``SynthPipeline`` preset.
 
     Uses 6 covariates by default (2 ``genuine_driver`` channels so direct binary
     drivers work alongside ``indirect_cause``), variable active target width,
@@ -5932,8 +5932,8 @@ def build_v21_covariate_pipeline(
     root-preserving ``CointegrationCouplingNode``), and optional shared
     ``VariatePermutationView`` across ``clean`` and ``cutoff`` views.
     """
-    return _build_v21_pipeline_impl(
-        process_name="V21CovariateProcess",
+    return _build_v2_pipeline_impl(
+        process_name="V2CovariateProcess",
         seq_len=seq_len,
         history_len=history_len,
         num_targets=num_targets,
@@ -5956,7 +5956,7 @@ def build_v21_covariate_pipeline(
     )
 
 
-def build_v21_fast_pipeline(
+def build_v2_fast_pipeline(
     *,
     seq_len: int = 256,
     history_len: int = 128,
@@ -5984,7 +5984,7 @@ def build_v21_fast_pipeline(
     pack_families: bool = False,
     edge_chunk_size: int | None = None,
 ) -> SynthPipeline:
-    """Build the Phase 6A GPU-optimized Aionoscope v2.1 ``SynthPipeline``.
+    """Build the Phase 6A GPU-optimized Aionoscope v2 ``SynthPipeline``.
 
     Returns a plain ``SynthPipeline``; configure super-batch pooling separately
     via ``SuperBatchPool`` (or ``SynthBatchIterableDataset(..., pool_steps=...)``).
@@ -6000,8 +6000,8 @@ def build_v21_fast_pipeline(
         ``B=16``) because systematic apportionment spreads rows across more
         distinct active families.
     """
-    return _build_v21_pipeline_impl(
-        process_name="V21FastCovariateProcess",
+    return _build_v2_pipeline_impl(
+        process_name="V2FastCovariateProcess",
         seq_len=seq_len,
         history_len=history_len,
         num_targets=num_targets,
