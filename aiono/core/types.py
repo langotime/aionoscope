@@ -633,6 +633,51 @@ class ChannelContract:
             future_cutoff=self.future_cutoff[indices],  # [B', C]
         )
 
+    def permute_channels(self, perm: torch.Tensor) -> ChannelContract:
+        """Permute channels per batch row using ``out[b, i] = self[b, perm[b, i]]``."""
+        if not isinstance(perm, torch.Tensor):
+            raise TypeError(
+                f"ChannelContract.permute_channels expects a torch.Tensor, got {type(perm).__name__}."
+            )
+        batch_size, channels = self.channel_mask.shape
+        device = self.channel_mask.device
+        if perm.ndim != 2 or perm.shape != (batch_size, channels):
+            raise ValueError(
+                "ChannelContract.permute_channels expects perm with shape "
+                f"{(batch_size, channels)}, got {tuple(perm.shape)}."
+            )
+        if perm.dtype != torch.int64:
+            raise ValueError(
+                "ChannelContract.permute_channels expects perm with dtype torch.int64, "
+                f"got {perm.dtype}."
+            )
+        if perm.device != device:
+            raise ValueError(
+                f"ChannelContract.permute_channels perm device {perm.device} does not match "
+                f"contract device {device}."
+            )
+        if batch_size > 0 and channels > 0:
+            sorted_perm, _ = torch.sort(perm, dim=1)  # [B, C]
+            expected = torch.arange(channels, device=device, dtype=torch.int64)[None, :].expand(
+                batch_size, channels
+            )  # [B, C]
+            if bool(torch.any(sorted_perm != expected).item()):
+                raise ValueError(
+                    "ChannelContract.permute_channels requires each row of perm to be a "
+                    f"permutation of 0..{channels - 1}."
+                )
+        seq_len = self.obs_mask.shape[2]
+        perm_3d = perm[:, :, None].expand(batch_size, channels, seq_len)  # [B, C, L]
+        return self._construct_unchecked(
+            channel_mask=torch.gather(self.channel_mask, dim=1, index=perm),  # [B, C]
+            target_mask=torch.gather(self.target_mask, dim=1, index=perm),  # [B, C]
+            known_future_mask=torch.gather(self.known_future_mask, dim=1, index=perm),  # [B, C]
+            is_binary=torch.gather(self.is_binary, dim=1, index=perm),  # [B, C]
+            obs_mask=torch.gather(self.obs_mask, dim=1, index=perm_3d),  # [B, C, L]
+            origin=self.origin,  # [B]
+            future_cutoff=torch.gather(self.future_cutoff, dim=1, index=perm),  # [B, C]
+        )
+
     def validate_for_signal(self, signal: torch.Tensor, *, name: str) -> None:
         """Ensure contract shape and device match a dense signal tensor [B, C, L]."""
         if signal.ndim != 3:
@@ -691,17 +736,21 @@ class ChannelContract:
 class ModelInput:
     """Strict allowlisted model-facing view of an Observation.
 
-    Only ``x``, ``contract``, and optional ``event_mask`` cross this boundary so
-    hidden labels (``y``) and process/causal provenance (``meta``) cannot leak
-    into model inputs. Unavailable positions (padded channels, ``~obs_mask``,
-    post-``origin`` targets/past-only covariates, post-``future_cutoff``
-    known-future covariates, and masked event rows) are zero-filled in ``x``;
-    retain ``Observation.x`` separately for supervision targets.
+    Only ``x``, ``contract``, ``event_mask``, and ``available_mask`` cross this
+    boundary so hidden labels (``y``) and process/causal provenance (``meta``)
+    cannot leak into model inputs. Unavailable positions (padded channels,
+    ``~obs_mask``, non-finite float values, post-``origin`` targets/past-only
+    covariates, post-``future_cutoff`` known-future covariates, and masked event
+    rows) are filled with ``0.0`` or ``NaN`` (``unavailable_fill``) in ``x``;
+    when ``mask_unavailable=True``, ``contract.obs_mask`` is sanitized to
+    ``available_mask`` while ``Observation.x`` and ``Observation.contract``
+    remain untouched for supervision.
     """
 
     x: torch.Tensor  # [B, C, L] or packed event tensor [B, E, 2+P]
     contract: ChannelContract | None
     event_mask: torch.Tensor | None = None  # bool[B, E] for EventStreamView
+    available_mask: torch.Tensor | None = None  # bool[B, C, L] for dense contracts
 
     @classmethod
     def from_observation(
@@ -709,6 +758,7 @@ class ModelInput:
         observation: Observation,
         *,
         mask_unavailable: bool = True,
+        unavailable_fill: Literal["zero", "nan"] = "zero",
     ) -> ModelInput:
         """Construct a sanitized ModelInput from an Observation without exposing y or meta."""
         if not isinstance(observation, Observation):
@@ -723,6 +773,15 @@ class ModelInput:
         if not isinstance(mask_unavailable, bool):
             raise TypeError(
                 f"mask_unavailable must be a bool, got {type(mask_unavailable).__name__}."
+            )
+        if unavailable_fill not in ("zero", "nan"):
+            raise ValueError(
+                f"unavailable_fill must be 'zero' or 'nan', got {unavailable_fill!r}."
+            )
+        if unavailable_fill == "nan" and not observation.x.is_floating_point():
+            raise ValueError(
+                "ModelInput.from_observation(unavailable_fill='nan') requires floating-point "
+                f"observation.x, got {observation.x.dtype}."
             )
 
         raw_contract = observation.contract
@@ -781,33 +840,56 @@ class ModelInput:
             )
 
         model_x = observation.x
-        if mask_unavailable:
-            if raw_contract is not None:
-                seq_len = model_x.shape[2]
-                time_idx = torch.arange(seq_len, device=model_x.device)[None, None, :]  # [1, 1, L]
-                origin_cutoff = torch.minimum(
-                    raw_contract.origin[:, None],
-                    raw_contract.future_cutoff,
-                )  # [B, C]
-                effective_cutoff = torch.where(
-                    raw_contract.known_future_mask,
-                    raw_contract.future_cutoff,
-                    origin_cutoff,
-                )  # [B, C]
-                available = (
-                    raw_contract.channel_mask[:, :, None]
-                    & raw_contract.obs_mask
-                    & (time_idx < effective_cutoff[:, :, None])
-                )  # [B, C, L]
-                model_x = torch.where(available, model_x, torch.zeros_like(model_x))  # [B, C, L]
-            elif event_mask is not None:
-                model_x = torch.where(
-                    event_mask[:, :, None],
-                    model_x,
-                    torch.zeros_like(model_x),
-                )  # [B, E, 2+P]
+        model_contract = raw_contract
+        available_mask: torch.Tensor | None = None
+        fill_value = float("nan") if unavailable_fill == "nan" else 0.0
 
-        return cls(x=model_x, contract=raw_contract, event_mask=event_mask)
+        if raw_contract is not None:
+            seq_len = model_x.shape[2]
+            time_idx = torch.arange(seq_len, device=model_x.device)[None, None, :]  # [1, 1, L]
+            origin_cutoff = torch.minimum(
+                raw_contract.origin[:, None],
+                raw_contract.future_cutoff,
+            )  # [B, C]
+            effective_cutoff = torch.where(
+                raw_contract.known_future_mask,
+                raw_contract.future_cutoff,
+                origin_cutoff,
+            )  # [B, C]
+            available = (
+                raw_contract.channel_mask[:, :, None]
+                & raw_contract.obs_mask
+                & (time_idx < effective_cutoff[:, :, None])
+            )  # [B, C, L]
+            if model_x.is_floating_point():
+                available = available & torch.isfinite(model_x)
+            available_mask = available
+            if mask_unavailable:
+                fill_tensor = (
+                    torch.full_like(model_x, fill_value)
+                    if unavailable_fill == "nan"
+                    else torch.zeros_like(model_x)
+                )
+                model_x = torch.where(available, model_x, fill_tensor)  # [B, C, L]
+                model_contract = raw_contract.replace(obs_mask=available)
+        elif mask_unavailable and event_mask is not None:
+            fill_tensor = (
+                torch.full_like(model_x, fill_value)
+                if unavailable_fill == "nan"
+                else torch.zeros_like(model_x)
+            )
+            model_x = torch.where(
+                event_mask[:, :, None],
+                model_x,
+                fill_tensor,
+            )  # [B, E, 2+P]
+
+        return cls(
+            x=model_x,
+            contract=model_contract,
+            event_mask=event_mask,
+            available_mask=available_mask,
+        )
 
 
 @dataclass(frozen=True)
