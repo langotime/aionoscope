@@ -1463,6 +1463,7 @@ class CovariateDriversNode(ProcessNode):
             "cat_num_classes_range": list(self.cat_num_classes_range),
             "cat_unseen_prob": self.cat_unseen_prob,
         }
+        state.meta["_covariate_generation_id"] = int(state.meta.get("_covariate_generation_id", 0)) + 1
         return state
 
 
@@ -2310,6 +2311,7 @@ class LinkedDriversNode(ProcessNode):
         }
         if self.emit_role_label:
             state.y["covariate_roles"] = role_ids
+        state.meta["_covariate_generation_id"] = int(state.meta.get("_covariate_generation_id", 0)) + 1
         return state
 
 
@@ -2401,7 +2403,8 @@ def _compute_prefix_driver_stats(
             p_f64 = prefix.to(dtype=torch.float64)
             p_mean = torch.where(p_valid, p_f64, torch.zeros_like(p_f64)).sum(dim=-1) / safe_cnt
             p_diff = torch.where(p_valid, p_f64 - p_mean[:, :, None], torch.zeros_like(p_f64))
-            raw_std = (p_diff.square().sum(dim=-1) / safe_cnt).sqrt().to(dtype=prefix.dtype)
+            p_sc = p_diff.abs().amax(dim=-1, keepdim=True).clamp(min=1.0)
+            raw_std = (((p_diff / p_sc).square().sum(dim=-1) / safe_cnt).sqrt() * p_sc.squeeze(-1)).to(dtype=prefix.dtype)
             legacy_std = prefix.std(dim=-1, unbiased=False)
             eff_std = torch.where(all_valid, legacy_std, raw_std)
             cont_scale = torch.where((p_cnt >= 2) & (eff_std > 0.1), eff_std, torch.ones_like(eff_std))
@@ -2628,19 +2631,23 @@ def _evaluate_covariate_targets_vectorized(
             eff_d = lagged
             eff_valid = lag_valid
 
+        is_cat_4d = cat_c[:, None, :, None]
+        eff_d_finite = torch.isfinite(eff_d)
+        eff_valid = eff_valid & torch.where(is_cat_4d, torch.ones_like(eff_d_finite), eff_d_finite)
+        eff_d_safe = torch.where(eff_valid | is_cat_4d, eff_d, torch.zeros_like(eff_d))
         raw_norm = torch.where(
             bin_c[:, None, :, None],
-            eff_d,
-            (eff_d - thresh_c[:, None, :, None]) / std_c[:, None, :, None],
+            eff_d_safe,
+            (eff_d_safe - thresh_c[:, None, :, None]) / std_c[:, None, :, None],
         )  # [B, C_tgt, g_c, T]
         if use_cat_lookup:
             assert cat_embed is not None
             safe_codes_c, _ = sanitize_category_codes(
-                eff_d, max_valid_code=cat_max_classes
+                eff_d_safe, max_valid_code=cat_max_classes
             )  # [B, C_tgt, g_c, T]
             emb_c = cat_embed[:, :, g_sl, :]  # [B, C_tgt, g_c, K_max + 2]
             cat_norm_d = torch.gather(emb_c, dim=3, index=safe_codes_c)  # [B, C_tgt, g_c, T]
-            raw_norm = torch.where(cat_c[:, None, :, None], cat_norm_d, raw_norm)
+            raw_norm = torch.where(is_cat_4d, cat_norm_d, raw_norm)
         # Mechanism-neutral zero at invalid lead/lag positions avoids artificial endpoint spikes.
         norm_d = torch.where(eff_valid, raw_norm, torch.zeros_like(raw_norm))  # [B, C_tgt, g_c, T]
 
@@ -3422,7 +3429,10 @@ class CovariateEffectsNode(ProcessNode):
         tgt_p_f64 = prefix_tgt.to(dtype=torch.float64)
         tgt_mean_p = torch.where(tgt_valid_p, tgt_p_f64, torch.zeros_like(tgt_p_f64)).sum(dim=-1) / safe_tgt_cnt
         tgt_diff_p = torch.where(tgt_valid_p, tgt_p_f64 - tgt_mean_p[:, :, None], torch.zeros_like(tgt_p_f64))
-        masked_tgt_std = (tgt_diff_p.square().sum(dim=-1) / safe_tgt_cnt).sqrt().to(dtype=prefix_tgt.dtype)  # [B, C_tgt]
+        tgt_sc = tgt_diff_p.abs().amax(dim=-1, keepdim=True).clamp(min=1.0)
+        masked_tgt_std = (
+            ((tgt_diff_p / tgt_sc).square().sum(dim=-1) / safe_tgt_cnt).sqrt() * tgt_sc.squeeze(-1)
+        ).to(dtype=prefix_tgt.dtype)  # [B, C_tgt]
         tgt_std = torch.where(tgt_all_valid, prefix_tgt.std(dim=-1, unbiased=False), masked_tgt_std)
         tgt_safe_std = torch.where(
             (tgt_cnt_p >= 2) & (tgt_std > 0.05),
@@ -3597,16 +3607,11 @@ class CovariateEffectsNode(ProcessNode):
                 multi_effect_mask = raw_m_on
 
         # Step 3: Vectorized target evaluation using FROZEN factual stats, then do(target).
-        # Zero unobserved/non-finite driver entries so missing covariates never inject NaNs into targets.
-        cov_eff_src = torch.where(
-            cov_contract.obs_mask & torch.isfinite(cov_work),
-            cov_work,
-            torch.zeros_like(cov_work),
-        )
+        # Preserve true finite unobserved driver values; non-finite continuous drivers are masked inside eff_valid.
         targets_out, affected_tgt, effective_edge_mask = _evaluate_covariate_targets_vectorized(
             base_targets=base_targets,
             confound_term=confound_term,
-            drivers=cov_eff_src,
+            drivers=cov_work,
             tgt_valid=tgt_contract.channel_mask,
             cov_valid=cov_contract.channel_mask,
             is_binary=cov_contract.is_binary,
@@ -3660,7 +3665,10 @@ class CovariateEffectsNode(ProcessNode):
                 * tgt_contract.channel_mask[:, None, :].to(dtype=conseq_weights.dtype)
                 * cov_contract.channel_mask[:, conseq_indices, None].to(dtype=conseq_weights.dtype)
             )
-            shifted_tgt = _shift_causal_per_pair(targets_out, conseq_lags, conseq_max_lag)  # [B, n_c, C_tgt, T]
+            targets_for_conseq = torch.where(
+                torch.isfinite(targets_out), targets_out, torch.zeros_like(targets_out)
+            )
+            shifted_tgt = _shift_causal_per_pair(targets_for_conseq, conseq_lags, conseq_max_lag)  # [B, n_c, C_tgt, T]
             conseq_resp = (valid_c_weights[:, :, :, None] * shifted_tgt).sum(dim=2)  # [B, n_c, T]
             cov_work[:, conseq_indices, :] = torch.where(
                 cov_contract.channel_mask[:, conseq_indices, None],
@@ -3715,7 +3723,8 @@ class CovariateEffectsNode(ProcessNode):
             dim=1,
         )
         tgt_obs_out = tgt_contract.obs_mask & torch.isfinite(targets_out)
-        out_obs_mask = torch.cat([tgt_obs_out, cov_contract.obs_mask], dim=1)
+        cov_obs_out = cov_contract.obs_mask & torch.isfinite(cov_work)
+        out_obs_mask = torch.cat([tgt_obs_out, cov_obs_out], dim=1)
         shared_origin = cov_contract.origin
         tgt_cutoff = torch.minimum(tgt_contract.future_cutoff, shared_origin[:, None])
         out_cutoff = torch.cat([tgt_cutoff, cov_fc_work], dim=1)
@@ -3821,24 +3830,29 @@ class CovariateEffectsNode(ProcessNode):
                     )
 
         # Propagate backward across any pre-effects causal_dag (aligning covariate vs target coordinates,
-        # including shared unobserved latent roots and failing closed on wrapped/ambiguous DAGs).
+        # including shared unobserved latent roots and failing closed on wrapped/stacked/mixed/ambiguous DAGs).
         prior_dag_eff = state.meta.get("causal_dag")
         if has_ant_source and bool(ant_mask.any().item()):
-            if not isinstance(prior_dag_eff, dict) and (
-                "causal_dag" in state.meta.get("_upstream_coupling_keys", [])
-                or state.meta.get("_has_disqualifying_role_meta") is True
+            if state.meta.get("_has_disqualifying_role_meta") is True or (
+                not isinstance(prior_dag_eff, dict)
+                and "causal_dag" in state.meta.get("_upstream_coupling_keys", [])
             ):
                 state.meta["_has_anticipatory_effects"] = True
             elif isinstance(prior_dag_eff, dict):
                 p_adj = prior_dag_eff.get("adjacency")
                 dag_out_key = prior_dag_eff.get("out_key")
+                all_out_keys = prior_dag_eff.get("all_out_keys")
+                if not isinstance(all_out_keys, list):
+                    all_out_keys = [dag_out_key] if dag_out_key is not None else []
                 p_ch = (
                     int(p_adj.shape[1])
                     if (isinstance(p_adj, torch.Tensor) and p_adj.ndim == 3 and p_adj.shape[0] == batch_size and p_adj.shape[2] == p_adj.shape[1])
                     else -1
                 )
                 start_col, map_w = -1, -1
-                if prior_dag_eff.get("composed_over_prior_dag") is True and dag_out_key == self.covariate_key:
+                if prior_dag_eff.get("composed_over_prior_dag") is True and any(
+                    k != self.target_key for k in all_out_keys
+                ):
                     state.meta["_has_anticipatory_effects"] = True
                 elif dag_out_key == self.covariate_key and p_ch == num_cov:
                     start_col, map_w = num_targets, num_cov
@@ -3846,8 +3860,6 @@ class CovariateEffectsNode(ProcessNode):
                     start_col, map_w = 0, num_targets
                 elif dag_out_key in (None, self.out_key) and p_ch == total_out_ch:
                     start_col, map_w = 0, total_out_ch
-                elif dag_out_key is None and p_ch == num_targets:
-                    start_col, map_w = 0, num_targets
                 else:
                     state.meta["_has_anticipatory_effects"] = True
 
@@ -3903,6 +3915,13 @@ class CovariateEffectsNode(ProcessNode):
                     device=device, dtype=torch.bool
                 )
                 has_ant_source = True
+        # Fail closed if the same covariate generation is reused under active anticipation (H15).
+        cur_cov_gen = int(state.meta.get("_covariate_generation_id", 0))
+        prev_eff_gen = state.meta.get("_last_effects_cov_gen_id")
+        if has_ant_source and bool(ant_mask.any().item()):
+            if prev_eff_gen is not None and int(prev_eff_gen) == cur_cov_gen:
+                state.meta["_has_anticipatory_effects"] = True
+        state.meta["_last_effects_cov_gen_id"] = cur_cov_gen
         if has_ant_source:
             effects_meta["anticipatory_target_mask"] = ant_mask
             # Retire superseded narrower mask from any prior causal_dag so covariate_effects owns the latest width.

@@ -501,7 +501,9 @@ class LinearFactorCouplingNode(ProcessNode):
         batch_size, channels, total_len = signal.shape
         device = signal.device
         if channels == 1:
-            state.data[self.out_key] = signal
+            state.data[self.out_key] = (
+                signal if signal.is_floating_point() else signal.to(dtype=torch.float32)
+            )
             if contract is not None and self.contract_key is not None:
                 state.data[self.contract_key] = contract
             return state
@@ -752,7 +754,9 @@ class FunctionalCouplingNode(ProcessNode):
         batch_size, channels, total_len = signal.shape
         device = signal.device
         if channels == 1:
-            state.data[self.out_key] = signal
+            state.data[self.out_key] = (
+                signal if signal.is_floating_point() else signal.to(dtype=torch.float32)
+            )
             if contract is not None and self.contract_key is not None:
                 state.data[self.contract_key] = contract
             return state
@@ -1142,7 +1146,9 @@ class CausalKernelCouplingNode(ProcessNode):
         batch_size, channels, total_len = signal.shape
         device = signal.device
         if channels == 1:
-            state.data[self.out_key] = signal
+            state.data[self.out_key] = (
+                signal if signal.is_floating_point() else signal.to(dtype=torch.float32)
+            )
             if contract is not None and self.contract_key is not None:
                 state.data[self.contract_key] = contract
             return state
@@ -1494,7 +1500,9 @@ class CausalLaggedSCMNode(ProcessNode):
         batch_size, channels, total_len = signal.shape
         device = signal.device
         if channels == 1:
-            state.data[self.out_key] = signal
+            state.data[self.out_key] = (
+                signal if signal.is_floating_point() else signal.to(dtype=torch.float32)
+            )
             if contract is not None and self.contract_key is not None:
                 state.data[self.contract_key] = contract
             return state
@@ -1689,7 +1697,16 @@ class CausalLaggedSCMNode(ProcessNode):
         safe_in_cnt = p_in_cnt.clamp(min=1).to(dtype=work_dtype)
         p_in_mean = torch.where(p_in_mask, p_in, torch.zeros_like(p_in)).sum(dim=-1, keepdim=True) / safe_in_cnt
         p_in_diff = torch.where(p_in_mask, p_in - p_in_mean, torch.zeros_like(p_in))
-        in_std = (p_in_diff.square().sum(dim=-1, keepdim=True) / safe_in_cnt).sqrt()  # [B, C, 1]
+        in_std_fast = (p_in_diff.square().sum(dim=-1, keepdim=True) / safe_in_cnt).sqrt()  # [B, C, 1]
+        p_in_f64 = p_in.to(dtype=torch.float64)
+        safe_in_cnt_f64 = p_in_cnt.clamp(min=1).to(dtype=torch.float64)
+        p_in_mean_f64 = torch.where(p_in_mask, p_in_f64, torch.zeros_like(p_in_f64)).sum(dim=-1, keepdim=True) / safe_in_cnt_f64
+        p_in_diff_f64 = torch.where(p_in_mask, p_in_f64 - p_in_mean_f64, torch.zeros_like(p_in_f64))
+        p_in_sc = p_in_diff_f64.abs().amax(dim=-1, keepdim=True).clamp(min=1.0)
+        in_std_stable = (
+            ((p_in_diff_f64 / p_in_sc).square().sum(dim=-1, keepdim=True) / safe_in_cnt_f64).sqrt() * p_in_sc
+        ).to(dtype=work_dtype)
+        in_std = torch.where(p_in_diff.abs().amax(dim=-1, keepdim=True) < 1e15, in_std_fast, in_std_stable)  # [B, C, 1]
 
         # Compute latent root contributions separately so depth>=1 child updates preserve them.
         latent_drive = torch.zeros_like(safe_signal)  # [B, C, H + L]
@@ -1771,7 +1788,16 @@ class CausalLaggedSCMNode(ProcessNode):
                     q_safe_cnt = q_cnt.clamp(min=1).to(dtype=work_dtype)
                     p_mu = torch.where(q_mask, p_sl, torch.zeros_like(p_sl)).sum(dim=-1, keepdim=True) / q_safe_cnt
                     p_diff = torch.where(q_mask, p_sl - p_mu, torch.zeros_like(p_sl))
-                    p_sd = (p_diff.square().sum(dim=-1, keepdim=True) / q_safe_cnt).sqrt().clamp(min=1e-3)
+                    p_sd_fast = (p_diff.square().sum(dim=-1, keepdim=True) / q_safe_cnt).sqrt().clamp(min=1e-3)
+                    p_sl_f64 = p_sl.to(dtype=torch.float64)
+                    q_cnt_f64 = q_cnt.clamp(min=1).to(dtype=torch.float64)
+                    q_mu_f64 = torch.where(q_mask, p_sl_f64, torch.zeros_like(p_sl_f64)).sum(dim=-1, keepdim=True) / q_cnt_f64
+                    q_diff_f64 = torch.where(q_mask, p_sl_f64 - q_mu_f64, torch.zeros_like(p_sl_f64))
+                    q_sc = q_diff_f64.abs().amax(dim=-1, keepdim=True).clamp(min=1.0)
+                    p_sd_stable = (
+                        ((q_diff_f64 / q_sc).square().sum(dim=-1, keepdim=True) / q_cnt_f64).sqrt() * q_sc
+                    ).clamp(min=1e-3).to(dtype=work_dtype)
+                    p_sd = torch.where(p_diff.abs().amax(dim=-1, keepdim=True) < 1e15, p_sd_fast, p_sd_stable)
                     quad_src = ((out_slice - p_mu) / p_sd).clamp(-3.0, 3.0)
                     act_slices = (
                         out_slice,
@@ -1872,7 +1898,16 @@ class CausalLaggedSCMNode(ProcessNode):
             safe_c_cnt = c_cnt.clamp(min=1).to(dtype=work_dtype)
             c_mean = torch.where(c_pmask, c_prefix, torch.zeros_like(c_prefix)).sum(dim=-1, keepdim=True) / safe_c_cnt
             c_diff = torch.where(c_pmask, c_prefix - c_mean, torch.zeros_like(c_prefix))
-            child_p_std = (c_diff.square().sum(dim=-1, keepdim=True) / safe_c_cnt).sqrt()  # [B, C, 1]
+            c_std_fast = (c_diff.square().sum(dim=-1, keepdim=True) / safe_c_cnt).sqrt()  # [B, C, 1]
+            c_f64 = c_prefix.to(dtype=torch.float64)
+            safe_c_cnt_f64 = c_cnt.clamp(min=1).to(dtype=torch.float64)
+            c_mean_f64 = torch.where(c_pmask, c_f64, torch.zeros_like(c_f64)).sum(dim=-1, keepdim=True) / safe_c_cnt_f64
+            c_diff_f64 = torch.where(c_pmask, c_f64 - c_mean_f64, torch.zeros_like(c_f64))
+            c_sc = c_diff_f64.abs().amax(dim=-1, keepdim=True).clamp(min=1.0)
+            c_std_stable = (
+                ((c_diff_f64 / c_sc).square().sum(dim=-1, keepdim=True) / safe_c_cnt_f64).sqrt() * c_sc
+            ).to(dtype=work_dtype)
+            child_p_std = torch.where(c_diff.abs().amax(dim=-1, keepdim=True) < 1e15, c_std_fast, c_std_stable)  # [B, C, 1]
             safe_target_std = torch.where(in_std > 1e-4, in_std, torch.ones_like(in_std))
             raw_scale = torch.where(
                 (p_in_cnt >= 2) & (c_cnt >= 2) & (in_std > 1e-4) & (child_p_std > 1e-4),
@@ -1959,6 +1994,14 @@ class CausalLaggedSCMNode(ProcessNode):
             "causal_dag" in state.meta
             or "causal_dag" in state.meta.get("_upstream_coupling_keys", [])
         )
+        prior_dag_dict = state.meta.get("causal_dag") if isinstance(state.meta.get("causal_dag"), dict) else None
+        prev_out_keys: list[str] = []
+        if prior_dag_dict is not None:
+            raw_hist_keys = prior_dag_dict.get("all_out_keys")
+            if isinstance(raw_hist_keys, list):
+                prev_out_keys = [str(k) for k in raw_hist_keys]
+            elif prior_dag_dict.get("out_key") is not None:
+                prev_out_keys = [str(prior_dag_dict["out_key"])]
         dag_meta: dict[str, Any] = {
             "adjacency": weights,
             "lags": lags,
@@ -1969,6 +2012,7 @@ class CausalLaggedSCMNode(ProcessNode):
             "num_hops": self.num_hops,
             "in_key": self.in_key,
             "out_key": self.out_key,
+            "all_out_keys": [*prev_out_keys, self.out_key],
         }
         if had_prior_dag:
             dag_meta["composed_over_prior_dag"] = True
@@ -2200,7 +2244,9 @@ class CointegrationCouplingNode(ProcessNode):
         batch_size, channels, total_len = signal.shape
         device = signal.device
         if channels == 1:
-            state.data[self.out_key] = signal
+            state.data[self.out_key] = (
+                signal if signal.is_floating_point() else signal.to(dtype=torch.float32)
+            )
             if contract is not None and self.contract_key is not None:
                 state.data[self.contract_key] = contract
             return state
@@ -2449,7 +2495,9 @@ class RegimeCouplingNode(ProcessNode):
         batch_size, channels, total_len = signal.shape
         device = signal.device
         if channels == 1:
-            state.data[self.out_key] = signal
+            state.data[self.out_key] = (
+                signal if signal.is_floating_point() else signal.to(dtype=torch.float32)
+            )
             if contract is not None and self.contract_key is not None:
                 state.data[self.contract_key] = contract
             return state

@@ -652,7 +652,7 @@ class ObservationLinkView(View):
             )
             out_obs = torch.where(
                 eligible[:, :, None] & any_applied[:, :, None],
-                obs_mask & torch.isfinite(out_x),
+                obs_mask & (~valid_pt | cur_finite) & torch.isfinite(out_x),
                 obs_mask,
             )
 
@@ -845,7 +845,7 @@ class PrefixCensorAmpModView(View):
             )
             out_obs = torch.where(
                 eligible[:, :, None] & applied_any,
-                obs_mask & torch.isfinite(out_x),
+                obs_mask & (~valid_pt | cur_finite) & torch.isfinite(out_x),
                 obs_mask,
             )
 

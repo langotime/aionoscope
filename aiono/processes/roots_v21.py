@@ -801,7 +801,9 @@ class PerChannelRootMixtureNode(ProcessNode):
             else fam_ids_cpu.reshape(batch_size, self.channels).to(device=device)
         )  # [B, C]
 
-        out_flat: torch.Tensor | None = None
+        fam_batches: list[tuple[torch.Tensor, torch.Tensor]] = []
+        any_float_family = False
+        common_raw_dtype: torch.dtype | None = None
         ch_mask_flat: torch.Tensor | None = None
         tgt_mask_flat: torch.Tensor | None = None
         kf_mask_flat: torch.Tensor | None = None
@@ -853,26 +855,22 @@ class PerChannelRootMixtureNode(ProcessNode):
                     f"PerChannelRootMixtureNode family '{fam_name}' emitted batch size "
                     f"{int(fam_x.shape[0])}, expected {len(slots)}."
                 )
-            fam_dtype = fam_x.dtype if fam_x.is_floating_point() else torch.float32
             if total_len is None:
                 total_len = int(fam_x.shape[2])
-                out_flat = torch.zeros(
-                    (total_slots, total_len), device=device, dtype=fam_dtype
+            elif int(fam_x.shape[2]) != total_len:
+                raise ValueError(
+                    f"PerChannelRootMixtureNode family '{fam_name}' length {fam_x.shape[2]} "
+                    f"does not match {total_len}."
                 )
-            else:
-                if int(fam_x.shape[2]) != total_len:
-                    raise ValueError(
-                        f"PerChannelRootMixtureNode family '{fam_name}' length {fam_x.shape[2]} "
-                        f"does not match {total_len}."
-                    )
-                assert out_flat is not None
-                promoted = torch.promote_types(out_flat.dtype, fam_dtype)
-                if promoted != out_flat.dtype:
-                    out_flat = out_flat.to(dtype=promoted)
+            if fam_x.is_floating_point():
+                any_float_family = True
+            common_raw_dtype = (
+                fam_x.dtype
+                if common_raw_dtype is None
+                else torch.promote_types(common_raw_dtype, fam_x.dtype)
+            )
             slot_idx = torch.tensor(slots, device=device, dtype=torch.int64)  # [N_k]
-            assert out_flat is not None
-            fam_cast = fam_x.squeeze(1).to(dtype=out_flat.dtype)
-            out_flat[slot_idx] = fam_cast
+            fam_batches.append((slot_idx, fam_x.squeeze(1)))
 
             fam_contract = (
                 cand.data.get(self.contract_out_key) if self.contract_out_key is not None else None
@@ -915,7 +913,15 @@ class PerChannelRootMixtureNode(ProcessNode):
                 cutoff_flat[slot_idx] = fam_contract.future_cutoff.squeeze(1)
                 origin_flat[slot_idx] = fam_contract.origin
 
-        assert out_flat is not None and total_len is not None
+        assert total_len is not None and common_raw_dtype is not None
+        out_dtype = (
+            common_raw_dtype
+            if (any_float_family and common_raw_dtype.is_floating_point)
+            else torch.float32
+        )
+        out_flat = torch.zeros((total_slots, total_len), device=device, dtype=out_dtype)
+        for slot_idx, fam_raw in fam_batches:
+            out_flat[slot_idx] = fam_raw.to(dtype=out_dtype)
         state.data[self.out_key] = out_flat.reshape(batch_size, self.channels, total_len)
 
         if self.contract_out_key is not None:
