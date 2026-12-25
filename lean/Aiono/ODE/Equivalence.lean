@@ -24,19 +24,25 @@ import Mathlib.Tactic.Ring
 
 /-! Affine state-time conjugacy certificates, RK4 equivariance, cross-split polynomial
 non-conjugacy obstructions, and fixed-run skew-product RK4 driver independence mirroring
-`aiono/offline/ode_bank.py` (`ODE_SYSTEM_SPECS`, `_simulate_sparse_monomial_batch`, and
-the retry loop at lines 1396–1445).
+`aiono/offline/ode_bank.py` (`ODE_SYSTEM_SPECS`, `_simulate_sparse_monomial_batch` at
+lines 760–901, and `_simulate_group_with_retries` at lines 1312–1450).
 
 Scope caveats:
-- Non-conjugacy results certify **nominal-parameter affine** inequivalence (`AffineConjugacy`),
-  which is distinct from jittered-family equivalence or nonlinear smooth conjugacy/diffeomorphisms.
-- The 5 two-dimensional polynomial families (`van_der_pol`, `vanderpol_forced`,
-  `duffing_forced`, `brusselator_forced`, `fitzhugh_forced`) differ from the 19 autonomous 3D
-  polynomial families by ambient dimension (and forced systems carry an auxiliary 2D harmonic
-  clock `(U, V)`).
-- Skew-product driver independence holds for a **single fixed run**; `ode_bank.py:1419-1444`
-  retries the entire `(response, driver)` group jointly if either side diverges or collapses,
-  introducing joint-retry selection dependence across attempts. -/
+- Non-conjugacy results certify **nominal-parameter affine** inequivalence (`AffineConjugacy`)
+  for **all 76 cross-split pairs of the 19 autonomous 3D polynomial systems** (`14` train, `3` val,
+  `2` test), which is distinct from jittered-family equivalence or nonlinear diffeomorphisms.
+- The 5 two-dimensional polynomial families (`van_der_pol` and forced `vanderpol_forced`,
+  `duffing_forced`, `brusselator_forced`, `fitzhugh_forced`) differ from the 19 3D autonomous
+  families by ambient dimension, while the cross-split 2D pairs (`fitzhugh_forced` vs the 4 train
+  2D families) and the non-polynomial 3D pair (`thomas` vs `sir_epidemic`) are outside these
+  nominal 3D polynomial certificates.
+- For the 4 forced systems, `ode_bank.py:893-897` projects the harmonic clock `(U, V)` back onto
+  the unit circle after every RK4 substep; that nonlinear projection is not modeled by `rk4Iter`.
+- Skew-product driver independence holds for a **single fixed run with fixed `(dt, substeps, f, x₀)`**.
+  In `ode_bank.py`, pairing alters `dt = min(...)` and `substeps = max(...)` (lines `803–804`),
+  enabling skew consumes a `jitter_rsp` draw before the driver initial state (lines `825–838`),
+  and joint rejection retries couple acceptance and halve coupling across attempts
+  (lines `1380–1450`, rejection checks at `1423–1449`). -/
 
 open Matrix
 open scoped BigOperators
@@ -163,7 +169,7 @@ theorem affineConjugacy_equivalence (n : ℕ) : Equivalence (@AffineConjugacy n)
 
 /-! ## Classical RK4 Step & Equivariance Under Affine Conjugacy -/
 
-/-- One classical 4th-order Runge–Kutta step matching `ode_bank.py:1322-1326`. -/
+/-- One classical 4th-order Runge–Kutta step matching `ode_bank.py:888-892, 921-925`. -/
 noncomputable def rk4Step {n : ℕ} (F : VecField n) (dt : ℝ) (x : Fin n → ℝ) : Fin n → ℝ :=
   let k1 := F x
   let k2 := F (x + (dt / 2) • k1)
@@ -656,7 +662,7 @@ def shimizuNominalJ (x : Fin 3 → ℝ) : Matrix (Fin 3) (Fin 3) ℝ :=
 def rucklidgeFamily (κ lam : ℝ) : VecField 3 := fun x =>
   ![-κ * x 0 + lam * x 1 - x 1 * x 2, x 0, -x 2 + x 1 * x 1]
 
-/-- Literal `rucklidge` from `ode_bank.py:450-467` (`κ = 2, λ = 6.7`). -/
+/-- Literal `rucklidge` from `ode_bank.py:450-468` (`κ = 2, λ = 6.7`). -/
 def rucklidgeNominal : VecField 3 := rucklidgeFamily 2 (67 / 10)
 
 def rucklidgeNominalJ (x : Fin 3 → ℝ) : Matrix (Fin 3) (Fin 3) ℝ :=
@@ -1108,31 +1114,42 @@ theorem aizawa_third_diff_ne_zero :
   have h2 := congrFun h 2
   norm_num [aizawaNominal] at h2
 
+-- All 17 cross-split quadratic 3D pairs vs Test `aizawa` (cubic)
 theorem not_conj_lorenz_aizawa : ¬ AffineConjugacy lorenzNominal aizawaNominal :=
   not_conj_of_bilinQuad_vs_nondeg2 bqLorenz aizawa_third_diff_ne_zero
-
 theorem not_conj_chen_aizawa : ¬ AffineConjugacy chenNominal aizawaNominal :=
   not_conj_of_bilinQuad_vs_nondeg2 bqChen aizawa_third_diff_ne_zero
-
 theorem not_conj_lu_aizawa : ¬ AffineConjugacy luNominal aizawaNominal :=
   not_conj_of_bilinQuad_vs_nondeg2 bqLu aizawa_third_diff_ne_zero
-
+theorem not_conj_sprottA_aizawa : ¬ AffineConjugacy sprottANominal aizawaNominal :=
+  not_conj_of_bilinQuad_vs_nondeg2 bqSprottA aizawa_third_diff_ne_zero
+theorem not_conj_sprottB_aizawa : ¬ AffineConjugacy sprottBNominal aizawaNominal :=
+  not_conj_of_bilinQuad_vs_nondeg2 bqSprottB aizawa_third_diff_ne_zero
+theorem not_conj_sprottC_aizawa : ¬ AffineConjugacy sprottCNominal aizawaNominal :=
+  not_conj_of_bilinQuad_vs_nondeg2 bqSprottC aizawa_third_diff_ne_zero
+theorem not_conj_sprottE_aizawa : ¬ AffineConjugacy sprottENominal aizawaNominal :=
+  not_conj_of_bilinQuad_vs_nondeg2 bqSprottE aizawa_third_diff_ne_zero
+theorem not_conj_sprottG_aizawa : ¬ AffineConjugacy sprottGNominal aizawaNominal :=
+  not_conj_of_bilinQuad_vs_nondeg2 bqSprottG aizawa_third_diff_ne_zero
+theorem not_conj_sprottH_aizawa : ¬ AffineConjugacy sprottHNominal aizawaNominal :=
+  not_conj_of_bilinQuad_vs_nondeg2 bqSprottH aizawa_third_diff_ne_zero
+theorem not_conj_sprottJ_aizawa : ¬ AffineConjugacy sprottJ aizawaNominal :=
+  not_conj_of_bilinQuad_vs_nondeg2 bqSprottJ aizawa_third_diff_ne_zero
+theorem not_conj_sprottN_aizawa : ¬ AffineConjugacy sprottN aizawaNominal :=
+  not_conj_of_bilinQuad_vs_nondeg2 bqSprottN aizawa_third_diff_ne_zero
+theorem not_conj_sprottK_aizawa : ¬ AffineConjugacy sprottKNominal aizawaNominal :=
+  not_conj_of_bilinQuad_vs_nondeg2 bqSprottK aizawa_third_diff_ne_zero
 theorem not_conj_shimizu_aizawa : ¬ AffineConjugacy shimizuNominal aizawaNominal :=
   not_conj_of_bilinQuad_vs_nondeg2 bqShimizu aizawa_third_diff_ne_zero
-
 theorem not_conj_rucklidge_aizawa : ¬ AffineConjugacy rucklidgeNominal aizawaNominal :=
   not_conj_of_bilinQuad_vs_nondeg2 bqRucklidge aizawa_third_diff_ne_zero
-
 theorem not_conj_rossler_aizawa : ¬ AffineConjugacy rosslerNominal aizawaNominal :=
   not_conj_of_bilinQuad_vs_nondeg2 bqRossler aizawa_third_diff_ne_zero
-
 theorem not_conj_genesio_aizawa : ¬ AffineConjugacy genesioNominal aizawaNominal :=
   not_conj_of_bilinQuad_vs_nondeg2 bqGenesio aizawa_third_diff_ne_zero
-
 theorem not_conj_halvorsen_aizawa : ¬ AffineConjugacy halvorsenNominal aizawaNominal :=
   not_conj_of_bilinQuad_vs_nondeg2 bqHalvorsen aizawa_third_diff_ne_zero
 
-/-- **Val `halvorsen` ≇ Test `dadras`** (trivial quadratic zero-cone vs coordinate-axis zeros). -/
 private theorem halvorsen_quad_eq_zero (v : Fin 3 → ℝ) (hv : bqHalvorsen.quadPart v = 0) :
     v = 0 := by
   funext i
@@ -1140,21 +1157,66 @@ private theorem halvorsen_quad_eq_zero (v : Fin 3 → ℝ) (hv : bqHalvorsen.qua
   simp [BilinQuadDecomp.quadPart, bqHalvorsen, mkBilinQuad3, Fin.sum_univ_three] at h0 h1 h2
   fin_cases i <;> simpa using (by assumption)
 
+-- All 16 cross-split quadratic 3D pairs vs Val `halvorsen` (trivial quadratic zero-cone)
 theorem not_conj_halvorsen_dadras : ¬ AffineConjugacy halvorsenNominal dadrasNominal :=
   not_conj_of_quad_trivial_zero_vs_nontrivial bqHalvorsen bqDadras halvorsen_quad_eq_zero
     (w := ![1, 0, 0]) (by intro h; have := congrFun h 0; norm_num at this)
     (by funext i; fin_cases i <;> simp [BilinQuadDecomp.quadPart, bqDadras, mkBilinQuad3, Fin.sum_univ_three])
-
-/-- **Val `halvorsen` ≇ Train representative systems** (trivial zero-cone obstruction). -/
 theorem not_conj_halvorsen_lorenz : ¬ AffineConjugacy halvorsenNominal lorenzNominal :=
   not_conj_of_quad_trivial_zero_vs_nontrivial bqHalvorsen bqLorenz halvorsen_quad_eq_zero
     (w := ![0, 0, 1]) (by intro h; have := congrFun h 2; norm_num at this)
     (by funext i; fin_cases i <;> simp [BilinQuadDecomp.quadPart, bqLorenz, mkBilinQuad3, Fin.sum_univ_three])
-
-theorem not_conj_halvorsen_genesio : ¬ AffineConjugacy halvorsenNominal genesioNominal :=
-  not_conj_of_quad_trivial_zero_vs_nontrivial bqHalvorsen bqGenesio halvorsen_quad_eq_zero
+theorem not_conj_halvorsen_chen : ¬ AffineConjugacy halvorsenNominal chenNominal :=
+  not_conj_of_quad_trivial_zero_vs_nontrivial bqHalvorsen bqChen halvorsen_quad_eq_zero
+    (w := ![0, 0, 1]) (by intro h; have := congrFun h 2; norm_num at this)
+    (by funext i; fin_cases i <;> simp [BilinQuadDecomp.quadPart, bqChen, mkBilinQuad3, Fin.sum_univ_three])
+theorem not_conj_halvorsen_lu : ¬ AffineConjugacy halvorsenNominal luNominal :=
+  not_conj_of_quad_trivial_zero_vs_nontrivial bqHalvorsen bqLu halvorsen_quad_eq_zero
+    (w := ![0, 0, 1]) (by intro h; have := congrFun h 2; norm_num at this)
+    (by funext i; fin_cases i <;> simp [BilinQuadDecomp.quadPart, bqLu, mkBilinQuad3, Fin.sum_univ_three])
+theorem not_conj_halvorsen_sprottA : ¬ AffineConjugacy halvorsenNominal sprottANominal :=
+  not_conj_of_quad_trivial_zero_vs_nontrivial bqHalvorsen bqSprottA halvorsen_quad_eq_zero
+    (w := ![1, 0, 0]) (by intro h; have := congrFun h 0; norm_num at this)
+    (by funext i; fin_cases i <;> simp [BilinQuadDecomp.quadPart, bqSprottA, mkBilinQuad3, Fin.sum_univ_three])
+theorem not_conj_halvorsen_sprottB : ¬ AffineConjugacy halvorsenNominal sprottBNominal :=
+  not_conj_of_quad_trivial_zero_vs_nontrivial bqHalvorsen bqSprottB halvorsen_quad_eq_zero
+    (w := ![0, 0, 1]) (by intro h; have := congrFun h 2; norm_num at this)
+    (by funext i; fin_cases i <;> simp [BilinQuadDecomp.quadPart, bqSprottB, mkBilinQuad3, Fin.sum_univ_three])
+theorem not_conj_halvorsen_sprottC : ¬ AffineConjugacy halvorsenNominal sprottCNominal :=
+  not_conj_of_quad_trivial_zero_vs_nontrivial bqHalvorsen bqSprottC halvorsen_quad_eq_zero
+    (w := ![0, 0, 1]) (by intro h; have := congrFun h 2; norm_num at this)
+    (by funext i; fin_cases i <;> simp [BilinQuadDecomp.quadPart, bqSprottC, mkBilinQuad3, Fin.sum_univ_three])
+theorem not_conj_halvorsen_sprottE : ¬ AffineConjugacy halvorsenNominal sprottENominal :=
+  not_conj_of_quad_trivial_zero_vs_nontrivial bqHalvorsen bqSprottE halvorsen_quad_eq_zero
+    (w := ![0, 0, 1]) (by intro h; have := congrFun h 2; norm_num at this)
+    (by funext i; fin_cases i <;> simp [BilinQuadDecomp.quadPart, bqSprottE, mkBilinQuad3, Fin.sum_univ_three])
+theorem not_conj_halvorsen_sprottG : ¬ AffineConjugacy halvorsenNominal sprottGNominal :=
+  not_conj_of_quad_trivial_zero_vs_nontrivial bqHalvorsen bqSprottG halvorsen_quad_eq_zero
     (w := ![0, 1, 0]) (by intro h; have := congrFun h 1; norm_num at this)
-    (by funext i; fin_cases i <;> simp [BilinQuadDecomp.quadPart, bqGenesio, mkBilinQuad3, Fin.sum_univ_three])
+    (by funext i; fin_cases i <;> simp [BilinQuadDecomp.quadPart, bqSprottG, mkBilinQuad3, Fin.sum_univ_three])
+theorem not_conj_halvorsen_sprottH : ¬ AffineConjugacy halvorsenNominal sprottHNominal :=
+  not_conj_of_quad_trivial_zero_vs_nontrivial bqHalvorsen bqSprottH halvorsen_quad_eq_zero
+    (w := ![1, 0, 0]) (by intro h; have := congrFun h 0; norm_num at this)
+    (by funext i; fin_cases i <;> simp [BilinQuadDecomp.quadPart, bqSprottH, mkBilinQuad3, Fin.sum_univ_three])
+theorem not_conj_halvorsen_sprottJ : ¬ AffineConjugacy halvorsenNominal sprottJ :=
+  not_conj_of_quad_trivial_zero_vs_nontrivial bqHalvorsen bqSprottJ halvorsen_quad_eq_zero
+    (w := ![1, 0, 0]) (by intro h; have := congrFun h 0; norm_num at this)
+    (by funext i; fin_cases i <;> simp [BilinQuadDecomp.quadPart, bqSprottJ, mkBilinQuad3, Fin.sum_univ_three])
+theorem not_conj_halvorsen_sprottN : ¬ AffineConjugacy halvorsenNominal sprottN :=
+  fun h => not_conj_halvorsen_sprottJ ((affineConjugacy_equivalence 3).trans h
+    ((affineConjugacy_equivalence 3).symm sprottJ_affineConjugate_sprottN))
+theorem not_conj_halvorsen_sprottK : ¬ AffineConjugacy halvorsenNominal sprottKNominal :=
+  not_conj_of_quad_trivial_zero_vs_nontrivial bqHalvorsen bqSprottK halvorsen_quad_eq_zero
+    (w := ![0, 0, 1]) (by intro h; have := congrFun h 2; norm_num at this)
+    (by funext i; fin_cases i <;> simp [BilinQuadDecomp.quadPart, bqSprottK, mkBilinQuad3, Fin.sum_univ_three])
+theorem not_conj_halvorsen_shimizu : ¬ AffineConjugacy halvorsenNominal shimizuNominal :=
+  not_conj_of_quad_trivial_zero_vs_nontrivial bqHalvorsen bqShimizu halvorsen_quad_eq_zero
+    (w := ![0, 1, 0]) (by intro h; have := congrFun h 1; norm_num at this)
+    (by funext i; fin_cases i <;> simp [BilinQuadDecomp.quadPart, bqShimizu, mkBilinQuad3, Fin.sum_univ_three])
+theorem not_conj_halvorsen_rucklidge : ¬ AffineConjugacy halvorsenNominal rucklidgeNominal :=
+  not_conj_of_quad_trivial_zero_vs_nontrivial bqHalvorsen bqRucklidge halvorsen_quad_eq_zero
+    (w := ![1, 0, 0]) (by intro h; have := congrFun h 0; norm_num at this)
+    (by funext i; fin_cases i <;> simp [BilinQuadDecomp.quadPart, bqRucklidge, mkBilinQuad3, Fin.sum_univ_three])
 
 /-- **Quadratic image-span rank of `dadras` is `3`**, separating `dadras` (`test`) from
 every rank-≤-2 system across `train` and `val`. -/
@@ -1192,7 +1254,7 @@ theorem not_conj_rossler_dadras : ¬ AffineConjugacy rosslerNominal dadrasNomina
       fin_cases i <;> simp_all [BilinQuadDecomp.quadPart, bqRossler, mkBilinQuad3, Fin.sum_univ_three]
   rw [dadras_quad_span_finrank]; omega
 
-/-- **Val `rossler` (non-constant trace) ≇ constant-trace systems (`lorenz`, `genesio`, `dadras`, ...).** -/
+/-- Non-constant trace Jacobian certificate for Val `rossler` (`tr = x - 5.5`). -/
 private theorem hasJac_rossler : HasJacobian rosslerNominal rosslerJ := by
   refine hasJacobian_three ?_ ?_ ?_ <;> intro x
   · have h := (hfd_coord 1 x).neg.sub (hfd_coord 2 x)
@@ -1209,6 +1271,15 @@ private theorem hasJac_rossler : HasJacobian rosslerNominal rosslerJ := by
       simp [rosslerNominal])
     ext v; simp [rosslerJ, coordP]; ring
 
+private theorem rossler_trace_ne : Matrix.trace (rosslerJ 0) ≠ Matrix.trace (rosslerJ ![1, 0, 0]) := by
+  norm_num [rosslerJ, Matrix.trace, Matrix.diag, Fin.sum_univ_three]
+
+/-- Helper: any 3D vector field with constant Jacobian trace is non-conjugate to `rossler`. -/
+private theorem not_conj_rossler_of_const_trace {F : VecField 3}
+    {JF : (Fin 3 → ℝ) → Matrix (Fin 3) (Fin 3) ℝ} (hJF : HasJacobian F JF)
+    {t : ℝ} (hF : ∀ x, Matrix.trace (JF x) = t) : ¬ AffineConjugacy F rosslerNominal :=
+  not_conj_of_const_trace_vs_nonconst hJF hasJac_rossler hF rossler_trace_ne
+
 private theorem hasJac_lorenz : HasJacobian lorenzNominal lorenzJ := by
   refine hasJacobian_three ?_ ?_ ?_ <;> intro x
   · have h := ((hfd_coord 0 x).const_mul (-10)).add ((hfd_coord 1 x).const_mul 10)
@@ -1224,27 +1295,208 @@ private theorem hasJac_lorenz : HasJacobian lorenzNominal lorenzJ := by
       simp [lorenzNominal])
     ext v; simp [lorenzJ, coordP]; ring
 
-theorem not_conj_lorenz_rossler : ¬ AffineConjugacy lorenzNominal rosslerNominal := by
-  refine not_conj_of_const_trace_vs_nonconst hasJac_lorenz hasJac_rossler (t := -(41 / 3)) ?_
-    (y₁ := 0) (y₂ := ![1, 0, 0]) ?_
-  · intro x; simp [lorenzJ, Matrix.trace, Matrix.diag, Fin.sum_univ_three]; norm_num
-  · norm_num [rosslerJ, Matrix.trace, Matrix.diag, Fin.sum_univ_three]
+private theorem genesio_quad_rank_le_one :
+    Module.finrank ℝ (Submodule.span ℝ (Set.range bqGenesio.quadPart)) ≤ 1 :=
+  finrank_span_range_le_one_of_coord 2 fun v i hi => by
+    fin_cases i <;> simp_all [BilinQuadDecomp.quadPart, bqGenesio, mkBilinQuad3, Fin.sum_univ_three]
 
-/-- **Val `genesio` (single zero plane, rank 1) ≇ Train `lorenz` (rank 2), `sprott_g` (two zero planes),
-`sprott_j` (1 equilibrium), `sprott_n` (1 equilibrium), and `sprott_h` (trace ratio `0.88³ ≠ 1`).** -/
+private theorem rossler_quad_rank_le_one :
+    Module.finrank ℝ (Submodule.span ℝ (Set.range bqRossler.quadPart)) ≤ 1 :=
+  finrank_span_range_le_one_of_coord 2 fun v i hi => by
+    fin_cases i <;> simp_all [BilinQuadDecomp.quadPart, bqRossler, mkBilinQuad3, Fin.sum_univ_three]
+
+-- Remaining Train × Val `rossler` pairs (12/14; `sprott_k` proved below, `lorenz` right here)
+theorem not_conj_lorenz_rossler : ¬ AffineConjugacy lorenzNominal rosslerNominal :=
+  not_conj_rossler_of_const_trace hasJac_lorenz (t := -(41 / 3)) fun x => by
+    simp [lorenzJ, Matrix.trace, Matrix.diag, Fin.sum_univ_three]; norm_num
+
+private theorem not_conj_const_trace_of_bilinQuad_rossler {F : VecField 3}
+    (qF : BilinQuadDecomp F) {t : ℝ}
+    (htr : ∀ x, Matrix.trace (fun i j => qF.F1 (Pi.single j 1) i +
+      (qF.B x (Pi.single j 1) + qF.B (Pi.single j 1) x) i) = t) :
+    ¬ AffineConjugacy F rosslerNominal := by
+  let JF : (Fin 3 → ℝ) → Matrix (Fin 3) (Fin 3) ℝ := fun x i j =>
+    qF.F1 (Pi.single j 1) i + (qF.B x (Pi.single j 1) + qF.B (Pi.single j 1) x) i
+  refine not_conj_rossler_of_const_trace (JF := JF) ?_ htr
+  intro x
+  have hbasis : ∀ v : Fin 3 → ℝ,
+      v = ∑ j : Fin 3, v j • (Pi.single j (1 : ℝ) : Fin 3 → ℝ) := fun v => by
+    funext c; fin_cases c <;> simp [Fin.sum_univ_three]
+  have hpi : HasFDerivAt F
+      (ContinuousLinearMap.pi fun i =>
+        ∑ j : Fin 3, (JF x i j) • coordP j) x := by
+    rw [hasFDerivAt_pi]
+    intro i
+    have hcoord_eq : (fun y : Fin 3 → ℝ => F y i) = fun y =>
+        qF.F0 i
+          + ∑ j : Fin 3, qF.F1 (Pi.single j 1) i * y j
+          + ∑ j : Fin 3, ∑ k : Fin 3, qF.B (Pi.single j 1) (Pi.single k 1) i * (y j * y k) := by
+      funext y
+      have hdecomp := congrFun (qF.eq_decomp y) i
+      rw [hdecomp]
+      simp only [Pi.add_apply]
+      have h1 : qF.F1 y i = ∑ j : Fin 3, qF.F1 (Pi.single j 1) i * y j := by
+        conv_lhs => rw [hbasis y]
+        simp [map_smul, Fin.sum_univ_three, mul_comm]
+      have h2 : qF.B y y i =
+          ∑ j : Fin 3, ∑ k : Fin 3, qF.B (Pi.single j 1) (Pi.single k 1) i * (y j * y k) := by
+        conv_lhs => rw [hbasis y]
+        simp [map_smul, Fin.sum_univ_three, mul_left_comm, mul_comm, mul_assoc]
+      rw [h1, h2]
+    rw [hcoord_eq]
+    have hfd0 : HasFDerivAt (fun _ : Fin 3 → ℝ => qF.F0 i) (0 : (Fin 3 → ℝ) →L[ℝ] ℝ) x :=
+      hasFDerivAt_const _ x
+    have hfd1 : HasFDerivAt (fun y : Fin 3 → ℝ => ∑ j : Fin 3, qF.F1 (Pi.single j 1) i * y j)
+        (∑ j : Fin 3, qF.F1 (Pi.single j 1) i • coordP j) x := by
+      refine HasFDerivAt.fun_sum fun j _ => ?_
+      exact (hfd_coord j x).const_mul _
+    have hfd2 : HasFDerivAt
+        (fun y : Fin 3 → ℝ =>
+          ∑ j : Fin 3, ∑ k : Fin 3, qF.B (Pi.single j 1) (Pi.single k 1) i * (y j * y k))
+        (∑ j : Fin 3, ∑ k : Fin 3,
+          qF.B (Pi.single j 1) (Pi.single k 1) i • (x k • coordP j + x j • coordP k)) x := by
+      refine HasFDerivAt.fun_sum fun j _ => HasFDerivAt.fun_sum fun k _ => ?_
+      exact (hfd_mul_coords j k x).const_mul _
+    refine ((hfd0.add hfd1).add hfd2).congr_fderiv ?_
+    ext v
+    have hBx : ∀ k : Fin 3, qF.B x (Pi.single k 1) i =
+        ∑ j : Fin 3, qF.B (Pi.single j 1) (Pi.single k 1) i * x j := fun k => by
+      conv_lhs => rw [hbasis x]
+      simp [map_smul, Fin.sum_univ_three, mul_comm]
+    have hBx' : ∀ j : Fin 3, qF.B (Pi.single j 1) x i =
+        ∑ k : Fin 3, qF.B (Pi.single j 1) (Pi.single k 1) i * x k := fun j => by
+      conv_lhs => rw [hbasis x]
+      simp [map_smul, Fin.sum_univ_three, mul_comm]
+    simp [JF, coordP, hBx, hBx', Fin.sum_univ_three]
+    ring
+  refine hpi.congr_fderiv ?_
+  ext v i
+  simp [coordP, matCLM, Matrix.mulVec, dotProduct, Fin.sum_univ_three]
+
+theorem not_conj_chen_rossler : ¬ AffineConjugacy chenNominal rosslerNominal :=
+  not_conj_const_trace_of_bilinQuad_rossler bqChen (t := -10) fun x => by
+    simp [bqChen, mkBilinQuad3, Matrix.trace, Matrix.diag, Fin.sum_univ_three]; norm_num
+theorem not_conj_lu_rossler : ¬ AffineConjugacy luNominal rosslerNominal :=
+  not_conj_const_trace_of_bilinQuad_rossler bqLu (t := -19) fun x => by
+    simp [bqLu, mkBilinQuad3, Matrix.trace, Matrix.diag, Fin.sum_univ_three]; norm_num
+theorem not_conj_sprottB_rossler : ¬ AffineConjugacy sprottBNominal rosslerNominal :=
+  not_conj_const_trace_of_bilinQuad_rossler bqSprottB (t := -1) fun x => by
+    simp [bqSprottB, mkBilinQuad3, Matrix.trace, Matrix.diag, Fin.sum_univ_three]
+theorem not_conj_sprottC_rossler : ¬ AffineConjugacy sprottCNominal rosslerNominal :=
+  not_conj_const_trace_of_bilinQuad_rossler bqSprottC (t := -1) fun x => by
+    simp [bqSprottC, mkBilinQuad3, Matrix.trace, Matrix.diag, Fin.sum_univ_three]
+theorem not_conj_sprottE_rossler : ¬ AffineConjugacy sprottENominal rosslerNominal :=
+  not_conj_const_trace_of_bilinQuad_rossler bqSprottE (t := -1) fun x => by
+    simp [bqSprottE, mkBilinQuad3, Matrix.trace, Matrix.diag, Fin.sum_univ_three]
+theorem not_conj_sprottG_rossler : ¬ AffineConjugacy sprottGNominal rosslerNominal :=
+  not_conj_const_trace_of_bilinQuad_rossler bqSprottG (t := -(3 / 5)) fun x => by
+    simp [bqSprottG, mkBilinQuad3, Matrix.trace, Matrix.diag, Fin.sum_univ_three]; norm_num
+theorem not_conj_sprottH_rossler : ¬ AffineConjugacy sprottHNominal rosslerNominal :=
+  not_conj_const_trace_of_bilinQuad_rossler bqSprottH (t := -(1 / 2)) fun x => by
+    simp [bqSprottH, mkBilinQuad3, Matrix.trace, Matrix.diag, Fin.sum_univ_three]; norm_num
+theorem not_conj_sprottJ_rossler : ¬ AffineConjugacy sprottJ rosslerNominal :=
+  not_conj_const_trace_of_bilinQuad_rossler bqSprottJ (t := -2) fun x => by
+    simp [bqSprottJ, mkBilinQuad3, Matrix.trace, Matrix.diag, Fin.sum_univ_three]
+theorem not_conj_sprottN_rossler : ¬ AffineConjugacy sprottN rosslerNominal :=
+  fun h => not_conj_sprottJ_rossler ((affineConjugacy_equivalence 3).trans sprottJ_affineConjugate_sprottN h)
+theorem not_conj_shimizu_rossler : ¬ AffineConjugacy shimizuNominal rosslerNominal :=
+  not_conj_rossler_of_const_trace hasJac_shimizuNominal (t := -(6 / 5)) fun x => by
+    simp [shimizuNominalJ, Matrix.trace, Matrix.diag, Fin.sum_univ_three]; norm_num
+theorem not_conj_rucklidge_rossler : ¬ AffineConjugacy rucklidgeNominal rosslerNominal :=
+  not_conj_rossler_of_const_trace hasJac_rucklidgeNominal (t := -3) fun x => by
+    simp [rucklidgeNominalJ, Matrix.trace, Matrix.diag, Fin.sum_univ_three]; norm_num
+theorem not_conj_sprottA_rossler : ¬ AffineConjugacy sprottANominal rosslerNominal := by
+  refine not_conj_of_quad_span_finrank_ne bqSprottA bqRossler ?_
+  have hge : 2 ≤ Module.finrank ℝ (Submodule.span ℝ (Set.range bqSprottA.quadPart)) := by
+    refine finrank_span_range_ge_two (u := ![0, 1, 1]) (v := ![0, 1, 0]) ?_
+    intro a b hab
+    have h1 := congrFun hab 1; have h2 := congrFun hab 2
+    norm_num [BilinQuadDecomp.quadPart, bqSprottA, mkBilinQuad3, Fin.sum_univ_three] at h1 h2
+    exact ⟨by linarith, by linarith⟩
+  have hle := rossler_quad_rank_le_one; omega
+
+-- All 14 Train × Val `genesio` pairs (rank 2 vs 1, zero-cone closure, equilibrium count, det scaling)
 theorem not_conj_lorenz_genesio : ¬ AffineConjugacy lorenzNominal genesioNominal := by
   refine not_conj_of_quad_span_finrank_ne bqLorenz bqGenesio ?_
   have hge : 2 ≤ Module.finrank ℝ (Submodule.span ℝ (Set.range bqLorenz.quadPart)) := by
     refine finrank_span_range_ge_two (u := ![1, 0, 1]) (v := ![1, 1, 0]) ?_
     intro a b hab
-    have h1 := congrFun hab 1
-    have h2 := congrFun hab 2
+    have h1 := congrFun hab 1; have h2 := congrFun hab 2
     norm_num [BilinQuadDecomp.quadPart, bqLorenz, mkBilinQuad3, Fin.sum_univ_three] at h1 h2
     exact ⟨by linarith, by linarith⟩
-  have hle : Module.finrank ℝ (Submodule.span ℝ (Set.range bqGenesio.quadPart)) ≤ 1 :=
-    finrank_span_range_le_one_of_coord 2 fun v i hi => by
-      fin_cases i <;> simp_all [BilinQuadDecomp.quadPart, bqGenesio, mkBilinQuad3, Fin.sum_univ_three]
-  omega
+  have hle := genesio_quad_rank_le_one; omega
+theorem not_conj_chen_genesio : ¬ AffineConjugacy chenNominal genesioNominal := by
+  refine not_conj_of_quad_span_finrank_ne bqChen bqGenesio ?_
+  have hge : 2 ≤ Module.finrank ℝ (Submodule.span ℝ (Set.range bqChen.quadPart)) := by
+    refine finrank_span_range_ge_two (u := ![1, 0, 1]) (v := ![1, 1, 0]) ?_
+    intro a b hab
+    have h1 := congrFun hab 1; have h2 := congrFun hab 2
+    norm_num [BilinQuadDecomp.quadPart, bqChen, mkBilinQuad3, Fin.sum_univ_three] at h1 h2
+    exact ⟨by linarith, by linarith⟩
+  have hle := genesio_quad_rank_le_one; omega
+theorem not_conj_lu_genesio : ¬ AffineConjugacy luNominal genesioNominal := by
+  refine not_conj_of_quad_span_finrank_ne bqLu bqGenesio ?_
+  have hge : 2 ≤ Module.finrank ℝ (Submodule.span ℝ (Set.range bqLu.quadPart)) := by
+    refine finrank_span_range_ge_two (u := ![1, 0, 1]) (v := ![1, 1, 0]) ?_
+    intro a b hab
+    have h1 := congrFun hab 1; have h2 := congrFun hab 2
+    norm_num [BilinQuadDecomp.quadPart, bqLu, mkBilinQuad3, Fin.sum_univ_three] at h1 h2
+    exact ⟨by linarith, by linarith⟩
+  have hle := genesio_quad_rank_le_one; omega
+theorem not_conj_sprottA_genesio : ¬ AffineConjugacy sprottANominal genesioNominal := by
+  refine not_conj_of_quad_span_finrank_ne bqSprottA bqGenesio ?_
+  have hge : 2 ≤ Module.finrank ℝ (Submodule.span ℝ (Set.range bqSprottA.quadPart)) := by
+    refine finrank_span_range_ge_two (u := ![0, 1, 1]) (v := ![0, 1, 0]) ?_
+    intro a b hab
+    have h1 := congrFun hab 1; have h2 := congrFun hab 2
+    norm_num [BilinQuadDecomp.quadPart, bqSprottA, mkBilinQuad3, Fin.sum_univ_three] at h1 h2
+    exact ⟨by linarith, by linarith⟩
+  have hle := genesio_quad_rank_le_one; omega
+theorem not_conj_sprottB_genesio : ¬ AffineConjugacy sprottBNominal genesioNominal := by
+  refine not_conj_of_quad_span_finrank_ne bqSprottB bqGenesio ?_
+  have hge : 2 ≤ Module.finrank ℝ (Submodule.span ℝ (Set.range bqSprottB.quadPart)) := by
+    refine finrank_span_range_ge_two (u := ![0, 1, 1]) (v := ![1, 1, 0]) ?_
+    intro a b hab
+    have h0 := congrFun hab 0; have h2 := congrFun hab 2
+    norm_num [BilinQuadDecomp.quadPart, bqSprottB, mkBilinQuad3, Fin.sum_univ_three] at h0 h2
+    exact ⟨by linarith, by linarith⟩
+  have hle := genesio_quad_rank_le_one; omega
+theorem not_conj_sprottC_genesio : ¬ AffineConjugacy sprottCNominal genesioNominal := by
+  refine not_conj_of_quad_span_finrank_ne bqSprottC bqGenesio ?_
+  have hge : 2 ≤ Module.finrank ℝ (Submodule.span ℝ (Set.range bqSprottC.quadPart)) := by
+    refine finrank_span_range_ge_two (u := ![0, 1, 1]) (v := ![1, 0, 0]) ?_
+    intro a b hab
+    have h0 := congrFun hab 0; have h2 := congrFun hab 2
+    norm_num [BilinQuadDecomp.quadPart, bqSprottC, mkBilinQuad3, Fin.sum_univ_three] at h0 h2
+    exact ⟨by linarith, by linarith⟩
+  have hle := genesio_quad_rank_le_one; omega
+theorem not_conj_sprottE_genesio : ¬ AffineConjugacy sprottENominal genesioNominal := by
+  refine not_conj_of_quad_span_finrank_ne bqSprottE bqGenesio ?_
+  have hge : 2 ≤ Module.finrank ℝ (Submodule.span ℝ (Set.range bqSprottE.quadPart)) := by
+    refine finrank_span_range_ge_two (u := ![0, 1, 1]) (v := ![1, 0, 0]) ?_
+    intro a b hab
+    have h0 := congrFun hab 0; have h1 := congrFun hab 1
+    norm_num [BilinQuadDecomp.quadPart, bqSprottE, mkBilinQuad3, Fin.sum_univ_three] at h0 h1
+    exact ⟨by linarith, by linarith⟩
+  have hle := genesio_quad_rank_le_one; omega
+theorem not_conj_shimizu_genesio : ¬ AffineConjugacy shimizuNominal genesioNominal := by
+  refine not_conj_of_quad_span_finrank_ne bqShimizu bqGenesio ?_
+  have hge : 2 ≤ Module.finrank ℝ (Submodule.span ℝ (Set.range bqShimizu.quadPart)) := by
+    refine finrank_span_range_ge_two (u := ![1, 0, 1]) (v := ![1, 0, 0]) ?_
+    intro a b hab
+    have h1 := congrFun hab 1; have h2 := congrFun hab 2
+    norm_num [BilinQuadDecomp.quadPart, bqShimizu, mkBilinQuad3, Fin.sum_univ_three] at h1 h2
+    exact ⟨by linarith, by linarith⟩
+  have hle := genesio_quad_rank_le_one; omega
+theorem not_conj_rucklidge_genesio : ¬ AffineConjugacy rucklidgeNominal genesioNominal := by
+  refine not_conj_of_quad_span_finrank_ne bqRucklidge bqGenesio ?_
+  have hge : 2 ≤ Module.finrank ℝ (Submodule.span ℝ (Set.range bqRucklidge.quadPart)) := by
+    refine finrank_span_range_ge_two (u := ![0, 1, 1]) (v := ![0, 1, 0]) ?_
+    intro a b hab
+    have h0 := congrFun hab 0; have h2 := congrFun hab 2
+    norm_num [BilinQuadDecomp.quadPart, bqRucklidge, mkBilinQuad3, Fin.sum_univ_three] at h0 h2
+    exact ⟨by linarith, by linarith⟩
+  have hle := genesio_quad_rank_le_one; omega
 
 theorem not_conj_genesio_sprottG : ¬ AffineConjugacy genesioNominal sprottGNominal := by
   refine not_conj_of_quad_zero_closed_vs_not bqGenesio bqSprottG ?_
@@ -1508,7 +1760,7 @@ theorem not_conj_sprottK_dadras : ¬ AffineConjugacy sprottKNominal dadrasNomina
       fin_cases i <;> simp_all [BilinQuadDecomp.quadPart, bqSprottK, mkBilinQuad3, Fin.sum_univ_three]
   rw [dadras_quad_span_finrank]; omega
 
-/-! ## Skew-Product Fixed-Run RK4 Driver Independence (`ode_bank.py:1240-1445`) -/
+/-! ## Skew-Product Fixed-Run RK4 Driver Independence (`ode_bank.py:760-901, 1312-1450`) -/
 
 /-- Extract the `m`-dimensional driver coordinates from a coupled `(m + k)`-dimensional state. -/
 def driverPart {m k : ℕ} (z : Fin (m + k) → ℝ) : Fin m → ℝ :=
@@ -1557,11 +1809,14 @@ theorem driverPart_rk4Iter_skew {m k : ℕ}
   | succ n ih =>
       simp only [rk4Iter, driverPart_rk4Step_skew, ih]
 
-/-- **Fixed-Run Skew-Product Driver Independence:** for any two choices of response dynamics
-`(g₁, g₂)`, coupling maps `(h₁, h₂)`, coupling strengths `(ε₁, ε₂)`, and response initial
-states `(y₁, y₂)`, the driver trajectory after `n` RK4 steps is strictly identical.
-(Caveat: in `ode_bank.py:1419-1444`, joint rejection retries couple acceptance of the driver
-to non-divergence/non-collapse of the response.) -/
+/-- **Fixed-Run Skew-Product Driver Independence:** for fixed `(f, x₀, dt, n)` and any two
+choices of response dynamics `(g₁, g₂)`, coupling maps `(h₁, h₂)`, coupling strengths `(ε₁, ε₂)`,
+and response initial states `(y₁, y₂)`, the driver trajectory after `n` RK4 steps is strictly
+identical.
+Caveats in `ode_bank.py`: pairing sets `dt = min(...)` and `substeps = max(...)` (lines `803–804`),
+enabling skew consumes a `jitter_rsp` draw before driver initial state (lines `825–838`), and
+joint rejection retries couple acceptance and halve coupling across attempts (lines `1380–1450`,
+rejection checks at `1423–1449`). -/
 theorem skew_rk4_driver_independent {m k : ℕ}
     (f : VecField m)
     (g₁ g₂ : VecField k)

@@ -5,6 +5,7 @@ public import Mathlib.Algebra.BigOperators.Fin
 public import Mathlib.Analysis.Real.Sqrt
 public import Mathlib.Analysis.SpecificLimits.Basic
 public import Mathlib.Analysis.SpecificLimits.Normed
+public import Mathlib.Analysis.SpecialFunctions.Gamma.Basic
 public import Mathlib.Analysis.SpecialFunctions.Trigonometric.Basic
 public import Mathlib.Data.Matrix.Basic
 public import Mathlib.Data.Matrix.Mul
@@ -24,10 +25,10 @@ import Mathlib.Tactic.Ring
 subspace-projection theorems mirroring:
 - `aiono/processes/roots_v2.py::RootDirichletMixupNode` (lines 1110–1176)
 - `aiono/processes/long_range.py::LongRangePrecedentNode` (line 807)
-- `aiono/processes/stochastic.py::GJRGARCHNode` (lines 679–725)
-- `aiono/processes/stochastic.py::FFTArmaNode` (lines 225–232, 327–368)
-- `aiono/processes/coupling.py::LinearFactorCouplingNode` & `CointegratedFactorNode`
-  (lines 543–740, 2220–2280).
+- `aiono/processes/stochastic.py::GarchNode` (lines 617, 679–729)
+- `aiono/processes/stochastic.py::FFTArmaNode` (lines 225–228, 342–376)
+- `aiono/processes/coupling.py::LinearFactorCouplingNode` & `CointegrationRootNode`
+  (lines 225–279, 543–740, 2175–2299).
 
 Using an algebraic expectation functional `ExpectationModel` over a commutative `ℝ`-algebra
 keeps all moment proofs elementary and free of `MeasureTheory` boilerplate. -/
@@ -148,7 +149,7 @@ theorem simplex_sum_sq_bounds {K : ℕ} (hK : 1 ≤ K) {w : Fin K → ℝ}
     rwa [hsum, one_pow] at h
   exact ⟨hlo, hhi⟩
 
-/-- Unit-L2 normalized mixup weights matching `w_norm = w_t / √(∑ w_t²)` (`roots_v2.py:1148`). -/
+/-- Unit-L2 normalized mixup weights matching `w_norm = w_t / √(∑ w_t²)` (`roots_v2.py:1150`). -/
 noncomputable def mixupNormWeights {K : ℕ} (w : Fin K → ℝ) (i : Fin K) : ℝ :=
   w i / Real.sqrt (∑ j, w j ^ 2)
 
@@ -168,8 +169,11 @@ theorem mixupNormWeights_sum_sq_eq_one {K : ℕ} {w : Fin K → ℝ} (hsum : ∑
   rw [← sum_div_eq]
   exact div_self (ne_of_gt hpos)
 
-/-- For pairwise uncorrelated components with common variance `σ²`, unit-L2 normalized mixup
-preserves exact marginal variance `σ²`. -/
+/-- **Conditional** on fixed weights `w`, for pairwise uncorrelated components with common
+variance `σ²`, unit-L2 normalized mixup preserves exact marginal variance `σ²`.
+Note: for random sampled weights (`roots_v2.py:1118-1150`) and nonzero common mean `μ`,
+the unconditional variance adds `μ² · Var(∑ ŵ_i) ≥ 0` (missing-value zero substitution and
+out-of-range masking at lines `1168–1179` also fall outside this identity). -/
 theorem mixup_variance_preserved {A : Type*} [CommRing A] [Algebra ℝ A]
     (M : ExpectationModel A) {K : ℕ} {w : Fin K → ℝ} (hsum : ∑ i, w i = 1)
     (X : Fin K → A) (σ2 : ℝ)
@@ -244,11 +248,13 @@ theorem mixup_equal_mean_drift {A : Type*} [CommRing A] [Algebra ℝ A]
 
 /-! ## 2. Stationary AR(1) Constant-Variance Initialization (`long_range.py:807`) -/
 
-/-- Exact stationary AR(1) variance invariance: for `|φ| < 1` and unit-variance innovations
-uncorrelated with the prior state, `Var(y_0) = 1 ⇒ Var(y_t) = 1` for all `t : ℕ`.
-(Note: `aiono/processes/long_range.py:807` clamps `1 - φ²` below at `1e-12` for numerical
-stability, and `aiono/processes/coupling.py:2247` clamps `1 - φ²` below at `1e-4`; exact
-stationarity holds whenever `1 - φ²` is at or above that floor.) -/
+/-- Exact marginal variance invariance for AR(1): for `|φ| < 1` and unit-variance innovations
+uncorrelated with the prior state, `Var(y_0) = 1 ⇒ Var(y_t) = 1` for all `t : ℕ`
+(marginal variance only; does not separately assert constant mean or autocovariance).
+Note: `aiono/processes/long_range.py:807` clamps `1 - φ²` below at `1e-12` (reachable within
+validated inputs, e.g. `φ = 1 - 2⁻⁴²`); `aiono/processes/coupling.py:2262` clamps at `1e-4`
+(unreachable because `phi_high < 0.99` implies `1 - φ² > 0.0199`, and its projected spread
+has covariance `P_⊥ = I - Λ Λᵀ`, matching unit variance along unit vectors in `ker Λᵀ`). -/
 theorem ar1_stationary_var {A : Type*} [CommRing A] [Algebra ℝ A]
     (M : ExpectationModel A) {φ : ℝ} (hφ : |φ| < 1)
     (y ε : ℕ → A)
@@ -273,20 +279,22 @@ theorem ar1_stationary_var {A : Type*} [CommRing A] [Algebra ℝ A]
       rw [hcov]
       ring
 
-/-- Witness explaining the numerical innovation-scale floor in `long_range.py:807` /
-`coupling.py:2247`: when `max (1 - φ²) eps = eps > 1 - φ²`, one AR(1) step strictly inflates
-variance above `1`. -/
+/-- Witness explaining the numerical innovation-scale floor in `long_range.py:807`:
+when `max (1 - φ²) eps = eps > 1 - φ²`, one AR(1) step strictly inflates variance above `1`.
+(Note: unreachable in `coupling.py:2262` where `phi_high < 0.99` keeps `1 - φ² > 0.0199 > 1e-4`.) -/
 theorem ar1_clamped_floor_inflates {φ eps : ℝ} (hfloor : 1 - φ ^ 2 < eps) :
     1 < φ ^ 2 + max (1 - φ ^ 2) eps := by
   have hmax : max (1 - φ ^ 2) eps = eps := max_eq_right (le_of_lt hfloor)
   rw [hmax]
   linarith
 
-/-! ## 3. GJR-GARCH(1,1) Admissible Fixed-Point Variance (`stochastic.py:679-725`) -/
+/-! ## 3. GJR-GARCH(1,1) Admissible Fixed-Point Variance (`stochastic.py:679-729`) -/
 
-/-- Under admissible GJR-GARCH(1,1) parameters (`ω > 0`, `α, β, γ ≥ 0`) with
-persistence `ρ = α + β + γ / 2`, a strictly positive fixed-point variance
-`v = ω + ρ v` exists **iff** `ρ < 1`, and is uniquely `v = ω / (1 - ρ)`. -/
+/-- Algebraic fixed-point equivalence for GJR-GARCH(1,1): for `ω > 0` and persistence
+`ρ = α + β + γ / 2`, a strictly positive fixed-point variance `v = ω + ρ v` exists **iff**
+`ρ < 1` (and is uniquely `v = ω / (1 - ρ)`).
+Note: `α, β, γ ≥ 0` are not needed for this scalar `iff`, though they are needed dynamically
+for `h_t > 0` a.s. (verified for Python's reparameterization in `gjr_reparam_nonneg`). -/
 theorem gjr_fixed_point_iff {ω α β γ : ℝ} (hω : 0 < ω) :
     let ρ := α + β + γ / 2
     (∃ v : ℝ, 0 < v ∧ v = ω + ρ * v) ↔ ρ < 1 := by
@@ -317,8 +325,11 @@ theorem gjr_fixed_point_inadmissible_counterexample :
   refine ⟨by norm_num, 1, by norm_num, by norm_num⟩
 
 /-- Unconditional expectation recursion for GJR-GARCH(1,1) conditional variance under
-symmetric unit-second-moment innovations (`E[z_t²] = 1`, `E[z_t² 1_{z_t < 0}] = 1/2`)
-independent of `h_t`: `E[h_{t+1}] = ω + (α + β + γ / 2) E[h_t]`. -/
+ideal symmetric unit-second-moment innovations (`E[z_t²] = 1`, `E[z_t² 1_{z_t < 0}] = 1/2`)
+independent of `h_t`: `E[h_{t+1}] = ω + (α + β + γ / 2) E[h_t]`.
+Note: in `stochastic.py:699`, Student-t draws are clipped to `±30`, lowering `E[z²] = q < 1`
+(effective persistence `ρ_eff = β + q(α + γ/2)`), and `stochastic.py:729` clamps `cond_var`
+post-scan to `[1e-8, 1e8]`. -/
 theorem gjr_condVar_mean_rec {A : Type*} [CommRing A] [Algebra ℝ A]
     (M : ExpectationModel A) (ω α β γ : ℝ)
     (h zSq negInd : ℕ → A)
@@ -342,7 +353,7 @@ theorem gjr_condVar_mean_rec {A : Type*} [CommRing A] [Algebra ℝ A]
   ring
 
 /-- Stationarity of unconditional GJR-GARCH(1,1) variance: `m_0 = ω / (1 - ρ) ⇒ m_t = ω / (1 - ρ)`
-for all `t : ℕ` (matching `stochastic.py:694, 718-722`). -/
+for all `t : ℕ` (matching `stochastic.py:693, 717-725` for ideal unit-second-moment innovations). -/
 theorem gjr_stationary_mean {ω ρ : ℝ} (hρ : ρ < 1) (m : ℕ → ℝ)
     (hrec : ∀ t, m (t + 1) = ω + ρ * m t) (hm0 : m 0 = ω / (1 - ρ)) :
     ∀ t, m t = ω / (1 - ρ) := by
@@ -355,7 +366,7 @@ theorem gjr_stationary_mean {ω ρ : ℝ} (hρ : ρ < 1) (m : ℕ → ℝ)
       field_simp [hden]
       ring
 
-/-- Exact verification of the reparameterization in `stochastic.py:689-694`:
+/-- Exact verification of the reparameterization in `stochastic.py:687-693`:
 `alpha = ρ * alphaFrac`, `gamma = 2 * ρ * gammaHalfFrac`,
 `beta = ρ - alpha - 0.5 * gamma`, `omega = targetVar * (1 - ρ)`. -/
 theorem gjr_reparam_exact {ρ alphaFrac gammaHalfFrac targetVar : ℝ} (hρ : ρ < 1) :
@@ -369,14 +380,47 @@ theorem gjr_reparam_exact {ρ alphaFrac gammaHalfFrac targetVar : ℝ} (hρ : ρ
   · ring
   · field_simp [hden]
 
+/-- Nonnegativity of Python's `GarchNode` reparameterization (`stochastic.py:679-693`) under
+its sampled ranges (`0 < ρ < 1`, `0 ≤ alphaFrac ≤ 0.25`, `0 ≤ gammaHalfFrac ≤ 0.15`, `targetVar > 0`). -/
+theorem gjr_reparam_nonneg {ρ alphaFrac gammaHalfFrac targetVar : ℝ}
+    (hρ0 : 0 < ρ) (hρ1 : ρ < 1)
+    (ha0 : 0 ≤ alphaFrac) (ha1 : alphaFrac ≤ 1 / 4)
+    (hg0 : 0 ≤ gammaHalfFrac) (hg1 : gammaHalfFrac ≤ 3 / 20)
+    (hv : 0 < targetVar) :
+    let α := ρ * alphaFrac
+    let γ := 2 * ρ * gammaHalfFrac
+    let β := ρ - α - (1 / 2) * γ
+    let ω := targetVar * (1 - ρ)
+    0 ≤ α ∧ 0 ≤ γ ∧ (3 / 5) * ρ ≤ β ∧ 0 < ω := by
+  dsimp only
+  refine ⟨by positivity, by positivity, by nlinarith, mul_pos hv (by linarith)⟩
+
 /-! ## 4. ARFIMA Fractional Weights (Elementary Telescoping), Finite-Horizon Norm & AR(2) IR -/
 
 /-- Recursive ARFIMA fractional-differencing MA(∞) weights:
 `ψ 0 = 1`, `ψ (n + 1) = ψ n * (n + d) / (n + 1)` (matching `Γ(n + d) / (Γ(d) Γ(n + 1))`
-in `stochastic.py:338-341`). -/
+in `stochastic.py:342-345`, proved in `arfimaWeight_eq_gamma`). -/
 noncomputable def arfimaWeight (d : ℝ) : ℕ → ℝ
   | 0 => 1
   | n + 1 => arfimaWeight d n * (n + d) / (n + 1)
+
+/-- Exact correspondence between recursive `arfimaWeight` and Python's Gamma-ratio formula
+`exp(lgamma(n + d) - lgamma(d) - lgamma(n + 1))` (`stochastic.py:342-345`) for `d > 0`. -/
+theorem arfimaWeight_eq_gamma {d : ℝ} (hd : 0 < d) :
+    ∀ n : ℕ, arfimaWeight d n = Real.Gamma (n + d) / (Real.Gamma d * Real.Gamma (n + 1))
+  | 0 => by
+      have hGd : Real.Gamma d ≠ 0 := ne_of_gt (Real.Gamma_pos_of_pos hd)
+      simp [arfimaWeight, Real.Gamma_one, hGd]
+  | n + 1 => by
+      have hnd : (n : ℝ) + d ≠ 0 := by positivity
+      have hn1 : (n : ℝ) + 1 ≠ 0 := by positivity
+      have hGd : Real.Gamma d ≠ 0 := ne_of_gt (Real.Gamma_pos_of_pos hd)
+      have hGn1 : Real.Gamma ((n : ℝ) + 1) ≠ 0 := ne_of_gt (Real.Gamma_pos_of_pos (by positivity))
+      rw [arfimaWeight, arfimaWeight_eq_gamma hd n]
+      have h1 : ((n + 1 : ℕ) : ℝ) + d = ((n : ℝ) + d) + 1 := by push_cast; ring
+      have h2 : ((n + 1 : ℕ) : ℝ) + 1 = ((n : ℝ) + 1) + 1 := by push_cast; ring
+      rw [h1, h2, Real.Gamma_add_one hnd, Real.Gamma_add_one hn1]
+      field_simp [hGd, hGn1, hn1]
 
 theorem arfimaWeight_pos {d : ℝ} (hd : 0 < d) : ∀ n, 0 < arfimaWeight d n
   | 0 => by simp [arfimaWeight]
@@ -396,8 +440,9 @@ theorem arfimaWeight_telescope (d : ℝ) (n : ℕ) :
   ring
 
 /-- For `0 < d < 1 / 2`, the squared ARFIMA weights are summable (finite asymptotic variance),
-proved purely from `arfimaWeight_telescope`. -/
-theorem arfimaWeight_sq_summable {d : ℝ} (hd0 : 0 < d) (hd1 : d < 1 / 2) :
+proved purely from `arfimaWeight_telescope`. (`0 < d` matches `FFTArmaNode`'s `(0, 1)` domain;
+algebraically only `d < 1 / 2` is used.) -/
+theorem arfimaWeight_sq_summable {d : ℝ} (_hd0 : 0 < d) (hd1 : d < 1 / 2) :
     Summable (fun n => arfimaWeight d n ^ 2) := by
   set c : ℝ := (1 - 2 * d) / 2
   have hc : 0 < c := by dsimp [c]; linarith
@@ -427,30 +472,25 @@ theorem arfimaWeight_sq_summable {d : ℝ} (hd0 : 0 < d) (hd1 : d < 1 / 2) :
       ∑ k ∈ range m, c * arfimaWeight d (N + k) ^ 2 ≤
         (N : ℝ) * arfimaWeight d N ^ 2 := by
     intro m
-    induction m with
-    | zero =>
-        simp only [range_zero, sum_empty]
-        positivity
-    | succ m ih =>
-        have hpart : ∀ r : ℕ,
-            ∑ k ∈ range r,
-              (((N + k : ℕ) : ℝ) * arfimaWeight d (N + k) ^ 2 -
-               ((N + k + 1 : ℕ) : ℝ) * arfimaWeight d (N + k + 1) ^ 2) =
-            (N : ℝ) * arfimaWeight d N ^ 2 -
-            ((N + r : ℕ) : ℝ) * arfimaWeight d (N + r) ^ 2 := by
-          intro r
-          induction r with
-          | zero => simp
-          | succ r ihr =>
-              rw [Finset.sum_range_succ, ihr]
-              have : N + (r + 1) = N + r + 1 := by omega
-              rw [this]
-              ring
-        have hle := Finset.sum_le_sum fun k (_ : k ∈ range (m + 1)) => hstep k
-        rw [hpart (m + 1)] at hle
-        have hdrop : 0 ≤ ((N + (m + 1) : ℕ) : ℝ) * arfimaWeight d (N + (m + 1)) ^ 2 := by
-          positivity
-        linarith
+    have hpart : ∀ r : ℕ,
+        ∑ k ∈ range r,
+          (((N + k : ℕ) : ℝ) * arfimaWeight d (N + k) ^ 2 -
+           ((N + k + 1 : ℕ) : ℝ) * arfimaWeight d (N + k + 1) ^ 2) =
+        (N : ℝ) * arfimaWeight d N ^ 2 -
+        ((N + r : ℕ) : ℝ) * arfimaWeight d (N + r) ^ 2 := by
+      intro r
+      induction r with
+      | zero => simp
+      | succ r ihr =>
+          rw [Finset.sum_range_succ, ihr]
+          have : N + (r + 1) = N + r + 1 := by omega
+          rw [this]
+          ring
+    have hle := Finset.sum_le_sum fun k (_ : k ∈ range m) => hstep k
+    rw [hpart m] at hle
+    have hdrop : 0 ≤ ((N + m : ℕ) : ℝ) * arfimaWeight d (N + m) ^ 2 := by
+      positivity
+    linarith
   have htail : Summable (fun k => arfimaWeight d (N + k) ^ 2) := by
     refine summable_of_sum_range_le (c := (N : ℝ) * arfimaWeight d N ^ 2 / c)
       (fun k => sq_nonneg _) (fun m => ?_)
@@ -508,9 +548,10 @@ theorem arfimaWeight_sq_not_summable {d : ℝ} (hd : 1 / 2 ≤ d) :
     (summable_nat_add_iff 1).mp hinv_shift
   exact Real.not_summable_natCast_inv hinv
 
-/-- Finite-horizon causal IR variance normalization matching `stochastic.py:362-363`:
-for uncorrelated unit-variance innovations, normalizing by `√(∑_{k < L} h_k²)` gives
-exact marginal variance `(∑_{k ≤ t} h_k²) / (∑_{k < L} h_k²)`, reaching `1` at `t = L - 1`. -/
+/-- Finite-horizon causal IR variance normalization matching `stochastic.py:366-367` (before
+optional integration at lines `369–376`): for uncorrelated unit-variance innovations,
+normalizing by `√(∑_{k < L} h_k²)` gives exact marginal variance `(∑_{k ≤ t} h_k²) / (∑_{k < L} h_k²)`,
+reaching `1` at `t = L - 1` (here `L` corresponds to Python `history_len + seq_len`). -/
 theorem finiteHorizon_causal_var {A : Type*} [CommRing A] [Algebra ℝ A]
     (M : ExpectationModel A) {L : ℕ} (hL : 1 ≤ L) (h : ℕ → ℝ)
     (hE_pos : 0 < ∑ k ∈ range L, h k ^ 2)
@@ -553,8 +594,7 @@ theorem ar2IR_one (r : ℝ) {θ : ℝ} (hθ : Real.sin θ ≠ 0) :
     ar2IR r θ 1 = 2 * r * Real.cos θ := by
   unfold ar2IR
   push_cast
-  have htwo : ((1 : ℝ) + 1) * θ = 2 * θ := by ring
-  rw [show (2 : ℝ) * θ = 2 * θ from rfl, Real.sin_two_mul]
+  rw [Real.sin_two_mul]
   field_simp [hθ]
 
 /-- Exact 2nd-order linear recurrence for `(1 - 2 r cos θ z⁻¹ + r² z⁻²)⁻¹`. -/
@@ -624,7 +664,11 @@ theorem sqNorm_eq_zero_iff {n : ℕ} (x : Fin n → ℝ) : sqNorm x = 0 ↔ x = 
 
 /-- Active-subspace orthogonal mixing preserves exact projected energy `‖Q x‖² = ‖P x‖²`
 whenever `Qᵀ * Q = P` for a symmetric idempotent projector `P` (`P² = P`, `Pᵀ = P`),
-and annihilates the entire inactive subspace `(1 - P) x` (zero inactive-channel leakage). -/
+and annihilates the entire inactive subspace `(1 - P) x` (zero inactive-channel leakage).
+Applies to `LinearFactorCouplingNode(mode="uniform")` (`coupling.py:225-279, 697-701`);
+the default `mode="power_law"`, `dominant`, and `dipole` branches (`coupling.py:708-731`)
+are Frobenius-normalized rather than orthogonal and enforce zero leakage via explicit masks
+(`coupling.py:684, 733-734`). -/
 theorem active_orth_energy_and_no_leak {C : ℕ}
     (Q P : Matrix (Fin C) (Fin C) ℝ)
     (hQtQ : Qᵀ * Q = P) (hPidem : P * P = P) (hPsym : Pᵀ = P) (x : Fin C → ℝ) :
@@ -725,7 +769,8 @@ theorem active_orth_block_zero_leak {C : ℕ} (active : Fin C → Bool)
   exact ⟨he, hout, hindep⟩
 
 /-- For orthonormal factor loadings `Λ` (`Λᵀ * Λ = 1`), the complementary projector
-`P_⊥ = 1 - Λ * Λᵀ` is symmetric and idempotent (matching `coupling.py:2235-2258`). -/
+`P_⊥ = 1 - Λ * Λᵀ` is symmetric and idempotent (matching `CointegrationRootNode` in
+`coupling.py:2235-2281`). -/
 theorem cointegration_orth_proj_spec {C r : ℕ} (Λ : Matrix (Fin C) (Fin r) ℝ)
     (hΛ : Λᵀ * Λ = 1) :
     let Pperp := (1 : Matrix (Fin C) (Fin C) ℝ) - Λ * Λᵀ
@@ -763,10 +808,10 @@ theorem cointegration_annihilates_trend {C r : ℕ} (Λ : Matrix (Fin C) (Fin r)
   rw [dotProduct_add, htrend, hproj, zero_add]
 
 /-- **Cointegrating Space Dimension:** if `Λ : Matrix (Fin C) (Fin r) ℝ` has rank `r < C`,
-then the cointegrating left-nullspace `ker Λᵀ` has dimension `≥ C - r` (in fact `= C - r`). -/
+then the cointegrating left-nullspace `ker Λᵀ` is nontrivial with exact dimension `C - r`. -/
 theorem cointegration_nullspace_finrank {C r : ℕ} (Λ : Matrix (Fin C) (Fin r) ℝ)
-    (hrank : Λ.rank = r) (_hlt : r < C) :
-    C - r ≤ Module.finrank ℝ (LinearMap.ker Λᵀ.mulVecLin) ∧
+    (hrank : Λ.rank = r) (hlt : r < C) :
+    0 < Module.finrank ℝ (LinearMap.ker Λᵀ.mulVecLin) ∧
     Module.finrank ℝ (LinearMap.ker Λᵀ.mulVecLin) = C - r := by
   have hnull := LinearMap.finrank_range_add_finrank_ker Λᵀ.mulVecLin
   have hdom : Module.finrank ℝ (Fin C → ℝ) = C := by
@@ -776,6 +821,6 @@ theorem cointegration_nullspace_finrank {C r : ℕ} (Λ : Matrix (Fin C) (Fin r)
     exact (Matrix.rank_eq_finrank_range_toLin Λᵀ (Pi.basisFun ℝ (Fin r)) (Pi.basisFun ℝ (Fin C))).symm
   rw [hdom, htr, hrank] at hnull
   have heq : Module.finrank ℝ (LinearMap.ker Λᵀ.mulVecLin) = C - r := by omega
-  exact ⟨le_of_eq heq.symm, heq⟩
+  exact ⟨by omega, heq⟩
 
 end Aiono.Stochastic

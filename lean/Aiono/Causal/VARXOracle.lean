@@ -15,13 +15,14 @@ import Mathlib.Tactic.Ring
 
 /-! Multi-step VARX conditional-mean oracle recursion, crop-shift invariance, and
 algebraic `L²` Pythagorean MMSE optimality mirroring
-`aiono/offline/adapters.py::evaluate_varx_oracle_forecast` (lines 520–594).
+`aiono/offline/adapters.py::evaluate_varx_oracle_forecast` (lines 503–602).
 
-Following the algebraic `L²` style of `NestedMMSE`, conditional expectation given
+Following an algebraic inner-product-space projection style, conditional expectation given
 `𝒢 = σ(history, params, shared & future covariates through horizon)` is modeled as an
 idempotent self-adjoint linear projection on a real inner product space (avoiding heavy
 `MeasureTheory.condExp` filtration boilerplate). Model parameters are held fixed in `ℝ`
-(representing a realization conditioned on `𝒢`). -/
+(representing a realization conditioned on `𝒢`); conditional means of lagged past covariates
+(`h_past`) and innovations (`h_noise`) are taken as hypotheses. -/
 
 open Finset Matrix
 open scoped BigOperators RealInnerProductSpace
@@ -32,9 +33,12 @@ namespace Aiono.Causal
 
 /-! ## VARX Parameters, Data, and Exact Forecast Recursion -/
 
-/-- Validated VARX process parameters matching `_parse_varx_process_tensors`
+/-- VARX process parameters matching `_parse_varx_process_tensors`
 (`lag_matrices : [p, N, N]`, `intercept : [N]`, `shared_effects : [N, S]`,
-`future_effects : [F, N, N]`, `past_effects : [H, N, N]`, `exog_persistence : ρ`). -/
+`future_effects : [F, N, N]`, `past_effects : [H, N, N]`, `exog_persistence : ρ`).
+Note: Lean permits `p = 0`, `N = 0`, `horizon = 0`, and arbitrary real `ρ` as algebraic
+generalizations; Python additionally enforces `p ≥ 1`, `N ≥ 1`, `horizon ≥ 1`, and
+`0 ≤ ρ < 1` (`adapters.py:259-262, 294-303, 542-543`). -/
 structure VARXParams (p N S F H : ℕ) where
   lagMatrices : Fin p → Matrix (Fin N) (Fin N) ℝ
   intercept : Fin N → ℝ
@@ -52,7 +56,7 @@ structure VARXData (N S F H : ℕ) where
   future : ℕ → Fin F → Fin N → ℝ
   past : ℕ → Fin H → Fin N → ℝ
 
-/-- Single-step forecast computation matching `adapters.py:582-591`:
+/-- Single-step forecast computation matching `adapters.py:589-597`:
 `intercept + B_shared *ᵥ shared[t] + ∑_{l < p} A_l *ᵥ state[-1 - l] +
  ∑_{j < F} B_fut[j] *ᵥ future[t, j] + ∑_{j < H} B_past[j] *ᵥ pastHat[j]`. -/
 def varxStep {p N S F H : ℕ} (params : VARXParams p N S F H)
@@ -74,7 +78,7 @@ theorem varxInitState_length {N : ℕ} (y : ℕ → Fin N → ℝ) (origin p : �
     (varxInitState y origin p).length = p := by
   simp [varxInitState]
 
-/-- Exact multi-step forecast loop matching `adapters.py:579-594`, decaying `pastHat` by
+/-- Exact multi-step forecast loop matching `adapters.py:585-602`, decaying `pastHat` by
 `params.persistence` *after* each forecast step so step `k` uses `ρ^k * past[origin - 1]`. -/
 def varxLoop {p N S F H : ℕ} (params : VARXParams p N S F H)
     (data : VARXData N S F H) (origin : ℕ) :
@@ -244,9 +248,9 @@ theorem evaluateVarxOracle_spec {p N S F H : ℕ} (params : VARXParams p N S F H
 
 /-! ## Raw Channel Layout & Crop-Shift Invariance -/
 
-/-- Channel index mapping mirroring the validated `recipe["channels"]` layout in
-`_validate_varx_layout` (every target, shared, future, and past slot reads a fixed row of
-`series : Fin C → ℕ → ℝ`). -/
+/-- Channel index mapping mirroring `recipe["channels"]` in `_validate_varx_layout`
+(`adapters.py:306-408`). Note: Lean intentionally omits uniqueness/completeness checks;
+`evaluateVarxOracle_crop_shift_invariant` holds even for non-injective layouts. -/
 structure VARXLayout (C N S F H : ℕ) where
   targetCh : Fin N → Fin C
   sharedCh : Fin S → Fin C
@@ -266,12 +270,12 @@ valid slice passed to `evaluate_varx_oracle_forecast`). -/
 def cropRawSeries {C : ℕ} (series : Fin C → ℕ → ℝ) (c L' : ℕ) : Fin C → ℕ → ℝ :=
   fun ch t => if t < L' then series ch (c + t) else 0
 
-/-- Direct indexed recursion only reads `y`, `shared`, `future` in
-`[origin - p, origin + k]` and `past` at `origin - 1`. -/
+/-- Direct indexed recursion only reads initial history `y` in `[origin - p, origin)`,
+`shared`/`future` in `[origin, origin + k]`, and `past` at `origin - 1`. -/
 theorem varxForecastAt_congr {p N S F H : ℕ} (params : VARXParams p N S F H)
     (d₁ d₂ : VARXData N S F H) {o₁ o₂ : ℕ} (ho₁ : max 1 p ≤ o₁) (ho₂ : max 1 p ≤ o₂)
     (k : ℕ)
-    (hy : ∀ t, t < p + k → d₁.y (o₁ - p + t) = d₂.y (o₂ - p + t))
+    (hy : ∀ t, t < p → d₁.y (o₁ - p + t) = d₂.y (o₂ - p + t))
     (hsh : ∀ s, s ≤ k → d₁.shared (o₁ + s) = d₂.shared (o₂ + s))
     (hfut : ∀ s, s ≤ k → d₁.future (o₁ + s) = d₂.future (o₂ + s))
     (hpast : d₁.past (o₁ - 1) = d₂.past (o₂ - 1)) :
@@ -295,7 +299,6 @@ theorem varxForecastAt_congr {p N S F H : ℕ} (params : VARXParams p N S F H)
       by_cases hlt : l.val < k
       · rw [dite_eq_left hlt, dite_eq_left hlt]
         have hprev := ih (k - 1 - l.val) (by omega)
-          (fun t ht => hy t (by omega))
           (fun s hs => hsh s (by omega))
           (fun s hs => hfut s (by omega))
         rw [hprev]
@@ -656,10 +659,68 @@ theorem varx_condExp_eq_forecastAt {E : Type*} [NormedAddCommGroup E] [InnerProd
 termination_by k
 decreasing_by omega
 
-/-- **End-to-End Multi-Step VARX Oracle MMSE Optimality:** combining the conditional-mean
-recursion with the algebraic `L²` Pythagorean theorem, the deterministic VARX recursion
-achieves the exact global minimum squared error over all `𝒢`-measurable predictors `Ŷ`,
-with equality iff `‖Ŷ_oracle - Ŷ‖ = 0` at every step and target. -/
+/-- Applying any linear evaluation functional `ev : E →ₗ[ℝ] ℝ` (e.g. pointwise evaluation at
+a sample outcome `ω`) commutes identically with `varxForecastAtE`, linking the `E`-valued
+conditional-mean recursion directly to the real scalar recursion `varxForecastAt` (and hence
+`evaluateVarxOracle` via `evaluateVarxOracle_spec`) whenever `ev (interceptE i) = params.intercept i`.
+Post-origin realizations of `yE` and `pastE` are not read. -/
+theorem map_varxForecastAtE {E : Type*} [NormedAddCommGroup E] [InnerProductSpace ℝ E]
+    {p N S F H : ℕ} (ev : E →ₗ[ℝ] ℝ)
+    (params : VARXParams p N S F H) (interceptE : Fin N → E)
+    (yE : ℕ → Fin N → E) (sharedE : ℕ → Fin S → E)
+    (futureE : ℕ → Fin F → Fin N → E) (pastE : ℕ → Fin H → Fin N → E)
+    (h_int : ∀ i, ev (interceptE i) = params.intercept i)
+    (origin k : ℕ) (i : Fin N) :
+    let data : VARXData N S F H :=
+      { y := fun t s => ev (yE t s)
+        shared := fun t s => ev (sharedE t s)
+        future := fun t j s => ev (futureE t j s)
+        past := fun t j s => ev (pastE t j s) }
+    ev (varxForecastAtE params interceptE yE sharedE futureE pastE origin k i) =
+      varxForecastAt params data origin k i := by
+  intro data
+  induction k using Nat.strong_induction_on generalizing i with
+  | _ k ih =>
+    conv_lhs => rw [varxForecastAtE]
+    conv_rhs => rw [varxForecastAt]
+    have hmv : ∀ {m : ℕ} (M : Matrix (Fin N) (Fin m) ℝ) (v : Fin m → E) (s : Fin N),
+        ev (matVecE M v s) = (M *ᵥ fun j => ev (v j)) s := by
+      intro m M v s
+      simp [matVecE, Matrix.mulVec, dotProduct, map_sum, map_smul, smul_eq_mul]
+    simp only [map_add, map_sum, h_int i, hmv]
+    have hlag :
+        ∑ l : Fin p,
+          (params.lagMatrices l *ᵥ fun j =>
+            ev ((if h : l.val < k then
+              varxForecastAtE params interceptE yE sharedE futureE pastE origin (k - 1 - l.val)
+            else yE (origin + k - 1 - l.val)) j)) i =
+        ∑ l : Fin p,
+          (params.lagMatrices l *ᵥ
+            (if h : l.val < k then varxForecastAt params data origin (k - 1 - l.val)
+             else data.y (origin + k - 1 - l.val))) i := by
+      refine Finset.sum_congr rfl fun l _ => ?_
+      by_cases hlt : l.val < k
+      · rw [dite_eq_left hlt, dite_eq_left hlt]
+        congr 2; funext j
+        exact ih (k - 1 - l.val) (by omega) j
+      · rw [dite_eq_right hlt, dite_eq_right hlt]
+    have hpast :
+        ∑ j : Fin H,
+          (params.pastEffects j *ᵥ fun s =>
+            ev ((params.persistence ^ k • pastE (origin - 1) j) s)) i =
+        ∑ j : Fin H,
+          (params.pastEffects j *ᵥ (params.persistence ^ k • data.past (origin - 1) j)) i := by
+      refine Finset.sum_congr rfl fun j _ => ?_
+      congr 2; funext s
+      simp [data, map_smul, smul_eq_mul]
+    rw [hlag, hpast]
+
+/-- **Multi-Step VARX Oracle MMSE Optimality (Algebraic `L²`):** combining the conditional-mean
+recursion with the algebraic `L²` Pythagorean theorem, `varxForecastAtE` achieves the exact
+global minimum squared error over all `𝒢`-measurable predictors `Ŷ`, with equality iff
+`‖Ŷ_oracle - Ŷ‖ = 0` at every step and target. Under `map_varxForecastAtE` and
+`evaluateVarxOracle_spec`, any linear evaluation map preserving `intercept` reproduces
+`evaluateVarxOracle` on the evaluated data. -/
 theorem varx_oracle_mmse_optimal {E : Type*} [NormedAddCommGroup E] [InnerProductSpace ℝ E]
     {p N S F H : ℕ} (op : CondExpOp E) (dgp : VARXDGP E p N S F H)
     (h_int : ∀ i, op.proj (dgp.interceptE i) = dgp.interceptE i)
