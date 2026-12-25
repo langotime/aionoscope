@@ -275,8 +275,10 @@ private theorem marchLeap_iff_isLeapYear (era : ℤ) {yoe : ℤ} (hy0 : 0 ≤ yo
 /-! ## Exact Gregorian Bijection (All `z : ℤ` and All Valid Civil Dates) -/
 
 /-- Exact left inverse: `daysFromCivil (civilFromDays z) = z` for ALL `z : ℤ` (incl. negative pre-1970).
-Note: proved over unbounded `ℤ`; Python uses `int64` tensors which can wrap on extreme out-of-range
-years outside `~[-2.5e11, 2.5e11]` before `days_seconds_to_timestamps_ns` runs. -/
+Note: proved over unbounded `ℤ`; `sample_calendar_timeline` and `CalendarProfileNode.__init__`
+validate `start_year_range` in arbitrary-precision Python ints against `[1677, 2262]`, while
+direct `days_from_civil`/`civil_from_days` callers use unchecked `int64` tensors (exact without
+wrap for `|year| ≤ 1e15` and `|days| ≤ 2^62`). -/
 theorem daysFromCivil_civilFromDays (daysSinceEpoch : ℤ) :
     let (y, m, d) := civilFromDays daysSinceEpoch
     daysFromCivil y m d = daysSinceEpoch := by

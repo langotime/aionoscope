@@ -194,6 +194,7 @@ def _random_orthogonal_batch(
     rng: torch.Generator,
     device: torch.device,
     row_mask: torch.Tensor | None = None,
+    dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
     """Draw Haar/Stiefel orthonormal matrices ``[B, rows, cols]`` via FP64 right-looking MGS.
 
@@ -223,7 +224,7 @@ def _random_orthogonal_batch(
                 rem = work[:, :, col_idx + 1 :]  # [B, R, K - col_idx - 1]
                 proj = torch.einsum("br,brk->bk", q_col, rem)  # [B, K - col_idx - 1]
                 work[:, :, col_idx + 1 :] = rem - q_col[:, :, None] * proj[:, None, :]
-        return torch.stack(basis, dim=-1).to(dtype=torch.float32)  # [B, R, K]
+        return torch.stack(basis, dim=-1).to(dtype=dtype)  # [B, R, K]
 
 
 def _random_active_orthogonal_square(
@@ -233,6 +234,7 @@ def _random_active_orthogonal_square(
     *,
     rng: torch.Generator,
     device: torch.device,
+    dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
     """Draw Haar-orthogonal matrices ``[B, C, C]`` restricted to active indices per row.
 
@@ -267,7 +269,7 @@ def _random_active_orthogonal_square(
                 rem = work[:, :, col_idx + 1 :]
                 proj = torch.einsum("br,brk->bk", q_col, rem)
                 work[:, :, col_idx + 1 :] = rem - q_col[:, :, None] * proj[:, None, :]
-        q_compact = torch.stack(basis, dim=-1).to(dtype=torch.float32)  # [B, C, C]
+        q_compact = torch.stack(basis, dim=-1).to(dtype=dtype)  # [B, C, C]
 
         row_scatter_idx = active_order[:, :, None].expand(batch_size, channels, channels)
         q_rows = torch.zeros_like(q_compact)
@@ -594,6 +596,10 @@ class LinearFactorCouplingNode(ProcessNode):
         )
         batch_size, channels, total_len = signal.shape
         device = signal.device
+        if signal.is_complex():
+            raise ValueError(
+                f"{self.node_name} expects a real-valued signal tensor, got dtype {signal.dtype}."
+            )
         if channels == 1:
             state.data[self.out_key] = (
                 signal if signal.is_floating_point() else signal.to(dtype=torch.float32)
@@ -602,6 +608,16 @@ class LinearFactorCouplingNode(ProcessNode):
                 state.data[self.contract_key] = contract
             _propagate_signal_lineage(state.meta, in_key=self.in_key, out_key=self.out_key)
             return state
+
+        out_dtype = signal.dtype if signal.is_floating_point() else torch.float32
+        # bfloat16 shares float32's exponent range, so use float64 intermediates to avoid inf - inf -> NaN.
+        work_dtype = (
+            torch.float64
+            if out_dtype == torch.bfloat16
+            else torch.promote_types(torch.float32, out_dtype)
+        )
+        sig_out = signal if signal.is_floating_point() else signal.to(dtype=out_dtype)
+        sig_work = signal.to(dtype=work_dtype)  # [B, C, H + L]
 
         valid_src = (
             contract.channel_mask
@@ -613,11 +629,11 @@ class LinearFactorCouplingNode(ProcessNode):
         safe_signal = (
             torch.where(
                 contract.obs_mask & valid_src[:, :, None],
-                signal,
-                torch.zeros_like(signal),
+                sig_work,
+                torch.zeros_like(sig_work),
             )
             if contract is not None
-            else signal
+            else sig_work
         )  # [B, C, H + L]
 
         dipole_col_norms: torch.Tensor | None = None
@@ -630,12 +646,20 @@ class LinearFactorCouplingNode(ProcessNode):
             slot_active = torch.arange(rank, device=device, dtype=torch.int64)[None, :] < eff_rank[:, None]  # [B, r]
             # Orthonormal basis over valid channels only so padded rows never resurrect.
             basis = _random_orthogonal_batch(
-                batch_size, channels, rank, rng=rng, device=device, row_mask=valid_src
+                batch_size,
+                channels,
+                rank,
+                rng=rng,
+                device=device,
+                row_mask=valid_src,
+                dtype=work_dtype,
             )  # [B, C, r]
             basis = torch.where(slot_active[:, None, :], basis, torch.zeros_like(basis))
             dipole_src = torch.einsum("bcr,bct->brt", basis, safe_signal)  # [B, r, H + L]
             # Sensor lead vectors on unit sphere, masked to active rank and valid rows BEFORE normalization.
-            leads_raw = torch.randn((batch_size, channels, rank), generator=rng, device=device)  # [B, C, r]
+            leads_raw = torch.randn(
+                (batch_size, channels, rank), generator=rng, device=device, dtype=torch.float32
+            ).to(dtype=work_dtype)  # [B, C, r]
             leads_raw = torch.where(
                 valid_src[:, :, None] & slot_active[:, None, :],
                 leads_raw,
@@ -650,11 +674,21 @@ class LinearFactorCouplingNode(ProcessNode):
             # Smooth causal dipole orientation modulation (strictly RNG-driven).
             num_angles = max(1, rank - 1)
             angle_noise = (
-                torch.randn((batch_size, num_angles, total_len), generator=rng, device=device)
+                torch.randn(
+                    (batch_size, num_angles, total_len),
+                    generator=rng,
+                    device=device,
+                    dtype=torch.float32,
+                ).to(dtype=work_dtype)
                 * self.dipole_step_std
             )  # [B, r - 1, H + L]
             angle = blelloch_affine_scan(
-                torch.full((batch_size, num_angles, total_len), self.dipole_phi, device=device),
+                torch.full(
+                    (batch_size, num_angles, total_len),
+                    self.dipole_phi,
+                    device=device,
+                    dtype=work_dtype,
+                ),
                 angle_noise,
             )  # [B, r - 1, H + L]
             if rank >= 2:
@@ -690,12 +724,12 @@ class LinearFactorCouplingNode(ProcessNode):
             dipole_col_norms = leads.norm(dim=1)  # [B, r] (column norms, NOT singular values)
         else:
             active_rank = (torch.cumsum(valid_src.to(dtype=torch.int64), dim=1) - 1).clamp(min=0)
-            safe_rank = active_rank.to(dtype=torch.float32)  # [B, C]
+            safe_rank = active_rank.to(dtype=work_dtype)  # [B, C]
             if self.mode == "uniform":
                 mixing = _random_active_orthogonal_square(
-                    batch_size, channels, valid_src, rng=rng, device=device
+                    batch_size, channels, valid_src, rng=rng, device=device, dtype=work_dtype
                 )  # [B, C, C]
-                scaled_sv = valid_src.to(dtype=torch.float32)  # [B, C]
+                scaled_sv = valid_src.to(dtype=work_dtype)  # [B, C]
             else:
                 uv = _random_active_orthogonal_square(
                     2 * batch_size,
@@ -703,6 +737,7 @@ class LinearFactorCouplingNode(ProcessNode):
                     valid_src.repeat(2, 1),
                     rng=rng,
                     device=device,
+                    dtype=work_dtype,
                 )  # [2B, C, C]
                 u_mat, v_mat = uv[:batch_size], uv[batch_size:]  # [B, C, C]
                 if self.mode == "dominant":
@@ -713,8 +748,12 @@ class LinearFactorCouplingNode(ProcessNode):
                     )  # [B, C]
                 else:
                     alpha = sample_uniform_range(
-                        self.power_law_alpha_range, (batch_size, 1), rng=rng, device=device
-                    )  # [B, 1]
+                        self.power_law_alpha_range,
+                        (batch_size, 1),
+                        rng=rng,
+                        device=device,
+                        dtype=torch.float32,
+                    ).to(dtype=work_dtype)  # [B, 1]
                     raw_sv = torch.where(
                         valid_src,
                         (safe_rank + 1.0).pow(-alpha),
@@ -722,7 +761,7 @@ class LinearFactorCouplingNode(ProcessNode):
                     )  # [B, C]
                 # Normalize Frobenius norm analytically to sqrt(V_b) per row.
                 frob_norm = raw_sv.square().sum(dim=-1, keepdim=True).sqrt().clamp(min=1e-6)  # [B, 1]
-                target_norm = active_count.clamp(min=1).to(dtype=torch.float32).sqrt()[:, None]  # [B, 1]
+                target_norm = active_count.clamp(min=1).to(dtype=work_dtype).sqrt()[:, None]  # [B, 1]
                 scaled_sv = torch.where(
                     valid_src,
                     raw_sv * (target_norm / frob_norm),
@@ -736,7 +775,12 @@ class LinearFactorCouplingNode(ProcessNode):
             active_weights = mixing != 0.0  # [B, C, C]
 
         # Pass V_b <= 1 rows through bit-unchanged (signal and contract).
-        out = torch.where(coupled_row[:, None, None], out_mixed, signal)  # [B, C, H + L]
+        if out_dtype in (torch.float16, torch.bfloat16):
+            fmax = float(torch.finfo(out_dtype).max)
+            out_cast = out_mixed.clamp(min=-fmax, max=fmax).to(dtype=out_dtype)
+        else:
+            out_cast = out_mixed.to(dtype=out_dtype)
+        out = torch.where(coupled_row[:, None, None], out_cast, sig_out)  # [B, C, H + L]
         state.data[self.out_key] = out
         if contract is not None and self.contract_key is not None:
             mixed_contract = _propagate_contract_linear_mix(contract, active_weights)

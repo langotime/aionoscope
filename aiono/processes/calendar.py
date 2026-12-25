@@ -50,9 +50,11 @@ ALL_COVARIATE_ROLES: tuple[str, ...] = (
 _SECONDS_PER_DAY: int = 86_400
 _NS_PER_SECOND: int = 1_000_000_000
 _NS_PER_DAY: int = _SECONDS_PER_DAY * _NS_PER_SECOND
-# Safe int64-nanosecond day bounds (~1677-09-23 .. ~2262-04-09) leaving margin for seconds_of_day.
+# Safe int64-nanosecond day bounds (1677-09-23 .. 2262-04-10) leaving margin for seconds_of_day.
 _SAFE_NS_MIN_DAYS: int = -106_750
 _SAFE_NS_MAX_DAYS: int = 106_750
+_SAFE_NS_MIN_YEAR: int = 1677
+_SAFE_NS_MAX_YEAR: int = 2262
 
 _MONTH_LENGTHS_COMMON: tuple[int, ...] = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
 
@@ -61,12 +63,26 @@ def _floor_div(num: torch.Tensor, den: int) -> torch.Tensor:
     return torch.div(num, den, rounding_mode="floor")
 
 
+def _days_from_civil_int(year: int, month: int, day: int) -> int:
+    """Arbitrary-precision Python Gregorian civil-date conversion (zero ``int64`` wrap)."""
+    y_adj = year - (1 if month <= 2 else 0)
+    era = y_adj // 400
+    yoe = y_adj - era * 400
+    m_adj = month + (-3 if month > 2 else 9)
+    doy = (153 * m_adj + 2) // 5 + day - 1
+    doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
+    return era * 146_097 + doe - 719_468
+
+
 def days_from_civil(
     year: torch.Tensor,
     month: torch.Tensor,
     day: torch.Tensor,
 ) -> torch.Tensor:
-    """Convert Gregorian civil dates ``(year, month[1..12], day[1..31])`` to ``int64`` days since 1970-01-01."""
+    """Convert Gregorian civil dates ``(year, month[1..12], day[1..31])`` to ``int64`` days since 1970-01-01.
+
+    Performs unchecked ``int64`` arithmetic (exact without wrap for ``|year| <= 1e15``).
+    """
     y = year.to(dtype=torch.int64)
     m = month.to(dtype=torch.int64)
     d = day.to(dtype=torch.int64)
@@ -80,7 +96,10 @@ def days_from_civil(
 
 
 def civil_from_days(days_since_epoch: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Convert ``int64`` days since 1970-01-01 to Gregorian ``(year, month[1..12], day[1..31])``."""
+    """Convert ``int64`` days since 1970-01-01 to Gregorian ``(year, month[1..12], day[1..31])``.
+
+    Performs unchecked ``int64`` arithmetic (exact without wrap for ``|days_since_epoch| <= 2**62``).
+    """
     z = days_since_epoch.to(dtype=torch.int64) + 719_468
     era = _floor_div(z, 146_097)
     doe = z - era * 146_097
@@ -229,7 +248,7 @@ def days_seconds_to_timestamps_ns(
             if flag_list[0]:
                 raise ValueError(
                     "Calendar timeline days_since_epoch exceeds safe int64 nanosecond bounds "
-                    f"[{_SAFE_NS_MIN_DAYS}, {_SAFE_NS_MAX_DAYS}] (~1678..2261)."
+                    f"[{_SAFE_NS_MIN_DAYS}, {_SAFE_NS_MAX_DAYS}] (1677-09-23..2262-04-10)."
                 )
             if flag_list[1]:
                 raise ValueError(
@@ -259,6 +278,32 @@ def calendar_channel_names(freq: str) -> tuple[str, ...]:
     return ("quarter", "business_days")
 
 
+def _validate_start_year_range(start_year_range: tuple[int, int]) -> tuple[int, int]:
+    """Validate ``start_year_range`` in arbitrary-precision Python ints against ``[1677, 2262]``.
+
+    Boundary years ``1677`` and ``2262`` are only partially usable (safe
+    ``int64``-ns span is ``1677-09-23..2262-04-10``; full years are
+    ``1678..2261``), and sampled timestamps are still checked strictly by
+    ``days_seconds_to_timestamps_ns``.
+    """
+    if (
+        len(start_year_range) != 2
+        or any(isinstance(v, bool) or not isinstance(v, int) for v in start_year_range)
+        or start_year_range[1] < start_year_range[0]
+    ):
+        raise ValueError(
+            f"start_year_range must be a pair of ints (low <= high), got {start_year_range!r}."
+        )
+    y_lo, y_hi = start_year_range
+    if y_lo < _SAFE_NS_MIN_YEAR or y_hi > _SAFE_NS_MAX_YEAR:
+        raise ValueError(
+            f"Calendar timeline start_year_range ({y_lo}, {y_hi}) exceeds safe int64 "
+            f"nanosecond year bounds [{_SAFE_NS_MIN_YEAR}, {_SAFE_NS_MAX_YEAR}] "
+            "(1677-09-23..2262-04-10)."
+        )
+    return y_lo, y_hi
+
+
 def sample_calendar_timeline(
     batch_size: int,
     *,
@@ -278,31 +323,9 @@ def sample_calendar_timeline(
     """
     validate_calendar_freq(freq)
     total_len = validate_tier1_dims(seq_len=seq_len, history_len=history_len, channels=1)
-    if (
-        len(start_year_range) != 2
-        or any(isinstance(v, bool) or not isinstance(v, int) for v in start_year_range)
-        or start_year_range[1] < start_year_range[0]
-    ):
-        raise ValueError(
-            f"start_year_range must be a pair of ints (low <= high), got {start_year_range!r}."
-        )
-    y_lo, y_hi = start_year_range
-    start_y_min = int(
-        days_from_civil(
-            torch.tensor(y_lo, dtype=torch.int64),
-            torch.tensor(1, dtype=torch.int64),
-            torch.tensor(1, dtype=torch.int64),
-        ).item()
-    )
-    start_y_max = int(
-        days_from_civil(
-            torch.tensor(y_hi, dtype=torch.int64),
-            torch.tensor(12, dtype=torch.int64),
-            torch.tensor(31, dtype=torch.int64),
-        ).item()
-    )
-    if start_y_max < start_y_min:
-        raise ValueError(f"Empty start_year_range {start_year_range!r}.")
+    y_lo, y_hi = _validate_start_year_range(start_year_range)
+    start_y_min = _days_from_civil_int(y_lo, 1, 1)
+    start_y_max = _days_from_civil_int(y_hi, 12, 31)
 
     t_offset = torch.arange(total_len, device=device, dtype=torch.int64) - history_len  # [T]
     freq_id = torch.full(
@@ -515,14 +538,7 @@ class CalendarProfileNode(ProcessNode):
             seq_len=seq_len, history_len=history_len, channels=channels
         )
         validate_calendar_freq(freq)
-        if (
-            len(start_year_range) != 2
-            or any(isinstance(v, bool) or not isinstance(v, int) for v in start_year_range)
-            or start_year_range[1] < start_year_range[0]
-        ):
-            raise ValueError(
-                f"start_year_range must be a pair of ints (low <= high), got {start_year_range!r}."
-            )
+        y_lo, y_hi = _validate_start_year_range(start_year_range)
         phi_lo, phi_hi = validate_range(ar_phi_range, name="ar_phi_range", positive=False)
         if not (-1.0 < phi_lo <= phi_hi < 1.0):
             raise ValueError(f"ar_phi_range must lie strictly inside (-1, 1), got {ar_phi_range!r}.")
@@ -533,7 +549,7 @@ class CalendarProfileNode(ProcessNode):
         self.history_len = history_len
         self.channels = channels
         self.freq = freq
-        self.start_year_range = start_year_range
+        self.start_year_range = (y_lo, y_hi)
         self.emit_calendar_covariates = bool(emit_calendar_covariates)
         self.pad_to_max_channels = bool(pad_to_max_channels)
         self.ar_phi_range = (phi_lo, phi_hi)

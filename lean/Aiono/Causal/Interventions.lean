@@ -844,7 +844,7 @@ noncomputable def windowStd (start stop : ℕ) (x : ℕ → ℝ) : ℝ :=
     Real.sqrt var
 
 /-- Simplified single-layer linear `CausalLaggedSCMNode` update matching Python's exact
-variance-stabilization guards (`coupling.py:2021-2028`): `parentBeta = √(1 - selfW²)`,
+variance-stabilization guards (`coupling.py:2065-2072`): `parentBeta = √(1 - selfW²)`,
 `inStd > 1e-4`, `rawStd > 1e-4`, count `≥ 2`, and `scale ∈ [0.25, 4.0]` (fallback `1.0`).
 Note: nonlinear/gated mechanisms, multi-parent sums, availability masks, latent drives,
 and multi-layer depth induction are outside this single-layer model. -/

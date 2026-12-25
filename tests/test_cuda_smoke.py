@@ -1503,3 +1503,129 @@ def test_cuda_clamped_affine_scan_parity_and_autocast() -> None:
         )
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device not available")
+def test_cuda_linear_factor_coupling_dtypes_and_single_active() -> None:
+    device = torch.device("cuda", torch.cuda.current_device())
+    mask = torch.tensor(
+        [
+            [True, True, False],   # active_count == 2
+            [True, False, False],  # active_count == 1 (binary + known_future)
+            [True, False, False],  # active_count == 1 (categorical + known_future)
+            [False, False, False], # active_count == 0
+        ],
+        dtype=torch.bool,
+        device=device,
+    )
+    target_mask = torch.tensor(
+        [
+            [True, True, False],
+            [False, False, False],
+            [False, False, False],
+            [False, False, False],
+        ],
+        dtype=torch.bool,
+        device=device,
+    )
+    obs = torch.ones((4, 3, 24), dtype=torch.bool, device=device)
+    obs[1, 1, :] = False
+    is_bin = torch.tensor(
+        [[False, False, False], [True, False, False], [False, False, False], [False, False, False]],
+        device=device,
+    )
+    is_cat = torch.tensor(
+        [[False, False, False], [False, False, False], [True, False, False], [False, False, False]],
+        device=device,
+    )
+    known_fut = torch.tensor(
+        [[False, False, False], [True, False, False], [True, False, False], [False, False, False]],
+        device=device,
+    )
+    dtypes = (
+        (torch.float64, torch.float32, torch.bfloat16, torch.float16)
+        if torch.cuda.is_bf16_supported()
+        else (torch.float64, torch.float32, torch.float16)
+    )
+    for dtype in dtypes:
+        sig = torch.randn(
+            (4, 3, 24),
+            device=device,
+            generator=torch.Generator(device=device).manual_seed(17),
+            dtype=dtype,
+        )
+        sig[1, 1, 0] = float("nan")
+        contract = ChannelContract.default_univariate(4, 3, 24, device).replace(
+            channel_mask=mask.clone(),
+            target_mask=target_mask.clone(),
+            obs_mask=obs.clone(),
+            is_binary=is_bin.clone(),
+            is_categorical=is_cat.clone(),
+            known_future_mask=known_fut.clone(),
+        )
+        for mode in ("uniform", "dominant", "power_law", "dipole"):
+            out_state = LinearFactorCouplingNode(mode=mode, dipole_rank=3)(
+                ProcessState(
+                    batch_size=4,
+                    device=device,
+                    data={"latent": sig.clone(), "channel_contract": contract},
+                    y={},
+                    meta={},
+                ),
+                rng=torch.Generator(device=device).manual_seed(29),
+            )
+            out = out_state.data["latent"]
+            assert out.dtype == dtype and out.device == device
+            assert torch.isfinite(out[0]).all()
+            assert torch.equal(out[0, 2, :], torch.zeros_like(out[0, 2, :]))
+            torch.testing.assert_close(out[1:], sig[1:], rtol=0.0, atol=0.0, equal_nan=True)
+            out_c = out_state.data["channel_contract"]
+            out_c.validate_for_signal(out, name=f"CUDA LinearFactorCouplingNode[{mode},{dtype}]")
+            assert torch.equal(out_c.is_binary[1:], contract.is_binary[1:])
+            assert torch.equal(out_c.is_categorical[1:], contract.is_categorical[1:])
+            assert torch.equal(out_c.known_future_mask[1:], contract.known_future_mask[1:])
+            if dtype == torch.float64 and mode == "uniform":
+                torch.testing.assert_close(
+                    out[0, :2, :].square().sum(),
+                    sig[0, :2, :].square().sum(),
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+
+    # float16 and bfloat16 overflow safety on CUDA (no inf/NaN).
+    fp16_max = float(torch.finfo(torch.float16).max)
+    big_fp16 = torch.full((2, 3, 8), fp16_max, dtype=torch.float16, device=device)
+    big_out = LinearFactorCouplingNode(mode="uniform")(
+        ProcessState(batch_size=2, device=device, data={"latent": big_fp16}, y={}, meta={}),
+        rng=torch.Generator(device=device).manual_seed(53),
+    ).data["latent"]
+    assert big_out.dtype == torch.float16 and big_out.device == device and torch.isfinite(big_out).all()
+    assert float(big_out.abs().max().item()) == fp16_max
+
+    if torch.cuda.is_bf16_supported():
+        big_bf16 = torch.full((1, 3, 8), 2.5e38, dtype=torch.bfloat16, device=device)
+        big_bf16_out = LinearFactorCouplingNode(mode="dipole")(
+            ProcessState(batch_size=1, device=device, data={"latent": big_bf16}, y={}, meta={}),
+            rng=torch.Generator(device=device).manual_seed(0),
+        ).data["latent"]
+        assert (
+            big_bf16_out.dtype == torch.bfloat16
+            and big_bf16_out.device == device
+            and torch.isfinite(big_bf16_out).all()
+        )
+
+    # Integer input promotes to float32, and complex inputs fail fast on C=1 and C=3.
+    int_sig = torch.randint(-3, 4, (2, 3, 12), device=device, dtype=torch.int64)
+    int_out = LinearFactorCouplingNode(mode="uniform")(
+        ProcessState(batch_size=2, device=device, data={"latent": int_sig}, y={}, meta={}),
+        rng=torch.Generator(device=device).manual_seed(41),
+    ).data["latent"]
+    assert int_out.dtype == torch.float32 and int_out.device == device and torch.isfinite(int_out).all()
+    for ch in (1, 3):
+        for c_dtype in (torch.complex64, torch.complex128):
+            c_sig = torch.full((2, ch, 8), 1j, device=device, dtype=c_dtype)
+            with pytest.raises(ValueError, match="real-valued"):
+                LinearFactorCouplingNode(mode="uniform")(
+                    ProcessState(batch_size=2, device=device, data={"latent": c_sig}, y={}, meta={}),
+                    rng=torch.Generator(device=device).manual_seed(43),
+                )
+
+

@@ -990,6 +990,19 @@ def test_varx_oracle_exact_parity_crops_and_invariance(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="origin"):
         evaluate_varx_oracle_forecast(r_empty, s_empty, origin=10, horizon=3)
 
+    # 3b. Reject complex (even zero-imag) and bool tensors cleanly before float64 conversion; accept int64.
+    for bad_series in (
+        s_empty.to(dtype=torch.complex64),
+        s_empty.to(dtype=torch.complex128) + 1j * torch.ones_like(s_empty),
+        torch.ones_like(s_empty, dtype=torch.bool),
+    ):
+        with pytest.raises(ValueError, match="real numeric"):
+            evaluate_varx_oracle_forecast(r_empty, bad_series, origin=2, horizon=3)
+    fc_int = evaluate_varx_oracle_forecast(
+        r_empty, s_empty.round().to(dtype=torch.int64), origin=2, horizon=3
+    )
+    assert fc_int.dtype == torch.float64 and fc_int.shape == (3, 2) and torch.isfinite(fc_int).all()
+
     # 4. float32 shard round-trip + crop_offset > 0 equivalence via ShardBankReader.
     entries = [{"row_id": i, "recipe": recipe} for i in range(4)]
     batch_f32 = torch.stack([series64.float()] * 4, dim=0)

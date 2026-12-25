@@ -8,7 +8,12 @@ homoscedastic diagonal-nugget split eliminating roundoff negative eigenvalues,
 and adaptive power-of-two circulant embedding (Wood & Chan 1994; Dietrich &
 Newsam 1997). Falls back to exact dense ``float64`` Cholesky factorization on
 the complete original covariance matrix whenever negative circulant spectral
-mass exceeds ``clip_tol`` or a Fourier product exceeds ``_MAX_FOURIER_MODES``.
+mass exceeds ``clip_tol``, a periodic expansion overflows the harmonic/drop
+budget (falling back to dense Cholesky when ``cholesky_fallback=True``), or a
+Fourier basis exceeds ``_MAX_FOURIER_MODES`` (256 when multiplied with smooth
+stationary terms in product mode) or ``_MAX_PURE_FOURIER_MODES`` (1024 for
+periodic terms in sum mode and pure periodic / ``linear^m * periodic`` products
+without smooth stationary terms).
 
 Per-trajectory kernel specifications and solver diagnostics are sealed inside
 ``meta/kernel_expressions.json`` and ``meta/clipped_spectral_mass.bin``.
@@ -149,7 +154,9 @@ def _jacobi_anger_weights(
     Uses the exact identity ``exp(-2 sin^2(pi*tau/p) / l^2) = exp(-z) * exp(z cos(2*pi*tau/p))``
     with ``z = 1 / l^2`` and Miller's backward recurrence for scaled modified Bessel
     functions ``exp(-z) * I_k(z)``, normalized by ``I_0(z) + 2 sum_{k>=1} I_k(z) = exp(z)``.
-    Returns ``None`` if more than ``max_order`` harmonics are required to reach ``tail_tol``.
+    Returns ``None`` if the required backward-recurrence horizon ``top`` exceeds
+    ``max_order * 4 + 96``, normalization is non-finite/non-positive, or more
+    than ``max_order`` harmonics are required to reach ``tail_tol``.
     """
     if lengthscale <= 0.0:
         raise ValueError(f"periodic lengthscale must be > 0, got {lengthscale}.")
@@ -202,7 +209,9 @@ def _periodic_product_cosine_terms(
 
     Returns ``[(alpha_r, omega_r), ...]`` with ``alpha_r > 0`` and ``omega_r >= 0``
     so ``prod k_per(tau) ~= sum_r alpha_r cos(omega_r tau)``. Returns ``None`` if
-    any factor exceeds the harmonic cap or the expanded real basis exceeds ``max_modes``.
+    any factor exceeds the harmonic cap, cumulative dropped mass (modes with
+    ``alpha < 1e-16``) exceeds ``_PERIODIC_DROP_BUDGET`` (``1e-12``), or the
+    expanded real basis exceeds ``max_modes``.
     """
     modes: dict[float, float] = {0.0: 1.0}  # exact float64 omega -> alpha
     dropped_mass = 0.0
@@ -329,8 +338,8 @@ def _adaptive_circulant_eigvals(
         if m_len % 2 == 0:
             weights[-1] = 1.0
         neg_mass = float(((-eigvals.clamp(max=0.0)) * weights).sum().item())
-        tot_mass = float((eigvals.abs() * weights).sum().clamp(min=1e-15).item())
-        clipped_frac = neg_mass / tot_mass
+        tot_mass = float((eigvals.abs() * weights).sum().item())
+        clipped_frac = 0.0 if tot_mass == 0.0 else neg_mass / tot_mass
 
         if clipped_frac < best_clip:
             best_eigvals = eigvals
@@ -937,6 +946,13 @@ def build_exact_gp_bank(
     Every trajectory records ``clipped_spectral_mass`` in
     ``meta/clipped_spectral_mass.bin`` and its exact kernel expression plus
     solver mode in ``meta/kernel_expressions.json`` (both manifest-sealed).
+    The up-front FFT budget preflight applies when any smooth stationary kernel
+    is requested (and ``total_len > 1``); periodic-only runs stay on the
+    pure-Fourier path (up to ``_MAX_PURE_FOURIER_MODES``) unless an expansion
+    overflows, in which case ``cholesky_fallback=True`` uses dense Cholesky
+    while ``cholesky_fallback=False`` falls back to
+    ``_adaptive_circulant_eigvals`` (enforcing the same ``2 * T`` power-of-two
+    floor at sampling time).
     """
     if split not in SUPPORTED_SPLITS:
         raise ValueError(f"Unsupported split {split!r}; allowed={SUPPORTED_SPLITS}.")
