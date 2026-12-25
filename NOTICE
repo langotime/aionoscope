@@ -8,19 +8,22 @@ Version 2.0 (see LICENSE).
 Third-Party Notices
 -------------------
 No third-party source code is vendored verbatim in v0.1, Phase 0, Phase 1,
-Phase 2, Phase 3, Phase 5, Phase 6A, Phase 6B, or Phase 6C.
+Phase 2, Phase 3, Phase 5, Phase 6A, Phase 6B, Phase 6C, or Phase 7A.
 
 Phase 1 (Tier-1 Online GPU Core), Phase 2 (Covariates, Causal Roles &
 Interventions), Phase 3 (Tier-2 Offline Shard Banks & Hybrid Prefetch
 Pipeline), Phase 5 (Aionoscope v2.1 Wave P0 Correctness, Contract
 Semantics & Hygiene Fixes), Phase 6A (Wave P1-A GPU Speedups & Super-Batch
 Pooling), Phase 6B (Wave P1-B Clean-Room Grouped Input Adapter,
-Calendar Timeline + CalendarProfileNode, and Categorical Covariates), and
+Calendar Timeline + CalendarProfileNode, and Categorical Covariates),
 Phase 6C (Wave P1-C Online Tier-1 Roots, Bit-Exact Causal Coupling,
-PostCouplingRolePlanner, and Observation/Augmentation Views) consist
-of clean-room PyTorch implementations informed by algorithms and designs from
-the following permissively licensed projects (strictly excluding NX-AI/tirex,
-continuousintelligence/ci, and CauKerV2):
+PostCouplingRolePlanner, and Observation/Augmentation Views), and Phase 7A
+(Wave P2-A Sealed Manifest Companions, Structured Exact GP Bank, 30-Family
+Sparse-Monomial fp64 RK4 ODE Bank, and Native/Shim SynForecast Adapter)
+consist of clean-room PyTorch implementations informed by algorithms and
+designs from the following permissively licensed projects and published
+literature (strictly excluding NX-AI/tirex, continuousintelligence/ci,
+CauKerV2, and repositories lacking a verified license file):
 
 - Abel-ai-lab/Simons (pinned commit 6e90b7ed)
   URL: https://github.com/Abel-ai-lab/Simons
@@ -32,14 +35,15 @@ continuousintelligence/ci, and CauKerV2):
   workday/Saturday/Sunday profiles, holiday/bridge-day effects, night floor,
   softplus saturation, and causal AR(1) residuals in CalendarProfileNode
   (aiono/processes/calendar.py, inspired by synth/calendar.py 6e90b7ed);
-  chaotic/physical ODE bank design inspired by mech.py in
-  aiono/offline/ode_bank.py; Lindley queueing observables in FluidQueueNode
-  (aiono/processes/roots_v21.py, inspired by
+  30-family chaotic/physical ODE catalog equations and sparse-monomial
+  representation design inspired by src/simons/synth/mech.py at 6e90b7ed in
+  aiono/offline/ode_bank.py (implemented clean-room with deterministic padded
+  gather+sum fp64 RK4, zero scatter_add_); Lindley queueing observables in
+  FluidQueueNode (aiono/processes/roots_v21.py, inspired by
   src/simons/synth/mech.py::queue_family at 6e90b7ed; Copyright 2026 Abel AI
   Lab — this product includes software developed at Abel AI Lab,
-  https://abel.ai); super-batch pooling
-  and quota-scheduling concepts in aiono/datasets/pool.py and
-  aiono/processes/graph.py.
+  https://abel.ai); super-batch pooling and quota-scheduling concepts in
+  aiono/datasets/pool.py and aiono/processes/graph.py.
   (Chunked exp/log OU scans are replaced with clean-room parallel affine scans
   in aiono/processes/_scan.py. GroupedForecastBatch, Gregorian civil-date
   arithmetic based on Howard Hinnant's public-domain civil_from_days /
@@ -51,7 +55,7 @@ continuousintelligence/ci, and CauKerV2):
   URL: https://github.com/GilpinLab/dysts
   License: Apache-2.0 (LICENSE.md)
   Design reference: Chaotic ODE family formulations in
-  aiono/offline/ode_bank.py and optional caller-supplied shim adapter
+  aiono/offline/ode_bank.py and optional caller-supplied protocol-shim adapter
   DystsBuilder in aiono/offline/adapters.py (requires wrapper shim exposing
   make_trajectory_batch).
 
@@ -61,7 +65,7 @@ continuousintelligence/ci, and CauKerV2):
   Design reference: Lagged causal DAG coupling structure in
   aiono/processes/coupling.py (CausalLaggedSCMNode replaces whole-series
   extremum thresholds with prefix-H quantiles and strictly causal integer lags),
-  and optional caller-supplied shim adapter SymbolicASTBuilder in
+  and optional caller-supplied protocol-shim adapter SymbolicASTBuilder in
   aiono/offline/adapters.py (canonical AST deduplication, strictly saw_text=False
   for TS pretraining shards, eval_manifest_path refused on split='train').
 
@@ -70,10 +74,12 @@ continuousintelligence/ci, and CauKerV2):
   License: Apache-2.0
   Design reference: Matched covariate driver roles (genuine_driver,
   confounded_proxy, consequence, indirect_cause, independent_decoy) inspired by
-  synforecast/groups/ in aiono/processes/covariates.py, and optional
-  caller-supplied shim adapter SynForecastRustBuilder in
-  aiono/offline/adapters.py (requires non-empty VARXTruth payload when
-  family='varx').
+  synforecast/groups/ in aiono/processes/covariates.py; optional native and
+  protocol-shim adapter SynForecastRustBuilder (supporting
+  backend_mode='auto'|'native'|'shim' for Hawkes exp/power-law, INAR,
+  multiplicative ETS, joint Copula, and GroupPrior/VARXSpec/VARXTruth) plus
+  standalone float64 conditional-mean VARXTruth oracle evaluator in
+  aiono/offline/adapters.py.
 
 - automl/TempoPFN (pinned commit 5969ec6)
   URL: https://github.com/automl/TempoPFN
@@ -88,6 +94,17 @@ continuousintelligence/ci, and CauKerV2):
   URL: https://github.com/birla-ai-labs/mix-dont-pick
   License: Apache-2.0
   Tracked as a pinned permitted Apache-2.0 design reference (no code copied).
+
+- Circulant embedding & Jacobi-Anger literature:
+  - Wood, A. T. A., & Chan, G. (1994), "Simulation of stationary Gaussian
+    processes in [0, 1]^d", Journal of Computational and Graphical Statistics,
+    3(4), 409-432.
+  - Dietrich, C. R., & Newsam, G. N. (1997), "Fast and exact simulation of
+    stationary Gaussian processes through circulant embedding of the covariance
+    matrix", SIAM Journal on Scientific Computing, 18(4), 1088-1107.
+  Design reference: Clean-room adaptive power-of-two circulant embedding,
+  homoscedastic diagonal-nugget split, and nonnegative Jacobi-Anger modified
+  Bessel Fourier periodic kernel expansion in aiono/offline/gp_bank.py.
 
 - Intermittent demand literature (Croston 1972; Syntetos & Boylan 2005)
   Design reference: Clean-room GPU intermittent demand clusters (via
