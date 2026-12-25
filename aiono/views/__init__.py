@@ -3,6 +3,7 @@ from .artifacts import (
     DiscretizationView,
     FutureCutoffView,
     PersistentSampleHoldView,
+    TargetEncodeCategoricalView,
     VariatePermutationView,
 )
 from .base import View, ViewChain
@@ -69,6 +70,7 @@ __all__ = [
     "SigmoidTrendView",
     "SineWaveView",
     "SquareWaveView",
+    "TargetEncodeCategoricalView",
     "TriangleWaveView",
     "UniformNoiseView",
     "UnitsAbsoluteView",

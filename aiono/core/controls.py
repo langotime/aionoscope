@@ -235,6 +235,9 @@ def shuffle_covariates_matched(
         out_target_mask = torch.gather(contract.target_mask, dim=0, index=gather_bc)  # [B, C]
         out_known_future = torch.gather(contract.known_future_mask, dim=0, index=gather_bc)  # [B, C]
         out_is_binary = torch.gather(contract.is_binary, dim=0, index=gather_bc)  # [B, C]
+        out_is_categorical = torch.gather(
+            contract.is_categorical, dim=0, index=gather_bc
+        )  # [B, C]
         out_cutoff = torch.gather(contract.future_cutoff, dim=0, index=gather_bc)  # [B, C]
 
         control_meta = {
@@ -259,6 +262,8 @@ def shuffle_covariates_matched(
         tgt_cpu = contract.target_mask.detach().cpu().tolist()
         kf_cpu = contract.known_future_mask.detach().cpu().tolist()
         bin_cpu = contract.is_binary.detach().cpu().tolist()
+        assert contract.is_categorical is not None
+        cat_cpu = contract.is_categorical.detach().cpu().tolist()
 
         strata: dict[tuple[object, ...], list[int]] = defaultdict(list)
         for row_idx in range(batch_size):
@@ -268,6 +273,7 @@ def shuffle_covariates_matched(
                 tuple(tgt_cpu[row_idx]),
                 tuple(kf_cpu[row_idx]),
                 tuple(bin_cpu[row_idx]),
+                tuple(cat_cpu[row_idx]),
             )
             strata[sig].append(row_idx)
 
@@ -325,6 +331,7 @@ def shuffle_covariates_matched(
         out_target_mask = contract.target_mask.clone()
         out_known_future = contract.known_future_mask.clone()
         out_is_binary = contract.is_binary.clone()
+        out_is_categorical = contract.is_categorical.clone()
 
         control_meta = {
             "mode": mode,
@@ -345,6 +352,7 @@ def shuffle_covariates_matched(
         obs_mask=out_obs_mask,
         origin=out_origin,
         future_cutoff=out_cutoff,
+        is_categorical=out_is_categorical,
     )
     if view_perm is not None:
         perm_3d = view_perm[:, :, None].expand(batch_size, channels, seq_len)  # [B, C, L]

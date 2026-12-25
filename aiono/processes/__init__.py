@@ -1,4 +1,23 @@
 from .base import Process
+from .calendar import (
+    ALL_COVARIATE_ROLES,
+    CALENDAR_FREQS,
+    CALENDAR_FREQ_TO_ID,
+    CALENDAR_ID_TO_FREQ,
+    CALENDAR_KNOWN_FUTURE_ROLE,
+    CALENDAR_ROLE_ID,
+    CalendarCovariateMergeNode,
+    CalendarProfileNode,
+    MAX_CALENDAR_CHANNELS,
+    build_calendar_features,
+    calendar_channel_names,
+    civil_from_days,
+    days_from_civil,
+    days_seconds_to_timestamps_ns,
+    easter_sunday_days,
+    sample_calendar_timeline,
+    us_thanksgiving_days,
+)
 from .constant import ConstantLatentNode, ConstantProcess
 from .curriculum import CurriculumProcess
 from .graph import (
@@ -41,8 +60,10 @@ from .coupling import (
 )
 from .covariates import (
     BINARY_DRIVER_FAMILIES,
+    CATEGORICAL_DRIVER_FAMILIES,
     CONTINUOUS_DRIVER_FAMILIES,
     COVARIATE_ROLE_TO_ID,
+    DEFAULT_DRIVER_FAMILIES,
     EXACT_FORECAST_FAMILIES,
     SUPPORTED_COVARIATE_ROLES,
     SUPPORTED_DRIVER_FAMILIES,
@@ -83,12 +104,22 @@ from .stochastic import (
 from .trend_season import TrendSeasonAnomalyProcess
 
 __all__ = [
+    "ALL_COVARIATE_ROLES",
     "AdditiveETSNode",
     "AnalyticMorphPulseNode",
     "BINARY_DRIVER_FAMILIES",
     "BalancedHybridRouter",
+    "CALENDAR_FREQS",
+    "CALENDAR_FREQ_TO_ID",
+    "CALENDAR_ID_TO_FREQ",
+    "CALENDAR_KNOWN_FUTURE_ROLE",
+    "CALENDAR_ROLE_ID",
+    "CATEGORICAL_DRIVER_FAMILIES",
     "CONTINUOUS_DRIVER_FAMILIES",
     "COVARIATE_ROLE_TO_ID",
+    "CalendarCovariateMergeNode",
+    "CalendarProfileNode",
+    "DEFAULT_DRIVER_FAMILIES",
     "CausalLaggedSCMNode",
     "CointegrationCouplingNode",
     "CointegrationRootNode",
@@ -117,6 +148,7 @@ __all__ = [
     "JumpDiffusionNode",
     "LinearFactorCouplingNode",
     "LinkedDriversNode",
+    "MAX_CALENDAR_CHANNELS",
     "MapTypeNode",
     "NonSinusoidalWaveNode",
     "PackedMixtureNode",
@@ -152,9 +184,17 @@ __all__ = [
     "UnionEventsNode",
     "VariableChannelCountNode",
     "apply_prefix_h_normalization",
+    "build_calendar_features",
     "build_hybrid_multivariate_pipeline",
     "build_tier1_covariate_pipeline",
     "build_tier1_root_mixture",
     "build_v21_covariate_pipeline",
     "build_v21_fast_pipeline",
+    "calendar_channel_names",
+    "civil_from_days",
+    "days_from_civil",
+    "days_seconds_to_timestamps_ns",
+    "easter_sunday_days",
+    "sample_calendar_timeline",
+    "us_thanksgiving_days",
 ]

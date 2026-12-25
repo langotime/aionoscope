@@ -6,7 +6,12 @@ from ..core.samplers import ConstantSampler, SamplerLike, sampler_from_value, sa
 from ..core.rng import rng_make_generator
 from ..core.types import LatentState, Observation
 from ._enabled import views_resolve_enabled_mask
-from ._signal import views_extract_contract, views_extract_signal, views_invalidate_binary
+from ._signal import (
+    views_extract_contract,
+    views_extract_signal,
+    views_invalidate_binary,
+    views_propagate_firewall_meta,
+)
 from .base import View
 
 
@@ -78,6 +83,7 @@ class LinearTrendView(View):
                 "enabled_key": self.enabled_key,
                 "process": process_meta,
             }
+            views_propagate_firewall_meta(input_state, meta)
             return Observation(x=signal, y=labels, meta=meta, contract=contract)
 
         generator, seed, _ = rng_make_generator(rng=rng, device=signal.device)
@@ -123,6 +129,7 @@ class LinearTrendView(View):
         output_contract = views_invalidate_binary(
             contract, enabled_mask if self.enabled_key is not None else True
         )
+        views_propagate_firewall_meta(input_state, meta)
         return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
@@ -188,6 +195,7 @@ class QuadraticTrendView(View):
                 "enabled_key": self.enabled_key,
                 "process": process_meta,
             }
+            views_propagate_firewall_meta(input_state, meta)
             return Observation(x=signal, y=labels, meta=meta, contract=contract)
 
         generator, seed, _ = rng_make_generator(rng=rng, device=signal.device)
@@ -244,6 +252,7 @@ class QuadraticTrendView(View):
         output_contract = views_invalidate_binary(
             contract, enabled_mask if self.enabled_key is not None else True
         )
+        views_propagate_firewall_meta(input_state, meta)
         return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
@@ -310,6 +319,7 @@ class LogTrendView(View):
                 "enabled_key": self.enabled_key,
                 "process": process_meta,
             }
+            views_propagate_firewall_meta(input_state, meta)
             return Observation(x=signal, y=labels, meta=meta, contract=contract)
 
         generator, seed, _ = rng_make_generator(rng=rng, device=signal.device)
@@ -356,6 +366,7 @@ class LogTrendView(View):
         output_contract = views_invalidate_binary(
             contract, enabled_mask if self.enabled_key is not None else True
         )
+        views_propagate_firewall_meta(input_state, meta)
         return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
@@ -420,6 +431,7 @@ class ExponentialTrendView(View):
                 "enabled_key": self.enabled_key,
                 "process": process_meta,
             }
+            views_propagate_firewall_meta(input_state, meta)
             return Observation(x=signal, y=labels, meta=meta, contract=contract)
 
         generator, seed, _ = rng_make_generator(rng=rng, device=signal.device)
@@ -462,6 +474,7 @@ class ExponentialTrendView(View):
         output_contract = views_invalidate_binary(
             contract, enabled_mask if self.enabled_key is not None else True
         )
+        views_propagate_firewall_meta(input_state, meta)
         return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
@@ -524,6 +537,7 @@ class SigmoidTrendView(View):
                 "enabled_key": self.enabled_key,
                 "process": process_meta,
             }
+            views_propagate_firewall_meta(input_state, meta)
             return Observation(x=signal, y=labels, meta=meta, contract=contract)
 
         generator, seed, _ = rng_make_generator(rng=rng, device=signal.device)
@@ -595,6 +609,7 @@ class SigmoidTrendView(View):
         output_contract = views_invalidate_binary(
             contract, enabled_mask if self.enabled_key is not None else True
         )
+        views_propagate_firewall_meta(input_state, meta)
         return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
@@ -659,6 +674,7 @@ class PiecewiseLinearTrendView(View):
                 "enabled_key": self.enabled_key,
                 "process": process_meta,
             }
+            views_propagate_firewall_meta(input_state, meta)
             return Observation(x=signal, y=labels, meta=meta, contract=contract)
 
         generator, seed, _ = rng_make_generator(rng=rng, device=signal.device)
@@ -737,5 +753,6 @@ class PiecewiseLinearTrendView(View):
         output_contract = views_invalidate_binary(
             contract, enabled_mask if self.enabled_key is not None else True
         )
+        views_propagate_firewall_meta(input_state, meta)
         return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 

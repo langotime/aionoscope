@@ -4,6 +4,7 @@ import torch
 
 from ..core.types import LatentState, Observation
 from ..core.utils import utils_extract_process_meta
+from ._signal import views_propagate_firewall_meta
 from .base import View
 
 
@@ -91,6 +92,7 @@ class SamplingAggregationView(View):
                 "stride": self.stride,
                 "process": process_meta,
             }
+            views_propagate_firewall_meta(input_state, meta)
             return input_state.with_updates(
                 x=observed_signal,
                 meta=meta,
@@ -135,11 +137,18 @@ class SamplingAggregationView(View):
                 if self.mode == "mean" and self.window > 1
                 else input_contract.is_binary
             )
+            assert input_contract.is_categorical is not None
+            new_is_categorical = (
+                torch.zeros_like(input_contract.is_categorical)
+                if self.window > 1
+                else input_contract.is_categorical
+            )
             output_contract = input_contract.replace(
                 is_binary=new_is_binary,
                 obs_mask=new_obs_mask,
                 origin=new_origin,
                 future_cutoff=new_future_cutoff,
+                is_categorical=new_is_categorical,
             )
 
         meta = {
@@ -148,6 +157,7 @@ class SamplingAggregationView(View):
             "window": self.window,
             "process": process_meta,
         }
+        views_propagate_firewall_meta(input_state, meta)
         return input_state.with_updates(
             x=observed_signal,
             meta=meta,

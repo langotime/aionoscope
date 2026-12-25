@@ -4,6 +4,15 @@ from .core.controls import (
     shuffle_covariates_matched,
 )
 from .core.curriculum import CurriculumSchedule, curriculum_sample_stage_id, curriculum_stage_histogram
+from .core.grouped_adapter import (
+    BinaryDetectionMode,
+    GroupedForecastBatch,
+    GroupedForecastSupervision,
+    GroupedNormScope,
+    build_v21_ciproto_compatible_pipeline,
+    extract_grouped_supervision,
+    to_grouped_forecast_batch,
+)
 from .core.events import EventBatch, EventSchema
 from .core.pipeline import SynthPipeline
 from .core.samplers import (
@@ -39,6 +48,7 @@ from .core.types import (
     Observation,
     SUPPORTED_INTERVENTION_MODES,
     apply_channel_intervention,
+    sanitize_category_codes,
 )
 from .datasets.hybrid import (
     HybridBatchPlan,
@@ -52,6 +62,25 @@ from .datasets.hybrid import (
 from .datasets.pool import SuperBatchPool
 from .kernels.pqrst import make_pqrst_kernel_bank, pqrst_kernel_size
 from .kernels.ptbxl import make_ptbxl_kernel_bank, ptbxl_kernel_size
+from .processes.calendar import (
+    ALL_COVARIATE_ROLES,
+    CALENDAR_FREQS,
+    CALENDAR_FREQ_TO_ID,
+    CALENDAR_ID_TO_FREQ,
+    CALENDAR_KNOWN_FUTURE_ROLE,
+    CALENDAR_ROLE_ID,
+    CalendarCovariateMergeNode,
+    CalendarProfileNode,
+    MAX_CALENDAR_CHANNELS,
+    build_calendar_features,
+    calendar_channel_names,
+    civil_from_days,
+    days_from_civil,
+    days_seconds_to_timestamps_ns,
+    easter_sunday_days,
+    sample_calendar_timeline,
+    us_thanksgiving_days,
+)
 from .processes.coupling import (
     CausalLaggedSCMNode,
     CointegrationCouplingNode,
@@ -65,8 +94,10 @@ from .processes.coupling import (
 )
 from .processes.covariates import (
     BINARY_DRIVER_FAMILIES,
+    CATEGORICAL_DRIVER_FAMILIES,
     CONTINUOUS_DRIVER_FAMILIES,
     COVARIATE_ROLE_TO_ID,
+    DEFAULT_DRIVER_FAMILIES,
     EXACT_FORECAST_FAMILIES,
     SUPPORTED_COVARIATE_ROLES,
     SUPPORTED_DRIVER_FAMILIES,
@@ -139,6 +170,7 @@ from .views.artifacts import (
     DiscretizationView,
     FutureCutoffView,
     PersistentSampleHoldView,
+    TargetEncodeCategoricalView,
     VariatePermutationView,
 )
 from .views.dense import DenseLatentView
@@ -176,14 +208,25 @@ from .views.base import View, ViewChain
 from .processes.base import Process
 
 __all__ = [
+    "ALL_COVARIATE_ROLES",
     "AdditiveETSNode",
     "AnalyticMorphPulseNode",
     "BINARY_DRIVER_FAMILIES",
     "BalancedHybridRouter",
     "BaselineWanderView",
     "BernoulliSampler",
+    "BinaryDetectionMode",
+    "CALENDAR_FREQS",
+    "CALENDAR_FREQ_TO_ID",
+    "CALENDAR_ID_TO_FREQ",
+    "CALENDAR_KNOWN_FUTURE_ROLE",
+    "CALENDAR_ROLE_ID",
+    "CATEGORICAL_DRIVER_FAMILIES",
     "CONTINUOUS_DRIVER_FAMILIES",
     "COVARIATE_ROLE_TO_ID",
+    "CalendarCovariateMergeNode",
+    "CalendarProfileNode",
+    "DEFAULT_DRIVER_FAMILIES",
     "CategoricalSampler",
     "CausalLaggedSCMNode",
     "ChannelContract",
@@ -227,6 +270,9 @@ __all__ = [
     "GaussianNoiseView",
     "GateEventsByEnabledNode",
     "GateEventsNode",
+    "GroupedForecastBatch",
+    "GroupedForecastSupervision",
+    "GroupedNormScope",
     "HeavyTailNode",
     "HistoryCropNode",
     "HybridBatchPlan",
@@ -245,6 +291,7 @@ __all__ = [
     "LogUniformSampler",
     "LogTrendView",
     "LatentState",
+    "MAX_CALENDAR_CHANNELS",
     "MissingnessView",
     "MapTypeNode",
     "ModelInput",
@@ -300,6 +347,7 @@ __all__ = [
     "SynthPipeline",
     "Switch",
     "TSINode",
+    "TargetEncodeCategoricalView",
     "TimeJitterNode",
     "TimeShiftNode",
     "AIONO_BASIC_COMPONENTS_BASELINE_SAMPLING_FREQUENCY_HZ",
@@ -321,11 +369,22 @@ __all__ = [
     "ViewChain",
     "apply_channel_intervention",
     "apply_prefix_h_normalization",
+    "build_calendar_features",
     "build_hybrid_multivariate_pipeline",
     "build_tier1_covariate_pipeline",
     "build_tier1_root_mixture",
+    "build_v21_ciproto_compatible_pipeline",
     "build_v21_covariate_pipeline",
     "build_v21_fast_pipeline",
+    "calendar_channel_names",
+    "civil_from_days",
+    "days_from_civil",
+    "days_seconds_to_timestamps_ns",
+    "easter_sunday_days",
+    "extract_grouped_supervision",
+    "sample_calendar_timeline",
+    "to_grouped_forecast_batch",
+    "us_thanksgiving_days",
     "compute_plan_digest",
     "make_hybrid_dataloader",
     "make_ptbxl_kernel_bank",

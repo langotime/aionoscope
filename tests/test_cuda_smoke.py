@@ -792,6 +792,145 @@ def test_cuda_phase6a_fast_pipeline_pooling_chunking_and_resume() -> None:
     )
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device not available")
+def test_cuda_phase6b_calendar_categorical_and_grouped_adapter() -> None:
+    from aiono import (
+        CalendarProfileNode,
+        ModelInput,
+        SuperBatchPool,
+        TargetEncodeCategoricalView,
+        build_calendar_features,
+        build_v21_ciproto_compatible_pipeline,
+        extract_grouped_supervision,
+        sample_calendar_timeline,
+        to_grouped_forecast_batch,
+    )
+
+    device = torch.device("cuda:0")
+    cpu = torch.device("cpu")
+
+    # 1. Exact CPU vs CUDA parity of build_calendar_features on identical int64 timestamps.
+    for freq in ("h", "D", "W", "ME", "QE"):
+        days_cpu, secs_cpu, _, _ = sample_calendar_timeline(
+            8,
+            seq_len=64,
+            history_len=16,
+            freq=freq,
+            start_year_range=(1965, 2030),
+            rng=torch.Generator(device=cpu).manual_seed(77),
+            device=cpu,
+        )
+        feats_cpu, bin_cpu, _ = build_calendar_features(days_cpu, secs_cpu, freq)
+        feats_cuda, bin_cuda, _ = build_calendar_features(
+            days_cpu.to(device=device), secs_cpu.to(device=device), freq
+        )
+        assert feats_cuda.dtype == torch.float32
+        assert torch.equal(feats_cuda.cpu(), feats_cpu)
+        assert torch.equal(bin_cuda.cpu(), bin_cpu)
+
+    # 2. Same-device determinism of CalendarProfileNode + TargetEncodeCategoricalView.
+    cal_node = CalendarProfileNode(seq_len=64, history_len=32, channels=2, freq="h").to(device)
+    st_a = cal_node(
+        ProcessState(batch_size=8, device=device, data={}, y={}, meta={}),
+        rng=torch.Generator(device=device).manual_seed(404),
+    )
+    st_b = cal_node(
+        ProcessState(batch_size=8, device=device, data={}, y={}, meta={}),
+        rng=torch.Generator(device=device).manual_seed(404),
+    )
+    torch.testing.assert_close(st_a.data["latent"], st_b.data["latent"], rtol=0.0, atol=0.0)
+    assert st_a.data["calendar_covariates"].dtype == torch.float32
+
+    cat_obs_c = ChannelContract(
+        channel_mask=torch.ones((4, 2), dtype=torch.bool, device=device),
+        target_mask=torch.tensor([[True, False]] * 4, dtype=torch.bool, device=device),
+        known_future_mask=torch.tensor([[False, True]] * 4, dtype=torch.bool, device=device),
+        is_binary=torch.zeros((4, 2), dtype=torch.bool, device=device),
+        obs_mask=torch.ones((4, 2, 24), dtype=torch.bool, device=device),
+        origin=torch.full((4,), 16, dtype=torch.int64, device=device),
+        future_cutoff=torch.tensor([[16, 24]] * 4, dtype=torch.int64, device=device),
+        is_categorical=torch.tensor([[False, True]] * 4, dtype=torch.bool, device=device),
+    )
+    cat_x = torch.stack(
+        [
+            torch.randn((4, 24), device=device, generator=torch.Generator(device=device).manual_seed(9)),
+            torch.randint(0, 6, (4, 24), device=device, generator=torch.Generator(device=device).manual_seed(10)).float(),
+        ],
+        dim=1,
+    )
+    cat_obs = Observation(x=cat_x, y={}, meta={"process": {}}, contract=cat_obs_c)
+    for te_mode in ("history_only", "causal_expanding"):
+        te = TargetEncodeCategoricalView(mode=te_mode, prior_weight=5.0)
+        te_a = te(cat_obs)
+        te_b = te(cat_obs)
+        torch.testing.assert_close(te_a.x, te_b.x, rtol=0.0, atol=0.0)
+        assert te_a.x.device == device and torch.isfinite(te_a.x).all()
+
+    # 3. End-to-end build_v21_ciproto_compatible_pipeline + SuperBatchPool(pool_steps=4)
+    #    + to_grouped_forecast_batch + extract_grouped_supervision on CUDA.
+    pipe = build_v21_ciproto_compatible_pipeline(
+        seq_len=64,
+        history_len=32,
+        num_targets=3,
+        freq="h",
+        p_future_cut=0.5,
+        permute_channels=True,
+        target_encode_mode=None,
+    ).to(device)
+    pool = SuperBatchPool(
+        pipeline=pipe,
+        batch_size=8,
+        pool_steps=4,
+        device=device,
+        seed=2026061,
+        max_batches=4,
+    )
+    for batch in pool:
+        obs = batch["cutoff"]
+        assert obs.x.device == device
+        assert obs.x.dtype == torch.float32
+        tl = obs.meta["process"]["calendar_timeline"]
+        rebuilt_cal, _, _ = build_calendar_features(
+            tl["days_since_epoch"], tl["seconds_of_day"], "h"
+        )
+        inv_perm = obs.view_meta("VariatePermutationView")["inv_perm"]
+        unperm = torch.gather(obs.x, dim=1, index=inv_perm[:, :, None].expand_as(obs.x))
+        # Calendar covariates sit after 3 targets + 6 regular covariates = cols [9:13].
+        torch.testing.assert_close(unperm[:, 9:13, :], rebuilt_cal, rtol=0.0, atol=0.0)
+
+        mi = ModelInput.from_observation(obs, unavailable_fill="nan")
+        gb = to_grouped_forecast_batch(
+            mi, context_len=32, horizon=16, use_arcsinh=True, unavailable_fill="nan"
+        )
+        patches = gb.to_patches(patch_size=8)
+        assert patches.device == device and torch.isfinite(patches).all()
+        sup = extract_grouped_supervision(obs, gb)
+        assert sup.target_future.device == device
+        assert int(sup.num_valid_targets.item()) >= 0
+        # Verify inverse_transform round-trip on CUDA targets.
+        raw_t = torch.randn(
+            (int(gb.target_mask.sum().item()), 16),
+            device=device,
+            generator=torch.Generator(device=device).manual_seed(15),
+        )
+        norm_t = torch.asinh(
+            (raw_t.double() - gb.loc[gb.target_mask, None])
+            / gb.scale[gb.target_mask, None]
+        ).float()
+        torch.testing.assert_close(gb.inverse_transform(norm_t), raw_t, rtol=1e-4, atol=1e-4)
+
+    # 4. Ambient bf16 autocast keeps CalendarProfileNode targets and fp32 calendar features exact.
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        amp_st = cal_node(
+            ProcessState(batch_size=8, device=device, data={}, y={}, meta={}),
+            rng=torch.Generator(device=device).manual_seed(505),
+        )
+    assert amp_st.data["latent"].dtype == torch.float32
+    assert amp_st.data["calendar_covariates"].dtype == torch.float32
+    assert torch.isfinite(amp_st.data["latent"]).all()
+
+
+
 
 
 

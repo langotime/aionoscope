@@ -336,7 +336,14 @@ def test_factual_scale_and_gate_freezing_plus_model_input_firewall() -> None:
 
     # Verify strict ModelInput firewall hides causal roles & intervention specs.
     mi = ModelInput.from_observation(cf)
-    assert set(mi.__dataclass_fields__.keys()) == {"x", "contract", "event_mask", "available_mask"}
+    assert set(mi.__dataclass_fields__.keys()) == {
+        "x",
+        "contract",
+        "event_mask",
+        "available_mask",
+        "has_origin_fitted_transform",
+        "alignment_token",
+    }
     assert set(mi.contract.__dataclass_fields__.keys()) == {
         "channel_mask",
         "target_mask",
@@ -345,6 +352,7 @@ def test_factual_scale_and_gate_freezing_plus_model_input_firewall() -> None:
         "obs_mask",
         "origin",
         "future_cutoff",
+        "is_categorical",
     }
     for hidden_role in SUPPORTED_COVARIATE_ROLES:
         assert not hasattr(mi, hidden_role)

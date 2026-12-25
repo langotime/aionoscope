@@ -9,7 +9,12 @@ from ..core.samplers import ConstantSampler, SamplerLike, sampler_from_value, sa
 from ..core.rng import rng_make_generator
 from ..core.types import LatentState, Observation
 from ._enabled import views_resolve_enabled_mask
-from ._signal import views_extract_contract, views_extract_signal, views_invalidate_binary
+from ._signal import (
+    views_extract_contract,
+    views_extract_signal,
+    views_invalidate_binary,
+    views_propagate_firewall_meta,
+)
 from .base import View
 
 
@@ -96,6 +101,7 @@ class SineWaveView(View):
         )  # [B]
         if self.enabled_key is not None and not _enabled_any(enabled_mask):
             meta = {"view": "SineWaveView", "enabled_key": self.enabled_key, "process": process_meta}
+            views_propagate_firewall_meta(input_state, meta)
             return Observation(x=signal, y=labels, meta=meta, contract=contract)
 
         sample_rate_hz = _require_sample_rate_hz(process_meta, name="SineWaveView")
@@ -171,6 +177,7 @@ class SineWaveView(View):
         output_contract = views_invalidate_binary(
             contract, enabled_mask if self.enabled_key is not None else True
         )
+        views_propagate_firewall_meta(input_state, meta)
         return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
@@ -225,6 +232,7 @@ class TriangleWaveView(View):
         )  # [B]
         if self.enabled_key is not None and not _enabled_any(enabled_mask):
             meta = {"view": "TriangleWaveView", "enabled_key": self.enabled_key, "process": process_meta}
+            views_propagate_firewall_meta(input_state, meta)
             return Observation(x=signal, y=labels, meta=meta, contract=contract)
 
         sample_rate_hz = _require_sample_rate_hz(process_meta, name="TriangleWaveView")
@@ -299,6 +307,7 @@ class TriangleWaveView(View):
         output_contract = views_invalidate_binary(
             contract, enabled_mask if self.enabled_key is not None else True
         )
+        views_propagate_firewall_meta(input_state, meta)
         return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
@@ -353,6 +362,7 @@ class SawtoothWaveView(View):
         )  # [B]
         if self.enabled_key is not None and not _enabled_any(enabled_mask):
             meta = {"view": "SawtoothWaveView", "enabled_key": self.enabled_key, "process": process_meta}
+            views_propagate_firewall_meta(input_state, meta)
             return Observation(x=signal, y=labels, meta=meta, contract=contract)
 
         sample_rate_hz = _require_sample_rate_hz(process_meta, name="SawtoothWaveView")
@@ -427,6 +437,7 @@ class SawtoothWaveView(View):
         output_contract = views_invalidate_binary(
             contract, enabled_mask if self.enabled_key is not None else True
         )
+        views_propagate_firewall_meta(input_state, meta)
         return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
@@ -483,6 +494,7 @@ class SquareWaveView(View):
         )  # [B]
         if self.enabled_key is not None and not _enabled_any(enabled_mask):
             meta = {"view": "SquareWaveView", "enabled_key": self.enabled_key, "process": process_meta}
+            views_propagate_firewall_meta(input_state, meta)
             return Observation(x=signal, y=labels, meta=meta, contract=contract)
 
         sample_rate_hz = _require_sample_rate_hz(process_meta, name="SquareWaveView")
@@ -570,6 +582,7 @@ class SquareWaveView(View):
         output_contract = views_invalidate_binary(
             contract, enabled_mask if self.enabled_key is not None else True
         )
+        views_propagate_firewall_meta(input_state, meta)
         return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
@@ -626,6 +639,7 @@ class ChirpView(View):
         )  # [B]
         if self.enabled_key is not None and not _enabled_any(enabled_mask):
             meta = {"view": "ChirpView", "enabled_key": self.enabled_key, "process": process_meta}
+            views_propagate_firewall_meta(input_state, meta)
             return Observation(x=signal, y=labels, meta=meta, contract=contract)
 
         sample_rate_hz = _require_sample_rate_hz(process_meta, name="ChirpView")
@@ -716,6 +730,7 @@ class ChirpView(View):
         output_contract = views_invalidate_binary(
             contract, enabled_mask if self.enabled_key is not None else True
         )
+        views_propagate_firewall_meta(input_state, meta)
         return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
@@ -774,6 +789,7 @@ class DampedSineWaveView(View):
         )  # [B]
         if self.enabled_key is not None and not _enabled_any(enabled_mask):
             meta = {"view": "DampedSineWaveView", "enabled_key": self.enabled_key, "process": process_meta}
+            views_propagate_firewall_meta(input_state, meta)
             return Observation(x=signal, y=labels, meta=meta, contract=contract)
 
         sample_rate_hz = _require_sample_rate_hz(process_meta, name="DampedSineWaveView")
@@ -860,5 +876,6 @@ class DampedSineWaveView(View):
         output_contract = views_invalidate_binary(
             contract, enabled_mask if self.enabled_key is not None else True
         )
+        views_propagate_firewall_meta(input_state, meta)
         return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 

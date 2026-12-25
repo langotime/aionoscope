@@ -23,6 +23,7 @@ from aiono import (
     CovariateDriversNode,
     CovariateEffectsNode,
     CovariateForecastNode,
+    DEFAULT_DRIVER_FAMILIES,
     FutureCutoffView,
     InterventionSpec,
     LinkedDriversNode,
@@ -30,7 +31,6 @@ from aiono import (
     Observation,
     ProcessState,
     SUPPORTED_COVARIATE_ROLES,
-    SUPPORTED_DRIVER_FAMILIES,
     build_tier1_covariate_pipeline,
     shuffle_covariates_matched,
 )
@@ -159,7 +159,7 @@ def run_benchmark(
                 seq_len=seq_len,
                 history_len=history_len,
                 num_covariates=num_cov,
-                families=SUPPORTED_DRIVER_FAMILIES,
+                families=DEFAULT_DRIVER_FAMILIES,
             ).to(device)
             _record(
                 "driver",
@@ -177,7 +177,7 @@ def run_benchmark(
                 seq_len=seq_len,
                 history_len=history_len,
                 roles=roles,
-                families=SUPPORTED_DRIVER_FAMILIES,
+                families=DEFAULT_DRIVER_FAMILIES,
             ).to(device)
             _record(
                 "driver",
@@ -247,7 +247,7 @@ def run_benchmark(
                     seq_len=seq_len,
                     history_len=history_len,
                     roles=dense_roles,
-                    families=SUPPORTED_DRIVER_FAMILIES,
+                    families=DEFAULT_DRIVER_FAMILIES,
                 ).to(device)
                 dense_state = dense_link(
                     ProcessState(
@@ -296,6 +296,7 @@ def run_benchmark(
                 obs_mask=c_raw.obs_mask[:, :, history_len:].contiguous(),
                 origin=(c_raw.origin - history_len).clamp(0, seq_len),
                 future_cutoff=(c_raw.future_cutoff - history_len).clamp(0, seq_len),
+                is_categorical=c_raw.is_categorical,
             )
             fcast_node = CovariateForecastNode().to(device)
             _record(

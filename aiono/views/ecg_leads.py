@@ -15,6 +15,7 @@ from ..core.samplers import (
 from ..core.rng import rng_make_generator
 from ..core.types import ChannelContract, LatentState, Observation
 from ..core.utils import utils_extract_process_meta
+from ._signal import views_propagate_firewall_meta
 from .base import View
 
 
@@ -351,6 +352,7 @@ class ECGLeadsView(View):
                 obs_mask=lead_obs_mask,
                 origin=lead_origin,
                 future_cutoff=lead_future_cutoff,
+                is_categorical=torch.zeros((batch_size, num_leads), device=device, dtype=torch.bool),
             )
 
         samples = {
@@ -365,6 +367,7 @@ class ECGLeadsView(View):
             "view": "ECGLeadsView",
             "seed": seed,
             "causal_only": self.causal_only,
+            "firewall_has_origin_fitted_transform": not self.causal_only,
             "A0": meta_A0,
             "A": mixing_matrix,
             "jitter_std": jitter_std,
@@ -375,4 +378,5 @@ class ECGLeadsView(View):
             "process": process_meta,
         }
 
+        views_propagate_firewall_meta(input_state, meta)
         return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
