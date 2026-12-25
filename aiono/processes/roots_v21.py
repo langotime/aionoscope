@@ -802,8 +802,8 @@ class PerChannelRootMixtureNode(ProcessNode):
         )  # [B, C]
 
         fam_batches: list[tuple[torch.Tensor, torch.Tensor]] = []
-        any_float_family = False
-        common_raw_dtype: torch.dtype | None = None
+        has_int_family = False
+        max_float_dtype: torch.dtype | None = None
         ch_mask_flat: torch.Tensor | None = None
         tgt_mask_flat: torch.Tensor | None = None
         kf_mask_flat: torch.Tensor | None = None
@@ -863,12 +863,13 @@ class PerChannelRootMixtureNode(ProcessNode):
                     f"does not match {total_len}."
                 )
             if fam_x.is_floating_point():
-                any_float_family = True
-            common_raw_dtype = (
-                fam_x.dtype
-                if common_raw_dtype is None
-                else torch.promote_types(common_raw_dtype, fam_x.dtype)
-            )
+                max_float_dtype = (
+                    fam_x.dtype
+                    if max_float_dtype is None
+                    else torch.promote_types(max_float_dtype, fam_x.dtype)
+                )
+            else:
+                has_int_family = True
             slot_idx = torch.tensor(slots, device=device, dtype=torch.int64)  # [N_k]
             fam_batches.append((slot_idx, fam_x.squeeze(1)))
 
@@ -913,12 +914,13 @@ class PerChannelRootMixtureNode(ProcessNode):
                 cutoff_flat[slot_idx] = fam_contract.future_cutoff.squeeze(1)
                 origin_flat[slot_idx] = fam_contract.origin
 
-        assert total_len is not None and common_raw_dtype is not None
-        out_dtype = (
-            common_raw_dtype
-            if (any_float_family and common_raw_dtype.is_floating_point)
-            else torch.float32
-        )
+        assert total_len is not None
+        if has_int_family and max_float_dtype is not None:
+            out_dtype = torch.promote_types(torch.float32, max_float_dtype)
+        elif max_float_dtype is not None:
+            out_dtype = max_float_dtype
+        else:
+            out_dtype = torch.float32
         out_flat = torch.zeros((total_slots, total_len), device=device, dtype=out_dtype)
         for slot_idx, fam_raw in fam_batches:
             out_flat[slot_idx] = fam_raw.to(dtype=out_dtype)

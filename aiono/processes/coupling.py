@@ -1791,14 +1791,18 @@ class CausalLaggedSCMNode(ProcessNode):
                     p_sd_fast = (p_diff.square().sum(dim=-1, keepdim=True) / q_safe_cnt).sqrt().clamp(min=1e-3)
                     p_sl_f64 = p_sl.to(dtype=torch.float64)
                     q_cnt_f64 = q_cnt.clamp(min=1).to(dtype=torch.float64)
-                    q_mu_f64 = torch.where(q_mask, p_sl_f64, torch.zeros_like(p_sl_f64)).sum(dim=-1, keepdim=True) / q_cnt_f64
-                    q_diff_f64 = torch.where(q_mask, p_sl_f64 - q_mu_f64, torch.zeros_like(p_sl_f64))
-                    q_sc = q_diff_f64.abs().amax(dim=-1, keepdim=True).clamp(min=1.0)
+                    q_abs_sc = torch.where(q_mask, p_sl_f64.abs(), torch.zeros_like(p_sl_f64)).amax(dim=-1, keepdim=True).clamp(min=1.0)
+                    p_sl_sc = p_sl_f64 / q_abs_sc
+                    q_mu_sc = torch.where(q_mask, p_sl_sc, torch.zeros_like(p_sl_sc)).sum(dim=-1, keepdim=True) / q_cnt_f64
+                    q_mu_f64 = q_mu_sc * q_abs_sc
+                    q_diff_sc = torch.where(q_mask, p_sl_sc - q_mu_sc, torch.zeros_like(p_sl_sc))
                     p_sd_stable = (
-                        ((q_diff_f64 / q_sc).square().sum(dim=-1, keepdim=True) / q_cnt_f64).sqrt() * q_sc
+                        (q_diff_sc.square().sum(dim=-1, keepdim=True) / q_cnt_f64).sqrt() * q_abs_sc
                     ).clamp(min=1e-3).to(dtype=work_dtype)
-                    p_sd = torch.where(p_diff.abs().amax(dim=-1, keepdim=True) < 1e15, p_sd_fast, p_sd_stable)
-                    quad_src = ((out_slice - p_mu) / p_sd).clamp(-3.0, 3.0)
+                    use_fast_q = torch.where(q_mask, p_sl.abs(), torch.zeros_like(p_sl)).amax(dim=-1, keepdim=True) < 1e15
+                    p_mu_use = torch.where(use_fast_q, p_mu, q_mu_f64.to(dtype=work_dtype))
+                    p_sd = torch.where(use_fast_q, p_sd_fast, p_sd_stable)
+                    quad_src = ((out_slice - p_mu_use) / p_sd).clamp(-3.0, 3.0)
                     act_slices = (
                         out_slice,
                         torch.tanh(out_slice),
@@ -1996,12 +2000,18 @@ class CausalLaggedSCMNode(ProcessNode):
         )
         prior_dag_dict = state.meta.get("causal_dag") if isinstance(state.meta.get("causal_dag"), dict) else None
         prev_out_keys: list[str] = []
+        prev_in_keys: list[str] = []
         if prior_dag_dict is not None:
             raw_hist_keys = prior_dag_dict.get("all_out_keys")
             if isinstance(raw_hist_keys, list):
                 prev_out_keys = [str(k) for k in raw_hist_keys]
             elif prior_dag_dict.get("out_key") is not None:
                 prev_out_keys = [str(prior_dag_dict["out_key"])]
+            raw_hist_in = prior_dag_dict.get("all_in_keys")
+            if isinstance(raw_hist_in, list):
+                prev_in_keys = [str(k) for k in raw_hist_in]
+            elif prior_dag_dict.get("in_key") is not None:
+                prev_in_keys = [str(prior_dag_dict["in_key"])]
         dag_meta: dict[str, Any] = {
             "adjacency": weights,
             "lags": lags,
@@ -2012,6 +2022,7 @@ class CausalLaggedSCMNode(ProcessNode):
             "num_hops": self.num_hops,
             "in_key": self.in_key,
             "out_key": self.out_key,
+            "all_in_keys": [*prev_in_keys, self.in_key],
             "all_out_keys": [*prev_out_keys, self.out_key],
         }
         if had_prior_dag:

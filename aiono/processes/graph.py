@@ -161,12 +161,28 @@ def _propagate_role_firewall_meta(
     if not added_disq:
         src_cd = src_meta.get("causal_dag")
         par_cd = parent_meta.get("causal_dag")
-        if (
-            isinstance(src_cd, dict)
-            and src_cd.get("composed_over_prior_dag") is True
-            and not (isinstance(par_cd, dict) and par_cd.get("composed_over_prior_dag") is True)
-        ):
-            added_disq = True
+        if isinstance(src_cd, dict) and src_cd is not par_cd:
+            src_keys = src_cd.get("all_out_keys")
+            if not isinstance(src_keys, list):
+                src_keys = [src_cd["out_key"]] if src_cd.get("out_key") is not None else []
+            par_keys = par_cd.get("all_out_keys") if isinstance(par_cd, dict) else None
+            if not isinstance(par_keys, list):
+                par_keys = (
+                    [par_cd["out_key"]]
+                    if (isinstance(par_cd, dict) and par_cd.get("out_key") is not None)
+                    else []
+                )
+            if (
+                (
+                    src_cd.get("composed_over_prior_dag") is True
+                    and not (
+                        isinstance(par_cd, dict) and par_cd.get("composed_over_prior_dag") is True
+                    )
+                )
+                or len(src_keys) > len(par_keys)
+                or src_keys != par_keys
+            ):
+                added_disq = True
     if not added_disq:
         src_pm = src_meta.get("packed_mixtures")
         par_pm = parent_meta.get("packed_mixtures")
