@@ -1186,3 +1186,112 @@ def test_commit4_pad_dropout_patch_and_firewall_propagation() -> None:
     ):
         with pytest.raises(TypeError, match="EventStreamView"):
             v(ev_obs, rng=torch.Generator().manual_seed(236))
+
+
+# ---------------------------------------------------------------------------
+# Commit 5: SuperBatchPool(pool_steps=4) & slice_batch parity
+# ---------------------------------------------------------------------------
+
+
+def test_super_batch_pool_slice_parity_phase6c() -> None:
+    from aiono.core.pipeline import SynthPipeline
+    from aiono.datasets.pool import SuperBatchPool
+    from aiono.processes.coupling import CausalKernelCouplingNode, HistoryCropNode
+    from aiono.processes.covariates import PostCouplingRolePlanner
+    from aiono.processes.graph import ProcessGraph
+    from aiono.processes.roots_v21 import (
+        FluidQueueNode,
+        ForecastPFNNode,
+        IntermittentDemandNode,
+        PerChannelRootMixtureNode,
+    )
+    from aiono.views import (
+        CausalTimeWarpView,
+        CovariateDropoutView,
+        DenseLatentView,
+        DiscretizationView,
+        LeadingHistoryPadView,
+        ObservationLinkView,
+        PatchMaskingView,
+        PrefixCensorAmpModView,
+        RandomCausalFilterView,
+        ViewChain,
+    )
+
+    root = PerChannelRootMixtureNode(
+        families={
+            "gp": lambda: SpectralGPNode(seq_len=64, history_len=40, channels=1, kernels=EXTENDED_GP_KERNELS, compositional_prob=0.5),
+            "pfn": lambda: ForecastPFNNode(seq_len=64, history_len=40, channels=1),
+            "imd": lambda: IntermittentDemandNode(seq_len=64, history_len=40, channels=1),
+        },
+        channels=4,
+        emit_family_label=True,
+    )
+    proc = ProcessGraph(
+        name="p6c_pool",
+        outputs={"latent", "channel_contract"},
+        graph=[
+            root,
+            CausalKernelCouplingNode(history_len=40, max_lag=32, scale_margin=8),
+            PostCouplingRolePlanner(seq_len=64, history_len=40, target_prob=0.4, known_future_prob=0.5),
+            HistoryCropNode(history_len=40),
+        ],
+    )
+    chain = ViewChain(
+        DenseLatentView(),
+        LeadingHistoryPadView(pad_prob=0.5, min_history_len=8),
+        PatchMaskingView(mask_prob=0.3, patch_size=16, scope="history"),
+        ObservationLinkView(boxcox_prob=0.3, mult_noise_prob=0.3, unit_scale_prob=0.3, count_obs_prob=0.2, max_rate=16.0),
+        PrefixCensorAmpModView(censor_prob=0.3, amp_mod_prob=0.3, floor_mode="causal_expanding"),
+        CausalTimeWarpView(warp_prob=0.4, min_speed=0.6, max_lag=8.0),
+        RandomCausalFilterView(filter_prob=0.3, max_taps=8),
+        DiscretizationView(duty_period=10, duty_cycle=0.7, duty_mode="markov_renewal"),
+        CovariateDropoutView(p_drop_channel=0.2),
+    )
+    pipe = SynthPipeline(process=proc, views={"p6c": chain})
+    pool = SuperBatchPool(
+        pipeline=pipe,
+        batch_size=4,
+        pool_steps=4,
+        device=torch.device("cpu"),
+        seed=2026063,
+        max_batches=4,
+    )
+    batches = list(pool)
+    assert len(batches) == 4
+    for batch in batches:
+        obs = batch["p6c"]
+        assert obs.x.shape == (4, 4, 64)
+        assert obs.y["channel_roles"].shape == (4, 4)
+        assert obs.y["channel_root_family"].shape == (4, 4)
+        pm = obs.meta["process"]
+        assert pm["kernel_coupling"]["effectively_coupled"].shape == (4,)
+        assert pm["per_channel_root_mixture"]["channel_root_family"].shape == (4, 4)
+        assert pm["post_coupling_roles"]["target_mask"].shape == (4, 4)
+
+    # Also test FluidQueueNode metadata slicing with non-contiguous row indices
+    fq_st = FluidQueueNode(seq_len=64, history_len=0, channels=3, coupled_observables=True)(
+        _empty_state(6), rng=torch.Generator().manual_seed(301)
+    )
+    from aiono.core.types import LatentState
+    from aiono.views.dense import DenseLatentView as DLV
+
+    fq_obs = DLV()(
+        LatentState(
+            centers=torch.zeros(6, 1),
+            latent=fq_st.data["latent"],
+            events=None,
+            y={},
+            meta=fq_st.meta,
+            contract=fq_st.data["channel_contract"],
+        )
+    )
+    idx = torch.tensor([5, 2, 0], dtype=torch.int64)
+    fq_sl = fq_obs.slice_batch(idx, clone_tensors=True)
+    assert torch.equal(
+        fq_sl.meta["process"]["fluid_queue_coupled"]["observable_ids"],
+        fq_obs.meta["process"]["fluid_queue_coupled"]["observable_ids"][idx],
+    )
+    # Clone isolation check
+    fq_sl.meta["process"]["fluid_queue_coupled"]["observable_ids"].fill_(0)
+    assert not bool((fq_obs.meta["process"]["fluid_queue_coupled"]["observable_ids"] == 0).all().item())

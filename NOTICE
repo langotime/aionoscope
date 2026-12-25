@@ -8,14 +8,16 @@ Version 2.0 (see LICENSE).
 Third-Party Notices
 -------------------
 No third-party source code is vendored verbatim in v0.1, Phase 0, Phase 1,
-Phase 2, Phase 3, Phase 5, Phase 6A, or Phase 6B.
+Phase 2, Phase 3, Phase 5, Phase 6A, Phase 6B, or Phase 6C.
 
 Phase 1 (Tier-1 Online GPU Core), Phase 2 (Covariates, Causal Roles &
 Interventions), Phase 3 (Tier-2 Offline Shard Banks & Hybrid Prefetch
 Pipeline), Phase 5 (Aionoscope v2.1 Wave P0 Correctness, Contract
 Semantics & Hygiene Fixes), Phase 6A (Wave P1-A GPU Speedups & Super-Batch
-Pooling), and Phase 6B (Wave P1-B Clean-Room Grouped Input Adapter,
-Calendar Timeline + CalendarProfileNode, and Categorical Covariates) consist
+Pooling), Phase 6B (Wave P1-B Clean-Room Grouped Input Adapter,
+Calendar Timeline + CalendarProfileNode, and Categorical Covariates), and
+Phase 6C (Wave P1-C Online Tier-1 Roots, Bit-Exact Causal Coupling,
+PostCouplingRolePlanner, and Observation/Augmentation Views) consist
 of clean-room PyTorch implementations informed by algorithms and designs from
 the following permissively licensed projects (strictly excluding NX-AI/tirex,
 continuousintelligence/ci, and CauKerV2):
@@ -31,8 +33,12 @@ continuousintelligence/ci, and CauKerV2):
   softplus saturation, and causal AR(1) residuals in CalendarProfileNode
   (aiono/processes/calendar.py, inspired by synth/calendar.py 6e90b7ed);
   chaotic/physical ODE bank design inspired by mech.py in
-  aiono/offline/ode_bank.py; super-batch pooling and quota-scheduling concepts
-  in aiono/datasets/pool.py and aiono/processes/graph.py.
+  aiono/offline/ode_bank.py; Lindley queueing observables in FluidQueueNode
+  (aiono/processes/roots_v21.py, inspired by
+  src/simons/synth/mech.py::queue_family at 6e90b7ed; preserves applicable
+  Apache-2.0 NOTICE attribution from Abel-ai-lab/Simons); super-batch pooling
+  and quota-scheduling concepts in aiono/datasets/pool.py and
+  aiono/processes/graph.py.
   (Chunked exp/log OU scans are replaced with clean-room parallel affine scans
   in aiono/processes/_scan.py. GroupedForecastBatch, Gregorian civil-date
   arithmetic based on Howard Hinnant's public-domain civil_from_days /
@@ -68,10 +74,24 @@ continuousintelligence/ci, and CauKerV2):
   aiono/offline/adapters.py (requires non-empty VARXTruth payload when
   family='varx').
 
-- automl/TempoPFN & birla-ai-labs/mix-dont-pick
-  URLs: https://github.com/automl/TempoPFN, https://github.com/birla-ai-labs/mix-dont-pick
+- automl/TempoPFN (pinned commit 5969ec6)
+  URL: https://github.com/automl/TempoPFN
   License: Apache-2.0
-  Tracked as permitted Apache-2.0 design references (no code ported in v2).
+  Design reference: Clean-room ForecastPFN parametric trend x seasonal x
+  unit-mean noise decomposition in ForecastPFNNode and Dirichlet simplex
+  cross-fade mixup in RootDirichletMixupNode (inspired by
+  src/data/augmentations.py::MixUpAugmenter at 5969ec6) in
+  aiono/processes/roots_v21.py.
+
+- birla-ai-labs/mix-dont-pick (pinned commit 6ba44a7)
+  URL: https://github.com/birla-ai-labs/mix-dont-pick
+  License: Apache-2.0
+  Tracked as a pinned permitted Apache-2.0 design reference (no code copied).
+
+- Intermittent demand literature (Croston 1972; Syntetos & Boylan 2005)
+  Design reference: Clean-room GPU intermittent demand clusters (via
+  parallel_markov_chain) and reflected decaying reservoir scan in
+  IntermittentDemandNode (aiono/processes/roots_v21.py).
 
 - SpikeEventNode (aiono/processes/stochastic.py) is written clean-room without
   copying code from CauKerV2 and without global robust_normalize.
