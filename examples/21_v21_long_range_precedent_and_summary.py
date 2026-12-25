@@ -16,6 +16,7 @@ on CUDA to exercise 1M-length sequences directly.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 from typing import Any
 
 import torch
@@ -70,6 +71,7 @@ def run_demo(
         rng=torch.Generator(device=eff_device).manual_seed(2026),
     )
     obs = out["clean"]
+    assert "cutoff" in out and out["cutoff"].contract is not None
     lr_meta = obs.meta["process"]["long_range_precedent"]
     dists = lr_meta["primary_distances"].double()
     assert obs.contract is not None
@@ -166,14 +168,14 @@ def run_demo(
     return summary
 
 
-def main() -> None:
+def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Phase 7B long-range precedent example.")
     parser.add_argument("--seq-len", type=int, default=8192)
     parser.add_argument("--horizon", type=int, default=512)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--chunk-size", type=int, default=32_768)
     parser.add_argument("--dtype", choices=("float32", "bfloat16"), default="float32")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     dtype = torch.float32 if args.dtype == "float32" else torch.bfloat16
     run_demo(
         seq_len=args.seq_len,

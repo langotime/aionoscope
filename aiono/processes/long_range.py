@@ -64,6 +64,7 @@ _MODE_TO_ID: dict[str, int] = {
 }
 _DIP_CLAMP_LOW: float = -0.7
 _DIP_CLAMP_HIGH: float = 1.5
+_MAX_DIP_ALPHA: float = 0.7  # Matches abs(_DIP_CLAMP_LOW) so negative dips never silently saturate.
 _MIN_SEQ_LEN: int = 16
 
 
@@ -178,11 +179,23 @@ def _causal_envelope_scan_f64(
     u: torch.Tensor,
     rho: torch.Tensor,
     env_prev: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Advance causal envelope ``env_t = u_t + (1 - clamp(|u_t|, 0, 1)) * rho * env_{t-1}``."""
+    zero_run_prev: torch.Tensor,
+    *,
+    eff_tail: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Advance causal envelope ``env_t = u_t + (1 - clamp(|u_t|, 0, 1)) * rho * env_{t-1}``.
+
+    Tracks the causal consecutive exact-zero run length in ``float64`` (exact
+    for integers up to ``2^53``) and zeroes the decaying envelope once
+    ``zero_run > eff_tail`` so future-only interventions match the sparse
+    factual tail truncation identically.
+    """
     decay_coeff = (1.0 - u.abs().clamp(min=0.0, max=1.0)) * rho[:, None]  # [B, chunk]
     env = blelloch_affine_scan(decay_coeff, u, y0=env_prev, use_float64=True)  # [B, chunk]
-    return env, env[:, -1].clone()
+    is_zero = (u == 0.0).to(dtype=torch.float64)  # [B, chunk]
+    zero_run = blelloch_affine_scan(is_zero, is_zero, y0=zero_run_prev, use_float64=True)  # [B, chunk]
+    env = torch.where(zero_run <= float(eff_tail), env, torch.zeros_like(env))
+    return env, env[:, -1].clone(), zero_run[:, -1].clone()
 
 
 def _write_sparse_binary_chunk(
@@ -193,6 +206,7 @@ def _write_sparse_binary_chunk(
     valid: torch.Tensor,
     t_start: int,
     t_end: int,
+    precomputed_max_ov: int | None = None,
 ) -> None:
     """Write non-overlapping binary pulse segments into ``out_2d [B, chunk_len]``."""
     batch_size = int(out_2d.shape[0])
@@ -201,14 +215,15 @@ def _write_sparse_binary_chunk(
     ov_start = torch.clamp(starts, min=t_start, max=t_end)  # [B]
     ov_end = torch.clamp(ev_end, min=t_start, max=t_end)  # [B]
     ov_valid = valid & (ov_end > ov_start)  # [B]
-    if not bool(ov_valid.any().item()):
+    if precomputed_max_ov is not None:
+        max_ov = precomputed_max_ov
+    else:
+        ov_widths = torch.where(ov_valid, ov_end - ov_start, torch.zeros_like(ov_start))
+        max_ov = int(ov_widths.max().item())
+    if max_ov <= 0:
         return
     local_start = (ov_start - t_start)[:, None]  # [B, 1]
     local_end = (ov_end - t_start)[:, None]  # [B, 1]
-    # Bound index span to max overlap width across rows so sparse writes stay O(width).
-    max_ov = int((ov_end - ov_start).clamp(min=0).max().item())
-    if max_ov <= 0:
-        return
     offsets = torch.arange(max_ov, device=out_2d.device, dtype=torch.int64)[None, :]  # [1, max_ov]
     local_t = local_start + offsets  # [B, max_ov]
     write_mask = ov_valid[:, None] & (local_t < local_end) & (local_t < chunk_len)  # [B, max_ov]
@@ -241,6 +256,7 @@ def _accumulate_sparse_effect_chunk(
     t_start: int,
     t_end: int,
     seq_len: int,
+    precomputed_max_ov: int | None = None,
 ) -> None:
     """Deterministically accumulate one event slot's effect into ``chunk_add`` / ``chunk_mult``."""
     device = chunk_add.device
@@ -262,10 +278,11 @@ def _accumulate_sparse_effect_chunk(
     ov_start = torch.clamp(starts, min=t_start, max=t_end)
     ov_end = torch.clamp(eff_end, min=t_start, max=t_end)
     ov_valid = valid & (ov_end > ov_start)
-    if not bool(ov_valid.any().item()):
-        return
-
-    max_ov = int((ov_end - ov_start).clamp(min=0).max().item())
+    if precomputed_max_ov is not None:
+        max_ov = precomputed_max_ov
+    else:
+        ov_widths = torch.where(ov_valid, ov_end - ov_start, torch.zeros_like(ov_start))
+        max_ov = int(ov_widths.max().item())
     if max_ov <= 0:
         return
     offsets = torch.arange(max_ov, device=device, dtype=torch.int64)[None, :]  # [1, max_ov]
@@ -307,15 +324,13 @@ def _accumulate_sparse_effect_chunk(
     for tgt_idx in range(num_targets):
         tgt_mask = (target_assign == tgt_idx)[:, None]
         add_mask = in_seg & tgt_mask & (~is_dip)
-        if bool(add_mask.any().item()):
-            rb = row_idx[add_mask]
-            lc = safe_local[add_mask]
-            chunk_add[rb, tgt_idx, lc] = chunk_add[rb, tgt_idx, lc] + add_delta[add_mask]
+        rb = row_idx[add_mask]
+        lc = safe_local[add_mask]
+        chunk_add[rb, tgt_idx, lc] = chunk_add[rb, tgt_idx, lc] + add_delta[add_mask]
         mul_mask = in_pulse & tgt_mask & is_dip
-        if bool(mul_mask.any().item()):
-            rb = row_idx[mul_mask]
-            lc = safe_local[mul_mask]
-            chunk_mult[rb, tgt_idx, lc] = chunk_mult[rb, tgt_idx, lc] * mult_delta[mul_mask]
+        rb_m = row_idx[mul_mask]
+        lc_m = safe_local[mul_mask]
+        chunk_mult[rb_m, tgt_idx, lc_m] = chunk_mult[rb_m, tgt_idx, lc_m] * mult_delta[mul_mask]
 
 
 def _apply_chunk_interventions(
@@ -457,9 +472,10 @@ class LongRangePrecedentNode(ProcessNode):
         self.dip_alpha_range = validate_range(
             dip_alpha_range, name="dip_alpha_range", positive=True
         )
-        if self.dip_alpha_range[1] > _DIP_CLAMP_HIGH:
+        if self.dip_alpha_range[1] > _MAX_DIP_ALPHA:
             raise ValueError(
-                f"dip_alpha_range high ({self.dip_alpha_range[1]}) must be <= {_DIP_CLAMP_HIGH}."
+                f"dip_alpha_range high ({self.dip_alpha_range[1]}) must be <= {_MAX_DIP_ALPHA} "
+                "(matches negative multiplicative dip clamp -0.7 so dips never silently saturate)."
             )
         dip_offset = float(dip_baseline_offset)
         if not math.isfinite(dip_offset):
@@ -542,12 +558,136 @@ class LongRangePrecedentNode(ProcessNode):
             )
 
         # Ensure truncated sparse exp(-18) < 2e-8 matches chunked causal scan.
+        # max_effect_tail acts as a minimum floor on the effective decay tail length.
         self._eff_tail = min(
             self.seq_len,
             max(self.max_effect_tail, int(math.ceil(18.0 * self.decay_tau_range[1]))),
         )
+        k_min, k_max = self.extra_hist_events_range
+        min_gap_lo = self.width_range[0] + self._eff_tail
+        max_possible_hist_start = self._origin_hi - self.width_range[0]
+        if k_max > 0 and max_possible_hist_start < min_gap_lo:
+            raise ValueError(
+                f"extra_hist_events_range={self.extra_hist_events_range} is infeasible: "
+                f"at most {max_possible_hist_start} steps exist before primary_hist_start "
+                f"(origin_hi={self._origin_hi}, w_min={self.width_range[0]}), which is less than "
+                f"minimum inter-event gap w_min + eff_tail = {min_gap_lo}."
+            )
+        if k_min > 0 and max_possible_hist_start < k_min * min_gap_lo:
+            raise ValueError(
+                f"extra_hist_events_range[0]={k_min} is infeasible even at maximum feasible "
+                f"primary_hist_start={max_possible_hist_start} (requires >= {k_min * min_gap_lo} steps "
+                f"for min gap w_min + eff_tail={min_gap_lo}). Note: per-row extra counts are "
+                "capped by available space strictly before primary_hist_start to keep d log-uniform."
+            )
         self._num_covariates = self.num_genuine_precedents + self.num_distractor_precedents
         self._num_channels = self.num_targets + self._num_covariates
+
+    def _apply_sparse_channel_effects_chunk(
+        self,
+        chunk_add: torch.Tensor,
+        chunk_mult: torch.Tensor,
+        *,
+        g_idx: int,
+        extra_hist_starts: torch.Tensor,
+        extra_hist_valid: torch.Tensor,
+        primary_hist_starts: torch.Tensor,
+        post_starts: torch.Tensor,
+        post_fires: torch.Tensor,
+        event_widths: torch.Tensor,
+        target_assignment: torch.Tensor,
+        effect_mode_ids: torch.Tensor,
+        effect_signs: torch.Tensor,
+        effect_amplitudes: torch.Tensor,
+        dip_alphas: torch.Tensor,
+        decay_taus: torch.Tensor,
+        rebound_fracs: torch.Tensor,
+        all_true_b: torch.Tensor,
+        k_max: int,
+        eff_tail: int,
+        t0: int,
+        t1: int,
+        slot_max_ov: dict[tuple[str, int, int], int] | None = None,
+    ) -> None:
+        widths_g = event_widths[:, g_idx]
+        prim_start_g = primary_hist_starts[:, g_idx]
+        post_start_g = post_starts[:, g_idx]
+        post_fire_g = post_fires[:, g_idx]
+        prim_tail_cap = torch.where(
+            post_fire_g,
+            (post_start_g - (prim_start_g + widths_g)).clamp(min=0, max=eff_tail),
+            torch.full_like(widths_g, eff_tail),
+        )
+        for slot in range(k_max):
+            _accumulate_sparse_effect_chunk(
+                chunk_add,
+                chunk_mult,
+                starts=extra_hist_starts[:, g_idx, slot],
+                widths=widths_g,
+                valid=extra_hist_valid[:, g_idx, slot],
+                tail_cap=None,
+                eff_tail=eff_tail,
+                target_assign=target_assignment[:, g_idx],
+                mode_ids=effect_mode_ids[:, g_idx],
+                signs=effect_signs[:, g_idx],
+                amps=effect_amplitudes[:, g_idx],
+                dip_alphas=dip_alphas[:, g_idx],
+                taus=decay_taus[:, g_idx],
+                rebound_fracs=rebound_fracs[:, g_idx],
+                num_targets=self.num_targets,
+                t_start=t0,
+                t_end=t1,
+                seq_len=self.seq_len,
+                precomputed_max_ov=(
+                    slot_max_ov.get(("eff_ext", g_idx, slot)) if slot_max_ov is not None else None
+                ),
+            )
+        _accumulate_sparse_effect_chunk(
+            chunk_add,
+            chunk_mult,
+            starts=prim_start_g,
+            widths=widths_g,
+            valid=all_true_b,
+            tail_cap=prim_tail_cap,
+            eff_tail=eff_tail,
+            target_assign=target_assignment[:, g_idx],
+            mode_ids=effect_mode_ids[:, g_idx],
+            signs=effect_signs[:, g_idx],
+            amps=effect_amplitudes[:, g_idx],
+            dip_alphas=dip_alphas[:, g_idx],
+            taus=decay_taus[:, g_idx],
+            rebound_fracs=rebound_fracs[:, g_idx],
+            num_targets=self.num_targets,
+            t_start=t0,
+            t_end=t1,
+            seq_len=self.seq_len,
+            precomputed_max_ov=(
+                slot_max_ov.get(("eff_prim", g_idx, 0)) if slot_max_ov is not None else None
+            ),
+        )
+        _accumulate_sparse_effect_chunk(
+            chunk_add,
+            chunk_mult,
+            starts=post_start_g,
+            widths=widths_g,
+            valid=post_fire_g,
+            tail_cap=None,
+            eff_tail=eff_tail,
+            target_assign=target_assignment[:, g_idx],
+            mode_ids=effect_mode_ids[:, g_idx],
+            signs=effect_signs[:, g_idx],
+            amps=effect_amplitudes[:, g_idx],
+            dip_alphas=dip_alphas[:, g_idx],
+            taus=decay_taus[:, g_idx],
+            rebound_fracs=rebound_fracs[:, g_idx],
+            num_targets=self.num_targets,
+            t_start=t0,
+            t_end=t1,
+            seq_len=self.seq_len,
+            precomputed_max_ov=(
+                slot_max_ov.get(("eff_post", g_idx, 0)) if slot_max_ov is not None else None
+            ),
+        )
 
     @_fp32_no_autocast
     def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
@@ -592,7 +732,11 @@ class LongRangePrecedentNode(ProcessNode):
             )
 
         # Upfront validation of intervention windows and replacement tensors in visible coordinates.
+        # Empty [t, t) windows are validated and matched by node_name, then dropped from execution
+        # and binary-flag invalidation so no-op specs leave factual trajectories and metadata intact.
+        effective_cov_specs: list[InterventionSpec] = []
         cov_specs_by_ch: dict[int, list[InterventionSpec]] = {}
+        first_interv_t_by_gen: dict[int, int] = {}
         for spec in cov_specs:
             sp_start = 0 if spec.t_start is None else spec.t_start
             sp_end = seq_len if spec.t_end is None else spec.t_end
@@ -615,9 +759,15 @@ class LongRangePrecedentNode(ProcessNode):
                     raise ValueError(
                         f"2-D replacement shape {tuple(rep.shape)} must match {(batch_size, seq_len)}."
                     )
+            if sp_start >= sp_end:
+                continue
+            effective_cov_specs.append(spec)
             cov_specs_by_ch.setdefault(spec.target_channel, []).append(spec)
+            if spec.target_channel < num_gen:
+                prev_first = first_interv_t_by_gen.get(spec.target_channel, seq_len)
+                first_interv_t_by_gen[spec.target_channel] = min(prev_first, sp_start)
 
-        needs_perm = any(spec.mode == "permute_batch" for spec in cov_specs)
+        needs_perm = any(spec.mode == "permute_batch" for spec in effective_cov_specs)
         batch_perm: torch.Tensor | None = None
         if needs_perm:
             perm_rng = torch.Generator(device=device).manual_seed(
@@ -807,13 +957,92 @@ class LongRangePrecedentNode(ProcessNode):
             for g in range(num_gen)
             if g in cov_specs_by_ch
         }
+        zero_run_prev_by_gen: dict[int, torch.Tensor] = {
+            g: torch.zeros((batch_size,), device=device, dtype=torch.float64)
+            for g in range(num_gen)
+            if g in cov_specs_by_ch
+        }
         drift_denom = float(max(1, seq_len - 1))
         all_true_b = torch.ones((batch_size,), device=device, dtype=torch.bool)
         gen_rhos = torch.exp(-1.0 / decay_taus)  # [B, num_gen]
+        has_seasonal = bool(seasonal_active.any().item())
+        all_finite = torch.tensor(True, device=device, dtype=torch.bool)
+        decay_id = _MODE_TO_ID["exp_decay"]
+        rebound_id = _MODE_TO_ID["rebound_pulse"]
+
+        def _slot_max_ov_tensor(
+            starts_t: torch.Tensor,
+            widths_t: torch.Tensor,
+            valid_t: torch.Tensor,
+            t0_c: int,
+            t1_c: int,
+            extra_tail_t: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            end_t = starts_t + widths_t
+            if extra_tail_t is not None:
+                end_t = torch.minimum(end_t + extra_tail_t, torch.full_like(end_t, seq_len))
+            ov_s = torch.clamp(starts_t, min=t0_c, max=t1_c)
+            ov_e = torch.clamp(end_t, min=t0_c, max=t1_c)
+            ov_w = torch.where(valid_t & (ov_e > ov_s), ov_e - ov_s, torch.zeros_like(ov_s))
+            return ov_w.max()
 
         for t0 in range(0, seq_len, self.chunk_size):
             t1 = min(seq_len, t0 + self.chunk_size)
             chunk_len = t1 - t0
+
+            # Precompute all slot overlap spans for this chunk in ONE batched host sync.
+            ov_keys: list[tuple[str, int, int]] = []
+            ov_vals: list[torch.Tensor] = []
+            for ch_idx in range(num_cov):
+                w_ch = event_widths[:, ch_idx]
+                for slot in range(k_max):
+                    ov_keys.append(("bin_ext", ch_idx, slot))
+                    ov_vals.append(
+                        _slot_max_ov_tensor(
+                            extra_hist_starts[:, ch_idx, slot],
+                            w_ch,
+                            extra_hist_valid[:, ch_idx, slot],
+                            t0,
+                            t1,
+                        )
+                    )
+                ov_keys.append(("bin_prim", ch_idx, 0))
+                ov_vals.append(_slot_max_ov_tensor(primary_hist_starts[:, ch_idx], w_ch, all_true_b, t0, t1))
+                ov_keys.append(("bin_post", ch_idx, 0))
+                ov_vals.append(_slot_max_ov_tensor(post_starts[:, ch_idx], w_ch, post_fires[:, ch_idx], t0, t1))
+                if ch_idx < num_gen and (ch_idx not in cov_specs_by_ch or t0 < first_interv_t_by_gen[ch_idx]):
+                    m_ch = effect_mode_ids[:, ch_idx]
+                    has_tail_ch = (m_ch == decay_id) | (m_ch == rebound_id)
+                    full_tail_ch = torch.where(has_tail_ch, torch.full_like(w_ch, eff_tail), torch.zeros_like(w_ch))
+                    prim_cap_ch = torch.where(
+                        post_fires[:, ch_idx],
+                        (post_starts[:, ch_idx] - (primary_hist_starts[:, ch_idx] + w_ch)).clamp(min=0, max=eff_tail),
+                        torch.full_like(w_ch, eff_tail),
+                    )
+                    prim_tail_ch = torch.where(has_tail_ch, prim_cap_ch, torch.zeros_like(w_ch))
+                    for slot in range(k_max):
+                        ov_keys.append(("eff_ext", ch_idx, slot))
+                        ov_vals.append(
+                            _slot_max_ov_tensor(
+                                extra_hist_starts[:, ch_idx, slot],
+                                w_ch,
+                                extra_hist_valid[:, ch_idx, slot],
+                                t0,
+                                t1,
+                                full_tail_ch,
+                            )
+                        )
+                    ov_keys.append(("eff_prim", ch_idx, 0))
+                    ov_vals.append(
+                        _slot_max_ov_tensor(primary_hist_starts[:, ch_idx], w_ch, all_true_b, t0, t1, prim_tail_ch)
+                    )
+                    ov_keys.append(("eff_post", ch_idx, 0))
+                    ov_vals.append(
+                        _slot_max_ov_tensor(post_starts[:, ch_idx], w_ch, post_fires[:, ch_idx], t0, t1, full_tail_ch)
+                    )
+            slot_max_ov: dict[tuple[str, int, int], int] = (
+                dict(zip(ov_keys, torch.stack(ov_vals).tolist())) if ov_vals else {}
+            )
 
             # Background AR(1) in float64 with stateless chunk-invariant innovations.
             eps = _counter_normal_chunk_f64(
@@ -832,7 +1061,7 @@ class LongRangePrecedentNode(ProcessNode):
             # Smooth seasonality (float64 modular phase from int64 global time) + normalized drift.
             t_f64 = torch.arange(t0, t1, device=device, dtype=torch.int64).to(dtype=torch.float64)  # [chunk_len]
             y_bg = ar_chunk + dip_offset_val[:, :, None]
-            if bool(seasonal_active.any().item()):
+            if has_seasonal:
                 for harm in range(2):
                     periods_h = seasonal_periods[:, :, harm : harm + 1]  # [B, C_tgt, 1]
                     phase_h = (
@@ -864,16 +1093,30 @@ class LongRangePrecedentNode(ProcessNode):
                         valid=extra_hist_valid[:, g_idx, slot],
                         t_start=t0,
                         t_end=t1,
+                        precomputed_max_ov=slot_max_ov.get(("bin_ext", g_idx, slot)),
                     )
                 _write_sparse_binary_chunk(
-                    cov_2d, starts=prim_start_g, widths=widths_g, valid=all_true_b, t_start=t0, t_end=t1
+                    cov_2d,
+                    starts=prim_start_g,
+                    widths=widths_g,
+                    valid=all_true_b,
+                    t_start=t0,
+                    t_end=t1,
+                    precomputed_max_ov=slot_max_ov.get(("bin_prim", g_idx, 0)),
                 )
                 _write_sparse_binary_chunk(
-                    cov_2d, starts=post_start_g, widths=widths_g, valid=post_fire_g, t_start=t0, t_end=t1
+                    cov_2d,
+                    starts=post_start_g,
+                    widths=widths_g,
+                    valid=post_fire_g,
+                    t_start=t0,
+                    t_end=t1,
+                    precomputed_max_ov=slot_max_ov.get(("bin_post", g_idx, 0)),
                 )
 
                 if g_idx in cov_specs_by_ch:
-                    # Unified 3D chunked causal structural equation under intervention.
+                    first_t = first_interv_t_by_gen[g_idx]
+                    # Apply interventions on overlapping window; keep scan state advancing causally.
                     cov_slice = _apply_chunk_interventions(
                         cov_slice,
                         specs=cov_specs_by_ch[g_idx],
@@ -883,108 +1126,135 @@ class LongRangePrecedentNode(ProcessNode):
                         batch_perm=batch_perm,
                     )
                     u_g = cov_slice[:, 0, :]  # [B, chunk_len]
-                    env_g, env_prev_by_gen[g_idx] = _causal_envelope_scan_f64(
-                        u_g, gen_rhos[:, g_idx], env_prev_by_gen[g_idx]
+                    env_g, env_prev_by_gen[g_idx], zero_run_prev_by_gen[g_idx] = _causal_envelope_scan_f64(
+                        u_g,
+                        gen_rhos[:, g_idx],
+                        env_prev_by_gen[g_idx],
+                        zero_run_prev_by_gen[g_idx],
+                        eff_tail=eff_tail,
                     )
-                    mode_g = effect_mode_ids[:, g_idx][:, None]  # [B, 1]
-                    signed_amp_g = (effect_signs[:, g_idx] * effect_amplitudes[:, g_idx])[:, None]
-                    add_g = torch.zeros_like(u_g)
-                    add_g = torch.where(mode_g == _MODE_TO_ID["step_shift"], signed_amp_g * u_g, add_g)
-                    add_g = torch.where(mode_g == _MODE_TO_ID["exp_decay"], signed_amp_g * env_g, add_g)
-                    add_g = torch.where(
-                        mode_g == _MODE_TO_ID["rebound_pulse"],
-                        signed_amp_g * (u_g - rebound_fracs[:, g_idx][:, None] * (env_g - u_g)),
-                        add_g,
-                    )
-                    dip_mult_g = 1.0 + torch.clamp(
-                        (effect_signs[:, g_idx] * dip_alphas[:, g_idx])[:, None] * u_g,
-                        min=_DIP_CLAMP_LOW,
-                        max=_DIP_CLAMP_HIGH,
-                    )
-                    is_dip_g = mode_g == dip_id
-                    tgt_assign_g = target_assignment[:, g_idx]
-                    for tgt_idx in range(num_tgt):
-                        row_mask = tgt_assign_g == tgt_idx
-                        if bool(row_mask.any().item()):
-                            add_mask = row_mask[:, None] & (~is_dip_g)
-                            mul_mask = row_mask[:, None] & is_dip_g
-                            chunk_add[:, tgt_idx, :] = torch.where(
-                                add_mask,
-                                chunk_add[:, tgt_idx, :] + add_g,
-                                chunk_add[:, tgt_idx, :],
-                            )
-                            chunk_mult[:, tgt_idx, :] = torch.where(
-                                mul_mask,
-                                chunk_mult[:, tgt_idx, :] * dip_mult_g,
-                                chunk_mult[:, tgt_idx, :],
-                            )
-                else:
-                    # Fast sparse factual path matching unified causal recurrence (truncates primary tail at post_start).
-                    prim_tail_cap = torch.where(
-                        post_fire_g,
-                        (post_start_g - (prim_start_g + widths_g)).clamp(min=0, max=eff_tail),
-                        torch.full_like(widths_g, eff_tail),
-                    )
-                    for slot in range(k_max):
-                        _accumulate_sparse_effect_chunk(
+                    if t1 <= first_t:
+                        # Strictly pre-intervention chunk: preserve exact sparse factual values.
+                        self._apply_sparse_channel_effects_chunk(
                             chunk_add,
                             chunk_mult,
-                            starts=extra_hist_starts[:, g_idx, slot],
-                            widths=widths_g,
-                            valid=extra_hist_valid[:, g_idx, slot],
-                            tail_cap=None,
+                            g_idx=g_idx,
+                            extra_hist_starts=extra_hist_starts,
+                            extra_hist_valid=extra_hist_valid,
+                            primary_hist_starts=primary_hist_starts,
+                            post_starts=post_starts,
+                            post_fires=post_fires,
+                            event_widths=event_widths,
+                            target_assignment=target_assignment,
+                            effect_mode_ids=effect_mode_ids,
+                            effect_signs=effect_signs,
+                            effect_amplitudes=effect_amplitudes,
+                            dip_alphas=dip_alphas,
+                            decay_taus=decay_taus,
+                            rebound_fracs=rebound_fracs,
+                            all_true_b=all_true_b,
+                            k_max=k_max,
                             eff_tail=eff_tail,
-                            target_assign=target_assignment[:, g_idx],
-                            mode_ids=effect_mode_ids[:, g_idx],
-                            signs=effect_signs[:, g_idx],
-                            amps=effect_amplitudes[:, g_idx],
-                            dip_alphas=dip_alphas[:, g_idx],
-                            taus=decay_taus[:, g_idx],
-                            rebound_fracs=rebound_fracs[:, g_idx],
-                            num_targets=num_tgt,
-                            t_start=t0,
-                            t_end=t1,
-                            seq_len=seq_len,
+                            t0=t0,
+                            t1=t1,
+                            slot_max_ov=slot_max_ov,
                         )
-                    _accumulate_sparse_effect_chunk(
+                    else:
+                        mode_g = effect_mode_ids[:, g_idx][:, None]  # [B, 1]
+                        signed_amp_g = (effect_signs[:, g_idx] * effect_amplitudes[:, g_idx])[:, None]
+                        add_g = torch.zeros_like(u_g)
+                        add_g = torch.where(mode_g == _MODE_TO_ID["step_shift"], signed_amp_g * u_g, add_g)
+                        add_g = torch.where(mode_g == _MODE_TO_ID["exp_decay"], signed_amp_g * env_g, add_g)
+                        add_g = torch.where(
+                            mode_g == _MODE_TO_ID["rebound_pulse"],
+                            signed_amp_g * (u_g - rebound_fracs[:, g_idx][:, None] * (env_g - u_g)),
+                            add_g,
+                        )
+                        dip_mult_g = 1.0 + torch.clamp(
+                            (effect_signs[:, g_idx] * dip_alphas[:, g_idx])[:, None] * u_g,
+                            min=_DIP_CLAMP_LOW,
+                            max=_DIP_CLAMP_HIGH,
+                        )
+                        is_dip_g = mode_g == dip_id
+                        tgt_assign_g = target_assignment[:, g_idx]
+                        if t0 < first_t:
+                            # Straddling chunk: blend bit-exact sparse factual prefix [t0, first_t)
+                            # with scan evaluation on [first_t, t1).
+                            pre_add = torch.zeros_like(chunk_add)
+                            pre_mult = torch.ones_like(chunk_mult)
+                            self._apply_sparse_channel_effects_chunk(
+                                pre_add,
+                                pre_mult,
+                                g_idx=g_idx,
+                                extra_hist_starts=extra_hist_starts,
+                                extra_hist_valid=extra_hist_valid,
+                                primary_hist_starts=primary_hist_starts,
+                                post_starts=post_starts,
+                                post_fires=post_fires,
+                                event_widths=event_widths,
+                                target_assignment=target_assignment,
+                                effect_mode_ids=effect_mode_ids,
+                                effect_signs=effect_signs,
+                                effect_amplitudes=effect_amplitudes,
+                                dip_alphas=dip_alphas,
+                                decay_taus=decay_taus,
+                                rebound_fracs=rebound_fracs,
+                                all_true_b=all_true_b,
+                                k_max=k_max,
+                                eff_tail=eff_tail,
+                                t0=t0,
+                                t1=t1,
+                                slot_max_ov=slot_max_ov,
+                            )
+                            is_pre = (torch.arange(t0, t1, device=device, dtype=torch.int64) < first_t)[None, :]
+                            for tgt_idx in range(num_tgt):
+                                row_mask = tgt_assign_g == tgt_idx
+                                add_mask = row_mask[:, None] & (~is_dip_g)
+                                mul_mask = row_mask[:, None] & is_dip_g
+                                eff_add_t = torch.where(is_pre, pre_add[:, tgt_idx, :], add_g)
+                                eff_mul_t = torch.where(is_pre, pre_mult[:, tgt_idx, :], dip_mult_g)
+                                chunk_add[:, tgt_idx, :] = torch.where(
+                                    add_mask, chunk_add[:, tgt_idx, :] + eff_add_t, chunk_add[:, tgt_idx, :]
+                                )
+                                chunk_mult[:, tgt_idx, :] = torch.where(
+                                    mul_mask, chunk_mult[:, tgt_idx, :] * eff_mul_t, chunk_mult[:, tgt_idx, :]
+                                )
+                        else:
+                            for tgt_idx in range(num_tgt):
+                                row_mask = tgt_assign_g == tgt_idx
+                                add_mask = row_mask[:, None] & (~is_dip_g)
+                                mul_mask = row_mask[:, None] & is_dip_g
+                                chunk_add[:, tgt_idx, :] = torch.where(
+                                    add_mask, chunk_add[:, tgt_idx, :] + add_g, chunk_add[:, tgt_idx, :]
+                                )
+                                chunk_mult[:, tgt_idx, :] = torch.where(
+                                    mul_mask, chunk_mult[:, tgt_idx, :] * dip_mult_g, chunk_mult[:, tgt_idx, :]
+                                )
+                else:
+                    # Fast sparse factual path matching unified causal recurrence (truncates primary tail at post_start).
+                    self._apply_sparse_channel_effects_chunk(
                         chunk_add,
                         chunk_mult,
-                        starts=prim_start_g,
-                        widths=widths_g,
-                        valid=all_true_b,
-                        tail_cap=prim_tail_cap,
+                        g_idx=g_idx,
+                        extra_hist_starts=extra_hist_starts,
+                        extra_hist_valid=extra_hist_valid,
+                        primary_hist_starts=primary_hist_starts,
+                        post_starts=post_starts,
+                        post_fires=post_fires,
+                        event_widths=event_widths,
+                        target_assignment=target_assignment,
+                        effect_mode_ids=effect_mode_ids,
+                        effect_signs=effect_signs,
+                        effect_amplitudes=effect_amplitudes,
+                        dip_alphas=dip_alphas,
+                        decay_taus=decay_taus,
+                        rebound_fracs=rebound_fracs,
+                        all_true_b=all_true_b,
+                        k_max=k_max,
                         eff_tail=eff_tail,
-                        target_assign=target_assignment[:, g_idx],
-                        mode_ids=effect_mode_ids[:, g_idx],
-                        signs=effect_signs[:, g_idx],
-                        amps=effect_amplitudes[:, g_idx],
-                        dip_alphas=dip_alphas[:, g_idx],
-                        taus=decay_taus[:, g_idx],
-                        rebound_fracs=rebound_fracs[:, g_idx],
-                        num_targets=num_tgt,
-                        t_start=t0,
-                        t_end=t1,
-                        seq_len=seq_len,
-                    )
-                    _accumulate_sparse_effect_chunk(
-                        chunk_add,
-                        chunk_mult,
-                        starts=post_start_g,
-                        widths=widths_g,
-                        valid=post_fire_g,
-                        tail_cap=None,
-                        eff_tail=eff_tail,
-                        target_assign=target_assignment[:, g_idx],
-                        mode_ids=effect_mode_ids[:, g_idx],
-                        signs=effect_signs[:, g_idx],
-                        amps=effect_amplitudes[:, g_idx],
-                        dip_alphas=dip_alphas[:, g_idx],
-                        taus=decay_taus[:, g_idx],
-                        rebound_fracs=rebound_fracs[:, g_idx],
-                        num_targets=num_tgt,
-                        t_start=t0,
-                        t_end=t1,
-                        seq_len=seq_len,
+                        t0=t0,
+                        t1=t1,
+                        slot_max_ov=slot_max_ov,
                     )
 
                 latent_out[:, num_tgt + g_idx, t0:t1] = cov_slice[:, 0, :].to(dtype=self.output_dtype)
@@ -1007,6 +1277,7 @@ class LongRangePrecedentNode(ProcessNode):
                         valid=extra_hist_valid[:, cov_ch, slot],
                         t_start=t0,
                         t_end=t1,
+                        precomputed_max_ov=slot_max_ov.get(("bin_ext", cov_ch, slot)),
                     )
                 _write_sparse_binary_chunk(
                     cov_2d,
@@ -1015,6 +1286,7 @@ class LongRangePrecedentNode(ProcessNode):
                     valid=all_true_b,
                     t_start=t0,
                     t_end=t1,
+                    precomputed_max_ov=slot_max_ov.get(("bin_prim", cov_ch, 0)),
                 )
                 _write_sparse_binary_chunk(
                     cov_2d,
@@ -1023,6 +1295,7 @@ class LongRangePrecedentNode(ProcessNode):
                     valid=post_fires[:, cov_ch],
                     t_start=t0,
                     t_end=t1,
+                    precomputed_max_ov=slot_max_ov.get(("bin_post", cov_ch, 0)),
                 )
                 if cov_ch in cov_specs_by_ch:
                     cov_slice = _apply_chunk_interventions(
@@ -1035,7 +1308,10 @@ class LongRangePrecedentNode(ProcessNode):
                     )
                 latent_out[:, num_tgt + cov_ch, t0:t1] = cov_slice[:, 0, :].to(dtype=self.output_dtype)
 
-        if not bool(torch.isfinite(latent_out).all().item()):
+            # Chunk-bounded finiteness check (avoids allocating full [B, C, L] temporaries).
+            all_finite = all_finite & torch.isfinite(latent_out[:, :, t0:t1]).all()
+
+        if not bool(all_finite.item()):
             raise ValueError(
                 "LongRangePrecedentNode produced non-finite values (check intervention inputs or parameters)."
             )
@@ -1043,7 +1319,7 @@ class LongRangePrecedentNode(ProcessNode):
         # 5. Update binary flags without inspecting replacement float values.
         cov_is_binary = torch.ones((batch_size, num_cov), device=device, dtype=torch.bool)
         cov_valid_mask = torch.ones((batch_size, num_cov), device=device, dtype=torch.bool)
-        for spec in cov_specs:
+        for spec in effective_cov_specs:
             cov_is_binary = _update_is_binary_after_intervention(
                 cov_is_binary,
                 spec,
@@ -1076,6 +1352,8 @@ class LongRangePrecedentNode(ProcessNode):
             )
             state.data[self.contract_out_key] = contract
             retire_fq_kf_authority(state.meta, self.contract_out_key)
+        else:
+            state.meta["contract_omitted"] = True
 
         role_names = [LONG_RANGE_ROLE_GENUINE] * num_gen + [LONG_RANGE_ROLE_DISTRACTOR] * num_dist
         role_ids_row = torch.tensor(
@@ -1093,12 +1371,13 @@ class LongRangePrecedentNode(ProcessNode):
         if self.emit_role_label:
             state.y["covariate_roles"] = role_ids
 
-        intervened = bool(cov_specs)
+        intervened = bool(effective_cov_specs)
         state.meta["long_range_precedent"] = {
             "origin": origin,
             "target_assignment": target_assignment,
             "effect_mode_ids": effect_mode_ids,
-            "effect_mode_names": self.effect_modes,
+            "effect_mode_names": SUPPORTED_LONG_RANGE_EFFECT_MODES,
+            "enabled_effect_modes": self.effect_modes,
             "effect_signs": effect_signs,
             "effect_amplitudes": effect_amplitudes,
             "dip_alphas": dip_alphas,

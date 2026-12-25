@@ -924,6 +924,9 @@ class ModelInput:
         event_mask: torch.Tensor | None = None
         contract_dropped = False
         meta = observation.meta if isinstance(observation.meta, dict) else {}
+        proc_meta = meta.get("process")
+        if isinstance(proc_meta, dict) and proc_meta.get("contract_omitted") is True:
+            contract_dropped = True
         has_origin_fitted_transform = meta.get("firewall_has_origin_fitted_transform") is True
         views = meta.get("views")
         view_entries: list[dict[str, Any]] = []

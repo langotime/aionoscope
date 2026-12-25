@@ -389,10 +389,9 @@ def to_grouped_forecast_batch(
     in_bounds = (src >= 0) & (src < seq_len)  # [N_rows, T_win]
     if seq_len > 0:
         safe_src = src.clamp(min=0, max=seq_len - 1)  # [N_rows, T_win]
-        rows_x = raw_x[row_b, row_c, :]  # [N_rows, L]
-        rows_avail = strict_avail[row_b, row_c, :]  # [N_rows, L]
-        win_x = torch.gather(rows_x, dim=1, index=safe_src)  # [N_rows, T_win]
-        win_avail = torch.gather(rows_avail, dim=1, index=safe_src)  # [N_rows, T_win]
+        # Direct 3D indexing avoids materializing full [N_rows, L] row copies at L = 1M.
+        win_x = raw_x[row_b[:, None], row_c[:, None], safe_src]  # [N_rows, T_win]
+        win_avail = strict_avail[row_b[:, None], row_c[:, None], safe_src]  # [N_rows, T_win]
         present_mask = in_bounds & win_avail & torch.isfinite(win_x)  # [N_rows, T_win]
     else:
         win_x = torch.zeros((num_rows, t_win), dtype=raw_x.dtype, device=device)

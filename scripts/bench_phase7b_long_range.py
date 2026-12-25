@@ -1,11 +1,12 @@
 """Phase 7B CUDA benchmark for LongRangePrecedentNode and downstream stages at L=65k..1M.
 
 Measures synchronized wall-clock latency (ms) and peak allocated VRAM (MiB)
-separately per stage after warm-up:
+per stage after warm-up (reporting cached Observation+ModelInput baseline VRAM
+separately for isolated adapter/supervision stages):
   1. LongRangePrecedentNode standalone (float32 & bfloat16)
-  2. + DenseLatentView + FutureCutoffView + VariatePermutationView + ModelInput.from_observation
-  3. + to_grouped_forecast_batch(context_len=8192, norm_scope="none") + extract_grouped_supervision
-  4. + to_grouped_forecast_batch(context_len=L-horizon, norm_scope="none") vs norm_scope="history"
+  2. Full pipeline (DenseLatentView + FutureCutoffView + VariatePermutationView) + ModelInput
+  3. Isolated to_grouped_forecast_batch(context_len=8192, norm_scope="none") + extract_grouped_supervision
+  4. Isolated to_grouped_forecast_batch(context_len=L-horizon, norm_scope="none") vs norm_scope="history"
 """
 
 from __future__ import annotations
@@ -149,6 +150,12 @@ def run_benchmark(
                 rng=torch.Generator(device=device).manual_seed(101),
             )["clean"]
             mi_cached = ModelInput.from_observation(obs_cached)
+            _sync(device)
+            cached_base_mib = (
+                round(float(torch.cuda.memory_allocated(device)) / (1024.0 * 1024.0), 2)
+                if device.type == "cuda"
+                else 0.0
+            )
 
             # Stage 3: Bounded context=8192, norm_scope="none" + extract_grouped_supervision.
             ctx_bounded = min(8192, seq_len - horizon)
@@ -204,6 +211,7 @@ def run_benchmark(
                 "chunk_size": chunk_size,
                 "s1_node": s1,
                 "s2_views_model_input": s2,
+                "cached_baseline_mib": cached_base_mib,
                 "s3_grouped_8k_none_sup": s3,
                 "s4a_grouped_full_none": s4_none,
                 "s4b_grouped_full_history": s4_hist,
@@ -213,6 +221,7 @@ def run_benchmark(
                 f"L={seq_len:>7d} {dtype_name:<8s} | "
                 f"S1_node={s1['median_ms']:>7.2f}ms ({s1['peak_vram_mib']:>7.1f}MiB) | "
                 f"S2_pipe+MI={s2['median_ms']:>7.2f}ms ({s2['peak_vram_mib']:>7.1f}MiB) | "
+                f"base={cached_base_mib:>6.1f}MiB | "
                 f"S3_grp8k+sup={s3['median_ms']:>6.2f}ms ({s3['peak_vram_mib']:>7.1f}MiB) | "
                 f"S4a_full_none={s4_none['median_ms']:>6.2f}ms ({s4_none['peak_vram_mib']:>7.1f}MiB) | "
                 f"S4b_full_hist={s4_hist['median_ms']:>7.2f}ms ({s4_hist['peak_vram_mib']:>7.1f}MiB)"

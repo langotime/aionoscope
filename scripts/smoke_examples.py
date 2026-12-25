@@ -336,7 +336,6 @@ def _ptbxl_smoke(device: torch.device) -> SmokeResult:
 
 
 def _phase7b_long_range_smoke(device: torch.device) -> SmokeResult:
-    from examples import __path__ as _examples_pkg  # noqa: F401
     import importlib.util
     from pathlib import Path
 

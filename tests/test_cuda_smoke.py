@@ -1317,16 +1317,17 @@ def test_phase7b_long_range_precedent_cuda_smoke() -> None:
             assert out_a.latent.shape == (2, 6, seq_len)
             assert out_a.latent.dtype == dtype
             assert torch.isfinite(out_a.latent).all()
-            atol = 1e-5 if dtype == torch.float32 else 0.0
             if dtype == torch.float32:
-                assert float((out_a.latent - out_b.latent).abs().max().item()) < atol
+                assert float((out_a.latent - out_b.latent).abs().max().item()) < 1e-5
             else:
-                assert torch.equal(out_a.latent, out_b.latent)
+                # Allow 1-ULP rounding across differing chunk scan trees in float64->bf16 cast.
+                assert torch.allclose(out_a.latent, out_b.latent, rtol=1e-2, atol=1e-2)
 
-    # Forced overlapping simultaneous events and multiple multiplicative dips -> bit-exact CUDA replay.
+    # Forced simultaneous overlapping events (horizon == width, fixed distance, post_event_prob=1.0)
+    # and multiple multiplicative dips -> verified overlap + bit-exact CUDA replay vs fp64 ref.
     ov_node = LongRangePrecedentNode(
         seq_len=65_536,
-        horizon=512,
+        horizon=32,
         num_targets=1,
         num_genuine_precedents=4,
         num_distractor_precedents=2,
@@ -1335,7 +1336,7 @@ def test_phase7b_long_range_precedent_cuda_smoke() -> None:
         width_range=(32, 32),
         extra_hist_events_range=(0, 1),
         post_event_prob=1.0,
-        effect_modes=("multiplicative_dip", "exp_decay"),
+        effect_modes=("multiplicative_dip",),
         output_dtype=torch.float32,
         node_name="ov_cuda",
     )
@@ -1344,6 +1345,26 @@ def test_phase7b_long_range_precedent_cuda_smoke() -> None:
     r2 = ov_graph(batch_size=2, device=device, rng=torch.Generator(device=device).manual_seed(7702))
     assert r1.latent is not None and r2.latent is not None
     assert torch.equal(r1.latent, r2.latent)
+    ov_meta = r1.meta["long_range_precedent"]
+    # Every genuine channel fires identically at [seq_len - 32, seq_len), forcing 4-way dip overlap.
+    assert bool((ov_meta["post_starts"][:, :4] == 65_536 - 32).all().item())
+    assert bool((ov_meta["primary_hist_starts"][:, :4] == 65_536 - 32 - 1024).all().item())
+    # Independent fp64 composition check against do(all genuine, zero) baseline.
+    zero_all = ov_graph(
+        batch_size=2,
+        device=device,
+        rng=torch.Generator(device=device).manual_seed(7702),
+        interventions=tuple(
+            InterventionSpec(target_channel=1 + g, mode="zero", node_name="ov_cuda") for g in range(4)
+        ),
+    )
+    assert zero_all.latent is not None
+    expected_mult = torch.ones((2,), device=device, dtype=torch.float64)
+    for g in range(4):
+        expected_mult = expected_mult * (1.0 + ov_meta["effect_signs"][:, g] * ov_meta["dip_alphas"][:, g])
+    post_slice = r1.latent[:, 0, -32:].double()
+    base_slice = zero_all.latent[:, 0, -32:].double()
+    assert torch.allclose(post_slice, base_slice * expected_mult[:, None], atol=1e-4, rtol=1e-4)
 
     # Causal check on CUDA: do(distractor, zero) == 0.0 vs do(genuine, zero) > 0.
     cf_dist = ov_graph(

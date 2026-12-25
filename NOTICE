@@ -115,3 +115,7 @@ CauKerV2, and repositories lacking a verified license file):
 
 - SpikeEventNode (aiono/processes/stochastic.py) is written clean-room without
   copying code from CauKerV2 and without global robust_normalize.
+
+- LongRangePrecedentNode (aiono/processes/long_range.py) uses standard
+  published SplitMix64 (Steele, Lea, & Flood 2014) and Box-Muller (1958)
+  formulas implemented clean-room in PyTorch with zero third-party code.

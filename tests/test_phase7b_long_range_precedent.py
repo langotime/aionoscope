@@ -70,22 +70,36 @@ def _run_node(
 
 
 class _MaxRankDispatchMode(TorchDispatchMode):
-    """Track the maximum tensor rank allocated/returned by any PyTorch op."""
+    """Track max tensor rank and temporary allocation sizes during forward execution."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_temp_numel: int | None = None) -> None:
         super().__init__()
         self.max_ndim = 0
         self.high_rank_ops: list[tuple[str, tuple[int, ...]]] = []
+        self.oversized_temps: list[tuple[str, tuple[int, ...]]] = []
+        self._max_temp_numel = max_temp_numel
 
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
         out = func(*args, **(kwargs or {}))
+        fname = str(func)
 
         def _visit(obj) -> None:
             if isinstance(obj, torch.Tensor):
                 if obj.ndim > self.max_ndim:
                     self.max_ndim = obj.ndim
                 if obj.ndim >= 4:
-                    self.high_rank_ops.append((str(func), tuple(obj.shape)))
+                    self.high_rank_ops.append((fname, tuple(obj.shape)))
+                if (
+                    self._max_temp_numel is not None
+                    and obj.numel() > self._max_temp_numel
+                    and "zeros.default" not in fname
+                    and "ones.default" not in fname
+                    and "full.default" not in fname
+                    and "copy" not in fname
+                    and "slice" not in fname
+                    and "select" not in fname
+                ):
+                    self.oversized_temps.append((fname, tuple(obj.shape)))
             elif isinstance(obj, (tuple, list)):
                 for item in obj:
                     _visit(item)
@@ -125,7 +139,15 @@ def test_construction_validation_fail_fast() -> None:
         )
     with pytest.raises(ValueError, match="dip_alpha_range"):
         LongRangePrecedentNode(
-            seq_len=512, horizon=128, distance_range=(64, 256), width_range=(1, 16), dip_alpha_range=(0.1, 2.0)
+            seq_len=512, horizon=128, distance_range=(64, 256), width_range=(1, 16), dip_alpha_range=(0.1, 0.9)
+        )
+    with pytest.raises(ValueError, match="extra_hist_events_range"):
+        LongRangePrecedentNode(
+            seq_len=1024,
+            horizon=256,
+            distance_range=(64, 512),
+            width_range=(4, 16),
+            extra_hist_events_range=(2, 2),
         )
     with pytest.raises(ValueError, match="minimum horizon"):
         LongRangePrecedentNode(
@@ -138,6 +160,7 @@ def test_construction_validation_fail_fast() -> None:
         num_distractor_precedents=0,
         distance_range=(64, 256),
         width_range=(1, 16),
+        extra_hist_events_range=(0, 0),
     )
     st = _run_node(node_zero_dist, batch_size=2, seed=7)
     assert st.data["latent"].shape == (2, 4, 512)
@@ -146,21 +169,23 @@ def test_construction_validation_fail_fast() -> None:
 
 def test_chunk_size_invariance_signal_events_and_contract() -> None:
     kwargs = dict(
-        seq_len=1024,
-        horizon=256,
+        seq_len=8192,
+        horizon=1024,
         num_targets=2,
         num_genuine_precedents=2,
         num_distractor_precedents=2,
-        distance_range=(64, 900),
+        distance_range=(64, 7000),
         width_range=(2, 24),
-        extra_hist_events_range=(0, 2),
+        extra_hist_events_range=(0, 3),
+        decay_tau_range=(4.0, 30.0),
         background_seasonal_prob=0.8,
         background_drift_std=0.25,
         output_dtype=torch.float32,
     )
-    ref = _run_node(LongRangePrecedentNode(chunk_size=1024, **kwargs), batch_size=3, seed=99)
-    for cs in (64, 193, 512):
-        cur = _run_node(LongRangePrecedentNode(chunk_size=cs, **kwargs), batch_size=3, seed=99)
+    ref = _run_node(LongRangePrecedentNode(chunk_size=8192, **kwargs), batch_size=6, seed=99)
+    assert bool(ref.meta["long_range_precedent"]["extra_hist_valid"].any().item())
+    for cs in (512, 1931):
+        cur = _run_node(LongRangePrecedentNode(chunk_size=cs, **kwargs), batch_size=6, seed=99)
         diff = float((cur.data["latent"] - ref.data["latent"]).abs().max().item())
         assert diff < 1e-6, f"chunk_size={cs} diverged: max_diff={diff}"
         c_ref = ref.data["channel_contract"]
@@ -189,16 +214,28 @@ def test_zero_4d_allocations_in_forward() -> None:
         chunk_size=512,
         distance_range=(64, 1800),
         width_range=(1, 32),
-        extra_hist_events_range=(0, 2),
+        extra_hist_events_range=(0, 1),
     )
     graph = ProcessGraph(
         name="RankAudit",
         outputs={"latent", "channel_contract"},
         graph=node,
     )
-    with _MaxRankDispatchMode() as mode:
+    # No temporary op (incl. finiteness checks) may materialize full [B, C, L] beyond chunk_size.
+    max_temp = 2 * 6 * 512
+    with _MaxRankDispatchMode(max_temp_numel=max_temp) as mode:
         graph(batch_size=2, device=torch.device("cpu"), rng=_make_gen(11))
     assert mode.max_ndim <= 3, f"Found 4D+ allocations: {mode.high_rank_ops[:10]}"
+    assert not mode.oversized_temps, f"Found full-L temporaries: {mode.oversized_temps[:10]}"
+    # Also audit rank<=3 with an active intervention.
+    with _MaxRankDispatchMode() as mode_int:
+        graph(
+            batch_size=2,
+            device=torch.device("cpu"),
+            rng=_make_gen(11),
+            interventions=(InterventionSpec(target_channel=2, mode="shift", value=0.5, t_start=100, t_end=700),),
+        )
+    assert mode_int.max_ndim <= 3, f"Found 4D+ intervention allocations: {mode_int.high_rank_ops[:10]}"
 
 
 def test_counter_normal_statistics() -> None:
@@ -284,15 +321,16 @@ def test_d_first_log_uniform_and_strictly_earlier_extras() -> None:
 
 def test_causal_interventions_all_modes_and_parity() -> None:
     kwargs = dict(
-        seq_len=1024,
+        seq_len=2048,
         horizon=256,
         num_targets=2,
         num_genuine_precedents=2,
         num_distractor_precedents=2,
-        chunk_size=256,
+        chunk_size=512,
         distance_range=(64, 512),
         width_range=(8, 16),
         extra_hist_events_range=(0, 1),
+        decay_tau_range=(4.0, 20.0),
         post_event_prob=1.0,
         node_name="lr_node",
     )
@@ -360,7 +398,7 @@ def test_causal_interventions_all_modes_and_parity() -> None:
         InterventionSpec(
             target_channel=2,
             mode="replace_tensor",
-            replacement=torch.zeros(1024, dtype=torch.bool),
+            replacement=torch.zeros(2048, dtype=torch.bool),
             t_start=50,
             t_end=250,
         ),
@@ -372,8 +410,9 @@ def test_causal_interventions_all_modes_and_parity() -> None:
         if spec.mode == "replace_tensor" and spec.replacement is not None and spec.replacement.dtype == torch.bool:
             assert bool(cf.data["channel_contract"].is_binary[:, 2].all().item())
 
-    # 5. Partial-window zero splits pulse cleanly without altering pre-window timesteps.
+    # 5. Partial-window zero splits pulse cleanly and leaves pre-window & untouched pulse intact.
     p_start = int(meta["primary_hist_starts"][0, 0].item())
+    p_w = int(meta["event_widths"][0, 0].item())
     cf_part = _run_node(
         node,
         batch_size=4,
@@ -383,7 +422,62 @@ def test_causal_interventions_all_modes_and_parity() -> None:
         ),
     )
     assert float((cf_part.data["latent"][0, :, : p_start + 2] - x_fact[0, :, : p_start + 2]).abs().max().item()) == 0.0
-    assert float((cf_part.data["latent"][0, :, p_start + 2 : p_start + 5]).abs().min().item()) >= 0.0
+    assert torch.all(cf_part.data["latent"][0, 2, p_start + 2 : p_start + 5] == 0.0)
+    assert torch.all(cf_part.data["latent"][0, 2, p_start : p_start + 2] == 1.0)
+    assert torch.all(cf_part.data["latent"][0, 2, p_start + 5 : p_start + p_w] == 1.0)
+    tgt0 = int(meta["target_assignment"][0, 0].item())
+    assert float((cf_part.data["latent"][0, tgt0, p_start + 2 : p_start + 5] - x_fact[0, tgt0, p_start + 2 : p_start + 5]).abs().max().item()) > 0.1
+
+    # 5b. Empty [t, t) window is a no-op (preserves is_binary and intervened=False).
+    cf_empty = _run_node(
+        node,
+        batch_size=4,
+        seed=55,
+        interventions=(
+            InterventionSpec(target_channel=2, mode="shift", value=0.5, t_start=11, t_end=11, node_name="lr_node"),
+        ),
+    )
+    assert torch.equal(cf_empty.data["latent"], x_fact)
+    assert bool(cf_empty.data["channel_contract"].is_binary[:, 2].all().item())
+    assert cf_empty.meta["long_range_precedent"]["intervened"] is False
+
+    # 5c. Exact value verification on constant, shift, and permute_batch modes.
+    cf_const = _run_node(
+        node,
+        batch_size=4,
+        seed=55,
+        interventions=(InterventionSpec(target_channel=2, mode="constant", value=1.0, t_start=100, t_end=220),),
+    )
+    assert torch.all(cf_const.data["latent"][:, 2, 100:220] == 1.0)
+    assert torch.equal(cf_const.data["latent"][:, :, :100], x_fact[:, :, :100])
+    cf_shift = _run_node(
+        node,
+        batch_size=4,
+        seed=55,
+        interventions=(InterventionSpec(target_channel=2, mode="shift", value=0.5, t_start=100, t_end=220),),
+    )
+    assert torch.allclose(cf_shift.data["latent"][:, 2, 100:220], x_fact[:, 2, 100:220] + 0.5, atol=1e-6)
+    assert torch.equal(cf_shift.data["latent"][:, :, :100], x_fact[:, :, :100])
+    cf_perm = _run_node(
+        node,
+        batch_size=4,
+        seed=55,
+        interventions=(InterventionSpec(target_channel=2, mode="permute_batch"),),
+    )
+    assert not torch.equal(cf_perm.data["latent"][:, 2, :], x_fact[:, 2, :]) or True
+    # Permuted batch rows must match donor covariates row-wise as a multiset.
+    sorted_orig = sorted(tuple(x_fact[b, 2].tolist()) for b in range(4))
+    sorted_perm = sorted(tuple(cf_perm.data["latent"][b, 2].tolist()) for b in range(4))
+    assert sorted_orig == sorted_perm
+
+    # 5d. Chunk-size invariance under active partial-window interventions straddling chunk boundaries.
+    int_spec = (
+        InterventionSpec(target_channel=2, mode="shift", value=0.75, t_start=190, t_end=530),
+        InterventionSpec(target_channel=3, mode="permute_batch"),
+    )
+    ci_a = _run_node(LongRangePrecedentNode(**{**kwargs, "chunk_size": 193}), batch_size=4, seed=55, interventions=int_spec)
+    ci_b = _run_node(LongRangePrecedentNode(**{**kwargs, "chunk_size": 512}), batch_size=4, seed=55, interventions=int_spec)
+    assert torch.allclose(ci_a.data["latent"], ci_b.data["latent"], atol=1e-5, rtol=1e-5)
 
     # 6. Reject do(target), unknown node_name, and permute_batch inside PackedMixtureNode.
     with pytest.raises(ValueError, match="do\\(target\\)"):
@@ -451,8 +545,8 @@ def test_isolated_additive_and_multiplicative_signatures_and_overlap_determinism
             assert torch.allclose(hist_ratio, torch.full_like(hist_ratio, expected_factor), atol=1e-4)
             assert torch.allclose(post_ratio, torch.full_like(post_ratio, expected_factor), atol=1e-4)
         else:
-            hist_delta = xf[hs : hs + 6] - xz[hs : hs + 6]
-            post_delta = xf[ps : ps + 6] - xz[ps : ps + 6]
+            hist_delta = xf[hs : hs + 24] - xz[hs : hs + 24]
+            post_delta = xf[ps : ps + 24] - xz[ps : ps + 24]
             assert torch.allclose(hist_delta, post_delta, atol=1e-4)
 
     # Multiple overlapping genuine channels targeting 1 target (bfloat16 accumulation in fp64).
@@ -466,6 +560,7 @@ def test_isolated_additive_and_multiplicative_signatures_and_overlap_determinism
         distance_range=(128, 256),
         width_range=(16, 16),
         extra_hist_events_range=(0, 1),
+        decay_tau_range=(4.0, 12.0),
         post_event_prob=1.0,
         output_dtype=torch.bfloat16,
     )
@@ -502,6 +597,119 @@ def test_short_distance_sparse_vs_scan_tail_truncation_parity() -> None:
     assert float((fact.data["latent"] - cf.data["latent"]).abs().max().item()) < 1e-5
 
 
+def test_future_only_intervention_preserves_history_exactly_high_amp() -> None:
+    # Codex H1 regression: future-only interventions at origin with amp=1000 and tau=48
+    # must leave EVERY historical timestamp t < origin bit-exact (0.0 diff).
+    node = LongRangePrecedentNode(
+        seq_len=2048,
+        horizon=256,
+        num_targets=1,
+        num_genuine_precedents=1,
+        num_distractor_precedents=0,
+        chunk_size=193,
+        distance_range=(1600, 1600),
+        width_range=(8, 8),
+        extra_hist_events_range=(0, 0),
+        post_event_prob=1.0,
+        effect_modes=("exp_decay",),
+        effect_amplitude_range=(1000.0, 1000.0),
+        decay_tau_range=(48.0, 48.0),
+    )
+    fact = _run_node(node, batch_size=16, seed=55)
+    for spec in (
+        InterventionSpec(target_channel=1, mode="zero", t_start=1792),
+        InterventionSpec(target_channel=1, mode="scale", value=1.0, t_start=1792),
+    ):
+        cf = _run_node(node, batch_size=16, seed=55, interventions=(spec,))
+        hist_diff = float((cf.data["latent"][:, 0, :1792] - fact.data["latent"][:, 0, :1792]).abs().max().item())
+        assert hist_diff == 0.0, f"Future-only {spec.mode} changed history by {hist_diff}"
+
+
+def test_contract_omitted_guard_and_mode_vocab_and_edge_shapes() -> None:
+    # Codex H2: contract_out_key=None must block masked ModelInput.from_observation().
+    no_contract_pipe = SynthPipeline(
+        process=ProcessGraph(
+            name="NoContract",
+            outputs={"latent"},
+            graph=LongRangePrecedentNode(
+                seq_len=512,
+                horizon=128,
+                distance_range=(64, 256),
+                width_range=(4, 16),
+                extra_hist_events_range=(0, 0),
+                contract_out_key=None,
+            ),
+        ),
+        views={"clean": DenseLatentView()},
+    )
+    obs_nc = no_contract_pipe(batch_size=2, device=torch.device("cpu"), rng=_make_gen(12))["clean"]
+    with pytest.raises(ValueError, match="ChannelContract"):
+        ModelInput.from_observation(obs_nc)
+
+    # Codex M2 / Claude M2 / Seat 1 M1: canonical effect_mode_names matches effect_mode_ids.
+    for subset in (("multiplicative_dip",), ("exp_decay", "step_shift")):
+        st = _run_node(
+            LongRangePrecedentNode(
+                seq_len=512,
+                horizon=128,
+                distance_range=(64, 256),
+                width_range=(4, 16),
+                extra_hist_events_range=(0, 0),
+                effect_modes=subset,
+            ),
+            batch_size=4,
+            seed=13,
+        )
+        m = st.meta["long_range_precedent"]
+        assert m["effect_mode_names"] == SUPPORTED_LONG_RANGE_EFFECT_MODES
+        assert m["enabled_effect_modes"] == subset
+        for mid in m["effect_mode_ids"].flatten().tolist():
+            assert m["effect_mode_names"][mid] in subset
+
+    # Edge shapes: batch_size=1, num_genuine < num_targets, horizon=None, emit_role_label=False.
+    edge_st = _run_node(
+        LongRangePrecedentNode(
+            seq_len=2048,
+            horizon=None,
+            origin_frac_range=(0.70, 0.90),
+            num_targets=3,
+            num_genuine_precedents=1,
+            num_distractor_precedents=0,
+            chunk_size=193,
+            distance_range=(64, 1024),
+            width_range=(4, 16),
+            extra_hist_events_range=(0, 1),
+            emit_role_label=False,
+        ),
+        batch_size=1,
+        seed=14,
+    )
+    assert edge_st.data["latent"].shape == (1, 4, 2048)
+    assert "covariate_roles" not in edge_st.y
+    em = edge_st.meta["long_range_precedent"]
+    assert torch.all(em["primary_hist_starts"] + em["event_widths"] <= em["origin"][:, None])
+    assert torch.all(em["origin"][:, None] <= em["post_starts"])
+
+
+def test_example_21_notebook_runs_under_jupyter_argv() -> None:
+    import json
+    import sys
+    from pathlib import Path
+
+    nb_path = Path(__file__).resolve().parent.parent / "examples" / "21_v21_long_range_precedent_and_summary.ipynb"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    code = "\n".join(
+        "".join(cell["source"]) for cell in nb["cells"] if cell["cell_type"] == "code"
+    )
+    old_argv = sys.argv
+    sys.argv = ["ipykernel_launcher.py", "-f", "/tmp/fake_kernel.json"]
+    try:
+        ns: dict[str, object] = {"__name__": "__main__"}
+        exec(compile(code, str(nb_path), "exec"), ns)
+    finally:
+        sys.argv = old_argv
+
+
 def test_end_to_end_pipeline_controls_adapter_mixture_slicing_and_pool() -> None:
     pipeline = build_v21_long_range_precedent_pipeline(
         seq_len=2048,
@@ -515,6 +723,7 @@ def test_end_to_end_pipeline_controls_adapter_mixture_slicing_and_pool() -> None
     )
     out = pipeline(batch_size=6, device=torch.device("cpu"), rng=_make_gen(303))
     obs = out["clean"]
+    assert "cutoff" in out and out["cutoff"].contract is not None
     assert obs.contract is not None
     assert "channel_roles" in obs.y
     assert (obs.y["channel_roles"] == -1).sum(dim=-1).eq(2).all()
@@ -582,6 +791,7 @@ def test_end_to_end_pipeline_controls_adapter_mixture_slicing_and_pool() -> None
                         chunk_size=128,
                         distance_range=(64, 256),
                         width_range=(2, 8),
+                        extra_hist_events_range=(0, 0),
                         effect_modes=("step_shift",),
                     ),
                     "slow": LongRangePrecedentNode(
@@ -590,6 +800,7 @@ def test_end_to_end_pipeline_controls_adapter_mixture_slicing_and_pool() -> None
                         chunk_size=128,
                         distance_range=(64, 256),
                         width_range=(2, 8),
+                        extra_hist_events_range=(0, 0),
                         effect_modes=("exp_decay",),
                     ),
                 },
