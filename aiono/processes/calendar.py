@@ -1081,6 +1081,11 @@ class CalendarCovariateMergeNode(ProcessNode):
             and self.covariate_key in ls_by_key_raw
         ):
             cand_rl = ls_by_key_raw[self.covariate_key]
+            if isinstance(cand_rl, dict) and cand_rl.get("__incompatible_roles__"):
+                raise ValueError(
+                    f"{self.node_name} cannot consume '{self.covariate_key}': active upstream branches "
+                    "have incompatible covariate structural role layouts."
+                )
             raw_link = cand_rl if _cal_meta_valid(cand_rl, role_check=True) else None
         else:
             cand_rl = state.data.get(self.link_state_key)

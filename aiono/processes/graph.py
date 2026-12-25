@@ -190,6 +190,7 @@ _STRUCTURAL_ROLE_KEYS: tuple[str, ...] = (
     "matched_decoy_pairs",
     "unmatched_decoy_channels",
     "indirect_specs",
+    "indirect_edges",
     "roles",
     "role_names",
 )
@@ -371,6 +372,10 @@ def _assemble_cov_meta_dict(
                                 inv_perm=inv_perm,
                             )
                 merged[field] = ib_out
+        elif field in ("indirect_max_lag", "consequence_max_lag") and all(
+            isinstance(v, int) and not isinstance(v, bool) for v in vals
+        ):
+            merged[field] = max(int(v) for v in vals)
         elif not any(_has_tensor(v) for v in vals) and all(v == vals[0] for v in vals):
             merged[field] = vals[0]
     return merged
@@ -2319,15 +2324,19 @@ class Switch(ProcessOp):
                 prefix=f"switch.{branch_tag}",
                 context=f"Switch ({branch_tag})",
             )
-            for ck_key in branch.meta.get("_upstream_coupling_keys", []):
-                target_uck = merged_meta.setdefault("_upstream_coupling_keys", [])
-                if ck_key not in target_uck:
-                    target_uck.append(ck_key)
-            for ck_key in UPSTREAM_TARGET_COUPLING_KEYS:
-                if ck_key in branch.meta and ck_key not in state.meta:
+            if id(branch) in active_branch_ids:
+                for ck_key in branch.meta.get("_upstream_coupling_keys", []):
                     target_uck = merged_meta.setdefault("_upstream_coupling_keys", [])
                     if ck_key not in target_uck:
                         target_uck.append(ck_key)
+                for ck_key in UPSTREAM_TARGET_COUPLING_KEYS:
+                    if ck_key in branch.meta and ck_key not in state.meta:
+                        target_uck = merged_meta.setdefault("_upstream_coupling_keys", [])
+                        if ck_key not in target_uck:
+                            target_uck.append(ck_key)
+                _propagate_role_firewall_meta(
+                    merged_meta, branch.meta, parent_meta=state.meta, propagate_fx_meta=False
+                )
             for mn in branch.meta.get("_matched_intervention_nodes", []):
                 target_mn = merged_meta.setdefault("_matched_intervention_nodes", [])
                 if mn not in target_mn:
@@ -2336,10 +2345,6 @@ class Switch(ProcessOp):
                 target_ck = merged_meta.setdefault("_consumed_preloaded_shards", [])
                 if ck not in target_ck:
                     target_ck.append(ck)
-            if id(branch) in active_branch_ids:
-                _propagate_role_firewall_meta(
-                    merged_meta, branch.meta, parent_meta=state.meta, propagate_fx_meta=False
-                )
         _merge_oracle_and_shard_meta(
             merged_meta=merged_meta,
             parent_meta=state.meta,
@@ -2394,7 +2399,7 @@ class Switch(ProcessOp):
         # Merge internal legacy mask tensors strictly with owner validation (M45 / Seat 1 M1 / Claude M3).
         for mk, owner_k in _INTERNAL_MASK_OWNER_KEYS.items():
             changed_branches = []
-            for br in all_branches:
+            for br in active_branches:
                 _, _, mk_bef, ow_bef = br_snaps[id(br)]
                 if br.data.get(mk) is not mk_bef.get(mk) or br.meta.get(owner_k) != ow_bef.get(owner_k):
                     changed_branches.append(br)
@@ -2442,11 +2447,11 @@ class Switch(ProcessOp):
                 merged_meta[owner_k] = "__stale__"
 
         # Merge _effects_forecast_meta_by_key row-wise only for keys changed/evicted relative to each
-        # branch's cloned pre-call snapshot (M39 / L37).
+        # active branch's cloned pre-call snapshot (M39 / L37 / R17 M1).
         par_fx_sw = state.meta.get("_effects_forecast_meta_by_key")
         par_fx_sw_d = par_fx_sw if isinstance(par_fx_sw, dict) else {}
         sw_fx_keys: set[str] = set()
-        for br in all_branches:
+        for br in active_branches:
             fx_bef, _, _, _ = br_snaps[id(br)]
             bfx = br.meta.get("_effects_forecast_meta_by_key")
             bfx_d = bfx if isinstance(bfx, dict) else {}
@@ -2458,7 +2463,7 @@ class Switch(ProcessOp):
             for fk in sorted(sw_fx_keys):
                 present_br_fx = [
                     br.meta["_effects_forecast_meta_by_key"][fk]
-                    for br in all_branches
+                    for br in active_branches
                     if isinstance(br.meta.get("_effects_forecast_meta_by_key"), dict)
                     and isinstance(br.meta["_effects_forecast_meta_by_key"].get(fk), dict)
                 ]
@@ -2497,7 +2502,7 @@ class Switch(ProcessOp):
                 }
                 can_merge_fids = (
                     len(fam_id_ws) == 1
-                    and len(present_br_fx) == len(all_branches)
+                    and len(present_br_fx) == len(active_branches)
                     and all(isinstance(e.get("driver_family_ids"), torch.Tensor) for e in present_br_fx)
                 )
                 fid_w = next(iter(fam_id_ws)) if can_merge_fids else 0
@@ -2534,7 +2539,11 @@ class Switch(ProcessOp):
                     "always_exempt": asm_al,
                     "forecast_noised_mask": asm_fn,
                     "non_raw_role_mask": asm_nr,
-                    "link_state": present_br_fx[0].get("link_state") if len(present_br_fx) == 1 else None,
+                    "link_state": (
+                        present_br_fx[0].get("link_state")
+                        if (len(present_br_fx) == 1 and len(active_branches) == 1)
+                        else None
+                    ),
                 }
                 if asm_fids is not None:
                     sw_entry["driver_family_names"] = union_names
@@ -2542,11 +2551,11 @@ class Switch(ProcessOp):
                 dst_fx_sw[fk] = sw_entry
             merged_meta["_effects_forecast_meta_by_key"] = dst_fx_sw
 
-        # Merge _calendar_exempt_cov_mask_by_key row-wise for renamed/branch covariates (Claude M2).
+        # Merge _calendar_exempt_cov_mask_by_key row-wise for renamed/branch covariates (Claude M2 / R17 M1).
         par_cal_sw = state.meta.get("_calendar_exempt_cov_mask_by_key")
         par_cal_sw_d = par_cal_sw if isinstance(par_cal_sw, dict) else {}
         sw_cal_keys: set[str] = set()
-        for br in all_branches:
+        for br in active_branches:
             _, cal_bef, _, _ = br_snaps[id(br)]
             bcal = br.meta.get("_calendar_exempt_cov_mask_by_key")
             bcal_d = bcal if isinstance(bcal, dict) else {}
@@ -2558,7 +2567,7 @@ class Switch(ProcessOp):
             for ck in sorted(sw_cal_keys):
                 present_cal = [
                     br.meta["_calendar_exempt_cov_mask_by_key"][ck]
-                    for br in all_branches
+                    for br in active_branches
                     if isinstance(br.meta.get("_calendar_exempt_cov_mask_by_key"), dict)
                     and isinstance(br.meta["_calendar_exempt_cov_mask_by_key"].get(ck), torch.Tensor)
                 ]
@@ -2590,11 +2599,11 @@ class Switch(ProcessOp):
                 dst_cal_sw[ck] = asm_cal
             merged_meta["_calendar_exempt_cov_mask_by_key"] = dst_cal_sw
 
-        # Merge _forecast_noised_mask_by_key row-wise for standalone forecasts inside Switch (M3).
+        # Merge _forecast_noised_mask_by_key row-wise for standalone forecasts inside Switch (M3 / R17 M1).
         par_fn_sw = state.meta.get("_forecast_noised_mask_by_key")
         par_fn_sw_d = par_fn_sw if isinstance(par_fn_sw, dict) else {}
         sw_fn_keys: set[str] = set()
-        for br in all_branches:
+        for br in active_branches:
             fn_bef, _, _, _ = br_extra_snaps[id(br)]
             bfn = br.meta.get("_forecast_noised_mask_by_key")
             bfn_d = bfn if isinstance(bfn, dict) else {}
@@ -2606,7 +2615,7 @@ class Switch(ProcessOp):
             for fk in sorted(sw_fn_keys):
                 present_fn_sw = [
                     br.meta["_forecast_noised_mask_by_key"][fk]["mask"]
-                    for br in all_branches
+                    for br in active_branches
                     if isinstance(br.meta.get("_forecast_noised_mask_by_key"), dict)
                     and isinstance(br.meta["_forecast_noised_mask_by_key"].get(fk), dict)
                     and isinstance(br.meta["_forecast_noised_mask_by_key"][fk].get("mask"), torch.Tensor)
@@ -2667,9 +2676,17 @@ class Switch(ProcessOp):
                     if not present_cm:
                         dst_cm_sw[ck] = tombstone
                         continue
+                    if cov_mk == "_covariate_link_state_by_key" and any(
+                        bool(d.get("__incompatible_roles__")) for d in present_cm
+                    ):
+                        raise ValueError(
+                            f"Switch active branches have incompatible covariate structural role layouts for '{ck}'."
+                        )
                     if len(present_cm) == 1 and len(active_branches) == 1:
                         out_cm = dict(present_cm[0])
                         out_cm["out_key"] = ck
+                        if cov_mk == "_covariate_link_state_by_key":
+                            out_cm["_prefer_keyed_over_legacy"] = True
                         dst_cm_sw[ck] = out_cm
                     elif (
                         len(present_cm) == len(active_branches)
@@ -2686,6 +2703,13 @@ class Switch(ProcessOp):
                             if field in ("out_key", "source_id", "driver_family_names"):
                                 continue
                             val0 = first_cm[field]
+                            if field in ("indirect_max_lag", "consequence_max_lag"):
+                                if all(
+                                    isinstance(d.get(field), int) and not isinstance(d.get(field), bool)
+                                    for d in present_cm
+                                ):
+                                    first_cm[field] = max(int(d[field]) for d in present_cm)
+                                continue
                             if field in ("indirect_specs", "indirect_edges") and isinstance(val0, list):
                                 merged_ind: list[dict[str, Any]] = []
                                 ok_ind = all(isinstance(d.get(field), list) and len(d[field]) == len(val0) for d in present_cm)
@@ -2746,6 +2770,8 @@ class Switch(ProcessOp):
                                             asm_t[m_sw] = ct[m_sw]
                                     first_cm[field] = asm_t
                         first_cm.pop("source_id", None)
+                        if cov_mk == "_covariate_link_state_by_key":
+                            first_cm["_prefer_keyed_over_legacy"] = True
                         dst_cm_sw[ck] = first_cm
                     elif cov_mk == "_covariate_link_state_by_key" and any(_has_non_calendar_special_roles(d) for d in present_cm):
                         raise ValueError(
@@ -2757,7 +2783,7 @@ class Switch(ProcessOp):
 
         par_ev_sw = set(state.meta.get("_forecast_exact_evicted_keys", ()))
         sw_ev_add: set[str] = set()
-        for br in all_branches:
+        for br in active_branches:
             sw_ev_add |= set(br.meta.get("_forecast_exact_evicted_keys", ())) - par_ev_sw
         if sw_ev_add:
             merged_meta["_forecast_exact_evicted_keys"] = sorted(par_ev_sw | sw_ev_add)
@@ -3441,6 +3467,8 @@ class PackedMixtureNode(ProcessOp):
             "_covariate_roles_by_key": {key: [] for key in self.output_keys},
         }
         collected_evicted_keys: set[str] = set()
+        active_ev_sets: list[set[str]] = []
+        par_ev_pk = set(state.meta.get("_forecast_exact_evicted_keys", ()))
         num_active_families = sum(1 for c in counts_list if int(c) > 0)
         collected_cov_tombstone_counts: dict[str, dict[str, int]] = {
             mk: {} for mk in collected_cov_tombstoned
@@ -3638,6 +3666,9 @@ class PackedMixtureNode(ProcessOp):
             )
             if not family_ran_effects:
                 all_families_ran_effects = False
+            cand_ev_pk = set(candidate.meta.get("_forecast_exact_evicted_keys", ()))
+            active_ev_sets.append(cand_ev_pk)
+            collected_evicted_keys |= cand_ev_pk - par_ev_pk
             for out_key in self.output_keys:
                 collected_outputs[out_key].append((row_indices, candidate.data[out_key]))
                 cand_fx_map = candidate.meta.get("_effects_forecast_meta_by_key")
@@ -3669,8 +3700,6 @@ class PackedMixtureNode(ProcessOp):
                             )
                         elif isinstance(cm_val, dict):
                             collected_cov_dicts[cov_mk][out_key].append((row_indices, cm_val))
-                par_ev_pk = set(state.meta.get("_forecast_exact_evicted_keys", ()))
-                collected_evicted_keys |= set(candidate.meta.get("_forecast_exact_evicted_keys", ())) - par_ev_pk
             for ex_key in ("_covariate_exempt_always_mask", "_calendar_exempt_cov_mask"):
                 owner_meta_key = _INTERNAL_MASK_OWNER_KEYS[ex_key]
                 cand_owner = candidate.meta.get(owner_meta_key)
@@ -4110,9 +4139,20 @@ class PackedMixtureNode(ProcessOp):
             for out_key in self.output_keys:
                 d_entries = collected_cov_dicts[cov_mk][out_key]
                 t_cnt = collected_cov_tombstone_counts[cov_mk].get(out_key, 0)
-                if t_cnt > 0 and t_cnt == num_active_families:
+                if t_cnt > 0 and not d_entries:
                     dst_cm_pk[out_key] = tombstone
                     changed_cm = True
+                elif (
+                    cov_mk == "_covariate_link_state_by_key"
+                    and any(bool(d.get("__incompatible_roles__")) for _, d in d_entries)
+                ):
+                    if all_families_ran_effects:
+                        dst_cm_pk[out_key] = {"__incompatible_roles__": True, "out_key": out_key}
+                        changed_cm = True
+                    else:
+                        raise ValueError(
+                            f"PackedMixtureNode active families have incompatible covariate structural role layouts for '{out_key}'."
+                        )
                 elif len(d_entries) == num_active_families and num_active_families > 0:
                     asm_cm = _assemble_cov_meta_dict(
                         out_key,
@@ -4122,35 +4162,57 @@ class PackedMixtureNode(ProcessOp):
                         inv_perm=active_inv_perm,
                     )
                     if asm_cm is not None:
+                        if cov_mk == "_covariate_link_state_by_key":
+                            asm_cm["_prefer_keyed_over_legacy"] = True
                         dst_cm_pk[out_key] = asm_cm
                         changed_cm = True
                     elif cov_mk == "_covariate_link_state_by_key" and any(
                         _has_non_calendar_special_roles(d) for _, d in d_entries
                     ):
-                        raise ValueError(
-                            f"PackedMixtureNode active families have incompatible covariate structural role layouts for '{out_key}'."
-                        )
-                elif d_entries and cov_mk == "_covariate_link_state_by_key" and any(
-                    _has_non_calendar_special_roles(d) for _, d in d_entries
-                ):
-                    raise ValueError(
-                        f"PackedMixtureNode active families have incompatible covariate structural role layouts for '{out_key}'."
-                    )
+                        if all_families_ran_effects:
+                            dst_cm_pk[out_key] = {"__incompatible_roles__": True, "out_key": out_key}
+                            changed_cm = True
+                        else:
+                            raise ValueError(
+                                f"PackedMixtureNode active families have incompatible covariate structural role layouts for '{out_key}'."
+                            )
+                    else:
+                        dst_cm_pk[out_key] = tombstone
+                        changed_cm = True
+                elif d_entries:
+                    if cov_mk == "_covariate_link_state_by_key" and any(
+                        _has_non_calendar_special_roles(d) for _, d in d_entries
+                    ):
+                        if all_families_ran_effects:
+                            dst_cm_pk[out_key] = {"__incompatible_roles__": True, "out_key": out_key}
+                            changed_cm = True
+                        else:
+                            raise ValueError(
+                                f"PackedMixtureNode active families have incompatible covariate structural role layouts for '{out_key}'."
+                            )
+                    else:
+                        dst_cm_pk[out_key] = tombstone
+                        changed_cm = True
             if changed_cm:
                 merged_meta[cov_mk] = dst_cm_pk
-        # Reconcile _forecast_exact_evicted_keys against freshly assembled replacement outputs (M3).
+        # Reconcile _forecast_exact_evicted_keys from each active family's full eviction set (R17 H1).
         par_ev_out = set(merged_meta.get("_forecast_exact_evicted_keys", ())) | collected_evicted_keys
-        for out_key in self.output_keys:
-            if out_key in par_ev_out and out_key not in collected_evicted_keys:
-                has_fresh_fx = sum(1 for _, e in collected_fx[out_key] if e is not None) == num_active_families and num_active_families > 0
-                has_fresh_dm = len(collected_cov_dicts["_covariate_driver_meta_by_key"][out_key]) == num_active_families and num_active_families > 0
-                if has_fresh_fx or has_fresh_dm:
+        if active_ev_sets:
+            for out_key in self.output_keys:
+                if any(out_key in ev_set for ev_set in active_ev_sets):
+                    par_ev_out.add(out_key)
+                else:
                     par_ev_out.discard(out_key)
         if par_ev_out or "_forecast_exact_evicted_keys" in merged_meta:
             merged_meta["_forecast_exact_evicted_keys"] = sorted(par_ev_out)
         for out_key, fn_entries in collected_fn.items():
             present_fn = [t for _, t in fn_entries if t is not None]
             if not present_fn:
+                raw_fn_p = merged_meta.get("_forecast_noised_mask_by_key")
+                if isinstance(raw_fn_p, dict) and out_key in raw_fn_p:
+                    dst_fn_clear = dict(raw_fn_p)
+                    dst_fn_clear.pop(out_key, None)
+                    merged_meta["_forecast_noised_mask_by_key"] = dst_fn_clear
                 continue
             fn_ws = {int(t.shape[1]) for t in present_fn if t.ndim == 2}
             if len(fn_ws) == 1 and all(t.ndim == 2 for t in present_fn):

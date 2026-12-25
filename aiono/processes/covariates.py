@@ -3195,9 +3195,25 @@ class CovariateEffectsNode(ProcessNode):
         if (
             self.link_state_key == "_covariate_link_state"
             and meta_ls_has_key
-            and meta_ls_val is None
+            and isinstance(meta_ls_val, dict)
+            and meta_ls_val.get("__incompatible_roles__")
         ):
-            link_state: dict[str, Any] | None = None
+            raise ValueError(
+                f"{self.node_name} cannot consume '{self.covariate_key}': active upstream branches "
+                "have incompatible covariate structural role layouts."
+            )
+        if (
+            self.link_state_key == "_covariate_link_state"
+            and meta_ls_has_key
+            and (
+                meta_ls_val is None
+                or (
+                    isinstance(meta_ls_val, dict)
+                    and bool(meta_ls_val.get("_prefer_keyed_over_legacy"))
+                )
+            )
+        ):
+            link_state: dict[str, Any] | None = meta_ls_val
         elif (
             isinstance(cand_ls, dict)
             and cand_ls.get("out_key") in (None, self.covariate_key)
@@ -3575,6 +3591,9 @@ class CovariateEffectsNode(ProcessNode):
                 genuine_indices[g_pos]: genuine_indices[partner_row0[g_pos]]
                 for g_pos in range(num_genuine)
             }
+            partner_indices_by_row = torch.tensor(
+                genuine_indices, device=device, dtype=torch.int64
+            )[partner_positions]  # [B, G]
         else:
             edge_mask = torch.zeros((batch_size, num_targets, 0), dtype=torch.bool, device=device)
             mode_ids = torch.zeros((batch_size, num_targets, 0), dtype=torch.int64, device=device)
@@ -3587,6 +3606,7 @@ class CovariateEffectsNode(ProcessNode):
             rebound_frac = torch.zeros((batch_size, num_targets, 0), dtype=torch.float32, device=device)
             partner_positions = torch.zeros((batch_size, 0), dtype=torch.int64, device=device)
             partner_indices = {}
+            partner_indices_by_row = torch.zeros((batch_size, 0), dtype=torch.int64, device=device)
 
         if conseq_indices and conseq_base is not None and (conseq_lags is None or conseq_weights is None):
             n_conseq = len(conseq_indices)
@@ -4181,6 +4201,7 @@ class CovariateEffectsNode(ProcessNode):
             "use_lead": use_lead,
             "genuine_indices": genuine_indices,
             "partner_indices": partner_indices,
+            "partner_indices_by_row": partner_indices_by_row,
         }
         if multi_effect_mask is not None and mode2_ids is not None:
             effects_meta["multi_effect_mask"] = multi_effect_mask
@@ -4425,8 +4446,17 @@ class CovariateEffectsNode(ProcessNode):
                     ],
                     dim=1,
                 )
+        if cov_exact_evicted:
+            cov_ev_mask = torch.cat(
+                [
+                    torch.zeros((batch_size, num_targets), dtype=torch.bool, device=device),
+                    torch.ones((batch_size, num_cov), dtype=torch.bool, device=device),
+                ],
+                dim=1,
+            )
+            inherited_noised = cov_ev_mask if inherited_noised is None else (inherited_noised | cov_ev_mask)
         full_always_exempt: torch.Tensor | None = None
-        if isinstance(cal_exempt_work, torch.Tensor):
+        if not cov_exact_evicted and isinstance(cal_exempt_work, torch.Tensor):
             if cal_exempt_work.shape != (batch_size, num_cov):
                 if cal_ex_from_key_map:
                     raise ValueError(
@@ -5005,6 +5035,11 @@ class CovariateForecastNode(ProcessNode):
                     if (isinstance(ls_by_k, dict) and self.in_key in ls_by_k)
                     else None
                 )
+                if isinstance(link_state, dict) and link_state.get("__incompatible_roles__"):
+                    raise ValueError(
+                        f"{self.node_name} cannot consume '{self.in_key}': active upstream branches "
+                        "have incompatible covariate structural role layouts."
+                    )
                 if isinstance(link_state, dict) and "source_id" in link_state and cur_fc_src is not None:
                     if int(link_state["source_id"]) != int(cur_fc_src):
                         link_state = None
