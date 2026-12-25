@@ -322,15 +322,37 @@ class FluidQueueNode(ProcessNode):
         }
         state.meta["fluid_queue"] = queue_payload
         if self.coupled_observables and self.channels >= 2:
-            fq_coupled: dict[str, Any] = {
+            src_map_fq = (
+                dict(state.meta["_signal_source_id"])
+                if isinstance(state.meta.get("_signal_source_id"), dict)
+                else {}
+            )
+            tok_map_fq = (
+                dict(state.meta["_signal_source_tokens"])
+                if isinstance(state.meta.get("_signal_source_tokens"), dict)
+                else {}
+            )
+            raw_next_fq = state.meta.get("_next_signal_source_id")
+            next_fq_src = (
+                int(raw_next_fq)
+                if isinstance(raw_next_fq, int) and not isinstance(raw_next_fq, bool)
+                else 0
+            ) + 1
+            state.meta["_next_signal_source_id"] = next_fq_src
+            src_map_fq[self.out_key] = next_fq_src
+            tok_map_fq[self.out_key] = [("id", next_fq_src)]
+            state.meta["_signal_source_id"] = src_map_fq
+            state.meta["_signal_source_tokens"] = tok_map_fq
+            state.meta["fluid_queue_coupled"] = {
                 "out_key": self.out_key,
+                "source_id": next_fq_src,
                 "observable_names": list(QUEUE_OBSERVABLES),
                 "observable_ids": obs_ids,
             }
-            fq_src_map = state.meta.get("_signal_source_id")
-            if isinstance(fq_src_map, dict) and self.out_key in fq_src_map:
-                fq_coupled["source_id"] = int(fq_src_map[self.out_key])
-            state.meta["fluid_queue_coupled"] = fq_coupled
+        elif isinstance(state.meta.get("fluid_queue_coupled"), dict):
+            prev_fq = state.meta["fluid_queue_coupled"]
+            if (prev_fq.get("out_key") or "latent") == self.out_key:
+                state.meta["fluid_queue_coupled"] = {"__stale__": True, "out_key": self.out_key}
         record_tier1_meta(state, node_key=self.node_name, payload=queue_payload)
         return state
 

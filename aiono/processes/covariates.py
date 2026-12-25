@@ -1752,10 +1752,11 @@ class LinkedDriversNode(ProcessNode):
         self.consequence_weight_range = validate_range(
             consequence_weight_range, name="consequence_weight_range", positive=True
         )
-        cw_f32 = torch.tensor(self.consequence_weight_range, dtype=torch.float32)
-        if not bool(torch.isfinite(cw_f32).all().item()) or bool((cw_f32 <= 0.0).any().item()):
+        cw_lo, cw_hi = self.consequence_weight_range
+        if not (1e-30 <= cw_lo <= cw_hi <= 1e30):
             raise ValueError(
-                f"consequence_weight_range must be finite and positive in float32, got {consequence_weight_range!r}."
+                "consequence_weight_range must lie within [1e-30, 1e30] to prevent float32 "
+                f"underflow/overflow after normalization, got {consequence_weight_range!r}."
             )
         self.emit_role_label = bool(emit_role_label)
         self.target_key = target_key
@@ -3678,14 +3679,27 @@ class CovariateEffectsNode(ProcessNode):
             if isinstance(c_w_bounds, torch.Tensor) and c_w_bounds.shape == (batch_size, 2):
                 w_lo = c_w_bounds[:, 0].to(device=device, dtype=torch.float64)
                 w_hi = c_w_bounds[:, 1].to(device=device, dtype=torch.float64)
-                # Homogeneous fixed bounds follow sample_uniform_range constant semantics (no RNG draw).
+                # Homogeneous fixed bounds follow sample_uniform_range constant semantics (no RNG draw);
+                # default (0.5, 1.0) keeps legacy float32 draw while other non-degenerate ranges sample in float64.
                 if bool((w_lo == w_lo[0]).all().item() and (w_hi == w_hi[0]).all().item()):
-                    c_mag = sample_uniform_range(
-                        (float(w_lo[0].item()), float(w_hi[0].item())),
-                        (batch_size, n_conseq, num_targets),
-                        rng=rng,
-                        device=device,
-                    )
+                    lo0_w = float(w_lo[0].item())
+                    hi0_w = float(w_hi[0].item())
+                    if lo0_w == hi0_w:
+                        c_mag = torch.full(
+                            (batch_size, n_conseq, num_targets), lo0_w, dtype=torch.float32, device=device
+                        )
+                    elif lo0_w == 0.5 and hi0_w == 1.0:
+                        c_mag = sample_uniform_range(
+                            (0.5, 1.0), (batch_size, n_conseq, num_targets), rng=rng, device=device
+                        )
+                    else:
+                        u_w = torch.rand(
+                            (batch_size, n_conseq, num_targets),
+                            generator=rng,
+                            device=device,
+                            dtype=torch.float64,
+                        )
+                        c_mag = (w_lo[0] + u_w * (w_hi[0] - w_lo[0])).to(dtype=torch.float32)
                 else:
                     u_w = torch.rand(
                         (batch_size, n_conseq, num_targets),
@@ -4884,9 +4898,9 @@ class PostCouplingRolePlanner(ProcessNode):
                 not fq.get("__stale__")
                 and fq.get("out_key") in (None, self.in_key)
                 and (
-                    "source_id" not in fq
-                    or cur_fq_src is None
-                    or int(fq["source_id"]) == int(cur_fq_src)
+                    "source_id" in fq
+                    and cur_fq_src is not None
+                    and int(fq["source_id"]) == int(cur_fq_src)
                 )
                 and isinstance(obs_ids, torch.Tensor)
                 and obs_ids.shape == (batch_size, channels)
