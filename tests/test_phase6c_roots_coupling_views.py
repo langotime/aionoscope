@@ -8217,3 +8217,226 @@ def test_r23_round24_tokens_obs_digest_contract_revoke_vcc_passthrough_and_t1() 
     finally:
         graph_mod.compute_fq_row_sha256 = orig_sha  # type: ignore[assignment]
     assert sha_calls == 0
+
+
+def test_r24_round25_kf_authority_ledger_and_diagnostics() -> None:
+    """Round-25 regression tests for R24 Seat 1 H/L1, Codex H1-H3/M1-M2/L1-L2, and Claude H1/M1/L1-L3."""
+    from aiono.core.types import ModelInput
+    from aiono.processes.coupling import HistoryCropNode, IdentityCouplingNode, VariableChannelCountNode
+    from aiono.processes.covariates import CovariateForecastNode, PostCouplingRolePlanner
+    from aiono.processes.graph import PackedMixtureNode, ProcessGraph, ProcessNode, Switch, compute_fq_row_sha256
+    from aiono.processes.roots_v21 import FluidQueueNode
+    from aiono.views.dense import DenseLatentView
+
+    class _CopyCh0ToCh1(ProcessNode):
+        def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+            x = state.data["latent"]
+            x[:, 1, :] = x[:, 0, :]
+            return state
+
+    def _assert_no_kf(graph_ops: list[ProcessNode], *, batch_size: int = 128, seed: int = 10) -> ProcessState:
+        st = ProcessGraph(name="r25_leak", outputs={"latent", "channel_contract"}, graph=graph_ops)(
+            batch_size=batch_size, device=torch.device("cpu"), rng=torch.Generator().manual_seed(seed)
+        )
+        mi = ModelInput.from_observation(DenseLatentView()(st))
+        assert not bool(mi.contract.known_future_mask.any().item())
+        assert bool((mi.contract.future_cutoff <= mi.contract.origin[:, None]).all().item())
+        if isinstance(st.meta.get("post_coupling_roles"), dict):
+            assert not bool(st.meta["post_coupling_roles"]["known_future_mask"].any().item())
+        return st
+
+    # Seat 1 H / Codex H2 / Claude H1 row 4: two-stage mixed Packed (fresh+id -> mut, mut1+id -> mut2)
+    for stage1_name, stage1_node in (
+        ("fresh", FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True, contract_out_key=None)),
+        ("mut1", _CopyCh0ToCh1()),
+    ):
+        _assert_no_kf([
+            FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True),
+            PostCouplingRolePlanner(seq_len=64, history_len=32, known_future_prob=1.0),
+            PackedMixtureNode(
+                families={
+                    stage1_name: stage1_node,
+                    "id": IdentityCouplingNode(in_key="latent", out_key="latent", contract_key="channel_contract"),
+                },
+                weights=[0.5, 0.5], output_keys={"latent"},
+                schedule_mode="deterministic_quota", family_key=f"fr25_s1_{stage1_name}",
+            ),
+            PackedMixtureNode(families={"mut2": _CopyCh0ToCh1()}, output_keys={"latent"}, family_key=f"fr25_s2_{stage1_name}"),
+        ])
+
+    # Codex H1: nested planning inside Packed + fresh queue / copy mutation + contract-only Packed output
+    class _PlanThenFresh(ProcessNode):
+        def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+            s = FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True)(state, rng=rng)
+            s = PostCouplingRolePlanner(seq_len=64, history_len=32, known_future_prob=1.0)(s, rng=rng)
+            return FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True, contract_out_key=None)(s, rng=rng)
+
+    class _PlanThenMut(ProcessNode):
+        def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+            s = FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True)(state, rng=rng)
+            s = PostCouplingRolePlanner(seq_len=64, history_len=32, known_future_prob=1.0)(s, rng=rng)
+            x = s.data["latent"]
+            x[:, 1, :] = x[:, 0, :]
+            return s
+
+    for nm, nd in (("pf", _PlanThenFresh()), ("pm", _PlanThenMut())):
+        _assert_no_kf([PackedMixtureNode(families={nm: nd}, output_keys={"latent", "channel_contract"}, family_key=f"fr25_{nm}")])
+
+    _assert_no_kf([
+        FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True),
+        PostCouplingRolePlanner(seq_len=64, history_len=32, known_future_prob=1.0),
+        PackedMixtureNode(
+            families={"id": IdentityCouplingNode(in_key="latent", out_key="latent", contract_key="channel_contract")},
+            output_keys={"channel_contract"}, family_key="fr25_co",
+        ),
+        FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True, contract_out_key=None),
+    ])
+
+    # Codex H3 / Claude H1 row 2: second coupled queue on aux does not displace latent KF revocation
+    _assert_no_kf([
+        FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True),
+        PostCouplingRolePlanner(seq_len=64, history_len=32, known_future_prob=1.0),
+        FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True, out_key="aux", contract_out_key="aux_c"),
+        FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True, contract_out_key=None),
+    ])
+
+    # Claude H1 row 3: cross-key Identity(aux -> latent, contract_key=None) revokes latent KF
+    _assert_no_kf([
+        FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True, out_key="aux", contract_out_key="aux_c"),
+        FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True),
+        PostCouplingRolePlanner(seq_len=64, history_len=32, known_future_prob=1.0),
+        IdentityCouplingNode(in_key="aux", out_key="latent", contract_key=None),
+    ])
+
+    # Claude H1 row 5: Packed([Queue(3), Planner, VCC]) -> Packed(fresh) revokes all KF
+    class _QPlanVcc(ProcessNode):
+        def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+            s = FluidQueueNode(seq_len=64, history_len=32, channels=3, coupled_observables=True)(state, rng=rng)
+            s = PostCouplingRolePlanner(seq_len=64, history_len=32, known_future_prob=1.0)(s, rng=rng)
+            return VariableChannelCountNode(min_channels=2, max_channels=3)(s, rng=rng)
+
+    _assert_no_kf([
+        PackedMixtureNode(families={"q": _QPlanVcc()}, output_keys={"latent", "channel_contract"}, family_key="fr25_qpv"),
+        PackedMixtureNode(
+            families={"f": FluidQueueNode(seq_len=64, history_len=32, channels=3, coupled_observables=True, contract_out_key=None)},
+            output_keys={"latent"}, family_key="fr25_qpvf",
+        ),
+    ])
+
+    # Codex M1: deterministic-quota mixed Packed(id, uncoupled_fresh) retains eligible unchanged id rows
+    st_m1_base = FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True)(
+        _empty_state(256), rng=torch.Generator().manual_seed(10)
+    )
+    st_m1_base = PostCouplingRolePlanner(seq_len=64, history_len=32, known_future_prob=1.0)(
+        st_m1_base, rng=torch.Generator().manual_seed(11)
+    )
+    par_kf_m1 = st_m1_base.data["channel_contract"].known_future_mask.clone()
+    st_m1_pk = PackedMixtureNode(
+        families={
+            "id": IdentityCouplingNode(in_key="latent", out_key="latent", contract_key="channel_contract"),
+            "unc": FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=False, contract_out_key=None),
+        },
+        weights=[0.5, 0.5], output_keys={"latent"},
+        schedule_mode="deterministic_quota", family_key="fr25_m1",
+    )(st_m1_base, rng=torch.Generator().manual_seed(12))
+    is_id_row = st_m1_pk.data["fr25_m1"] == 0
+    assert int((par_kf_m1 & is_id_row[:, None]).sum().item()) > 0
+    assert torch.equal(
+        st_m1_pk.data["channel_contract"].known_future_mask[is_id_row],
+        par_kf_m1[is_id_row],
+    )
+    assert not bool(st_m1_pk.data["channel_contract"].known_future_mask[~is_id_row].any().item())
+
+    # Codex M2 & Claude M1: valid KF preserved across crop, forecast, post-plan VCC, alias, and unrelated Switch
+    def _kf_count(graph_ops: list[ProcessNode], *, channels: int = 2, seed: int = 10) -> int:
+        st = ProcessGraph(name="r25_kf", outputs={"latent", "channel_contract"}, graph=graph_ops)(
+            batch_size=256, device=torch.device("cpu"), rng=torch.Generator().manual_seed(seed)
+        )
+        return int(st.contract.known_future_mask.sum().item())
+
+    q_base = _kf_count([
+        FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True),
+        PostCouplingRolePlanner(seq_len=64, history_len=32, known_future_prob=1.0),
+    ])
+    assert q_base > 0
+    assert _kf_count([
+        FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True),
+        PostCouplingRolePlanner(seq_len=64, history_len=32, known_future_prob=1.0),
+        HistoryCropNode(history_len=32),
+        PackedMixtureNode(
+            families={"id": IdentityCouplingNode(in_key="latent", out_key="latent", contract_key="channel_contract")},
+            output_keys={"latent", "channel_contract"}, family_key="fr25_hc",
+        ),
+    ]) == q_base
+    assert _kf_count([
+        FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True),
+        PostCouplingRolePlanner(seq_len=64, history_len=32, known_future_prob=1.0),
+        CovariateForecastNode(in_key="latent", contract_key="channel_contract", out_key="latent"),
+        PackedMixtureNode(
+            families={"id": IdentityCouplingNode(in_key="latent", out_key="latent", contract_key="channel_contract")},
+            output_keys={"latent", "channel_contract"}, family_key="fr25_fc",
+        ),
+    ]) == q_base
+    assert _kf_count([
+        FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True),
+        PostCouplingRolePlanner(seq_len=64, history_len=32, known_future_prob=1.0),
+        PackedMixtureNode(
+            families={"fc": CovariateForecastNode(in_key="latent", contract_key="channel_contract", out_key="latent")},
+            output_keys={"latent", "channel_contract"}, family_key="fr25_pfc",
+        ),
+    ]) == q_base
+    assert _kf_count([
+        FluidQueueNode(seq_len=64, history_len=32, channels=3, coupled_observables=True),
+        PostCouplingRolePlanner(seq_len=64, history_len=32, known_future_prob=1.0),
+        PackedMixtureNode(
+            families={"vcc": VariableChannelCountNode(min_channels=2, max_channels=3)},
+            output_keys={"latent", "channel_contract"}, family_key="fr25_pvcc",
+        ),
+    ], channels=3) > 0
+    assert _kf_count([
+        FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True),
+        PostCouplingRolePlanner(seq_len=64, history_len=32, known_future_prob=1.0),
+        PackedMixtureNode(
+            families={"ren": IdentityCouplingNode(in_key="latent", out_key="x_ren", contract_key="channel_contract")},
+            output_keys={"x_ren"}, family_key="fr25_ren",
+        ),
+    ]) == q_base
+
+    st_sw_m2 = FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True)(
+        _empty_state(256), rng=torch.Generator().manual_seed(10)
+    )
+    st_sw_m2 = PostCouplingRolePlanner(seq_len=64, history_len=32, known_future_prob=1.0)(
+        st_sw_m2, rng=torch.Generator().manual_seed(11)
+    )
+    sw_m2_kf0 = int(st_sw_m2.data["channel_contract"].known_future_mask.sum().item())
+    st_sw_m2.y["sel"] = torch.arange(256) % 2
+    for sw_cases in (
+        {
+            0: IdentityCouplingNode(in_key="latent", out_key="x_ren", contract_key="channel_contract"),
+            1: IdentityCouplingNode(in_key="latent", out_key="x_ren", contract_key="channel_contract"),
+        },
+        {
+            0: FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True, out_key="aux", contract_out_key="aux_c"),
+            1: FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True, out_key="aux", contract_out_key="aux_c"),
+        },
+    ):
+        sw_out = Switch(label_key="sel", cases=sw_cases)(st_sw_m2, rng=torch.Generator().manual_seed(12))
+        assert int(sw_out.data["channel_contract"].known_future_mask.sum().item()) == sw_m2_kf0
+
+    # Codex L1 & Claude L1: coupled_observables flag synced and superseded custom tier1_params marked stale
+    st_unc_l1 = FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=False, node_name="Q1")(
+        _empty_state(64), rng=torch.Generator().manual_seed(2630)
+    )
+    st_cpl_l1 = PackedMixtureNode(
+        families={"q": FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True)},
+        output_keys={"latent", "channel_contract"}, family_key="fr25_l1",
+    )(st_unc_l1, rng=torch.Generator().manual_seed(2631))
+    assert st_cpl_l1.meta["fluid_queue"]["coupled_observables"] is True
+    assert st_cpl_l1.meta["tier1_params"]["FluidQueueNode"]["coupled_observables"] is True
+    assert st_cpl_l1.meta["tier1_params"]["Q1"].get("__stale__") is True
+
+    # Codex L2: weird size-1 stride and empty-batch paired argument check
+    weird_sig = torch.randn(4, 2).as_strided((4, 2, 1), (2, 1, 2))
+    assert compute_fq_row_sha256(weird_sig).shape == (4, 32)
+    with pytest.raises(ValueError, match="together"):
+        compute_fq_row_sha256(torch.empty((0, 2, 4)), observable_names=("a", "b"))

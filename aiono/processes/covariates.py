@@ -4943,10 +4943,14 @@ class PostCouplingRolePlanner(ProcessNode):
                 ).any(dim=1, keepdim=True)
                 has_speed_target = (is_speed & target_mask).any(dim=1, keepdim=True)
                 kf_eligible = cov_active & is_speed & ~has_served_or_util & ~has_speed_target
-                fq_upd = dict(fq)
-                fq_upd["_fq_contract_key"] = self.contract_out_key
-                fq_upd["_fq_planned_row_sha256"] = fq_dig.clone()
-                state.meta["fluid_queue_coupled"] = fq_upd
+                from .graph import record_fq_kf_authority
+
+                record_fq_kf_authority(
+                    state.meta,
+                    contract_key=self.contract_out_key,
+                    signal_key=self.out_key,
+                    signal=signal,
+                )
 
         known_future_mask = kf_eligible & (
             torch.rand((batch_size, channels), generator=rng, device=device) < self.known_future_prob
@@ -5036,6 +5040,7 @@ class PostCouplingRolePlanner(ProcessNode):
             "history_len": self.history_len,
         }
         state.meta["post_coupling_roles"] = {
+            "contract_key": self.contract_out_key,
             "target_mask": target_mask,
             "known_future_mask": known_future_mask,
             "kf_eligible_mask": kf_eligible,
@@ -5477,6 +5482,16 @@ class CovariateForecastNode(ProcessNode):
 
         state.data[self.out_key] = out_x
         state.data[self.contract_key] = contract
+        from .graph import refresh_fq_kf_authority
+
+        refresh_fq_kf_authority(
+            state.meta,
+            in_key=self.in_key,
+            out_key=self.out_key,
+            old_signal=signal,
+            new_signal=out_x,
+            contract_key=self.contract_key,
+        )
         _propagate_signal_lineage(
             state.meta, in_key=self.in_key, out_key=self.out_key, carry_forecast_meta=True
         )

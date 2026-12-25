@@ -451,6 +451,17 @@ class VariableChannelCountNode(ProcessNode):
                 state.meta["fluid_queue_coupled"] = fq_vc_cp
             else:
                 state.meta["fluid_queue_coupled"] = {"__stale__": True, "out_key": self.in_key}
+        if self.contract_key is not None:
+            from .graph import refresh_fq_kf_authority
+
+            refresh_fq_kf_authority(
+                state.meta,
+                in_key=self.in_key,
+                out_key=self.out_key,
+                old_signal=signal,
+                new_signal=out,
+                contract_key=self.contract_key,
+            )
         _propagate_signal_lineage(
             state.meta, in_key=self.in_key, out_key=self.out_key, carry_forecast_meta=True
         )
@@ -484,7 +495,12 @@ class IdentityCouplingNode(ProcessNode):
         if contract is not None and self.contract_key is not None:
             state.data[self.contract_key] = contract
         _propagate_signal_lineage(
-            state.meta, in_key=self.in_key, out_key=self.out_key, carry_forecast_meta=True
+            state.meta,
+            in_key=self.in_key,
+            out_key=self.out_key,
+            carry_forecast_meta=True,
+            data=state.data,
+            contract_out_key=None,
         )
         return state
 
@@ -2778,6 +2794,17 @@ class HistoryCropNode(ProcessNode):
                 origin=new_origin,
                 future_cutoff=new_cutoff,
                 is_categorical=contract.is_categorical,
+            )
+        if self.contract_key is not None:
+            from .graph import refresh_fq_kf_authority
+
+            refresh_fq_kf_authority(
+                state.meta,
+                in_key=self.in_key,
+                out_key=self.out_key,
+                old_signal=signal,
+                new_signal=state.data[self.out_key],
+                contract_key=self.contract_key,
             )
         _propagate_signal_lineage(
             state.meta, in_key=self.in_key, out_key=self.out_key, carry_forecast_meta=True

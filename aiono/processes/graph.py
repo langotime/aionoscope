@@ -444,12 +444,16 @@ def _propagate_signal_lineage(
     in_key: str,
     out_key: str,
     carry_forecast_meta: bool = False,
+    data: dict[str, Any] | None = None,
+    contract_out_key: str | None = None,
 ) -> None:
     """Propagate source-identity token sets and record cross-key edges across ``in_key -> out_key``."""
     if out_key == in_key:
         if not carry_forecast_meta:
             _evict_forecast_meta(meta, out_key, tombstone_covariate_meta=True)
         return
+    if not carry_forecast_meta or data is not None:
+        invalidate_fq_if_owner(meta, out_key, data=data, contract_out_key=contract_out_key)
     raw_src = meta.get("_signal_source_id")
     src_map: dict[str, int] = dict(raw_src) if isinstance(raw_src, dict) else {}
     raw_toks = meta.get("_signal_source_tokens")
@@ -939,9 +943,16 @@ class _ParsedFQ(NamedTuple):
     obs_ids: torch.Tensor
     row_sha256: torch.Tensor
     diag_node_name: str | None
-    contract_key: str | None
-    planned_row_sha256: torch.Tensor | None
     source_id: int
+
+
+def _dense_row_bytes(t: torch.Tensor, b: int) -> tuple[memoryview, int]:
+    """Return canonical row-major byte view for ``t`` with leading batch dim ``b > 0``."""
+    tc = t.detach().contiguous().cpu()
+    if tc.numel() > 0 and tc.ndim >= 1 and tc.stride(-1) != 1:
+        tc = torch.empty_like(tc, memory_format=torch.contiguous_format).copy_(tc)
+    raw = tc.view(torch.uint8).reshape(b, -1).numpy().tobytes()
+    return memoryview(raw), len(raw) // b
 
 
 def compute_fq_row_sha256(
@@ -951,31 +962,27 @@ def compute_fq_row_sha256(
     observable_names: Any = None,
 ) -> torch.Tensor:
     """Compute collision-resistant per-row SHA-256 digests ``[B, 32] uint8`` for queue provenance."""
+    if (observable_ids is None) != (observable_names is None):
+        raise ValueError("observable_ids and observable_names must be provided together.")
     sig_cpu = signal.detach().contiguous().cpu()
     b = int(sig_cpu.shape[0])
+    if observable_ids is not None and int(observable_ids.shape[0]) != b:
+        raise ValueError(
+            f"observable_ids batch size {int(observable_ids.shape[0])} must match signal batch size {b}."
+        )
     if b == 0:
         return torch.empty((0, 32), dtype=torch.uint8, device=signal.device)
     parts_hdr = [f"{sig_cpu.dtype}:{tuple(sig_cpu.shape[1:])}:"]
     obs_mv: memoryview | None = None
     obs_row_n = 0
-    if observable_ids is not None or observable_names is not None:
-        if observable_ids is None or observable_names is None:
-            raise ValueError("observable_ids and observable_names must be provided together.")
+    if observable_ids is not None and observable_names is not None:
         obs_cpu = observable_ids.detach().contiguous().cpu()
-        if int(obs_cpu.shape[0]) != b:
-            raise ValueError(
-                f"observable_ids batch size {int(obs_cpu.shape[0])} must match signal batch size {b}."
-            )
         names_tup = tuple(str(n) for n in observable_names)
         parts_hdr.append(f"names={names_tup!r}:obs={obs_cpu.dtype}:{tuple(obs_cpu.shape[1:])}:")
-        obs_raw = obs_cpu.view(torch.uint8).reshape(b, -1).numpy().tobytes()
-        obs_row_n = len(obs_raw) // b
-        obs_mv = memoryview(obs_raw)
+        obs_mv, obs_row_n = _dense_row_bytes(obs_cpu, b)
     header = "".join(parts_hdr).encode("utf-8")
-    raw_bytes = sig_cpu.view(torch.uint8).reshape(b, -1).numpy().tobytes()
-    row_n = len(raw_bytes) // b
+    mv, row_n = _dense_row_bytes(sig_cpu, b)
     buf = bytearray(b * 32)
-    mv = memoryview(raw_bytes)
     for i in range(b):
         h = hashlib.sha256(header)
         h.update(mv[i * row_n : (i + 1) * row_n])
@@ -989,6 +996,8 @@ def _revoke_fq_contract_rows(
     data: dict[str, Any],
     contract_key: str | None,
     rev_mask: torch.Tensor,
+    *,
+    meta: dict[str, Any] | None = None,
 ) -> None:
     """Revoke known-future eligibility and clamp future cutoffs to origin on ``rev_mask`` rows."""
     if not contract_key or contract_key not in data or not bool(rev_mask.any().item()):
@@ -1009,6 +1018,85 @@ def _revoke_fq_contract_rows(
     )
     new_fc = torch.where(rm2, clamped_fc, cc.future_cutoff)
     data[contract_key] = cc.replace(known_future_mask=new_kf, future_cutoff=new_fc)
+    if isinstance(meta, dict) and isinstance(meta.get("post_coupling_roles"), dict):
+        pcr = meta["post_coupling_roles"]
+        pcr_kf = pcr.get("known_future_mask")
+        pcr_ck = pcr.get("contract_key")
+        if (
+            isinstance(pcr_kf, torch.Tensor)
+            and pcr_kf.shape == new_kf.shape
+            and (pcr_ck == contract_key or (pcr_ck is None and torch.equal(pcr_kf.to(device=cc.known_future_mask.device), cc.known_future_mask)))
+        ):
+            pcr_cp = dict(pcr)
+            pcr_cp["known_future_mask"] = new_kf.clone()
+            meta["post_coupling_roles"] = pcr_cp
+
+
+def record_fq_kf_authority(
+    meta: dict[str, Any],
+    *,
+    contract_key: str,
+    signal_key: str,
+    signal: torch.Tensor,
+) -> None:
+    """Register per-contract signal digest authority for queue-granted known-future masks."""
+    raw_auth = meta.get("_fq_kf_authority_by_contract")
+    auth_map = dict(raw_auth) if isinstance(raw_auth, dict) else {}
+    auth_map[contract_key] = {
+        "signal_key": signal_key,
+        "row_digests": compute_fq_row_sha256(signal),
+        "active_rows": torch.ones((int(signal.shape[0]),), dtype=torch.bool, device=signal.device),
+    }
+    meta["_fq_kf_authority_by_contract"] = auth_map
+
+
+def refresh_fq_kf_authority(
+    meta: dict[str, Any],
+    *,
+    in_key: str,
+    out_key: str,
+    old_signal: torch.Tensor,
+    new_signal: torch.Tensor,
+    contract_key: str | None = None,
+) -> None:
+    """Refresh per-contract signal digests across trusted causal/masking transforms."""
+    raw_auth = meta.get("_fq_kf_authority_by_contract")
+    if not isinstance(raw_auth, dict) or not raw_auth:
+        return
+    auth_map: dict[str, Any] | None = None
+    old_dig: torch.Tensor | None = None
+    new_dig: torch.Tensor | None = None
+    for ck, entry in list(raw_auth.items()):
+        if not isinstance(entry, dict) or entry.get("signal_key") != in_key:
+            continue
+        if contract_key is not None and ck != contract_key:
+            continue
+        r_dig = entry.get("row_digests")
+        act = entry.get("active_rows")
+        if not isinstance(r_dig, torch.Tensor) or not isinstance(act, torch.Tensor):
+            continue
+        if int(old_signal.shape[0]) != int(act.shape[0]) or r_dig.shape != (int(act.shape[0]), 32):
+            continue
+        if old_dig is None:
+            old_dig = compute_fq_row_sha256(old_signal)
+            new_dig = compute_fq_row_sha256(new_signal)
+        assert new_dig is not None
+        still_ok = act.to(device=old_dig.device, dtype=torch.bool) & torch.all(
+            r_dig.to(device=old_dig.device) == old_dig, dim=1
+        )
+        if auth_map is None:
+            auth_map = dict(raw_auth)
+        auth_map[ck] = {
+            "signal_key": out_key if contract_key == ck else in_key,
+            "row_digests": torch.where(
+                still_ok[:, None],
+                new_dig.to(device=old_dig.device),
+                torch.zeros_like(new_dig, device=old_dig.device),
+            ),
+            "active_rows": still_ok,
+        }
+    if auth_map is not None:
+        meta["_fq_kf_authority_by_contract"] = auth_map
 
 
 def invalidate_fq_if_owner(
@@ -1018,25 +1106,42 @@ def invalidate_fq_if_owner(
     data: dict[str, Any] | None = None,
     contract_out_key: str | None = None,
 ) -> None:
-    """Mark ``fluid_queue_coupled`` stale if it owns ``out_key`` and revoke stale KF permissions."""
+    """Mark queue ownership and any per-contract KF authority on ``out_key`` stale/revoked."""
     prev_fq = meta.get("fluid_queue_coupled")
     if isinstance(prev_fq, dict) and (prev_fq.get("out_key") or "latent") == out_key:
-        prev_ck = prev_fq.get("_fq_contract_key")
-        if (
-            data is not None
-            and int(meta.get("_in_graph_wrapper_depth", 0)) == 0
-            and isinstance(prev_ck, str)
-            and prev_ck
-            and prev_ck != contract_out_key
-            and isinstance(data.get(prev_ck), ChannelContract)
-        ):
-            cc = data[prev_ck]
-            _revoke_fq_contract_rows(
-                data,
-                prev_ck,
-                torch.ones((int(cc.known_future_mask.shape[0]),), dtype=torch.bool, device=cc.known_future_mask.device),
-            )
         meta["fluid_queue_coupled"] = {"__stale__": True, "out_key": out_key}
+    raw_auth = meta.get("_fq_kf_authority_by_contract")
+    if isinstance(raw_auth, dict) and raw_auth:
+        auth_map: dict[str, Any] | None = None
+        for ck, entry in list(raw_auth.items()):
+            if not isinstance(entry, dict) or entry.get("signal_key") != out_key or ck == contract_out_key:
+                continue
+            r_dig = entry.get("row_digests")
+            act = entry.get("active_rows")
+            if auth_map is None:
+                auth_map = dict(raw_auth)
+            if isinstance(r_dig, torch.Tensor) and isinstance(act, torch.Tensor):
+                auth_map[ck] = {
+                    "signal_key": out_key,
+                    "row_digests": torch.zeros_like(r_dig),
+                    "active_rows": torch.zeros_like(act, dtype=torch.bool),
+                }
+            else:
+                auth_map.pop(ck, None)
+            if (
+                data is not None
+                and int(meta.get("_in_graph_wrapper_depth", 0)) == 0
+                and isinstance(data.get(ck), ChannelContract)
+            ):
+                cc = data[ck]
+                _revoke_fq_contract_rows(
+                    data,
+                    ck,
+                    torch.ones((int(cc.known_future_mask.shape[0]),), dtype=torch.bool, device=cc.known_future_mask.device),
+                    meta=meta,
+                )
+        if auth_map is not None:
+            meta["_fq_kf_authority_by_contract"] = auth_map
 
 
 def _validate_fq_provenance(
@@ -1078,18 +1183,12 @@ def _validate_fq_provenance(
         return None
     raw_diag_name = fq.get("_fq_diag_node_name")
     diag_name = raw_diag_name if isinstance(raw_diag_name, str) and raw_diag_name else None
-    raw_ck = fq.get("_fq_contract_key")
-    ck = raw_ck if isinstance(raw_ck, str) and raw_ck else None
-    raw_pdig = fq.get("_fq_planned_row_sha256")
-    pdig = raw_pdig if isinstance(raw_pdig, torch.Tensor) and raw_pdig.shape == (expected_batch_size, 32) else None
     return _ParsedFQ(
         out_key=fq_ok,
         obs_names=obs_names,
         obs_ids=oids,
         row_sha256=dig,
         diag_node_name=diag_name,
-        contract_key=ck,
-        planned_row_sha256=pdig,
         source_id=int(fq["source_id"]),
     )
 
@@ -1129,42 +1228,6 @@ def _is_fq_passthrough(
     return int(par_src)
 
 
-def _row_matches_par_fq(
-    par_fq: Any,
-    *,
-    fq_ok: str | None,
-    obs_names: list[str] | tuple[str, ...] | None,
-    obs_ids: torch.Tensor | None,
-    row_sha256: torch.Tensor | None,
-) -> torch.Tensor | None:
-    """Return bool ``[B]`` indicating which rows match parent ``fluid_queue_coupled``."""
-    if (
-        not isinstance(par_fq, dict)
-        or par_fq.get("__stale__")
-        or fq_ok is None
-        or obs_names is None
-        or obs_ids is None
-        or row_sha256 is None
-        or (par_fq.get("out_key") or "latent") != fq_ok
-        or tuple(par_fq.get("observable_names", ())) != tuple(obs_names)
-    ):
-        return None
-    p_ids = par_fq.get("observable_ids")
-    p_dig = par_fq.get("_fq_row_sha256")
-    if (
-        not isinstance(p_ids, torch.Tensor)
-        or not isinstance(p_dig, torch.Tensor)
-        or p_ids.shape != obs_ids.shape
-        or p_ids.dtype != obs_ids.dtype
-        or p_dig.shape != row_sha256.shape
-    ):
-        return None
-    return (
-        torch.all(p_ids.to(device=obs_ids.device) == obs_ids, dim=1)
-        & torch.all(p_dig.to(device=row_sha256.device) == row_sha256, dim=1)
-    )
-
-
 def _update_fq_diagnostics(
     merged_meta: dict[str, Any],
     *,
@@ -1173,8 +1236,6 @@ def _update_fq_diagnostics(
     obs_ids: torch.Tensor,
     row_sha256: torch.Tensor,
     diag_node_name: str | None = None,
-    contract_key: str | None = None,
-    planned_row_sha256: torch.Tensor | None = None,
     preserve_source_id: int | None = None,
     prior_branch_src_ids: set[int] | None = None,
 ) -> None:
@@ -1216,25 +1277,42 @@ def _update_fq_diagnostics(
     }
     if diag_node_name:
         fq_rec["_fq_diag_node_name"] = diag_node_name
-    if contract_key and isinstance(planned_row_sha256, torch.Tensor):
-        fq_rec["_fq_contract_key"] = contract_key
-        fq_rec["_fq_planned_row_sha256"] = planned_row_sha256.clone()
     merged_meta["fluid_queue_coupled"] = fq_rec
     if isinstance(merged_meta.get("fluid_queue"), dict) and merged_meta["fluid_queue"].get("out_key") == fq_ok:
         fq_diag = dict(merged_meta["fluid_queue"])
         fq_diag["observable_ids"] = obs_ids.clone()
         fq_diag["observable_names"] = list(obs_names)
+        fq_diag["coupled_observables"] = True
         merged_meta["fluid_queue"] = fq_diag
-    if diag_node_name and isinstance(merged_meta.get("tier1_params"), dict) and isinstance(
-        merged_meta["tier1_params"].get(diag_node_name), dict
-    ):
-        fq_t1_raw = merged_meta["tier1_params"][diag_node_name]
-        if fq_t1_raw.get("out_key") == fq_ok:
-            t1_copy = dict(merged_meta["tier1_params"])
-            fq_t1 = dict(fq_t1_raw)
-            fq_t1["observable_ids"] = obs_ids.clone()
-            fq_t1["observable_names"] = list(obs_names)
-            t1_copy[diag_node_name] = fq_t1
+    if isinstance(merged_meta.get("tier1_params"), dict):
+        t1_raw = merged_meta["tier1_params"]
+        t1_copy: dict[str, Any] | None = None
+        for other_name, other_d in list(t1_raw.items()):
+            if not isinstance(other_d, dict) or other_d.get("out_key") != fq_ok:
+                continue
+            if diag_node_name and other_name == diag_node_name:
+                if t1_copy is None:
+                    t1_copy = dict(t1_raw)
+                fq_t1 = dict(other_d)
+                fq_t1["observable_ids"] = obs_ids.clone()
+                fq_t1["observable_names"] = list(obs_names)
+                fq_t1["coupled_observables"] = True
+                fq_t1.pop("__stale__", None)
+                t1_copy[other_name] = fq_t1
+            elif diag_node_name and not other_d.get("__stale__"):
+                if t1_copy is None:
+                    t1_copy = dict(t1_raw)
+                t1_copy[other_name] = {"out_key": fq_ok, "__stale__": True}
+        if diag_node_name and diag_node_name not in t1_raw:
+            if t1_copy is None:
+                t1_copy = dict(t1_raw)
+            t1_copy[diag_node_name] = {
+                "out_key": fq_ok,
+                "observable_names": list(obs_names),
+                "observable_ids": obs_ids.clone(),
+                "coupled_observables": True,
+            }
+        if t1_copy is not None:
             merged_meta["tier1_params"] = t1_copy
 
 
@@ -1937,6 +2015,7 @@ def _slice_meta_enabled(
         "_effects_forecast_meta_by_key",
         "_forecast_noised_mask_by_key",
         "_forecast_exact_evicted_rows_by_key",
+        "_fq_kf_authority_by_contract",
     ):
         raw_map = meta.get(map_key)
         if isinstance(raw_map, dict):
@@ -3249,7 +3328,7 @@ class Switch(ProcessOp):
             if dst_ev_rows_sw or "_forecast_exact_evicted_rows_by_key" in merged_meta:
                 merged_meta["_forecast_exact_evicted_rows_by_key"] = dst_ev_rows_sw
 
-        # Reconcile fluid_queue_coupled only when an active branch changed it or overwrote its owned key (R20 H1 / R22 H1-M2 / R24).
+        # Reconcile fluid_queue_coupled only when an active branch changed it or overwrote its owned key (R20-R25).
         par_fq_sw = state.meta.get("fluid_queue_coupled")
         par_fq_ok_sw = (par_fq_sw.get("out_key") or "latent") if isinstance(par_fq_sw, dict) else None
 
@@ -3263,11 +3342,10 @@ class Switch(ProcessOp):
                 or (fq_obj.get("out_key") or "latent") != (par_fq_sw.get("out_key") or "latent")
                 or fq_obj.get("source_id") != par_fq_sw.get("source_id")
                 or fq_obj.get("_fq_diag_node_name") != par_fq_sw.get("_fq_diag_node_name")
-                or fq_obj.get("_fq_contract_key") != par_fq_sw.get("_fq_contract_key")
                 or tuple(fq_obj.get("observable_names", ())) != tuple(par_fq_sw.get("observable_names", ()))
             ):
                 return False
-            for tk in ("observable_ids", "_fq_row_sha256", "_fq_planned_row_sha256"):
+            for tk in ("observable_ids", "_fq_row_sha256"):
                 pt = par_fq_sw.get(tk)
                 bt = fq_obj.get(tk)
                 if pt is bt:
@@ -3289,48 +3367,6 @@ class Switch(ProcessOp):
                 for br in active_branches
             ]
             parsed_by_br_sw = {id(br): p for br, p in zip(active_branches, parsed_sw, strict=True)}
-            par_fq_ck_sw = (
-                par_fq_sw.get("_fq_contract_key")
-                if isinstance(par_fq_sw, dict) and isinstance(par_fq_sw.get("_fq_contract_key"), str)
-                else None
-            )
-            if par_fq_ck_sw:
-                rev_sw = torch.zeros((state.batch_size,), dtype=torch.bool, device=state.device)
-                for case_id, candidate in candidates.items():
-                    m_sw = masks[case_id]
-                    if not bool(m_sw.any().item()):
-                        continue
-                    p_br = parsed_by_br_sw[id(candidate)]
-                    if p_br is None:
-                        rev_sw[m_sw] = True
-                    else:
-                        same_par = _row_matches_par_fq(
-                            par_fq_sw, fq_ok=p_br.out_key, obs_names=p_br.obs_names,
-                            obs_ids=p_br.obs_ids, row_sha256=p_br.row_sha256,
-                        )
-                        replanned = (
-                            par_fq_ck_sw in new_keys
-                            and p_br.contract_key == par_fq_ck_sw
-                            and p_br.planned_row_sha256 is not None
-                            and torch.all(p_br.planned_row_sha256.to(device=p_br.row_sha256.device) == p_br.row_sha256, dim=1)
-                        )
-                        ok_br = same_par if same_par is not None else torch.zeros((state.batch_size,), dtype=torch.bool, device=state.device)
-                        if isinstance(replanned, torch.Tensor):
-                            ok_br = ok_br.to(device=state.device) | replanned.to(device=state.device)
-                        rev_sw[m_sw] = ~ok_br.to(device=state.device)[m_sw]
-                if self.default is not None and bool((~any_case_mask).any().item()):
-                    dm_sw = ~any_case_mask
-                    p_def = parsed_by_br_sw[id(base_state)]
-                    if p_def is None:
-                        rev_sw[dm_sw] = True
-                    else:
-                        same_par = _row_matches_par_fq(
-                            par_fq_sw, fq_ok=p_def.out_key, obs_names=p_def.obs_names,
-                            obs_ids=p_def.obs_ids, row_sha256=p_def.row_sha256,
-                        )
-                        ok_def = same_par if same_par is not None else torch.zeros((state.batch_size,), dtype=torch.bool, device=state.device)
-                        rev_sw[dm_sw] = ~ok_def.to(device=state.device)[dm_sw]
-                _revoke_fq_contract_rows(merged_data, par_fq_ck_sw, rev_sw)
             if all(p is not None for p in parsed_sw):
                 valid_sw = [p for p in parsed_sw if p is not None]
                 fq_keys_sw = {p.out_key for p in valid_sw}
@@ -3364,26 +3400,6 @@ class Switch(ProcessOp):
                         asm_ids=asm_oids_sw,
                         asm_dig=asm_dig_sw,
                     )
-                    ck_sw: str | None = None
-                    pdig_sw: torch.Tensor | None = None
-                    if preserve_sw is not None and isinstance(par_fq_sw, dict) and isinstance(par_fq_sw.get("_fq_contract_key"), str):
-                        raw_pdig_par = par_fq_sw.get("_fq_planned_row_sha256")
-                        if isinstance(raw_pdig_par, torch.Tensor) and raw_pdig_par.shape == asm_dig_sw.shape:
-                            ck_sw = par_fq_sw["_fq_contract_key"]
-                            pdig_sw = raw_pdig_par
-                    else:
-                        cks_sw = {p.contract_key for p in valid_sw if p.contract_key}
-                        if (
-                            len(cks_sw) == 1
-                            and all(
-                                p.contract_key is not None
-                                and p.planned_row_sha256 is not None
-                                and torch.equal(p.planned_row_sha256.to(device=p.row_sha256.device), p.row_sha256)
-                                for p in valid_sw
-                            )
-                        ):
-                            ck_sw = next(iter(cks_sw))
-                            pdig_sw = asm_dig_sw
                     _update_fq_diagnostics(
                         merged_meta,
                         fq_ok=fq_ok_sw,
@@ -3391,8 +3407,6 @@ class Switch(ProcessOp):
                         obs_ids=asm_oids_sw,
                         row_sha256=asm_dig_sw,
                         diag_node_name=diag_sw,
-                        contract_key=ck_sw,
-                        planned_row_sha256=pdig_sw,
                         preserve_source_id=preserve_sw,
                         prior_branch_src_ids=({valid_sw[0].source_id} if len(valid_sw) == 1 else None),
                     )
@@ -3400,6 +3414,110 @@ class Switch(ProcessOp):
                     merged_meta["fluid_queue_coupled"] = {"__stale__": True}
             else:
                 merged_meta["fluid_queue_coupled"] = {"__stale__": True}
+        # Reconcile per-contract KF authority across active Switch branches (R25).
+        auth_cks_sw: set[str] = set()
+        for br in active_branches:
+            b_auth = br.meta.get("_fq_kf_authority_by_contract")
+            if isinstance(b_auth, dict):
+                auth_cks_sw.update(b_auth.keys())
+        par_auth_sw = state.meta.get("_fq_kf_authority_by_contract")
+        if isinstance(par_auth_sw, dict):
+            auth_cks_sw.update(par_auth_sw.keys())
+        if auth_cks_sw:
+            dst_auth_sw: dict[str, Any] = {}
+            for ck in sorted(auth_cks_sw):
+                if ck not in new_keys and not (isinstance(par_auth_sw, dict) and ck in par_auth_sw):
+                    continue
+                br_entries = [
+                    br.meta["_fq_kf_authority_by_contract"].get(ck)
+                    if isinstance(br.meta.get("_fq_kf_authority_by_contract"), dict)
+                    else None
+                    for br in active_branches
+                ]
+                sig_keys_sw = {
+                    e["signal_key"]
+                    for e in br_entries
+                    if isinstance(e, dict) and isinstance(e.get("signal_key"), str)
+                }
+                if len(sig_keys_sw) == 1:
+                    s_key_sw = next(iter(sig_keys_sw))
+                    asm_act_sw = torch.zeros((state.batch_size,), dtype=torch.bool, device=state.device)
+                    asm_dig_a_sw = torch.zeros((state.batch_size, 32), dtype=torch.uint8, device=state.device)
+                    for case_id, candidate in candidates.items():
+                        m_sw = masks[case_id]
+                        if not bool(m_sw.any().item()):
+                            continue
+                        ce = (
+                            candidate.meta["_fq_kf_authority_by_contract"].get(ck)
+                            if isinstance(candidate.meta.get("_fq_kf_authority_by_contract"), dict)
+                            else None
+                        )
+                        if (
+                            isinstance(ce, dict)
+                            and ce.get("signal_key") == s_key_sw
+                            and isinstance(ce.get("active_rows"), torch.Tensor)
+                            and isinstance(ce.get("row_digests"), torch.Tensor)
+                            and ce["row_digests"].shape == (state.batch_size, 32)
+                        ):
+                            asm_act_sw[m_sw] = ce["active_rows"].to(device=state.device, dtype=torch.bool)[m_sw]
+                            asm_dig_a_sw[m_sw] = ce["row_digests"].to(device=state.device, dtype=torch.uint8)[m_sw]
+                    if self.default is not None and bool((~any_case_mask).any().item()):
+                        dm_sw = ~any_case_mask
+                        de = (
+                            base_state.meta["_fq_kf_authority_by_contract"].get(ck)
+                            if isinstance(base_state.meta.get("_fq_kf_authority_by_contract"), dict)
+                            else None
+                        )
+                        if (
+                            isinstance(de, dict)
+                            and de.get("signal_key") == s_key_sw
+                            and isinstance(de.get("active_rows"), torch.Tensor)
+                            and isinstance(de.get("row_digests"), torch.Tensor)
+                            and de["row_digests"].shape == (state.batch_size, 32)
+                        ):
+                            asm_act_sw[dm_sw] = de["active_rows"].to(device=state.device, dtype=torch.bool)[dm_sw]
+                            asm_dig_a_sw[dm_sw] = de["row_digests"].to(device=state.device, dtype=torch.uint8)[dm_sw]
+                    if ck in new_keys and isinstance(merged_data.get(ck), ChannelContract):
+                        if s_key_sw in merged_data and isinstance(merged_data[s_key_sw], torch.Tensor):
+                            if bool(asm_act_sw.any().item()):
+                                cur_dig_sw = compute_fq_row_sha256(merged_data[s_key_sw]).to(device=state.device)
+                                asm_act_sw = asm_act_sw & torch.all(cur_dig_sw == asm_dig_a_sw, dim=1)
+                            _revoke_fq_contract_rows(merged_data, ck, ~asm_act_sw, meta=merged_meta)
+                        else:
+                            asm_act_sw = torch.zeros_like(asm_act_sw)
+                            _revoke_fq_contract_rows(merged_data, ck, ~asm_act_sw, meta=merged_meta)
+                    elif (
+                        isinstance(par_auth_sw, dict)
+                        and isinstance(par_auth_sw.get(ck), dict)
+                        and par_auth_sw[ck].get("signal_key") == s_key_sw
+                        and s_key_sw in new_keys
+                    ):
+                        _revoke_fq_contract_rows(merged_data, ck, ~asm_act_sw, meta=merged_meta)
+                    elif (
+                        isinstance(par_auth_sw, dict)
+                        and isinstance(par_auth_sw.get(ck), dict)
+                        and par_auth_sw[ck].get("signal_key") == s_key_sw
+                    ):
+                        dst_auth_sw[ck] = par_auth_sw[ck]
+                        continue
+                    dst_auth_sw[ck] = {
+                        "signal_key": s_key_sw,
+                        "row_digests": torch.where(asm_act_sw[:, None], asm_dig_a_sw, torch.zeros_like(asm_dig_a_sw)),
+                        "active_rows": asm_act_sw,
+                    }
+                elif isinstance(par_auth_sw, dict) and ck in par_auth_sw and ck not in new_keys:
+                    dst_auth_sw[ck] = par_auth_sw[ck]
+                elif ck in new_keys and isinstance(merged_data.get(ck), ChannelContract):
+                    _revoke_fq_contract_rows(
+                        merged_data,
+                        ck,
+                        torch.ones((state.batch_size,), dtype=torch.bool, device=state.device),
+                        meta=merged_meta,
+                    )
+            if dst_auth_sw:
+                merged_meta["_fq_kf_authority_by_contract"] = dst_auth_sw
+            else:
+                merged_meta.pop("_fq_kf_authority_by_contract", None)
 
         merged_y = dict(state.y)
         for key in new_y_keys:
@@ -4081,7 +4199,8 @@ class PackedMixtureNode(ProcessOp):
         }
         collected_evicted_keys: set[str] = set()
         active_ev_records: list[tuple[torch.Tensor, set[str], dict[str, Any]]] = []
-        active_fq_records: list[tuple[torch.Tensor, Any]] = []
+        active_fq_records: list[tuple[torch.Tensor, Any, _ParsedFQ | None]] = []
+        active_fq_auth_records: list[tuple[torch.Tensor, dict[str, Any] | None]] = []
         par_ev_pk = set(state.meta.get("_forecast_exact_evicted_keys", ()))
         num_active_families = sum(1 for c in counts_list if int(c) > 0)
         collected_cov_tombstone_counts: dict[str, dict[str, int]] = {
@@ -4300,6 +4419,10 @@ class PackedMixtureNode(ProcessOp):
                     cand_fq_rec, candidate.meta, candidate.data, expected_batch_size=active_count
                 )
             active_fq_records.append((row_indices, cand_fq_rec, parsed_fq_fam))
+            cand_auth_pk = candidate.meta.get("_fq_kf_authority_by_contract")
+            active_fq_auth_records.append(
+                (row_indices, cand_auth_pk if isinstance(cand_auth_pk, dict) else None)
+            )
             collected_evicted_keys |= cand_ev_pk - par_ev_pk
             for out_key in self.output_keys:
                 collected_outputs[out_key].append((row_indices, candidate.data[out_key]))
@@ -4878,7 +5001,7 @@ class PackedMixtureNode(ProcessOp):
             merged_meta["_forecast_exact_evicted_keys"] = sorted(par_ev_out)
         if ev_rows_changed_pk:
             merged_meta["_forecast_exact_evicted_rows_by_key"] = dst_ev_rows_pk
-        # Reconcile fluid_queue_coupled only when output_keys actually touch its owned key (R20 H1 / R22 H1-M2 / R24).
+        # Reconcile fluid_queue_coupled only when output_keys actually touch its owned key (R20-R25).
         if active_fq_records:
             par_fq_pk = state.meta.get("fluid_queue_coupled")
             par_fq_ok = (par_fq_pk.get("out_key") or "latent") if isinstance(par_fq_pk, dict) else None
@@ -4888,20 +5011,12 @@ class PackedMixtureNode(ProcessOp):
                 if isinstance(fq, dict)
             )
             if touches_fq_out:
-                par_fq_ck_pk = (
-                    par_fq_pk.get("_fq_contract_key")
-                    if isinstance(par_fq_pk, dict) and isinstance(par_fq_pk.get("_fq_contract_key"), str)
-                    else None
-                )
                 all_parsed_pk = all(p is not None for _, _, p in active_fq_records)
                 valid_pk = [p for _, _, p in active_fq_records if p is not None]
                 fq_keys_pk = {p.out_key for p in valid_pk}
                 fq_names_pk = {tuple(p.obs_names) for p in valid_pk}
                 fq_ws_pk = {int(p.obs_ids.shape[1]) for p in valid_pk}
-                compatible_pk = all_parsed_pk and len(fq_keys_pk) == 1 and len(fq_names_pk) == 1 and len(fq_ws_pk) == 1
-                asm_fq_ids: torch.Tensor | None = None
-                asm_fq_dig: torch.Tensor | None = None
-                if compatible_pk:
+                if all_parsed_pk and len(fq_keys_pk) == 1 and len(fq_names_pk) == 1 and len(fq_ws_pk) == 1:
                     fq_ok_merged = next(iter(fq_keys_pk))
                     obs_names_merged = next(iter(fq_names_pk))
                     asm_fq_ids = _assemble_packed_values(
@@ -4920,98 +5035,6 @@ class PackedMixtureNode(ProcessOp):
                         tensor_only=True,
                         inv_perm=active_inv_perm,
                     )
-                if par_fq_ck_pk:
-                    replanned_entries_pk: list[tuple[torch.Tensor, torch.Tensor]] = []
-                    valid_auth_entries_pk: list[tuple[torch.Tensor, torch.Tensor]] = []
-                    for r_idx, _, p in active_fq_records:
-                        cnt = int(r_idx.shape[0])
-                        if p is None:
-                            valid_auth_entries_pk.append((r_idx, torch.zeros((cnt,), dtype=torch.bool, device=device)))
-                            replanned_entries_pk.append((r_idx, torch.zeros((cnt,), dtype=torch.bool, device=device)))
-                        else:
-                            valid_auth_entries_pk.append((r_idx, torch.ones((cnt,), dtype=torch.bool, device=device)))
-                            is_repl = (
-                                par_fq_ck_pk in self.output_keys
-                                and p.contract_key == par_fq_ck_pk
-                                and p.planned_row_sha256 is not None
-                                and torch.all(
-                                    p.planned_row_sha256.to(device=p.row_sha256.device) == p.row_sha256,
-                                    dim=1,
-                                )
-                            )
-                            replanned_entries_pk.append(
-                                (
-                                    r_idx,
-                                    is_repl.to(device=device, dtype=torch.bool)
-                                    if isinstance(is_repl, torch.Tensor)
-                                    else torch.zeros((cnt,), dtype=torch.bool, device=device),
-                                )
-                            )
-                    asm_repl_pk = _assemble_packed_values(
-                        "_fq_repl",
-                        replanned_entries_pk,
-                        batch_size=batch_size,
-                        device=device,
-                        tensor_only=True,
-                        inv_perm=active_inv_perm,
-                    )
-                    if compatible_pk and asm_fq_ids is not None and asm_fq_dig is not None:
-                        same_par_pk = _row_matches_par_fq(
-                            par_fq_pk,
-                            fq_ok=next(iter(fq_keys_pk)),
-                            obs_names=next(iter(fq_names_pk)),
-                            obs_ids=asm_fq_ids,
-                            row_sha256=asm_fq_dig,
-                        )
-                        ok_par_pk = (
-                            same_par_pk.to(device=device)
-                            if same_par_pk is not None
-                            else torch.zeros((batch_size,), dtype=torch.bool, device=device)
-                        )
-                        _revoke_fq_contract_rows(merged_data, par_fq_ck_pk, ~(ok_par_pk | asm_repl_pk))
-                    else:
-                        # Per-family check against parent slices when mixed widths/keys prevent full assembly.
-                        if (
-                            isinstance(par_fq_pk, dict)
-                            and not par_fq_pk.get("__stale__")
-                            and isinstance(par_fq_pk.get("observable_ids"), torch.Tensor)
-                            and isinstance(par_fq_pk.get("_fq_row_sha256"), torch.Tensor)
-                        ):
-                            p_ids_full = par_fq_pk["observable_ids"]
-                            p_dig_full = par_fq_pk["_fq_row_sha256"]
-                            p_ok_full = par_fq_pk.get("out_key") or "latent"
-                            p_names_full = tuple(par_fq_pk.get("observable_names", ()))
-                            same_entries_pk: list[tuple[torch.Tensor, torch.Tensor]] = []
-                            for r_idx, _, p in active_fq_records:
-                                cnt = int(r_idx.shape[0])
-                                if p is None or p.out_key != p_ok_full or tuple(p.obs_names) != p_names_full:
-                                    same_entries_pk.append((r_idx, torch.zeros((cnt,), dtype=torch.bool, device=device)))
-                                    continue
-                                r_orig = perm_dev[r_idx] if (use_quota_order and perm_dev is not None) else r_idx
-                                ps_ids = p_ids_full.to(device=p.obs_ids.device)[r_orig.to(device=p.obs_ids.device)]
-                                ps_dig = p_dig_full.to(device=p.row_sha256.device)[r_orig.to(device=p.row_sha256.device)]
-                                if ps_ids.shape != p.obs_ids.shape or ps_ids.dtype != p.obs_ids.dtype or ps_dig.shape != p.row_sha256.shape:
-                                    same_entries_pk.append((r_idx, torch.zeros((cnt,), dtype=torch.bool, device=device)))
-                                else:
-                                    m_same = (
-                                        torch.all(ps_ids == p.obs_ids, dim=1)
-                                        & torch.all(ps_dig == p.row_sha256, dim=1)
-                                    ).to(device=device)
-                                    same_entries_pk.append((r_idx, m_same))
-                            asm_same_pk = _assemble_packed_values(
-                                "_fq_same_par",
-                                same_entries_pk,
-                                batch_size=batch_size,
-                                device=device,
-                                tensor_only=True,
-                                inv_perm=active_inv_perm,
-                            )
-                            _revoke_fq_contract_rows(merged_data, par_fq_ck_pk, ~(asm_same_pk | asm_repl_pk))
-                        else:
-                            _revoke_fq_contract_rows(merged_data, par_fq_ck_pk, ~asm_repl_pk)
-                if compatible_pk and asm_fq_ids is not None and asm_fq_dig is not None:
-                    fq_ok_merged = next(iter(fq_keys_pk))
-                    obs_names_merged = next(iter(fq_names_pk))
                     diag_names_pk = {p.diag_node_name for p in valid_pk if p.diag_node_name}
                     diag_pk = next(iter(diag_names_pk)) if len(diag_names_pk) == 1 else None
                     preserve_pk = _is_fq_passthrough(
@@ -5022,26 +5045,6 @@ class PackedMixtureNode(ProcessOp):
                         asm_ids=asm_fq_ids,
                         asm_dig=asm_fq_dig,
                     )
-                    ck_pk: str | None = None
-                    pdig_pk: torch.Tensor | None = None
-                    if preserve_pk is not None and isinstance(par_fq_pk, dict) and isinstance(par_fq_pk.get("_fq_contract_key"), str):
-                        raw_pdig_par = par_fq_pk.get("_fq_planned_row_sha256")
-                        if isinstance(raw_pdig_par, torch.Tensor) and raw_pdig_par.shape == asm_fq_dig.shape:
-                            ck_pk = par_fq_pk["_fq_contract_key"]
-                            pdig_pk = raw_pdig_par
-                    else:
-                        cks_pk = {p.contract_key for p in valid_pk if p.contract_key}
-                        if (
-                            len(cks_pk) == 1
-                            and all(
-                                p.contract_key is not None
-                                and p.planned_row_sha256 is not None
-                                and torch.equal(p.planned_row_sha256.to(device=p.row_sha256.device), p.row_sha256)
-                                for p in valid_pk
-                            )
-                        ):
-                            ck_pk = next(iter(cks_pk))
-                            pdig_pk = asm_fq_dig
                     _update_fq_diagnostics(
                         merged_meta,
                         fq_ok=fq_ok_merged,
@@ -5049,8 +5052,6 @@ class PackedMixtureNode(ProcessOp):
                         obs_ids=asm_fq_ids,
                         row_sha256=asm_fq_dig,
                         diag_node_name=diag_pk,
-                        contract_key=ck_pk,
-                        planned_row_sha256=pdig_pk,
                         preserve_source_id=preserve_pk,
                         prior_branch_src_ids=(
                             {valid_pk[0].source_id}
@@ -5060,6 +5061,99 @@ class PackedMixtureNode(ProcessOp):
                     )
                 else:
                     merged_meta["fluid_queue_coupled"] = {"__stale__": True}
+        # Reconcile per-contract KF authority independently of fluid_queue_coupled (R25).
+        auth_cks_pk: set[str] = set()
+        par_auth_pk = state.meta.get("_fq_kf_authority_by_contract")
+        if isinstance(par_auth_pk, dict):
+            auth_cks_pk.update(par_auth_pk.keys())
+        for _, cand_auth in active_fq_auth_records:
+            if isinstance(cand_auth, dict):
+                auth_cks_pk.update(cand_auth.keys())
+        if auth_cks_pk:
+            dst_auth_pk: dict[str, Any] = {}
+            for ck in sorted(auth_cks_pk):
+                par_entry = par_auth_pk.get(ck) if isinstance(par_auth_pk, dict) else None
+                fam_entries = [
+                    (r_idx, cand_auth.get(ck) if isinstance(cand_auth, dict) else None)
+                    for r_idx, cand_auth in active_fq_auth_records
+                ]
+                sig_keys_pk = {
+                    e["signal_key"]
+                    for _, e in fam_entries
+                    if isinstance(e, dict) and isinstance(e.get("signal_key"), str)
+                }
+                par_sig_k: str | None = (
+                    par_entry["signal_key"]
+                    if isinstance(par_entry, dict) and isinstance(par_entry.get("signal_key"), str)
+                    else None
+                )
+                touches_auth = (
+                    (ck in self.output_keys)
+                    or any(sk in self.output_keys for sk in sig_keys_pk)
+                    or (par_sig_k is not None and par_sig_k in self.output_keys)
+                )
+                if not touches_auth:
+                    if isinstance(par_entry, dict):
+                        dst_auth_pk[ck] = par_entry
+                    continue
+                if len(sig_keys_pk) == 1:
+                    s_key_pk = next(iter(sig_keys_pk))
+                    act_rows_entries: list[tuple[torch.Tensor, torch.Tensor]] = []
+                    dig_rows_entries: list[tuple[torch.Tensor, torch.Tensor]] = []
+                    for r_idx, e in fam_entries:
+                        cnt = int(r_idx.shape[0])
+                        if (
+                            isinstance(e, dict)
+                            and e.get("signal_key") == s_key_pk
+                            and isinstance(e.get("active_rows"), torch.Tensor)
+                            and isinstance(e.get("row_digests"), torch.Tensor)
+                            and e["row_digests"].shape == (cnt, 32)
+                        ):
+                            act_rows_entries.append((r_idx, e["active_rows"].to(device=device, dtype=torch.bool)))
+                            dig_rows_entries.append((r_idx, e["row_digests"].to(device=device, dtype=torch.uint8)))
+                        else:
+                            act_rows_entries.append((r_idx, torch.zeros((cnt,), dtype=torch.bool, device=device)))
+                            dig_rows_entries.append((r_idx, torch.zeros((cnt, 32), dtype=torch.uint8, device=device)))
+                    asm_act_pk = _assemble_packed_values(
+                        f"_fq_auth_act:{ck}",
+                        act_rows_entries,
+                        batch_size=batch_size,
+                        device=device,
+                        tensor_only=True,
+                        inv_perm=active_inv_perm,
+                    )
+                    asm_dig_a_pk = _assemble_packed_values(
+                        f"_fq_auth_dig:{ck}",
+                        dig_rows_entries,
+                        batch_size=batch_size,
+                        device=device,
+                        tensor_only=True,
+                        inv_perm=active_inv_perm,
+                    )
+                    if bool(asm_act_pk.any().item()):
+                        if s_key_pk in merged_data and isinstance(merged_data[s_key_pk], torch.Tensor):
+                            cur_sig_dig_pk = compute_fq_row_sha256(merged_data[s_key_pk]).to(device=device)
+                            asm_act_pk = asm_act_pk & torch.all(cur_sig_dig_pk == asm_dig_a_pk, dim=1)
+                        else:
+                            asm_act_pk = torch.zeros_like(asm_act_pk)
+                    if ck in merged_data and isinstance(merged_data[ck], ChannelContract):
+                        _revoke_fq_contract_rows(merged_data, ck, ~asm_act_pk, meta=merged_meta)
+                    dst_auth_pk[ck] = {
+                        "signal_key": s_key_pk,
+                        "row_digests": torch.where(asm_act_pk[:, None], asm_dig_a_pk, torch.zeros_like(asm_dig_a_pk)),
+                        "active_rows": asm_act_pk,
+                    }
+                elif ck in merged_data and isinstance(merged_data[ck], ChannelContract):
+                    _revoke_fq_contract_rows(
+                        merged_data,
+                        ck,
+                        torch.ones((batch_size,), dtype=torch.bool, device=device),
+                        meta=merged_meta,
+                    )
+            if dst_auth_pk:
+                merged_meta["_fq_kf_authority_by_contract"] = dst_auth_pk
+            else:
+                merged_meta.pop("_fq_kf_authority_by_contract", None)
         for out_key, fn_entries in collected_fn.items():
             present_fn = [t for _, t in fn_entries if t is not None]
             if not present_fn:
