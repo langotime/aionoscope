@@ -1053,7 +1053,9 @@ class CausalKernelCouplingNode(ProcessNode):
     ``float64``:
     - ``"arbitrary_lag"``: 1-3 sparse causal integer taps via indexed ``gather``.
     - ``"adstock"``: exact delayed exponential carryover via
-      ``blelloch_affine_scan`` (infinite support without truncation).
+      ``blelloch_affine_scan`` (infinite support without truncation; a missing
+      or non-finite delayed parent observation masks all subsequent timesteps
+      of the child recurrence).
     - ``"shared_event_impulse"``: exogenous internally generated causal latent
       impulse train convolved with per-channel bounded causal FIR kernels via
       ``unfold`` + ``einsum`` (avoids cuDNN grouped-``conv1d`` 65,535 limit).
@@ -1169,8 +1171,9 @@ class CausalKernelCouplingNode(ProcessNode):
         )  # [B, C, T]
         active_count = valid_ch.sum(dim=1)  # [B]
         coupled_row = active_count >= 2  # [B]
+        finite_obs = obs_in & valid_ch[:, :, None] & torch.isfinite(signal)  # [B, C, T]
         safe_signal = torch.where(
-            obs_in & valid_ch[:, :, None] & torch.isfinite(signal),
+            finite_obs,
             signal,
             torch.zeros_like(signal),
         )  # [B, C, T]
@@ -1197,12 +1200,12 @@ class CausalKernelCouplingNode(ProcessNode):
 
         parent_beta = math.sqrt(1.0 - self.self_weight * self.self_weight)
         out = safe_signal.clone()
-        out_obs = obs_in.clone()
+        out_obs = finite_obs.clone()
         modified_ch = torch.zeros((batch_size, channels), dtype=torch.bool, device=device)
         edge_mask = torch.zeros((batch_size, channels, channels), dtype=torch.bool, device=device)
         t_idx = torch.arange(total_len, device=device, dtype=torch.int64)[None, None, :]  # [1, 1, T]
         pad_sig = F.pad(safe_signal, (self.max_lag, 0))  # [B, C, T + max_lag]
-        pad_obs = F.pad(obs_in, (self.max_lag, 0))  # [B, C, T + max_lag]
+        pad_obs = F.pad(finite_obs, (self.max_lag, 0))  # [B, C, T + max_lag]
 
         def _pick_parent() -> torch.Tensor:
             scores = torch.where(
@@ -1903,6 +1906,9 @@ class CausalLaggedSCMNode(ProcessNode):
             dag_meta["gate_edge_mask"] = gate_edge_mask
             dag_meta["gate_lags"] = gate_lags
         state.meta["causal_dag"] = dag_meta
+        prev_req_hist = int(state.meta.get("_required_history_len", 0))
+        if self.history_len > prev_req_hist:
+            state.meta["_required_history_len"] = int(self.history_len)
         utils_invalidate_oracle_meta(state.meta, reason=self.node_name)
         return state
 

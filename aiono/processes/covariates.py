@@ -3853,6 +3853,37 @@ class PostCouplingRolePlanner(ProcessNode):
             device=device,
         )  # [B]
 
+        # Enforce upstream fitting-history budget so origins never fall inside SCM prefix stats.
+        def _collect_required_history_len(node_meta: dict[str, Any]) -> int:
+            req = 0
+            raw_req = node_meta.get("_required_history_len")
+            if isinstance(raw_req, int) and not isinstance(raw_req, bool):
+                req = max(req, raw_req)
+            dag_entry = node_meta.get("causal_dag")
+            if isinstance(dag_entry, dict):
+                dag_h = dag_entry.get("history_len")
+                if isinstance(dag_h, int) and not isinstance(dag_h, bool):
+                    req = max(req, dag_h)
+            packed = node_meta.get("packed_mixtures")
+            if isinstance(packed, dict):
+                for entry in packed.values():
+                    if not isinstance(entry, dict):
+                        continue
+                    fm = entry.get("family_meta")
+                    if isinstance(fm, dict):
+                        for payload in fm.values():
+                            if isinstance(payload, dict):
+                                req = max(req, _collect_required_history_len(payload))
+            return req
+
+        req_hist = _collect_required_history_len(state.meta)
+        if req_hist > 0 and bool((origin < req_hist).any().item()):
+            raise ValueError(
+                f"{self.node_name} resolved forecast origin below upstream fitting "
+                f"history_len={req_hist} (min_origin={int(origin.min().item())}). "
+                "Set planner history_len >= upstream history_len or pass origins >= required history_len."
+            )
+
         assert contract.is_categorical is not None
         active_ch = contract.channel_mask  # [B, C]
         eligible_target = active_ch & ~contract.is_categorical  # [B, C]
@@ -3877,13 +3908,56 @@ class PostCouplingRolePlanner(ProcessNode):
         cov_active = active_ch & ~target_mask  # [B, C]
 
         # Strict structural eligibility for known_future_mask (zero future target leakage).
+        def _has_disqualifying_packed_meta(meta: dict[str, Any]) -> bool:
+            packed = meta.get("packed_mixtures")
+            if not isinstance(packed, dict):
+                return False
+            disq_keys = (
+                *UPSTREAM_TARGET_COUPLING_KEYS,
+                "covariate_effects",
+                "covariate_roles",
+                "shard_provenance",
+            )
+
+            def _visit(node_meta: dict[str, Any]) -> bool:
+                for key in disq_keys:
+                    if key in node_meta:
+                        return True
+                uck = node_meta.get("_upstream_coupling_keys")
+                if isinstance(uck, (list, tuple, set)) and len(uck) > 0:
+                    return True
+                cd = node_meta.get("causal_dag")
+                if isinstance(cd, dict) and cd.get("composed_over_prior_dag") is True:
+                    return True
+                sub_packed = node_meta.get("packed_mixtures")
+                if isinstance(sub_packed, dict):
+                    for entry in sub_packed.values():
+                        if not isinstance(entry, dict):
+                            continue
+                        fm = entry.get("family_meta")
+                        if isinstance(fm, dict):
+                            for payload in fm.values():
+                                if isinstance(payload, dict) and _visit(payload):
+                                    return True
+                return False
+
+            for entry in packed.values():
+                if not isinstance(entry, dict):
+                    continue
+                fm = entry.get("family_meta")
+                if isinstance(fm, dict):
+                    for payload in fm.values():
+                        if isinstance(payload, dict) and _visit(payload):
+                            return True
+            return False
+
         coupling_keys = set(_upstream_target_coupling_keys(state.meta))
         has_disqualifying_meta = (
             "covariate_effects" in state.meta
             or "covariate_roles" in state.meta
             or "shard_provenance" in state.meta
             or "causal_dag_stacked" in state.meta.get("_upstream_coupling_keys", [])
-            or isinstance(state.meta.get("packed_mixtures"), dict)
+            or _has_disqualifying_packed_meta(state.meta)
         )
         kf_eligible = torch.zeros((batch_size, channels), dtype=torch.bool, device=device)
         if (

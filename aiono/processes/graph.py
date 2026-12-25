@@ -1449,6 +1449,13 @@ class Switch(ProcessOp):
                 target_ck = merged_meta.setdefault("_consumed_preloaded_shards", [])
                 if ck not in target_ck:
                     target_ck.append(ck)
+            if branch.meta.get("_history_cropped") is True:
+                merged_meta["_history_cropped"] = True
+            branch_req_hist = branch.meta.get("_required_history_len")
+            if isinstance(branch_req_hist, int) and branch_req_hist > int(
+                merged_meta.get("_required_history_len", 0)
+            ):
+                merged_meta["_required_history_len"] = branch_req_hist
         _merge_oracle_and_shard_meta(
             merged_meta=merged_meta,
             parent_meta=state.meta,
@@ -1655,6 +1662,13 @@ class Parallel(ProcessOp):
                 prefix=name,
                 context=f"Parallel branch '{name}'",
             )
+            if candidate.meta.get("_history_cropped") is True:
+                merged_meta["_history_cropped"] = True
+            cand_req_hist = candidate.meta.get("_required_history_len")
+            if isinstance(cand_req_hist, int) and cand_req_hist > int(
+                merged_meta.get("_required_history_len", 0)
+            ):
+                merged_meta["_required_history_len"] = cand_req_hist
             branch_metas.append(candidate.meta)
             trace_entries.extend(_new_trace_entries(state.meta, candidate.meta))
 
@@ -1778,6 +1792,13 @@ class Scope(ProcessOp):
             prefix=self.prefix,
             context=f"Scope '{self.prefix}'",
         )
+        if candidate.meta.get("_history_cropped") is True:
+            merged_meta["_history_cropped"] = True
+        cand_req_hist = candidate.meta.get("_required_history_len")
+        if isinstance(cand_req_hist, int) and cand_req_hist > int(
+            merged_meta.get("_required_history_len", 0)
+        ):
+            merged_meta["_required_history_len"] = cand_req_hist
         _merge_oracle_and_shard_meta(
             merged_meta=merged_meta,
             parent_meta=state.meta,
@@ -2367,6 +2388,13 @@ class PackedMixtureNode(ProcessOp):
                     if added_sub:
                         provenance_payload[prov_key] = added_sub
             active_family_metas.append(candidate.meta)
+            if candidate.meta.get("_history_cropped") is True:
+                merged_meta["_history_cropped"] = True
+            cand_req_hist = candidate.meta.get("_required_history_len")
+            if isinstance(cand_req_hist, int) and cand_req_hist > int(
+                merged_meta.get("_required_history_len", 0)
+            ):
+                merged_meta["_required_history_len"] = cand_req_hist
             # Propagate matched node_name & consumed preloaded shard tracking.
             for matched_name in candidate.meta.get("_matched_intervention_nodes", []):
                 target_nodes = merged_meta.setdefault("_matched_intervention_nodes", [])

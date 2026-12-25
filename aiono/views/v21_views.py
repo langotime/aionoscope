@@ -626,7 +626,7 @@ class ObservationLinkView(View):
                 cur = torch.where(cnt_on[:, :, None], counts_f64.to(dtype=torch.float32), cur)
                 any_applied = any_applied | cnt_on
 
-            finfo_max = float(torch.finfo(out_dtype).max)
+            finfo_max = min(float(torch.finfo(out_dtype).max), float(torch.finfo(cur.dtype).max))
             cur_safe = cur.clamp(min=-finfo_max, max=finfo_max)
             out_x = torch.where(
                 valid_pt & any_applied[:, :, None],
@@ -808,8 +808,10 @@ class PrefixCensorAmpModView(View):
                 cur = torch.where(amp_on[:, :, None] & valid_pt, cur * env, cur)
 
             out_dtype = signal.dtype if signal.is_floating_point() else torch.float32
+            finfo_max = min(float(torch.finfo(out_dtype).max), float(torch.finfo(cur.dtype).max))
+            cur_safe = cur.clamp(min=-finfo_max, max=finfo_max)
             applied_any = (censor_on | amp_on)[:, :, None]
-            out_x = torch.where(valid_pt & applied_any, cur.to(dtype=out_dtype), signal)
+            out_x = torch.where(valid_pt & applied_any, cur_safe.to(dtype=out_dtype), signal)
 
         updated_process_meta = dict(process_meta)
         invalidated = utils_invalidate_oracle_meta(
@@ -957,12 +959,16 @@ class CausalTimeWarpView(View):
                 out_obs_warped = obs_floor & ((frac_3d == 0.0) | obs_ceil)
 
             out_dtype = signal.dtype if signal.is_floating_point() else torch.float32
-            write_mask = warp_row[:, None, None] & out_obs_warped
+            write_mask = warp_row[:, None, None] & obs_in & out_obs_warped
             out_x = torch.where(write_mask, warped_vals.to(dtype=out_dtype), signal)
             out_obs = torch.where(warp_row[:, None, None], obs_in & out_obs_warped, obs_in)
 
         out_contract = contract.replace(obs_mask=out_obs) if contract is not None else None
-        did_warp = bool(warp_row.any().item()) if self.warp_prob > 0.0 else False
+        did_warp = (
+            bool(warp_row.any().item())
+            if (self.warp_prob > 0.0 and self.min_speed < 1.0)
+            else False
+        )
         if did_warp:
             updated_process_meta = _strip_calendar_timeline_recursive(process_meta)
         else:
@@ -1099,8 +1105,10 @@ class RandomCausalFilterView(View):
                 )  # [B, C]
                 cs_raw = blelloch_affine_scan(damp_a[:, :, None].expand_as(safe_x), safe_x)
                 cs_out = cs_raw * torch.sqrt((1.0 - damp_a * damp_a).clamp(min=1e-4))[:, :, None]
-                # Keep out_obs = obs_in so single missing increments (zero-forced) don't erase future supervision.
+                # Mark the missing/non-finite timestep itself invalid while keeping subsequent
+                # finite timesteps observed under zero-forced recurrence semantics.
                 out_f = torch.where(sel[:, :, None], cs_out, out_f)
+                out_obs = torch.where(sel[:, :, None], valid_in, out_obs)
 
             out_dtype = signal.dtype if signal.is_floating_point() else torch.float32
             out_x = torch.where(apply_ch[:, :, None] & out_obs, out_f.to(dtype=out_dtype), signal)

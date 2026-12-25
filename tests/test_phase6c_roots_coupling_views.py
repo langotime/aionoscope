@@ -59,6 +59,12 @@ def test_commit1_legacy_default_golden_parity() -> None:
     is_mac_arm = sys.platform == "darwin" and platform.machine() == "arm64"
     if is_mac_arm:
         assert _tensor_digest(st_gpu.data["latent"]) == "2a8909f388ff7b02"
+    st_gpu_r = gp_u(_empty_state(6), rng=torch.Generator().manual_seed(101))
+    assert st_gpu.data["latent"].shape == (6, 4, 160)
+    assert st_gpu.data["latent"].dtype == torch.float32
+    assert torch.isfinite(st_gpu.data["latent"]).all()
+    assert torch.equal(st_gpu.data["latent"], st_gpu_r.data["latent"])
+    assert 0.1 < st_gpu.data["latent"].std().item() < 10.0
     assert (
         _tensor_digest(st_gpu.meta["tier1_params"]["SpectralGPNode"]["kernel_ids"])
         == "f446ea3277198d2e"
@@ -70,6 +76,11 @@ def test_commit1_legacy_default_golden_parity() -> None:
     st_gpp = gp_p(_empty_state(6), rng=torch.Generator().manual_seed(101))
     if is_mac_arm:
         assert _tensor_digest(st_gpp.data["latent"]) == "7bc31e1c8960ed4f"
+    st_gpp_r = gp_p(_empty_state(6), rng=torch.Generator().manual_seed(101))
+    assert st_gpp.data["latent"].shape == (6, 4, 160)
+    assert torch.isfinite(st_gpp.data["latent"]).all()
+    assert torch.equal(st_gpp.data["latent"], st_gpp_r.data["latent"])
+    assert 0.1 < st_gpp.data["latent"].std().item() < 10.0
     assert (
         _tensor_digest(st_gpp.meta["tier1_params"]["SpectralGPNode"]["kernel_ids"])
         == "44d0957b41c65795"
@@ -83,11 +94,21 @@ def test_commit1_legacy_default_golden_parity() -> None:
     st_arma = arma(_empty_state(6), rng=torch.Generator().manual_seed(102))
     if is_mac_arm:
         assert _tensor_digest(st_arma.data["latent"]) == "8e4f583c77840b8f"
+    st_arma_r = arma(_empty_state(6), rng=torch.Generator().manual_seed(102))
+    assert st_arma.data["latent"].shape == (6, 4, 160)
+    assert torch.isfinite(st_arma.data["latent"]).all()
+    assert torch.equal(st_arma.data["latent"], st_arma_r.data["latent"])
+    assert st_arma.data["latent"].std().item() > 0.1
 
     ets = AdditiveETSNode(seq_len=128, history_len=32, channels=4)
     st_ets = ets(_empty_state(6), rng=torch.Generator().manual_seed(103))
     if is_mac_arm:
         assert _tensor_digest(st_ets.data["latent"]) == "9377aa5012f2ded6"
+    st_ets_r2 = ets(_empty_state(6), rng=torch.Generator().manual_seed(103))
+    assert st_ets.data["latent"].shape == (6, 4, 160)
+    assert torch.isfinite(st_ets.data["latent"]).all()
+    assert torch.equal(st_ets.data["latent"], st_ets_r2.data["latent"])
+    assert st_ets.data["latent"].std().item() > 0.1
 
     ets_r = AdditiveETSNode(
         seq_len=128, history_len=32, channels=4, seasonal_period_range=(8, 24)
@@ -95,11 +116,21 @@ def test_commit1_legacy_default_golden_parity() -> None:
     st_ets_r = ets_r(_empty_state(6), rng=torch.Generator().manual_seed(103))
     if is_mac_arm:
         assert _tensor_digest(st_ets_r.data["latent"]) == "5bf637ddb975bcef"
+    st_ets_rr = ets_r(_empty_state(6), rng=torch.Generator().manual_seed(103))
+    assert st_ets_r.data["latent"].shape == (6, 4, 160)
+    assert torch.isfinite(st_ets_r.data["latent"]).all()
+    assert torch.equal(st_ets_r.data["latent"], st_ets_rr.data["latent"])
+    assert st_ets_r.data["latent"].std().item() > 0.1
 
     wave = NonSinusoidalWaveNode(seq_len=128, history_len=32, channels=4)
     st_wave = wave(_empty_state(6), rng=torch.Generator().manual_seed(104))
     if is_mac_arm:
         assert _tensor_digest(st_wave.data["latent"]) == "20f4155a66a472de"
+    st_wave_r = wave(_empty_state(6), rng=torch.Generator().manual_seed(104))
+    assert st_wave.data["latent"].shape == (6, 4, 160)
+    assert torch.isfinite(st_wave.data["latent"]).all()
+    assert torch.equal(st_wave.data["latent"], st_wave_r.data["latent"])
+    assert st_wave.data["latent"].std().item() > 0.1
     assert (
         _tensor_digest(st_wave.meta["tier1_params"]["NonSinusoidalWaveNode"]["mode_ids"])
         == "e59a151a0a96f6c4"
@@ -617,6 +648,12 @@ def test_commit3_legacy_default_golden_parity() -> None:
     if is_mac_arm:
         assert _tensor_digest(ls_scm.latent) == "c6c9f8e4066bb29b"
         assert _tensor_digest(ls_scm.meta["causal_dag"]["adjacency"]) == "f667b3dabde4f22c"
+    ls_scm_r = g(batch_size=4, device=torch.device("cpu"), rng=torch.Generator().manual_seed(105))
+    assert ls_scm.latent.shape == (4, 4, 192)
+    assert torch.isfinite(ls_scm.latent).all()
+    assert torch.equal(ls_scm.latent, ls_scm_r.latent)
+    assert torch.equal(ls_scm.meta["causal_dag"]["adjacency"], ls_scm_r.meta["causal_dag"]["adjacency"])
+    assert (ls_scm.meta["causal_dag"]["adjacency"] != 0.0).any()
 
     g2 = ProcessGraph(
         name="g2",
@@ -630,6 +667,10 @@ def test_commit3_legacy_default_golden_parity() -> None:
     ls_cov = g2(batch_size=4, device=torch.device("cpu"), rng=torch.Generator().manual_seed(106))
     if is_mac_arm:
         assert _tensor_digest(ls_cov.latent) == "871adea3fa80a947"
+    ls_cov_r = g2(batch_size=4, device=torch.device("cpu"), rng=torch.Generator().manual_seed(106))
+    assert ls_cov.latent.shape == (4, 7, 192)
+    assert torch.isfinite(ls_cov.latent).all()
+    assert torch.equal(ls_cov.latent, ls_cov_r.latent)
     assert _tensor_digest(ls_cov.meta["covariate_effects"]["mode_ids"]) == "9d48db79533f3e56"
 
 
@@ -1291,6 +1332,31 @@ def test_super_batch_pool_slice_parity_phase6c() -> None:
         assert pm["kernel_coupling"]["effectively_coupled"].shape == (4,)
         assert pm["per_channel_root_mixture"]["channel_root_family"].shape == (4, 4)
         assert pm["post_coupling_roles"]["target_mask"].shape == (4, 4)
+    # Non-contiguous slice_batch value parity on pool outputs (L7)
+    b0 = batches[0]["p6c"]
+    sl_idx = torch.tensor([3, 1, 0], dtype=torch.int64)
+    b0_sl = b0.slice_batch(sl_idx, clone_tensors=True)
+    torch.testing.assert_close(b0_sl.x, b0.x[sl_idx], rtol=0.0, atol=0.0, equal_nan=True)
+    assert torch.equal(b0_sl.y["channel_roles"], b0.y["channel_roles"][sl_idx])
+    assert torch.equal(b0_sl.y["channel_root_family"], b0.y["channel_root_family"][sl_idx])
+    assert torch.equal(
+        b0_sl.meta["process"]["kernel_coupling"]["effectively_coupled"],
+        b0.meta["process"]["kernel_coupling"]["effectively_coupled"][sl_idx],
+    )
+    assert torch.equal(
+        b0_sl.meta["process"]["per_channel_root_mixture"]["channel_root_family"],
+        b0.meta["process"]["per_channel_root_mixture"]["channel_root_family"][sl_idx],
+    )
+    assert torch.equal(
+        b0_sl.meta["process"]["post_coupling_roles"]["target_mask"],
+        b0.meta["process"]["post_coupling_roles"]["target_mask"][sl_idx],
+    )
+    assert torch.equal(
+        b0_sl.meta["process"]["post_coupling_roles"]["known_future_mask"],
+        b0.meta["process"]["post_coupling_roles"]["known_future_mask"][sl_idx],
+    )
+    b0_sl.x.fill_(-123.0)
+    assert not bool((b0.x[sl_idx] == -123.0).all().item())
 
     # Also test FluidQueueNode metadata slicing with non-contiguous row indices
     fq_st = FluidQueueNode(seq_len=64, history_len=0, channels=3, coupled_observables=True)(
@@ -1749,3 +1815,229 @@ def test_r1_rq_mixup_multi_effect_views_and_empty_seq() -> None:
     ):
         out_e = v(obs_e, rng=torch.Generator().manual_seed(430))
         assert out_e.x.shape == (2, 2, 0)
+
+
+# ---------------------------------------------------------------------------
+# Round-2 / Round-3 Review Regression Tests (Seats 1, 2, 3)
+# ---------------------------------------------------------------------------
+
+
+def test_r2_planner_history_budget_nested_crop_and_packed_roots() -> None:
+    from aiono.core.types import ChannelContract
+    from aiono.processes.coupling import CausalLaggedSCMNode, HistoryCropNode
+    from aiono.processes.covariates import PostCouplingRolePlanner
+    from aiono.processes.graph import Parallel, ProcessGraph, Scope, Seq
+    from aiono.processes.stochastic import build_tier1_root_mixture
+
+    # Codex H5: planner cannot place origin inside upstream SCM fitting window (history_len=64)
+    g_h5 = ProcessGraph(
+        name="h5_scm",
+        outputs={"latent", "channel_contract"},
+        graph=[
+            SpectralGPNode(seq_len=32, history_len=64, channels=3),
+            CausalLaggedSCMNode(history_len=64, num_hops=1, max_lag=8),
+            PostCouplingRolePlanner(seq_len=96, history_len=0, sample_origin=False),
+        ],
+    )
+    with pytest.raises(ValueError, match="history_len=64"):
+        g_h5(batch_size=4, device=torch.device("cpu"), rng=torch.Generator().manual_seed(501))
+
+    # Reused _shared_origin=63 rejected; 64 accepted; stacked SCM(64)->SCM(32) preserves 64
+    base_st = SpectralGPNode(seq_len=32, history_len=64, channels=3)(
+        _empty_state(2), rng=torch.Generator().manual_seed(502)
+    )
+    scm64 = CausalLaggedSCMNode(history_len=64, num_hops=1, max_lag=8)
+    scm32 = CausalLaggedSCMNode(history_len=32, num_hops=1, max_lag=8)
+    st_stack = scm32(
+        scm64(base_st, rng=torch.Generator().manual_seed(503)),
+        rng=torch.Generator().manual_seed(504),
+    )
+    assert st_stack.meta["_required_history_len"] == 64
+
+    def _with_origin(src: ProcessState, origin_val: int) -> ProcessState:
+        return ProcessState(
+            batch_size=src.batch_size,
+            device=src.device,
+            data={**src.data, "_shared_origin": torch.full((src.batch_size,), origin_val, dtype=torch.int64)},
+            y=dict(src.y),
+            meta=dict(src.meta),
+        )
+
+    planner_ok = PostCouplingRolePlanner(seq_len=64, history_len=32, known_future_prob=0.0)
+    with pytest.raises(ValueError, match="history_len=64"):
+        planner_ok(_with_origin(st_stack, 63), rng=torch.Generator().manual_seed(505))
+    out_64 = planner_ok(_with_origin(st_stack, 64), rng=torch.Generator().manual_seed(506))
+    assert bool((out_64.data["channel_contract"].origin == 64).all().item())
+
+    # Codex M4: Scope wrapping HistoryCropNode propagates _history_cropped and blocks planner
+    scoped_crop = Scope(
+        prefix="inner",
+        op=Seq([SpectralGPNode(seq_len=64, history_len=32, channels=3), HistoryCropNode(history_len=32)]),
+    )
+    st_sc = scoped_crop(_empty_state(2), rng=torch.Generator().manual_seed(507))
+    assert st_sc.meta.get("_history_cropped") is True
+    with pytest.raises(ValueError, match="HistoryCropNode"):
+        PostCouplingRolePlanner(seq_len=64, history_len=0, in_key="inner.latent", contract_key="inner.channel_contract", out_key="inner.latent", contract_out_key="inner.channel_contract")(
+            st_sc, rng=torch.Generator().manual_seed(508)
+        )
+
+    # Parallel wrapping SCM propagates _required_history_len
+    par_scm = Parallel(
+        branches={
+            "b1": Seq([SpectralGPNode(seq_len=32, history_len=48, channels=2), CausalLaggedSCMNode(history_len=48, num_hops=1, max_lag=8)]),
+        }
+    )
+    st_par = par_scm(_empty_state(2), rng=torch.Generator().manual_seed(509))
+    assert st_par.meta.get("_required_history_len") == 48
+
+    # Claude R3: uncoupled build_tier1_root_mixture -> SCM -> planner retains eligible known_future
+    g_mix = ProcessGraph(
+        name="r3_mix_scm",
+        outputs={"latent", "channel_contract"},
+        graph=[
+            build_tier1_root_mixture(seq_len=64, history_len=32, channels=5),
+            CausalLaggedSCMNode(history_len=32, num_hops=1, max_lag=8, edge_prob=0.3),
+            PostCouplingRolePlanner(seq_len=64, history_len=32, known_future_prob=1.0, sample_origin=False),
+        ],
+    )
+    ls_mix = g_mix(batch_size=32, device=torch.device("cpu"), rng=torch.Generator().manual_seed(510))
+    assert bool(ls_mix.contract.known_future_mask.any().item())
+    # Verify zero known_future on descendants of selected targets in the same run
+    adj = ls_mix.meta["causal_dag"]["adjacency"] != 0.0
+    reach = torch.eye(5, dtype=torch.bool)[None].expand(32, -1, -1) | adj
+    desc = (reach & ls_mix.contract.target_mask[:, None, :]).any(dim=2)
+    assert not bool((ls_mix.contract.known_future_mask & desc).any().item())
+
+
+def test_r2_rq_long_seq_mixup_nan_adstock_nan_and_views_dtypes() -> None:
+    from aiono.core.types import ChannelContract
+    from aiono.processes.coupling import CausalKernelCouplingNode
+    from aiono.processes.graph import ProcessNode
+    from aiono.processes.roots_v21 import RootDirichletMixupNode
+    from aiono.views import CausalTimeWarpView, ObservationLinkView, PrefixCensorAmpModView, RandomCausalFilterView
+
+    # Codex M1 / Claude R2: RQ grid never shrinks below total_len (> 16,384 cap)
+    rq_long = SpectralGPNode(
+        seq_len=33000,
+        history_len=0,
+        channels=1,
+        kernels=("rq",),
+        lengthscale_range=(512.0, 512.0),
+        alpha_range=(2.0, 2.0),
+        linear_trend_prob=0.0,
+        quad_trend_prob=0.0,
+        white_noise_std_range=(0.0, 0.0),
+    )
+    assert rq_long.rq_pad_len >= rq_long.dh_pad_len >= 33000
+    st_long = rq_long(_empty_state(1), rng=torch.Generator().manual_seed(520))
+    assert st_long.data["latent"].shape == (1, 1, 33000)
+    assert torch.isfinite(st_long.data["latent"]).all()
+    wrap_gap = 2 * rq_long.rq_pad_len - 32999
+    wrap_corr = (1.0 + (wrap_gap * wrap_gap) / (2.0 * 2.0 * 512.0 * 512.0)) ** (-2.0)
+    assert wrap_corr < 1e-4
+
+    # Codex M2: RootDirichletMixupNode masks inactive NaNs even when contract_key=None,
+    # and marks active NaNs unobserved when a ChannelContract is present.
+    class _FixedNaNRoot(ProcessNode):
+        def __init__(self, *, with_contract: bool, active_nan: bool) -> None:
+            super().__init__()
+            self.with_contract = with_contract
+            self.active_nan = active_nan
+
+        def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+            # Batch arrives as B * K = 8 * 3 = 24 rows, reshape view [8, 3]
+            x = torch.randn((state.batch_size, 2, 16), generator=rng)
+            if self.active_nan:
+                x[:, 0, 4] = float("nan")
+            else:
+                x.reshape(32, 3, 2, 16)[:, 1:, :, :] = float("nan")
+            state.data["latent"] = x
+            if self.with_contract:
+                state.data["channel_contract"] = ChannelContract.default_univariate(
+                    batch_size=state.batch_size, channels=2, seq_len=16, device=state.device
+                )
+            return state
+
+    mu_nocontract = RootDirichletMixupNode(
+        base_root=_FixedNaNRoot(with_contract=False, active_nan=False),
+        max_components=3,
+        contract_key=None,
+    )
+    st_nc = mu_nocontract(_empty_state(32), rng=torch.Generator().manual_seed(521))
+    k_b_nc = st_nc.meta["root_dirichlet_mixup"]["num_components"]
+    assert bool((k_b_nc == 1).any().item())
+    assert torch.isfinite(st_nc.data["latent"][k_b_nc == 1]).all()
+
+    mu_act_nan = RootDirichletMixupNode(
+        base_root=_FixedNaNRoot(with_contract=True, active_nan=True),
+        max_components=3,
+    )
+    st_an = mu_act_nan(_empty_state(32), rng=torch.Generator().manual_seed(522))
+    assert not bool(st_an.data["channel_contract"].obs_mask[:, 0, 4].any().item())
+
+    # Codex M3: CausalKernelCouplingNode adstock propagates NaN identically to obs_mask=False
+    x_base = torch.randn((4, 3, 96), generator=torch.Generator().manual_seed(523))
+    c_mask = ChannelContract.default_univariate(batch_size=4, channels=3, seq_len=96, device=torch.device("cpu"))
+    obs_m = c_mask.obs_mask.clone()
+    obs_m[:, :, 10] = False
+    x_nan = x_base.clone()
+    x_nan[:, :, 10] = float("nan")
+    kc = CausalKernelCouplingNode(history_len=32, modes=("adstock",), max_lag=16, scale_margin=4)
+    st_km = kc(
+        ProcessState(batch_size=4, device=torch.device("cpu"), data={"latent": x_base.clone(), "channel_contract": c_mask.replace(obs_mask=obs_m)}, y={}, meta={}),
+        rng=torch.Generator().manual_seed(524),
+    )
+    st_kn = kc(
+        ProcessState(batch_size=4, device=torch.device("cpu"), data={"latent": x_nan, "channel_contract": c_mask}, y={}, meta={}),
+        rng=torch.Generator().manual_seed(524),
+    )
+    assert torch.equal(st_km.data["channel_contract"].obs_mask, st_kn.data["channel_contract"].obs_mask)
+
+    # Codex M8 / Claude R1: ObservationLinkView works on float64 (disabled + active);
+    # PrefixCensorAmpModView clamps float16 amp_mod safely.
+    obs_f64 = _make_dense_obs(batch_size=2, channels=2, seq_len=32, origin=16)
+    obs_f64 = obs_f64.with_updates(x=obs_f64.x.to(torch.float64))
+    out_ol_noop = ObservationLinkView()(obs_f64, rng=torch.Generator().manual_seed(525))
+    assert out_ol_noop.x.dtype == torch.float64
+    assert torch.equal(out_ol_noop.x, obs_f64.x)
+    out_ol_act = ObservationLinkView(
+        boxcox_prob=1.0, mult_noise_prob=1.0, unit_scale_prob=1.0, count_obs_prob=0.5, max_rate=8.0
+    )(obs_f64, rng=torch.Generator().manual_seed(526))
+    assert out_ol_act.x.dtype == torch.float64
+    assert torch.isfinite(out_ol_act.x).all()
+
+    obs_f16 = _make_dense_obs(batch_size=4, channels=3, seq_len=32, origin=16)
+    obs_f16 = obs_f16.with_updates(x=torch.full_like(obs_f16.x, 60000.0, dtype=torch.float16))
+    out_amp16 = PrefixCensorAmpModView(amp_mod_prob=1.0)(obs_f16, rng=torch.Generator().manual_seed(527))
+    assert out_amp16.x.dtype == torch.float16
+    assert torch.isfinite(out_amp16.x).all()
+
+    # Codex M6 / Seat 1 Low #2: damped_cumsum marks injected NaN invalid while keeping future finite observed
+    obs_dc = _make_dense_obs(batch_size=2, channels=2, seq_len=32, origin=16)
+    x_dc = obs_dc.x.clone()
+    x_dc[:, :, 5] = float("nan")
+    obs_dc = obs_dc.with_updates(x=x_dc)
+    out_dc = RandomCausalFilterView(filter_prob=1.0, modes=("damped_cumsum",))(
+        obs_dc, rng=torch.Generator().manual_seed(528)
+    )
+    assert not bool(out_dc.contract.obs_mask[:, :, 5].any().item())
+    assert bool(torch.isnan(out_dc.x[:, :, 5]).all().item())
+    assert bool(out_dc.contract.obs_mask[:, :, 6:].all().item())
+    assert torch.isfinite(out_dc.x[:, :, 6:]).all()
+
+    # Seat 1 Low #1 / Claude L6 + Codex Low (warp metadata):
+    # warped view preserves masked sentinel values; min_speed=1.0 preserves calendar_timeline.
+    obs_wm = _make_dense_obs(batch_size=2, channels=2, seq_len=32, origin=16)
+    x_wm = obs_wm.x.clone()
+    om_wm = obs_wm.contract.obs_mask.clone()
+    om_wm[:, :, 8:12] = False
+    x_wm[:, :, 8:12] = -999.0
+    obs_wm = obs_wm.with_updates(x=x_wm, contract=obs_wm.contract.replace(obs_mask=om_wm))
+    out_wm = CausalTimeWarpView(warp_prob=1.0, min_speed=0.6, max_lag=8.0)(
+        obs_wm, rng=torch.Generator().manual_seed(529)
+    )
+    assert torch.equal(out_wm.x[:, :, 8:12], torch.full_like(out_wm.x[:, :, 8:12], -999.0))
+    out_id_cal = CausalTimeWarpView(warp_prob=1.0, min_speed=1.0)(
+        obs_wm, rng=torch.Generator().manual_seed(530)
+    )
+    assert "calendar_timeline" in out_id_cal.meta["process"]

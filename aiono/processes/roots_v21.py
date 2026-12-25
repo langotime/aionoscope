@@ -1098,8 +1098,9 @@ class RootDirichletMixupNode(ProcessNode):
             fc_k = raw_contract.future_cutoff.reshape(batch_size, k_max, channels)
             ori_k = raw_contract.origin.reshape(batch_size, k_max)
 
+            finite_k = torch.isfinite(comp_x)
             safe_comp_x = torch.where(
-                slot_active[:, :, None, None] & obs_k & torch.isfinite(comp_x),
+                slot_active[:, :, None, None] & obs_k & finite_k,
                 comp_x,
                 torch.zeros_like(comp_x),
             )
@@ -1109,7 +1110,9 @@ class RootDirichletMixupNode(ProcessNode):
                 slot_active[:, :, None], cm_k, torch.ones_like(cm_k)
             ).all(dim=1)
             out_obs = (
-                torch.where(slot_active[:, :, None, None], obs_k, torch.ones_like(obs_k)).all(dim=1)
+                torch.where(
+                    slot_active[:, :, None, None], obs_k & finite_k, torch.ones_like(obs_k)
+                ).all(dim=1)
                 & out_cm[:, :, None]
             )
             out_tm = (
@@ -1151,7 +1154,11 @@ class RootDirichletMixupNode(ProcessNode):
                 is_categorical=out_cat,
             )
         else:
-            mixed = (w_norm[:, :, None, :] * comp_x).sum(dim=1)  # [B, C, T]
+            # Always zero inactive slots so NaN in padded components cannot contaminate active rows.
+            safe_comp_x = torch.where(
+                slot_active[:, :, None, None], comp_x, torch.zeros_like(comp_x)
+            )
+            mixed = (w_norm[:, :, None, :] * safe_comp_x).sum(dim=1)  # [B, C, T]
 
         # Preserve nested upstream coupling keys so downstream do(target) guard stays intact.
         upstream_keys = _collect_upstream_coupling_keys(cand.meta)

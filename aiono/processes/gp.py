@@ -59,8 +59,9 @@ class SpectralGPNode(ProcessNode):
     """Generate ``[B, C, H + L]`` Gaussian Process samples via batched 7-smooth FFT.
 
     Covers RBF, Matérn (``nu in {0.5, 1.5, 2.5}``), random-phase Periodic
-    harmonics, exact Davies-Harte fGn/fBm (``H in (0.1, 0.9)``), opt-in exact
-    circulant-embedding Rational Quadratic (``"rq"``), and opt-in online
+    harmonics, exact Davies-Harte fGn/fBm (``H in (0.1, 0.9)``), opt-in
+    circulant-embedding Rational Quadratic (``"rq"``, using PSD eigenvalue
+    clamping when ``ell >> T``), and opt-in online
     stationary composition (``"+"`` / ``"*"`` before trends and white noise;
     note that products of independent unit-variance Gaussians are non-Gaussian
     with unit marginal variance). All scaling is analytical (Parseval energy /
@@ -234,8 +235,10 @@ class SpectralGPNode(ProcessNode):
         dh_lags = torch.arange(self.dh_pad_len + 1, dtype=torch.int64)  # [pad + 1]
         self.register_buffer("dh_lags", dh_lags)
         # Non-persistent extended circulant grid for long-lengthscale RQ kernels (zero impact on legacy state_dict).
-        rq_pad_len = next_7_smooth(
-            min(max(8 * total_len, 8 * int(math.ceil(resolved_ls[1]))), 16384)
+        # Guarantee rq_pad_len >= dh_pad_len >= total_len even when 8 * total_len exceeds the 16,384 cap.
+        rq_pad_len = max(
+            self.dh_pad_len,
+            next_7_smooth(min(max(8 * total_len, 8 * int(math.ceil(resolved_ls[1]))), 16384)),
         )
         self.rq_pad_len = rq_pad_len
         if "rq" in self.kernels:
