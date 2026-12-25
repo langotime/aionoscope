@@ -1348,6 +1348,165 @@ def test_review_round1_regressions(tmp_path: Path) -> None:
         )
 
 
+def test_review_round2_regressions(tmp_path: Path) -> None:
+    """Targeted regressions covering every Codex Round 1 sign-off finding."""
+    import math
+    from aiono.offline.gp_bank import _build_cosine_basis, _periodic_product_cosine_terms
+    from aiono.offline.manifest import MANIFEST_FILENAME, ShardManifest, compute_manifest_sha256
+    from aiono.offline.ode_bank import _simulate_nonpoly_extended_batch
+
+    # 1. High 1: Native VARX runs shared recipe validator (rejects version 5 even if from_recipe passes).
+    valid_ser, valid_rec = _make_varx_fixture(total_len=16, n_past=0, n_future=1, n_shared=0)
+    bad_v5 = json.loads(json.dumps(valid_rec))
+    bad_v5["version"] = 5
+
+    class _PermissiveTruth:
+        @staticmethod
+        def from_recipe(_recipe):
+            return object()
+
+    class _BadV5Prior:
+        def __init__(self, **_kw):
+            pass
+
+        def sample(self, *, n_groups, seed, n_jobs, recipes):
+            return types.SimpleNamespace(
+                groups=[
+                    types.SimpleNamespace(values=valid_ser.numpy(), recipe=bad_v5)
+                    for _ in range(n_groups)
+                ]
+            )
+
+    bad_native_sf = types.SimpleNamespace(
+        __version__="0.9.9",
+        RECIPE_VERSION=6,
+        GroupPrior=_BadV5Prior,
+        VARXSpec=lambda **kw: types.SimpleNamespace(**kw),
+        VARXTruth=_PermissiveTruth,
+    )
+    with pytest.raises(ValueError, match="Unsupported VARX recipe version"):
+        SynForecastRustBuilder(module=bad_native_sf).build_bank(
+            tmp_path / "nat_v5",
+            family="varx",
+            num_trajectories=1,
+            channels=4,
+            total_len=16,
+            min_history_len=4,
+            backend_mode="native",
+        )
+
+    # 2. High 2: Missing / fractional / bool row_id rejected by BOTH shim promotion and selector.
+    for label, entry in (
+        ("missing", {"recipe": valid_rec}),
+        ("frac", {"row_id": 0.75, "recipe": valid_rec}),
+        ("bool", {"row_id": True, "recipe": valid_rec}),
+    ):
+        shim = types.SimpleNamespace(
+            generate_family=lambda _e=entry, **kw: (valid_ser.float().unsqueeze(0), {"entries": [_e]})
+        )
+        m_id = SynForecastRustBuilder(module=shim).build_bank(
+            tmp_path / f"varx_rid_{label}",
+            family="varx",
+            num_trajectories=1,
+            channels=4,
+            total_len=16,
+            min_history_len=4,
+            backend_mode="shim",
+        )
+        assert m_id.extra_dict()["oracle_capability"] == ORACLE_CAPABILITY_OPAQUE_SHIM
+        assert m_id.extra_dict()["oracle_verified"] is False
+        with pytest.raises(ValueError, match="integer row_id"):
+            select_varx_oracle_entry(
+                {
+                    "oracle_type": "VARXTruth",
+                    "oracle_capability": ORACLE_CAPABILITY_VERIFIED_VARX,
+                    "oracle_verified": True,
+                    "payload": {"entries": [entry]},
+                },
+                0,
+            )
+
+    # 3. Medium 1: Non-polynomial extended batching is strictly row-independent across batch sizes.
+    solo = _simulate_nonpoly_extended_batch(
+        "thomas", [1001], 32, burn_in=20, device=torch.device("cpu")
+    )
+    paired = _simulate_nonpoly_extended_batch(
+        "thomas", [1001, 2002], 32, burn_in=20, device=torch.device("cpu")
+    )
+    torch.testing.assert_close(solo[0], paired[0], rtol=0.0, atol=0.0)
+
+    # 4. Medium 2: Distinct near-equal periodic frequencies never bucket-merge at L=2048.
+    cos_terms = _periodic_product_cosine_terms(
+        [("periodic", 0.5, 16.0, 1.0, 1.0), ("periodic", 1.5, 16.0000000000001, 1.0, 1.0)],
+        max_modes=1024,
+    )
+    assert cos_terms is not None
+    t_idx = torch.arange(2048, dtype=torch.float64)
+    p_basis = _build_cosine_basis(cos_terms, t_idx)
+    row0_recon = p_basis[:, 0] @ p_basis
+    row0_exact = torch.exp(-2.0 * (torch.sin(math.pi * t_idx / 16.0) / 0.5).square()) * torch.exp(
+        -2.0 * (torch.sin(math.pi * t_idx / 16.0000000000001) / 1.5).square()
+    )
+    assert float((row0_recon - row0_exact).abs().max().item()) < 1e-12
+
+    # 5. Medium 3: Auto mode rejects callable CopulaGenerator / GroupPrior lacking generate / sample.
+    partial_cg_gp = types.SimpleNamespace(
+        CopulaGenerator=object,
+        GroupPrior=object,
+        VARXSpec=object,
+        VARXTruth=types.SimpleNamespace(from_recipe=lambda r: r),
+        generate_family=lambda **kw: (
+            valid_ser.float().unsqueeze(0).expand(kw["num_trajectories"], -1, -1).clone(),
+            {"entries": [{"row_id": i, "recipe": valid_rec} for i in range(kw["num_trajectories"])]},
+        ),
+    )
+    for fam in ("copula", "varx"):
+        m_fb = SynForecastRustBuilder(module=partial_cg_gp).build_bank(
+            tmp_path / f"auto_fb_{fam}",
+            family=fam,
+            num_trajectories=1,
+            channels=4,
+            total_len=16,
+            min_history_len=4,
+            backend_mode="auto",
+        )
+        assert m_fb.extra_dict()["backend_mode"] == "protocol_shim"
+
+    # 6. Medium 4: Staging rejects symlinked source root AND symlinks on cached destination hit.
+    data = torch.randn((6, 4, 16), dtype=torch.float32)
+    real_src = tmp_path / "real_src"
+    write_shard_bank(real_src, data=data, generator_name="t", master_seed=1, split="train")
+    link_src = tmp_path / "link_src"
+    link_src.symlink_to(real_src)
+    with pytest.raises(ValueError, match="symlink"):
+        stage_shard_bank_to_local(link_src, tmp_path / "dst_link", verify_sha256=True)
+
+    dst_cached = tmp_path / "dst_cached"
+    stage_shard_bank_to_local(real_src, dst_cached, verify_sha256=True)
+    rogue = tmp_path / "rogue.txt"
+    rogue.write_text("x", encoding="utf-8")
+    (dst_cached / "meta" / "rogue_link").symlink_to(rogue)
+    (real_src / "meta" / "rogue_link").symlink_to(rogue)
+    with pytest.raises(ValueError, match="symlink"):
+        stage_shard_bank_to_local(real_src, dst_cached, verify_sha256=True)
+
+    # 7. Low 1: ShardManifest.from_payload rejects companion_shapes[0] != num_trajectories.
+    bank_2d = tmp_path / "bad_shape_bank"
+    write_shard_bank(
+        bank_2d,
+        data=data,
+        generator_name="t",
+        master_seed=1,
+        split="train",
+        extra_companion_tensors={"ids": torch.arange(24, dtype=torch.int64).reshape(6, 4)},
+    )
+    payload = json.loads((bank_2d / MANIFEST_FILENAME).read_text(encoding="utf-8"))
+    payload["companion_shapes"]["ids"] = [4, 6]
+    payload["manifest_sha256"] = compute_manifest_sha256(payload)
+    with pytest.raises(ValueError, match="first dimension 4 must equal num_trajectories=6"):
+        ShardManifest.from_payload(payload)
+
+
 def test_real_synforecast_optional_integration(tmp_path: Path) -> None:
     """Opt-in integration test exercising the real pinned Nixtla/synforecast package."""
     sf = pytest.importorskip("synforecast")

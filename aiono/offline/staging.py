@@ -16,13 +16,10 @@ from .manifest import (
 )
 
 
-def _copy_verified_bank_no_symlinks(
-    src_root: Path, tmp_dir: Path, manifest_files: tuple[str, ...]
-) -> None:
-    """Copy manifest and registered files into ``tmp_dir`` while rejecting symlinks."""
-    if src_root.is_symlink():
-        raise ValueError(f"Refusing to stage symlinked bank directory: {src_root}.")
-    for dirpath, dirnames, filenames in os.walk(src_root, followlinks=False):
+def _assert_no_symlinks_under(root: Path) -> None:
+    if root.is_symlink():
+        raise ValueError(f"Refusing to stage symlinked bank directory: {root}.")
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         base = Path(dirpath)
         for entry_name in (*dirnames, *filenames):
             candidate = base / entry_name
@@ -30,6 +27,13 @@ def _copy_verified_bank_no_symlinks(
                 raise ValueError(
                     f"Refusing to stage bank containing symlink: {candidate}."
                 )
+
+
+def _copy_verified_bank_no_symlinks(
+    src_root: Path, tmp_dir: Path, manifest_files: tuple[str, ...]
+) -> None:
+    """Copy manifest and registered files into ``tmp_dir`` while rejecting symlinks."""
+    _assert_no_symlinks_under(src_root)
     shutil.copy2(src_root / MANIFEST_FILENAME, tmp_dir / MANIFEST_FILENAME, follow_symlinks=False)
     for rel_path in manifest_files:
         src_file = _resolve_contained_path(src_root, rel_path, field_name="stage.source")
@@ -72,7 +76,11 @@ def stage_shard_bank_to_local(
       - When ``digest_addressed=True``, publishes under ``dst_dir/<manifest_sha256>``
         so distinct banks sharing a parent directory never collide.
     """
-    src_root = Path(src_dir).resolve()
+    raw_src = Path(src_dir)
+    if raw_src.is_symlink():
+        raise ValueError(f"Refusing to stage symlinked bank directory: {raw_src}.")
+    src_root = raw_src.resolve()
+    _assert_no_symlinks_under(src_root)
     raw_dst_root = Path(dst_dir).resolve()
 
     src_manifest = load_and_verify_manifest(

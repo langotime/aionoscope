@@ -1131,6 +1131,184 @@ def _simulate_ode_family(
     return torch.stack(out_list, dim=-1)  # [B, d_sys, total_len]
 
 
+def _simulate_nonpoly_extended_batch(
+    family: str,
+    slot_seeds: Sequence[int],
+    total_len: int,
+    *,
+    burn_in: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Vectorized, row-independently seeded simulator for non-polynomial extended families.
+
+    Draws each slot's parameters and initial state from its own CPU generator
+    keyed by ``slot_seeds[i]`` so retries never perturb unrelated rows, while
+    integrating the entire batch together on ``device`` in ``float64``.
+    """
+    batch_size = len(slot_seeds)
+    steps = burn_in + total_len
+
+    def _draw_row(fn: Callable[[torch.Generator], tuple[list[float], torch.Tensor]]) -> tuple[torch.Tensor, torch.Tensor]:
+        params_rows: list[list[float]] = []
+        state_rows: list[torch.Tensor] = []
+        for s_val in slot_seeds:
+            g = torch.Generator(device="cpu").manual_seed(int(s_val))
+            p_row, st_row = fn(g)
+            params_rows.append(p_row)
+            state_rows.append(st_row)
+        return (
+            torch.tensor(params_rows, dtype=torch.float64, device=device),
+            torch.stack(state_rows, dim=0).to(device=device, dtype=torch.float64),
+        )
+
+    def _u(g: torch.Generator, lo: float, hi: float) -> float:
+        return lo + (hi - lo) * float(torch.rand((), generator=g, dtype=torch.float64).item())
+
+    if family == "thomas":
+        params, state = _draw_row(
+            lambda g: ([_u(g, 0.17, 0.23)], torch.randn((3,), generator=g, dtype=torch.float64) * 1.2)
+        )
+        b = params[:, 0]
+        dt, substeps = 0.08, 2
+
+        def rhs(y: torch.Tensor, _t: float) -> torch.Tensor:
+            return torch.stack(
+                [torch.sin(y[:, 1]) - b * y[:, 0], torch.sin(y[:, 2]) - b * y[:, 1], torch.sin(y[:, 0]) - b * y[:, 2]],
+                dim=-1,
+            )
+    elif family == "lotka_volterra":
+        params, state = _draw_row(
+            lambda g: (
+                [_u(g, 0.8, 1.4), _u(g, 0.4, 0.9), _u(g, 0.7, 1.3), _u(g, 0.3, 0.8)],
+                torch.randn((2,), generator=g, dtype=torch.float64) * 0.4,
+            )
+        )
+        alpha, beta, gamma, delta = params[:, 0], params[:, 1], params[:, 2], params[:, 3]
+        dt, substeps = 0.03, 2
+
+        def rhs(y: torch.Tensor, _t: float) -> torch.Tensor:
+            x = torch.exp(y[:, 0].clamp(-8.0, 8.0))
+            pred = torch.exp(y[:, 1].clamp(-8.0, 8.0))
+            return torch.stack([alpha - beta * pred, delta * x - gamma], dim=-1)
+    elif family == "sir_epidemic":
+        def _sir_init(g: torch.Generator) -> tuple[list[float], torch.Tensor]:
+            p_row = [
+                _u(g, 0.25, 0.65),
+                _u(g, 0.08, 0.22),
+                _u(g, 0.01, 0.04),
+                _u(g, 0.03, 0.09),
+                _u(g, 0.0, 2.0 * math.pi),
+            ]
+            raw = torch.rand((3,), generator=g, dtype=torch.float64) + 0.1
+            return p_row, raw / raw.sum()
+
+        params, state = _draw_row(_sir_init)
+        beta, gamma, mu, omega, phase = (params[:, i] for i in range(5))
+        dt, substeps = 0.08, 2
+
+        def rhs(y: torch.Tensor, t_val: float) -> torch.Tensor:
+            s_c, i_c, r_c = y[:, 0].clamp(0.0, 1.5), y[:, 1].clamp(0.0, 1.5), y[:, 2].clamp(0.0, 1.5)
+            beta_t = beta * (1.0 + 0.35 * torch.sin(omega * t_val + phase))
+            inf = beta_t * s_c * i_c
+            return torch.stack(
+                [mu * (1.0 - s_c) + 0.02 * r_c - inf, inf - (gamma + mu) * i_c, gamma * i_c - (mu + 0.02) * r_c],
+                dim=-1,
+            )
+    elif family == "thermal_rc":
+        params, state = _draw_row(
+            lambda g: (
+                [
+                    _u(g, 0.08, 0.28),
+                    _u(g, 0.03, 0.15),
+                    _u(g, 0.2, 0.8),
+                    _u(g, 0.15, 0.5),
+                    _u(g, 0.05, 0.25),
+                    _u(g, 0.15, 0.45),
+                    _u(g, 0.0, 2.0 * math.pi),
+                    _u(g, 0.0, 2.0 * math.pi),
+                    _u(g, 0.6, 1.6),
+                ],
+                torch.randn((2,), generator=g, dtype=torch.float64) * 0.5,
+            )
+        )
+        inv_c1, inv_c2, g12, g1a, w1, w2, ph1, ph2, amp = (params[:, i] for i in range(9))
+        dt, substeps = 0.1, 1
+
+        def rhs(y: torch.Tensor, t_val: float) -> torch.Tensor:
+            t1, t2 = y[:, 0], y[:, 1]
+            t_amb = amp * (torch.sin(w1 * t_val + ph1) + 0.4 * torch.cos(w2 * t_val + ph2))
+            q_in = 0.6 * torch.sin(0.5 * w2 * t_val + ph1)
+            return torch.stack(
+                [inv_c1 * (g1a * (t_amb - t1) + g12 * (t2 - t1) + q_in), inv_c2 * (g12 * (t1 - t2))],
+                dim=-1,
+            )
+    elif family == "hydro_reservoir":
+        params, state = _draw_row(
+            lambda g: (
+                [
+                    _u(g, 0.06, 0.22),
+                    _u(g, 0.04, 0.16),
+                    _u(g, 0.04, 0.2),
+                    _u(g, 0.12, 0.35),
+                    _u(g, 0.0, 2.0 * math.pi),
+                    _u(g, 0.0, 2.0 * math.pi),
+                ],
+                torch.rand((2,), generator=g, dtype=torch.float64) * 1.5 + 0.5,
+            )
+        )
+        k1, k2, w1, w2, ph1, ph2 = (params[:, i] for i in range(6))
+        dt, substeps = 0.1, 2
+
+        def rhs(y: torch.Tensor, t_val: float) -> torch.Tensor:
+            s1, s2 = y[:, 0].clamp(min=0.05), y[:, 1].clamp(min=0.05)
+            inflow = 0.55 + 0.35 * torch.sin(w1 * t_val + ph1) + 0.18 * torch.sin(w2 * t_val + ph2)
+            out1 = k1 * s1.pow(1.5)
+            out2 = k2 * s2
+            return torch.stack([inflow - out1, out1 - out2], dim=-1)
+    elif family == "mackey_glass":
+        dt, tau = 1.0, 17
+        params, ring = _draw_row(
+            lambda g: (
+                [_u(g, 0.18, 0.24), _u(g, 0.08, 0.12), _u(g, 8.5, 11.0)],
+                (1.2 + 0.2 * torch.randn((tau + 1,), generator=g, dtype=torch.float64)).clamp(min=0.1),
+            )
+        )
+        beta, gamma, exp_n = params[:, 0], params[:, 1], params[:, 2]
+        x = ring[:, -1].clone()
+        records: list[torch.Tensor] = []
+        head = 0
+        for step_idx in range(steps):
+            x_tau = ring[:, head]
+            x_tau_next = ring[:, (head + 1) % (tau + 1)]
+            x_tau_mid = 0.5 * (x_tau + x_tau_next)
+            k1 = beta * x_tau / (1.0 + x_tau.clamp(min=0.0).pow(exp_n)) - gamma * x
+            x2 = (x + 0.5 * dt * k1).clamp(min=0.0)
+            k2 = beta * x_tau_mid / (1.0 + x_tau_mid.clamp(min=0.0).pow(exp_n)) - gamma * x2
+            x3 = (x + 0.5 * dt * k2).clamp(min=0.0)
+            k3 = beta * x_tau_mid / (1.0 + x_tau_mid.clamp(min=0.0).pow(exp_n)) - gamma * x3
+            x4 = (x + dt * k3).clamp(min=0.0)
+            k4 = beta * x_tau_next / (1.0 + x_tau_next.clamp(min=0.0).pow(exp_n)) - gamma * x4
+            x = (x + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)).clamp(min=0.0, max=20.0)
+            ring[:, head] = x
+            head = (head + 1) % (tau + 1)
+            if step_idx >= burn_in:
+                records.append(x)
+        return torch.stack(records, dim=-1)[:, None, :]  # [B, 1, total_len]
+    else:
+        raise ValueError(f"Unsupported non-polynomial ODE family {family!r}.")
+
+    sub_dt = dt / float(substeps)
+    t_val = 0.0
+    out_list: list[torch.Tensor] = []
+    for step_idx in range(steps):
+        for _ in range(substeps):
+            state = _rk4_step(state, rhs, t_val, sub_dt)
+            t_val += sub_dt
+        if step_idx >= burn_in:
+            out_list.append(state)
+    return torch.stack(out_list, dim=-1)  # [B, d_sys, total_len]
+
+
 def _simulate_group_with_retries(
     fam_name: str,
     *,
@@ -1235,18 +1413,11 @@ def _simulate_group_with_retries(
                     couple_scale=couple_scale,
                 )  # [B, out_dims, T] float64
             else:
-                batch_key = ",".join(f"{r}:{g}" for r, g, _, _ in items)
-                batch_seed = rng_derive_seed(
-                    split_seed,
-                    _stable_str_seed_id("ode_nonpoly", fam_name, str(attempt), batch_key),
-                )
-                b_gen = torch.Generator(device=device).manual_seed(batch_seed)
-                traj_batch = _simulate_ode_family(
+                traj_batch = _simulate_nonpoly_extended_batch(
                     fam_name,
-                    len(items),
+                    slot_seeds,
                     total_len,
                     burn_in=burn_in,
-                    rng=b_gen,
                     device=device,
                 )  # [B, phys_dims, T] float64
 

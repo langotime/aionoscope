@@ -204,35 +204,20 @@ def _periodic_product_cosine_terms(
     so ``prod k_per(tau) ~= sum_r alpha_r cos(omega_r tau)``. Returns ``None`` if
     any factor exceeds the harmonic cap or the expanded real basis exceeds ``max_modes``.
     """
-    modes: dict[float, list[float]] = {0.0: [1.0, 0.0]}  # bucket -> [alpha, exact_omega]
+    modes: dict[float, float] = {0.0: 1.0}  # exact float64 omega -> alpha
     dropped_mass = 0.0
 
-    def _add_mode(target: dict[float, list[float]], omega: float, alpha: float) -> None:
+    def _add_mode(target: dict[float, float], omega: float, alpha: float) -> None:
         nonlocal dropped_mass
         if alpha <= 0.0:
             return
         if alpha < 1e-16:
             dropped_mass += alpha
             return
-        # Use rounded bucket key only to fold exact DC / identical frequencies;
-        # keep unrounded float64 angular frequency to prevent phase drift at large T.
-        if abs(omega) < 1e-14:
-            bucket = target.setdefault(0.0, [0.0, 0.0])
-            bucket[0] += alpha
-            return
-        key = round(omega, 14)
-        existing = target.get(key)
-        if existing is None:
-            target[key] = [alpha, omega]
-        elif abs(existing[1] - omega) <= 1e-14:
-            existing[0] += alpha
-        else:
-            # Extremely close distinct frequencies: preserve exact unrounded key.
-            sub = target.get(omega)
-            if sub is None:
-                target[omega] = [alpha, omega]
-            else:
-                sub[0] += alpha
+        # Fold only exact zero (or sub-1e-15 DC cancellation) to 0.0; never round or
+        # bucket distinct positive angular frequencies so long-L phase stays exact.
+        freq = 0.0 if omega == 0.0 or abs(omega) < 1e-15 else omega
+        target[freq] = target.get(freq, 0.0) + alpha
 
     for _, ls, period, _, _ in periodic_terms:
         if period <= 0.0:
@@ -241,9 +226,9 @@ def _periodic_product_cosine_terms(
         if c_weights is None:
             return None
         base_omega = 2.0 * math.pi / period
-        next_modes: dict[float, list[float]] = {}
+        next_modes: dict[float, float] = {}
         c0 = c_weights[0]
-        for alpha_prev, omega_prev in modes.values():
+        for omega_prev, alpha_prev in modes.items():
             _add_mode(next_modes, omega_prev, alpha_prev * c0)
             for order in range(1, len(c_weights)):
                 wk = order * base_omega
@@ -252,11 +237,11 @@ def _periodic_product_cosine_terms(
                 _add_mode(next_modes, abs(omega_prev - wk), half_prod)
         if dropped_mass > _PERIODIC_DROP_BUDGET:
             return None
-        num_real_basis = sum(1 if omega == 0.0 else 2 for _, omega in next_modes.values())
+        num_real_basis = sum(1 if omega == 0.0 else 2 for omega in next_modes)
         if num_real_basis > max_modes:
             return None
         modes = next_modes
-    return [(alpha, omega) for alpha, omega in sorted(modes.values(), key=lambda item: item[1])]
+    return [(alpha, omega) for omega, alpha in sorted(modes.items())]
 
 
 def _build_linear_basis(t_norm: torch.Tensor, degree: int) -> torch.Tensor:

@@ -477,9 +477,11 @@ def select_varx_oracle_entry(oracle_meta: Mapping[str, Any], row_id: int) -> dic
     entry = entries[row_id]
     if not isinstance(entry, Mapping):
         raise ValueError(f"VARX oracle entry {row_id} must be a mapping.")
-    if "row_id" in entry and (
-        isinstance(entry["row_id"], bool) or int(entry["row_id"]) != row_id
-    ):
+    if "row_id" not in entry or isinstance(entry["row_id"], bool) or not isinstance(entry["row_id"], int):
+        raise ValueError(
+            f"VARX oracle entry at index {row_id} must carry an integer row_id, got {entry.get('row_id')!r}."
+        )
+    if entry["row_id"] != row_id:
         raise ValueError(
             f"VARX oracle entry at index {row_id} has mismatched row_id={entry['row_id']}."
         )
@@ -638,12 +640,16 @@ class SynForecastRustBuilder:
             gp = _resolve_mod_attr(mod, "GroupPrior", "groups")
             vs = _resolve_mod_attr(mod, "VARXSpec", "groups")
             vt = _resolve_mod_attr(mod, "VARXTruth", "groups")
-            return callable(gp) and callable(vs) and vt is not None and callable(
-                getattr(vt, "from_recipe", None)
+            return (
+                callable(gp)
+                and callable(getattr(gp, "sample", None))
+                and callable(vs)
+                and vt is not None
+                and callable(getattr(vt, "from_recipe", None))
             )
         if family == "copula":
             cop = _resolve_mod_attr(mod, "CopulaGenerator", "generators.copula")
-            return callable(cop)
+            return callable(cop) and callable(getattr(cop, "generate", None))
         sub_map = {
             "hawkes_exp": ("HawkesProcessGenerator", "generators.hawkes_process"),
             "hawkes_power_law": ("HawkesProcessGenerator", "generators.hawkes_process"),
@@ -960,8 +966,9 @@ class SynForecastRustBuilder:
         rows: list[torch.Tensor] = []
         entries: list[dict[str, Any]] = []
         for row_i, grp in enumerate(groups):
-            # Validate every recipe via upstream VARXTruth.from_recipe before sealing.
+            # Validate every recipe via BOTH upstream VARXTruth.from_recipe and shared validator.
             varx_truth_cls.from_recipe(grp.recipe)
+            _validate_varx_recipe(grp.recipe, expected_channels=channels)
             arr = np.asarray(grp.values, dtype=np.float32)
             rows.append(torch.as_tensor(arr, dtype=torch.float32))
             entries.append({"row_id": row_i, "recipe": grp.recipe})
@@ -1111,10 +1118,10 @@ class SynForecastRustBuilder:
                         isinstance(e, Mapping)
                         and e.get("oracle_verified") is not False
                         and e.get("oracle_capability") != ORACLE_CAPABILITY_OPAQUE_SHIM
-                        and (
-                            "row_id" not in e
-                            or (not isinstance(e["row_id"], bool) and int(e["row_id"]) == idx)
-                        )
+                        and "row_id" in e
+                        and not isinstance(e["row_id"], bool)
+                        and isinstance(e["row_id"], int)
+                        and e["row_id"] == idx
                         and _is_verified_varx_recipe(e.get("recipe"), expected_channels=channels)
                         for idx, e in enumerate(entries)
                     )

@@ -354,9 +354,22 @@ class ShardManifest:
         raw_comp_shapes = payload.get("companion_shapes", {})
         if not isinstance(raw_comp_shapes, Mapping):
             raise ValueError("companion_shapes must be a mapping.")
-        comp_shapes = tuple(
-            (str(k), tuple(int(d) for d in v)) for k, v in sorted(raw_comp_shapes.items())
-        )
+        validated_shapes: list[tuple[str, tuple[int, ...]]] = []
+        n_traj = int(payload["num_trajectories"])
+        for shape_name, raw_dims in sorted(raw_comp_shapes.items()):
+            if not isinstance(raw_dims, (list, tuple)) or not raw_dims:
+                raise ValueError(f"companion_shapes[{shape_name!r}] must be a non-empty list of ints.")
+            dims_tuple = tuple(
+                _validate_non_bool_int(d, field_name=f"companion_shapes[{shape_name!r}]", minimum=1)
+                for d in raw_dims
+            )
+            if dims_tuple[0] != n_traj:
+                raise ValueError(
+                    f"companion_shapes[{shape_name!r}] first dimension {dims_tuple[0]} "
+                    f"must equal num_trajectories={n_traj}."
+                )
+            validated_shapes.append((str(shape_name), dims_tuple))
+        comp_shapes = tuple(validated_shapes)
         raw_extra = payload.get("extra", {})
         if not isinstance(raw_extra, Mapping):
             raise ValueError("extra must be a mapping.")
@@ -1082,6 +1095,11 @@ class ShardBankReader:
         flat = _read_raw_bin_tensor(full_path, torch_dtype, numel)
         shape = self.manifest.companion_shape(name)
         if shape is not None:
+            if not shape or shape[0] != self.manifest.num_trajectories or any(d <= 0 for d in shape):
+                raise ValueError(
+                    f"Companion '{name}' has invalid declared shape {shape} "
+                    f"for num_trajectories={self.manifest.num_trajectories}."
+                )
             expected_numel = 1
             for dim in shape:
                 expected_numel *= dim
