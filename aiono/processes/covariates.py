@@ -1576,9 +1576,16 @@ def _compute_prefix_driver_stats(
     return thresh, std
 
 
-def _has_upstream_scm_dag(meta: dict[str, Any]) -> bool:
-    if "causal_dag" in meta:
-        return True
+_UPSTREAM_TARGET_COUPLING_KEYS: tuple[str, ...] = (
+    "causal_dag",
+    "functional_coupling",
+    "linear_coupling",
+    "regime_coupling",
+)
+
+
+def _upstream_target_coupling_keys(meta: dict[str, Any]) -> list[str]:
+    found = [key for key in _UPSTREAM_TARGET_COUPLING_KEYS if key in meta]
     packed = meta.get("packed_mixtures")
     if isinstance(packed, dict):
         for entry in packed.values():
@@ -1587,9 +1594,16 @@ def _has_upstream_scm_dag(meta: dict[str, Any]) -> bool:
             fam_meta = entry.get("family_meta")
             if isinstance(fam_meta, dict):
                 for payload in fam_meta.values():
-                    if isinstance(payload, dict) and "causal_dag" in payload:
-                        return True
-    return False
+                    if not isinstance(payload, dict):
+                        continue
+                    for key in _UPSTREAM_TARGET_COUPLING_KEYS:
+                        if key in payload and key not in found:
+                            found.append(key)
+    return found
+
+
+def _has_upstream_scm_dag(meta: dict[str, Any]) -> bool:
+    return bool(_upstream_target_coupling_keys(meta))
 
 
 def _evaluate_covariate_targets_vectorized(
@@ -2166,10 +2180,13 @@ class CovariateEffectsNode(ProcessNode):
                 "InterventionSpec(mode='permute_batch') cannot execute inside a "
                 "PackedMixtureNode sub-batch."
             )
-        if tgt_specs and _has_upstream_scm_dag(state.meta):
+        upstream_couplings = _upstream_target_coupling_keys(state.meta) if tgt_specs else []
+        if tgt_specs and upstream_couplings:
             raise ValueError(
                 "Target-channel do(target) intervention is not supported downstream of "
-                "CausalLaggedSCMNode because target-target edges already executed upstream. "
+                f"upstream target-target coupling ({upstream_couplings}, e.g. "
+                "CausalLaggedSCMNode, FunctionalCouplingNode, LinearFactorCouplingNode, "
+                "or RegimeCouplingNode) because target-target edges already executed upstream. "
                 "Use with_coupling=False (or an uncoupled target root) for do(target), "
                 "or intervene on covariate channels."
             )

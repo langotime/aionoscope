@@ -554,7 +554,44 @@ def test_review_regressions_binary_invalidation_scm_guard_packed_link_and_equali
     assert not bool(cf_nonbin.contract.is_binary[:, 1].any().item())
     assert bool(cf_nonbin.contract.is_binary[:, 2].all().item())
 
-    # 3. do(target) fails fast downstream of CausalLaggedSCMNode.
+    # 3. do(target) fails fast downstream of CausalLaggedSCMNode / Functional / Linear / Regime coupling.
+    from aiono import FunctionalCouplingNode, LinearFactorCouplingNode, RegimeCouplingNode
+
+    for coupling_node in (
+        FunctionalCouplingNode(tail_shock_prob=0.0),
+        LinearFactorCouplingNode(mode="power_law"),
+        RegimeCouplingNode(lag=1),
+    ):
+        class _TargetRoot(ProcessOp):
+            def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+                x = torch.randn((state.batch_size, 2, 96), generator=rng, device=state.device)
+                state.data["latent"] = x
+                state.data["channel_contract"] = ChannelContract.default_univariate(
+                    state.batch_size, 2, 96, state.device
+                )
+                return state
+
+        c_pipe = SynthPipeline(
+            process=ProcessGraph(
+                name=f"Guard_{coupling_node.__class__.__name__}",
+                outputs={"latent", "channel_contract"},
+                graph=[
+                    _TargetRoot(),
+                    coupling_node,
+                    LinkedDriversNode(seq_len=64, history_len=32, roles=SUPPORTED_COVARIATE_ROLES),
+                    CovariateEffectsNode(history_len=32),
+                ],
+            ),
+            views={"clean": DenseLatentView()},
+        )
+        with pytest.raises(ValueError, match="target-target coupling"):
+            c_pipe(
+                batch_size=8,
+                device=torch.device("cpu"),
+                batch_seed=7,
+                interventions=(InterventionSpec(target_channel=0, mode="shift", value=5.0),),
+            )
+
     pipe_scm = build_tier1_covariate_pipeline(seq_len=64, history_len=32, num_targets=2, num_covariates=5, with_coupling=True)
     with pytest.raises(ValueError, match="CausalLaggedSCMNode"):
         # Use a batch_seed where at least one row selects scm coupling family.

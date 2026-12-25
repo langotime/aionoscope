@@ -1584,6 +1584,9 @@ class PackedMixtureNode(ProcessOp):
             for prov_key in (
                 "causal_dag",
                 "cointegration",
+                "cointegration_root",
+                "functional_coupling",
+                "linear_coupling",
                 "regime_coupling",
                 "tier1_params",
                 "covariate_drivers",

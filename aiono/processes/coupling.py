@@ -39,6 +39,7 @@ SUPPORTED_FUNCTIONAL_MODES: tuple[str, ...] = (
     "abs",
     "clip",
     "piecewise_linear",
+    "quantize",
 )
 SUPPORTED_SCM_MECHANISMS: tuple[str, ...] = ("linear", "tanh", "relu", "sin", "gate")
 
@@ -377,18 +378,34 @@ class LinearFactorCouplingNode(ProcessNode):
             node_key=self.node_name,
             payload={"mode": self.mode, "singular_values": singular_vals},
         )
+        state.meta["linear_coupling"] = {
+            "mode": self.mode,
+            "singular_values": singular_vals,
+        }
         utils_invalidate_oracle_meta(state.meta, reason=self.node_name)
         return state
 
 
 class FunctionalCouplingNode(ProcessNode):
-    """Pointwise nonlinear maps and shared-scale multivariate Student-t tail shocks."""
+    """Cross-variate shared-source nonlinear coupling with optional Student-t tail shocks.
+
+    For every batch row with active channel count ``V_b >= 2``, draws
+    ``n_src = min(2, V_b - 1)`` distinct active source channels, assigns each
+    remaining active follower channel ``c`` a source channel ``src_c``, an
+    independent nonlinear map ``phi_c``, an optional causal integer lag
+    ``lag_c in [0, max_lag]``, and a nonzero mixing weight ``rho_c``. Rows with
+    ``V_b <= 1`` pass through bit-unchanged (including their ``ChannelContract``).
+    """
 
     def __init__(
         self,
         *,
         modes: Sequence[str] = SUPPORTED_FUNCTIONAL_MODES,
         clip_abs: float = 2.5,
+        quant_levels: int = 8,
+        max_lag: int = 0,
+        history_len: int = 0,
+        rho_range: tuple[float, float] = (0.35, 0.9),
         tail_shock_prob: float = 0.35,
         tail_df_range: tuple[float, float] = (3.5, 8.0),
         tail_scale_clip: float = 4.0,
@@ -404,6 +421,17 @@ class FunctionalCouplingNode(ProcessNode):
         )
         if clip_abs <= 0.0:
             raise ValueError("clip_abs must be positive.")
+        if isinstance(quant_levels, bool) or not isinstance(quant_levels, int) or quant_levels < 2:
+            raise ValueError(f"quant_levels must be an int >= 2, got {quant_levels!r}.")
+        if isinstance(max_lag, bool) or not isinstance(max_lag, int) or max_lag < 0:
+            raise ValueError(f"max_lag must be a non-negative int, got {max_lag!r}.")
+        if isinstance(history_len, bool) or not isinstance(history_len, int) or history_len < 0:
+            raise ValueError(f"history_len must be a non-negative int, got {history_len!r}.")
+        if 0 < history_len < 4:
+            raise ValueError(f"history_len must be 0 or >= 4, got {history_len}.")
+        rho_low, rho_high = validate_range(rho_range, name="rho_range", positive=True)
+        if rho_high > 1.0:
+            raise ValueError(f"rho_range high must be <= 1.0, got {rho_high}.")
         if not (0.0 <= float(tail_shock_prob) <= 1.0):
             raise ValueError("tail_shock_prob must lie in [0, 1].")
         df_low, df_high = validate_range(tail_df_range, name="tail_df_range", positive=True)
@@ -411,6 +439,10 @@ class FunctionalCouplingNode(ProcessNode):
             raise ValueError(f"tail_df_range low must be > 2.0, got {df_low}.")
         self.modes = mode_tuple
         self.clip_abs = float(clip_abs)
+        self.quant_levels = quant_levels
+        self.max_lag = max_lag
+        self.history_len = history_len
+        self.rho_range = (rho_low, rho_high)
         self.tail_shock_prob = float(tail_shock_prob)
         self.tail_df_range = (df_low, df_high)
         self.tail_scale_clip = float(tail_scale_clip)
@@ -421,7 +453,7 @@ class FunctionalCouplingNode(ProcessNode):
 
     @_fp32_no_autocast
     def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
-        """Apply instantaneous nonlinearities and optional common Student-t scale shocks."""
+        """Apply shared-source lagged nonlinear coupling and optional Student-t shocks."""
         self._record_seed(state, rng)
         signal, contract = _extract_coupling_input(
             state,
@@ -437,43 +469,177 @@ class FunctionalCouplingNode(ProcessNode):
                 state.data[self.contract_key] = contract
             return state
 
-        mode_ids = torch.randint(
-            0, len(self.modes), (batch_size,), generator=rng, device=device, dtype=torch.int64
-        )  # [B]
-        gain = sample_uniform_range((0.7, 1.8), (batch_size, 1, 1), rng=rng, device=device)  # [B, 1, 1]
-        out = signal  # [B, C, H + L]
+        valid_src = (
+            contract.channel_mask
+            if contract is not None
+            else torch.ones((batch_size, channels), dtype=torch.bool, device=device)
+        )  # [B, C]
+        obs_in = (
+            contract.obs_mask
+            if contract is not None
+            else torch.ones((batch_size, channels, total_len), dtype=torch.bool, device=device)
+        )  # [B, C, H + L]
 
+        active_count = valid_src.sum(dim=1)  # [B]
+        coupled_row = active_count >= 2  # [B]
+        n_src = torch.where(
+            coupled_row,
+            torch.clamp(active_count - 1, min=0, max=2),
+            torch.zeros_like(active_count),
+        )  # [B]
+
+        # Random permutation of active channels at the front of order[b].
+        scores = torch.rand((batch_size, channels), generator=rng, device=device)  # [B, C]
+        masked_scores = torch.where(valid_src, scores, torch.full_like(scores, -1.0))  # [B, C]
+        order = torch.argsort(masked_scores, dim=1, descending=True)  # [B, C]
+        ch_arange = torch.arange(channels, device=device, dtype=torch.int64)[None, :].expand(
+            batch_size, channels
+        )  # [B, C]
+        pos_in_order = torch.empty_like(order)  # [B, C]
+        pos_in_order.scatter_(dim=1, index=order, src=ch_arange)
+        is_source = valid_src & coupled_row[:, None] & (pos_in_order < n_src[:, None])  # [B, C]
+        is_follower = valid_src & coupled_row[:, None] & ~is_source  # [B, C]
+
+        src_slot = (
+            torch.rand((batch_size, channels), generator=rng, device=device)
+            * n_src.clamp(min=1)[:, None].to(dtype=torch.float32)
+        ).to(dtype=torch.int64).clamp(max=1)  # [B, C]
+        chosen_src = torch.gather(order, dim=1, index=src_slot)  # [B, C]
+        follower_sources = torch.where(is_follower, chosen_src, ch_arange)  # [B, C]
+
+        mode_ids = torch.randint(
+            0, len(self.modes), (batch_size, channels), generator=rng, device=device, dtype=torch.int64
+        )  # [B, C]
+        gain = sample_uniform_range((0.7, 1.8), (batch_size, channels, 1), rng=rng, device=device)  # [B, C, 1]
+        rho_raw = sample_uniform_range(
+            self.rho_range, (batch_size, channels), rng=rng, device=device
+        )  # [B, C]
+        rho = torch.where(is_follower, rho_raw, torch.zeros_like(rho_raw))  # [B, C]
+        if self.max_lag > 0:
+            lags_raw = torch.randint(
+                0,
+                self.max_lag + 1,
+                (batch_size, channels),
+                generator=rng,
+                device=device,
+                dtype=torch.int64,
+            )  # [B, C]
+            lags = torch.where(is_follower, lags_raw, torch.zeros_like(lags_raw))  # [B, C]
+        else:
+            lags = torch.zeros((batch_size, channels), device=device, dtype=torch.int64)  # [B, C]
+
+        safe_signal = torch.where(
+            obs_in & valid_src[:, :, None], signal, torch.zeros_like(signal)
+        )  # [B, C, H + L]
+        src_idx_3d = follower_sources[:, :, None].expand(batch_size, channels, total_len)  # [B, C, H + L]
+        src_sig_raw = torch.gather(safe_signal, dim=1, index=src_idx_3d)  # [B, C, H + L]
+        src_obs_raw = torch.gather(obs_in, dim=1, index=src_idx_3d)  # [B, C, H + L]
+
+        if self.max_lag > 0:
+            t_idx = torch.arange(total_len, device=device, dtype=torch.int64)[None, None, :]  # [1, 1, H + L]
+            lag_gather_idx = self.max_lag + t_idx - lags[:, :, None]  # [B, C, H + L]
+            padded_sig = F.pad(src_sig_raw, (self.max_lag, 0))  # [B, C, H + L + max_lag]
+            u_src = torch.gather(padded_sig, dim=-1, index=lag_gather_idx)  # [B, C, H + L]
+            padded_obs = F.pad(src_obs_raw, (self.max_lag, 0), value=True)  # [B, C, H + L + max_lag]
+            u_obs = torch.gather(padded_obs, dim=-1, index=lag_gather_idx)  # [B, C, H + L]
+        else:
+            u_src = src_sig_raw
+            u_obs = src_obs_raw
+
+        use_prefix_scale = self.history_len >= 4
+        if use_prefix_scale:
+            if total_len < self.history_len:
+                raise ValueError(
+                    f"{self.node_name} signal length {total_len} must be >= history_len={self.history_len}."
+                )
+            mature_start = min(self.max_lag, max(0, self.history_len - 1))
+            if self.history_len - mature_start < 4:
+                mature_start = 0
+
+            def _masked_prefix_std(vals: torch.Tensor, mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                p_vals = vals[:, :, mature_start : self.history_len]  # [B, C, Hm]
+                p_mask = mask[:, :, mature_start : self.history_len]  # [B, C, Hm]
+                count = p_mask.sum(dim=-1, keepdim=True)  # [B, C, 1]
+                safe_count = count.clamp(min=1).to(dtype=vals.dtype)
+                p_zero = torch.where(p_mask, p_vals, torch.zeros_like(p_vals))
+                mean = p_zero.sum(dim=-1, keepdim=True) / safe_count
+                diff = torch.where(p_mask, p_vals - mean, torch.zeros_like(p_vals))
+                std = (diff.square().sum(dim=-1, keepdim=True) / safe_count).sqrt()
+                return std, count
+
+            src_p_std, src_p_cnt = _masked_prefix_std(u_src, u_obs)
+            u_in = torch.where(
+                (src_p_cnt >= 4) & (src_p_std > 1e-4),
+                u_src / src_p_std.clamp(min=1e-4),
+                u_src,
+            )  # [B, C, H + L]
+            fol_p_std, fol_p_cnt = _masked_prefix_std(safe_signal, obs_in & valid_src[:, :, None])
+        else:
+            u_in = u_src
+            fol_p_std = torch.ones((batch_size, channels, 1), device=device, dtype=signal.dtype)
+            fol_p_cnt = torch.zeros((batch_size, channels, 1), device=device, dtype=torch.int64)
+
+        phi_val = u_in  # [B, C, H + L]
         if "tanh" in self.modes:
             idx = self.modes.index("tanh")
-            mapped = torch.tanh(gain * signal)
-            out = torch.where((mode_ids == idx)[:, None, None], mapped, out)
+            mapped = torch.tanh(gain * u_in)
+            phi_val = torch.where((mode_ids == idx)[:, :, None], mapped, phi_val)
         if "softplus" in self.modes:
             idx = self.modes.index("softplus")
-            mapped = F.softplus(gain * signal) - math.log(2.0)
-            out = torch.where((mode_ids == idx)[:, None, None], mapped, out)
+            mapped = F.softplus(gain * u_in) - math.log(2.0)
+            phi_val = torch.where((mode_ids == idx)[:, :, None], mapped, phi_val)
         if "abs" in self.modes:
             idx = self.modes.index("abs")
-            mapped = torch.abs(signal)
-            out = torch.where((mode_ids == idx)[:, None, None], mapped, out)
+            mapped = torch.abs(u_in)
+            phi_val = torch.where((mode_ids == idx)[:, :, None], mapped, phi_val)
         if "clip" in self.modes:
             idx = self.modes.index("clip")
-            mapped = signal.clamp(-self.clip_abs, self.clip_abs)
-            out = torch.where((mode_ids == idx)[:, None, None], mapped, out)
+            mapped = u_in.clamp(-self.clip_abs, self.clip_abs)
+            phi_val = torch.where((mode_ids == idx)[:, :, None], mapped, phi_val)
         if "piecewise_linear" in self.modes:
             idx = self.modes.index("piecewise_linear")
             knee = 0.8
             mapped = torch.where(
-                signal.abs() <= knee,
-                signal,
-                torch.sign(signal) * (knee + 0.35 * (signal.abs() - knee)),
+                u_in.abs() <= knee,
+                u_in,
+                torch.sign(u_in) * (knee + 0.35 * (u_in.abs() - knee)),
             )
-            out = torch.where((mode_ids == idx)[:, None, None], mapped, out)
+            phi_val = torch.where((mode_ids == idx)[:, :, None], mapped, phi_val)
+        if "quantize" in self.modes:
+            idx = self.modes.index("quantize")
+            step = (2.0 * self.clip_abs) / float(self.quant_levels - 1)
+            clamped = u_in.clamp(-self.clip_abs, self.clip_abs)
+            mapped = torch.round((clamped + self.clip_abs) / step) * step - self.clip_abs
+            phi_val = torch.where((mode_ids == idx)[:, :, None], mapped, phi_val)
 
-        # Shared-scale multivariate Student-t common tail shock (pointwise in t -> strictly causal).
+        if use_prefix_scale:
+            phi_p_std, phi_p_cnt = _masked_prefix_std(phi_val, u_obs)
+            # Match transformed source scale to follower prefix-H std when both are non-degenerate.
+            phi_norm = torch.where(
+                (fol_p_cnt >= 4) & (phi_p_cnt >= 4) & (fol_p_std > 1e-4) & (phi_p_std > 1e-4),
+                phi_val * (fol_p_std / phi_p_std.clamp(min=1e-4)),
+                phi_val,
+            )  # [B, C, H + L]
+        else:
+            phi_norm = phi_val
+
+        sqrt_rho = torch.sqrt(rho)[:, :, None]  # [B, C, 1]
+        sqrt_rem = torch.sqrt((1.0 - rho).clamp(min=0.0))[:, :, None]  # [B, C, 1]
+        blended = sqrt_rho * phi_norm + sqrt_rem * safe_signal  # [B, C, H + L]
+
+        out = torch.where(is_follower[:, :, None], blended, signal)  # [B, C, H + L]
+        out = torch.where(
+            coupled_row[:, None, None] & ~valid_src[:, :, None],
+            torch.zeros_like(out),
+            out,
+        )  # [B, C, H + L]
+
+        # Shared-scale multivariate Student-t common tail shock (only on coupled rows).
+        tail_on = torch.zeros((batch_size,), dtype=torch.bool, device=device)  # [B]
         if self.tail_shock_prob > 0.0:
-            tail_on = (
+            tail_on = coupled_row & (
                 torch.rand((batch_size,), generator=rng, device=device) < self.tail_shock_prob
-            )[:, None, None]  # [B, 1, 1]
+            )  # [B]
             df = sample_uniform_range(self.tail_df_range, (batch_size, 1, 1), rng=rng, device=device)
             gamma_draw = torch._standard_gamma(
                 (0.5 * df).expand(batch_size, 1, total_len).contiguous(),
@@ -481,18 +647,76 @@ class FunctionalCouplingNode(ProcessNode):
             ).clamp(min=1e-6)  # [B, 1, H + L]
             common_scale = torch.sqrt(df / (2.0 * gamma_draw)) * torch.sqrt((df - 2.0) / df)  # [B, 1, H + L]
             common_scale = common_scale.clamp(max=self.tail_scale_clip)
-            out = torch.where(tail_on, out * common_scale, out)
+            shocked = out * common_scale
+            shocked = torch.where(valid_src[:, :, None], shocked, torch.zeros_like(shocked))
+            out = torch.where(tail_on[:, None, None], shocked, out)
 
         state.data[self.out_key] = out
         if contract is not None and self.contract_key is not None:
+            src_target = torch.gather(contract.target_mask, dim=1, index=follower_sources)  # [B, C]
+            out_target = torch.where(
+                is_follower,
+                contract.target_mask | src_target,
+                contract.target_mask,
+            )  # [B, C]
+            src_kf = torch.gather(contract.known_future_mask, dim=1, index=follower_sources)  # [B, C]
+            out_known = torch.where(
+                is_follower,
+                contract.known_future_mask & src_kf & ~out_target,
+                contract.known_future_mask,
+            )  # [B, C]
+            src_cutoff = torch.gather(contract.future_cutoff, dim=1, index=follower_sources)  # [B, C]
+            out_cutoff = torch.where(
+                is_follower,
+                torch.minimum(contract.future_cutoff, src_cutoff),
+                contract.future_cutoff,
+            )  # [B, C]
+            out_obs = torch.where(
+                is_follower[:, :, None],
+                contract.obs_mask & u_obs,
+                contract.obs_mask,
+            )  # [B, C, H + L]
+            out_obs = torch.where(
+                coupled_row[:, None, None],
+                out_obs & valid_src[:, :, None],
+                contract.obs_mask,
+            )  # [B, C, H + L]
+            out_is_binary = torch.where(
+                is_follower,
+                torch.zeros_like(contract.is_binary),
+                contract.is_binary,
+            )  # [B, C]
+            if self.tail_shock_prob > 0.0:
+                out_is_binary = torch.where(
+                    tail_on[:, None],
+                    torch.zeros_like(out_is_binary),
+                    out_is_binary,
+                )
             state.data[self.contract_key] = contract.replace(
-                is_binary=torch.zeros_like(contract.is_binary)
+                target_mask=out_target,
+                known_future_mask=out_known,
+                is_binary=out_is_binary,
+                obs_mask=out_obs,
+                future_cutoff=out_cutoff,
             )
+
+        out_mode_ids = torch.where(is_follower, mode_ids, torch.full_like(mode_ids, -1))  # [B, C]
         record_tier1_meta(
             state,
             node_key=self.node_name,
-            payload={"modes": list(self.modes), "mode_ids": mode_ids},
+            payload={"modes": list(self.modes), "mode_ids": out_mode_ids},
         )
+        state.meta["functional_coupling"] = {
+            "modes": list(self.modes),
+            "mode_ids": out_mode_ids,
+            "source_channels": is_source,
+            "follower_sources": follower_sources,
+            "is_follower": is_follower,
+            "lags": lags,
+            "rho": rho,
+            "effectively_coupled": coupled_row,
+            "tail_shock_on": tail_on,
+        }
         utils_invalidate_oracle_meta(state.meta, reason=self.node_name)
         return state
 

@@ -243,10 +243,115 @@ def test_couplings_preserve_padded_channels_no_resurrection() -> None:
         assert torch.equal(out_contract.channel_mask, ch_mask), (
             f"{node.__class__.__name__} resurrected padded channels!"
         )
-        if not isinstance(node, (IdentityCouplingNode, FunctionalCouplingNode)):
+        if not isinstance(node, IdentityCouplingNode):
             assert torch.all(out.data["latent"][:, 2:, :] == 0.0), (
                 f"{node.__class__.__name__} wrote nonzero values to padded channels!"
             )
+
+
+def test_functional_coupling_shared_source_lag_obs_and_passthrough() -> None:
+    device = torch.device("cpu")
+    batch_size, channels, total_len = 16, 4, 96
+    signal = torch.randn((batch_size, channels, total_len), generator=torch.Generator().manual_seed(13))
+    obs_mask = torch.ones((batch_size, channels, total_len), dtype=torch.bool, device=device)
+    obs_mask[:, 0, 10] = False
+    obs_mask[:, 1, 10] = False
+    obs_mask[:, 2, 10] = False
+    obs_mask[:, 3, 10] = False
+    ch_mask = torch.ones((batch_size, channels), dtype=torch.bool, device=device)
+    # Rows 0..1 have V_b == 1 (must pass through bit-unchanged including contract).
+    ch_mask[0] = torch.tensor([True, False, False, False])
+    ch_mask[1] = torch.tensor([False, False, True, False])
+    # Row 2 has V_b == 2 (must always couple with 1 source and 1 follower).
+    ch_mask[2] = torch.tensor([True, False, True, False])
+    is_bin = torch.ones((batch_size, channels), dtype=torch.bool, device=device)
+    contract = ChannelContract(
+        channel_mask=ch_mask,
+        target_mask=ch_mask.clone(),
+        known_future_mask=torch.zeros((batch_size, channels), dtype=torch.bool, device=device),
+        is_binary=is_bin,
+        obs_mask=obs_mask,
+        origin=torch.full((batch_size,), 64, dtype=torch.int64, device=device),
+        future_cutoff=torch.full((batch_size, channels), 64, dtype=torch.int64, device=device),
+    )
+
+    node = FunctionalCouplingNode(max_lag=4, history_len=24, tail_shock_prob=0.0)
+    out_a = node(
+        ProcessState(
+            batch_size=batch_size,
+            device=device,
+            data={"latent": signal.clone(), "channel_contract": contract},
+            y={},
+            meta={},
+        ),
+        rng=torch.Generator().manual_seed(101),
+    )
+    meta = out_a.meta["functional_coupling"]
+    assert meta["effectively_coupled"][:2].tolist() == [False, False]
+    assert bool(meta["effectively_coupled"][2:].all().item())
+    # V_b <= 1 rows pass through bit-unchanged (signal and contract).
+    torch.testing.assert_close(out_a.data["latent"][:2], signal[:2], rtol=0.0, atol=0.0)
+    assert torch.equal(out_a.data["channel_contract"].is_binary[:2], is_bin[:2])
+    assert torch.equal(out_a.data["channel_contract"].obs_mask[:2], obs_mask[:2])
+    # V_b == 2 row has exactly 1 source and 1 follower; source is_binary preserved when tail_shock_prob=0.
+    assert int(meta["source_channels"][2].sum().item()) == 1
+    assert int(meta["is_follower"][2].sum().item()) == 1
+    src_ch = int(meta["source_channels"][2].nonzero()[0].item())
+    fol_ch = int(meta["is_follower"][2].nonzero()[0].item())
+    assert bool(out_a.data["channel_contract"].is_binary[2, src_ch].item())
+    assert not bool(out_a.data["channel_contract"].is_binary[2, fol_ch].item())
+
+    # Intervening on an active source with a fresh random series changes its followers (and NOT non-descendants).
+    signal_cf = signal.clone()
+    fresh = torch.randn((total_len,), generator=torch.Generator().manual_seed(999)) * 3.0
+    intervened_src: dict[int, int] = {}
+    for b in range(2, batch_size):
+        s_idx = int(meta["follower_sources"][b, meta["is_follower"][b]][0].item())
+        intervened_src[b] = s_idx
+        signal_cf[b, s_idx, :] = fresh
+    out_b = node(
+        ProcessState(
+            batch_size=batch_size,
+            device=device,
+            data={"latent": signal_cf, "channel_contract": contract},
+            y={},
+            meta={},
+        ),
+        rng=torch.Generator().manual_seed(101),
+    )
+    for b in range(2, batch_size):
+        s_intervened = intervened_src[b]
+        fol_indices = meta["is_follower"][b].nonzero().squeeze(-1).tolist()
+        for f_idx in fol_indices:
+            lag = int(meta["lags"][b, f_idx].item())
+            if 10 + lag < total_len:
+                assert not bool(out_a.data["channel_contract"].obs_mask[b, f_idx, 10 + lag].item())
+            diff = float((out_b.data["latent"][b, f_idx] - out_a.data["latent"][b, f_idx]).abs().max().item())
+            if int(meta["follower_sources"][b, f_idx].item()) == s_intervened:
+                assert diff > 1e-3, f"Follower {f_idx} in row {b} did not react to source intervention."
+            else:
+                assert diff == 0.0, f"Unrelated follower {f_idx} in row {b} changed unexpectedly."
+        # Non-intervened sources stay bit-identical.
+        for s_idx in meta["source_channels"][b].nonzero().squeeze(-1).tolist():
+            if s_idx != s_intervened:
+                torch.testing.assert_close(
+                    out_b.data["latent"][b, s_idx], out_a.data["latent"][b, s_idx], rtol=0.0, atol=0.0
+                )
+
+    # Large-amplitude root scaling check (history_len >= 4 prevents tanh saturation).
+    big = signal * 50.0
+    big_out = node(
+        ProcessState(
+            batch_size=batch_size,
+            device=device,
+            data={"latent": big, "channel_contract": contract},
+            y={},
+            meta={},
+        ),
+        rng=torch.Generator().manual_seed(55),
+    ).data["latent"]
+    assert torch.isfinite(big_out).all()
+    assert float(big_out[2:, :].abs().std().item()) > 1.0
 
 
 def test_cointegration_stationary_spread_even_with_integrated_root() -> None:
