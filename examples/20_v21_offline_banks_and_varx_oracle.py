@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import tempfile
+import types
 from pathlib import Path
 
 import torch
@@ -12,11 +13,11 @@ from aiono.offline import (
     ODE_SYSTEM_SPECS,
     ORACLE_CAPABILITY_VERIFIED_VARX,
     ShardBankReader,
+    SynForecastRustBuilder,
     build_chaotic_ode_bank,
     build_exact_gp_bank,
     evaluate_varx_oracle_forecast,
     select_varx_oracle_entry,
-    write_shard_bank,
 )
 from aiono.offline.gp_bank import _sample_gp_trajectory
 
@@ -118,28 +119,32 @@ def main() -> None:
         assert not (train_cls & val_cls) and not (train_cls & test_cls) and not (val_cls & test_cls)
         with ShardBankReader(ode_train_dir) as reader:
             partners = reader.read_companion_tensor("skew_partner_family_ids")
+            ch_fams = reader.read_companion_tensor("channel_family_ids")
             assert partners is not None and partners.shape == (m_ode.num_trajectories,)
+            assert ch_fams is not None and ch_fams.shape == (m_ode.num_trajectories, 4)
 
-        # 3. Standalone verified VARXTruth conditional-mean oracle on raw un-normalized shards.
+        # 3. Verified VARXTruth oracle routed through SynForecastRustBuilder (validates recipe).
         series64, recipe = _build_demo_varx_row(total_len=24)
         varx_dir = root / "varx_bank"
-        write_shard_bank(
-            varx_dir,
-            data=series64.float().unsqueeze(0),
-            generator_name="synforecast.varx",
-            master_seed=74,
-            split="train",
-            min_history_len=4,
-            equation_families=("varx",),
-            equation_family_ids=torch.zeros((1,), dtype=torch.int64),
-            oracle_payload={
-                "oracle_type": "VARXTruth",
-                "oracle_capability": ORACLE_CAPABILITY_VERIFIED_VARX,
-                "oracle_verified": True,
-                "payload": {"entries": [{"row_id": 0, "recipe": recipe}]},
-            },
-            has_oracle=True,
+        demo_shim = types.SimpleNamespace(
+            generate_family=lambda **kw: (
+                series64.float().unsqueeze(0).expand(kw["num_trajectories"], -1, -1).clone(),
+                {"entries": [{"row_id": i, "recipe": recipe} for i in range(kw["num_trajectories"])]},
+            )
         )
+        m_varx = SynForecastRustBuilder(module=demo_shim).build_bank(
+            varx_dir,
+            family="varx",
+            split="train",
+            num_trajectories=1,
+            channels=4,
+            total_len=24,
+            min_history_len=4,
+            backend_mode="shim",
+            master_seed=74,
+        )
+        assert m_varx.extra_dict()["oracle_capability"] == ORACLE_CAPABILITY_VERIFIED_VARX
+        assert m_varx.extra_dict()["oracle_verified"] is True
         with ShardBankReader(varx_dir) as reader:
             ometa = reader.read_oracle_meta()
             assert ometa is not None

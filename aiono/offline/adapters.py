@@ -44,6 +44,7 @@ from .manifest import SUPPORTED_SPLITS, ShardManifest, _stable_str_seed_id, writ
 
 ORACLE_CAPABILITY_VERIFIED_VARX = "verified_varx_v1"
 ORACLE_CAPABILITY_OPAQUE_SHIM = "opaque_shim"
+_EXPECTED_VARX_RECIPE_VERSION = 6
 
 
 def _require_optional(package_name: str, install_hint: str) -> Any:
@@ -196,7 +197,16 @@ def _dataframe_to_channel_tensor(df: Any, *, channels: int, total_len: int) -> t
     grouped: dict[Any, list[float]] = {}
     for uid, val in zip(ids, vals, strict=True):
         grouped.setdefault(uid, []).append(float(val))
-    sorted_keys = sorted(grouped.keys())
+
+    def _uid_sort_key(key: Any) -> tuple[int, Any]:
+        if isinstance(key, int) and not isinstance(key, bool):
+            return (0, key)
+        text = str(key)
+        if text.isdigit():
+            return (0, int(text))
+        return (1, text)
+
+    sorted_keys = sorted(grouped.keys(), key=_uid_sort_key)
     if len(sorted_keys) != channels:
         raise ValueError(
             f"CopulaGenerator returned {len(sorted_keys)} series, expected channels={channels}."
@@ -220,10 +230,25 @@ def _parse_varx_process_tensors(
         raise ValueError("VARX recipe 'process' must be a mapping.")
 
     def _to_f64(raw: Any, ndim: int, name: str) -> torch.Tensor:
-        t = torch.as_tensor(raw, dtype=torch.float64, device=device)
+        try:
+            t = torch.as_tensor(raw, dtype=torch.float64, device=device)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"VARX process[{name!r}] cannot be converted to float64: {exc}") from exc
         if t.ndim != ndim or not bool(torch.isfinite(t).all().item()):
             raise ValueError(f"VARX process[{name!r}] must be a finite {ndim}-D array.")
         return t
+
+    required_keys = (
+        "lag_matrices",
+        "intercept",
+        "shared_effects",
+        "future_effects",
+        "past_effects",
+        "exog_persistence",
+    )
+    missing_keys = [k for k in required_keys if k not in process]
+    if missing_keys:
+        raise ValueError(f"VARX process missing required keys: {missing_keys}.")
 
     lag_matrices = _to_f64(process["lag_matrices"], 3, "lag_matrices")  # [p, N, N]
     p, n_targets, n_targets_col = (
@@ -266,7 +291,13 @@ def _parse_varx_process_tensors(
     future_effects = _effect3("future_effects")  # [F, N, N]
     past_effects = _effect3("past_effects")  # [H, N, N]
 
-    persistence = float(process["exog_persistence"])
+    raw_persistence = process["exog_persistence"]
+    if isinstance(raw_persistence, bool):
+        raise ValueError("VARX exog_persistence must be a float in [0.0, 1.0).")
+    try:
+        persistence = float(raw_persistence)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"VARX exog_persistence must be a float, got {raw_persistence!r}.") from exc
     if not (0.0 <= persistence < 1.0):
         raise ValueError(
             f"VARX exog_persistence must lie in [0.0, 1.0), got {persistence}."
@@ -274,16 +305,152 @@ def _parse_varx_process_tensors(
     return lag_matrices, intercept, shared_effects, future_effects, past_effects, persistence
 
 
-def _is_verified_varx_recipe(recipe: Any) -> bool:
+def _validate_varx_layout(
+    layout: Any,
+    *,
+    n_targets: int,
+    n_shared: int,
+    n_future: int,
+    n_past: int,
+    expected_channels: int | None = None,
+) -> int:
+    """Validate VARX channel layout completeness, uniqueness, and strict role consistency."""
+    if not isinstance(layout, list) or not layout:
+        raise ValueError("VARX recipe 'channels' must be a non-empty list.")
+    expected_total = n_targets + n_shared + n_targets * (n_future + n_past)
+    if len(layout) != expected_total:
+        raise ValueError(
+            f"VARX recipe channel layout has {len(layout)} entries, expected {expected_total} "
+            f"for N={n_targets}, S={n_shared}, F={n_future}, H={n_past}."
+        )
+    if expected_channels is not None and expected_total != expected_channels:
+        raise ValueError(
+            f"VARX process dimensions N={n_targets}, S={n_shared}, F={n_future}, H={n_past} "
+            f"imply {expected_total} channels, got C={expected_channels}."
+        )
+
+    seen_channels: set[int] = set()
+    seen_targets: set[int] = set()
+    seen_shared: set[int] = set()
+    seen_future: set[tuple[int, int]] = set()
+    seen_past: set[tuple[int, int]] = set()
+    expected_roles = {"target": "target", "shared": "future", "future": "future", "past": "past"}
+
+    for item in layout:
+        if not isinstance(item, Mapping):
+            raise ValueError("VARX channel layout entry must be a mapping.")
+        ch = item.get("channel")
+        if isinstance(ch, bool) or not isinstance(ch, int) or ch < 0 or ch >= expected_total:
+            raise ValueError(f"Invalid VARX channel index {ch!r} for C={expected_total}.")
+        if ch in seen_channels:
+            raise ValueError(f"Duplicate VARX channel index {ch} in recipe layout.")
+        seen_channels.add(ch)
+        kind = item.get("kind")
+        if kind not in expected_roles:
+            raise ValueError(f"Unknown VARX channel kind {kind!r}.")
+        role = item.get("role")
+        if role is not None and role != expected_roles[kind]:
+            raise ValueError(
+                f"VARX channel {ch} has kind={kind!r} but contradictory role={role!r} "
+                f"(expected {expected_roles[kind]!r})."
+            )
+        if kind == "target":
+            s_idx = item.get("series")
+            if isinstance(s_idx, bool) or not isinstance(s_idx, int) or not (0 <= s_idx < n_targets):
+                raise ValueError(f"Invalid target series index {s_idx!r}.")
+            if s_idx in seen_targets:
+                raise ValueError(f"Duplicate target series index {s_idx}.")
+            seen_targets.add(s_idx)
+        elif kind == "shared":
+            k_idx = item.get("index")
+            if isinstance(k_idx, bool) or not isinstance(k_idx, int) or not (0 <= k_idx < n_shared):
+                raise ValueError(f"Invalid shared regressor index {k_idx!r}.")
+            if k_idx in seen_shared:
+                raise ValueError(f"Duplicate shared regressor index {k_idx}.")
+            seen_shared.add(k_idx)
+        elif kind == "future":
+            s_idx, k_idx = item.get("series"), item.get("index")
+            if (
+                isinstance(s_idx, bool)
+                or not isinstance(s_idx, int)
+                or not (0 <= s_idx < n_targets)
+                or isinstance(k_idx, bool)
+                or not isinstance(k_idx, int)
+                or not (0 <= k_idx < n_future)
+            ):
+                raise ValueError(f"Invalid future regressor coordinates ({s_idx!r}, {k_idx!r}).")
+            if (s_idx, k_idx) in seen_future:
+                raise ValueError(f"Duplicate future regressor coordinates ({s_idx}, {k_idx}).")
+            seen_future.add((s_idx, k_idx))
+        else:  # past
+            s_idx, k_idx = item.get("series"), item.get("index")
+            if (
+                isinstance(s_idx, bool)
+                or not isinstance(s_idx, int)
+                or not (0 <= s_idx < n_targets)
+                or isinstance(k_idx, bool)
+                or not isinstance(k_idx, int)
+                or not (0 <= k_idx < n_past)
+            ):
+                raise ValueError(f"Invalid past regressor coordinates ({s_idx!r}, {k_idx!r}).")
+            if (s_idx, k_idx) in seen_past:
+                raise ValueError(f"Duplicate past regressor coordinates ({s_idx}, {k_idx}).")
+            seen_past.add((s_idx, k_idx))
+
+    if (
+        len(seen_channels) != expected_total
+        or len(seen_targets) != n_targets
+        or len(seen_shared) != n_shared
+        or len(seen_future) != n_targets * n_future
+        or len(seen_past) != n_targets * n_past
+    ):
+        raise ValueError("VARX channel layout does not completely cover all targets and regressors.")
+    return expected_total
+
+
+def _validate_varx_recipe(
+    recipe: Any,
+    *,
+    expected_channels: int | None = None,
+    device: torch.device | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, float]:
+    """Strictly validate a VARX recipe matching upstream ``VARXTruth.from_recipe`` invariants."""
     if not isinstance(recipe, Mapping):
-        return False
+        raise ValueError("VARX recipe must be a mapping.")
+    if "control" in recipe:
+        raise ValueError("Control groups have no single VARX process.")
     if recipe.get("mechanism") != "varx":
+        raise ValueError(f"Recipe mechanism must be 'varx', got {recipe.get('mechanism')!r}.")
+    if recipe.get("overlays") is not None or "observation" in recipe:
+        raise ValueError("Overlaid or observed groups no longer follow the VARX process.")
+    if recipe.get("version") != _EXPECTED_VARX_RECIPE_VERSION:
+        raise ValueError(
+            f"Unsupported VARX recipe version {recipe.get('version')!r}; "
+            f"expected {_EXPECTED_VARX_RECIPE_VERSION}."
+        )
+    if "process" not in recipe or not isinstance(recipe["process"], Mapping):
+        raise ValueError("VARX recipe must contain a 'process' mapping.")
+    parsed = _parse_varx_process_tensors(
+        recipe["process"], device=device if device is not None else torch.device("cpu")
+    )
+    lag_matrices, _, shared_effects, future_effects, past_effects, _ = parsed
+    _validate_varx_layout(
+        recipe.get("channels"),
+        n_targets=int(lag_matrices.shape[1]),
+        n_shared=int(shared_effects.shape[1]),
+        n_future=int(future_effects.shape[0]),
+        n_past=int(past_effects.shape[0]),
+        expected_channels=expected_channels,
+    )
+    return parsed
+
+
+def _is_verified_varx_recipe(recipe: Any, *, expected_channels: int | None = None) -> bool:
+    try:
+        _validate_varx_recipe(recipe, expected_channels=expected_channels)
+        return True
+    except (ValueError, TypeError):
         return False
-    if not isinstance(recipe.get("channels"), list) or not recipe["channels"]:
-        return False
-    if not isinstance(recipe.get("process"), Mapping):
-        return False
-    return True
 
 
 def select_varx_oracle_entry(oracle_meta: Mapping[str, Any], row_id: int) -> dict[str, Any]:
@@ -310,10 +477,19 @@ def select_varx_oracle_entry(oracle_meta: Mapping[str, Any], row_id: int) -> dic
     entry = entries[row_id]
     if not isinstance(entry, Mapping):
         raise ValueError(f"VARX oracle entry {row_id} must be a mapping.")
-    if "row_id" in entry and int(entry["row_id"]) != row_id:
+    if "row_id" in entry and (
+        isinstance(entry["row_id"], bool) or int(entry["row_id"]) != row_id
+    ):
         raise ValueError(
             f"VARX oracle entry at index {row_id} has mismatched row_id={entry['row_id']}."
         )
+    if entry.get("oracle_verified") is False or (
+        entry.get("oracle_capability") == ORACLE_CAPABILITY_OPAQUE_SHIM
+    ):
+        raise ValueError(f"VARX oracle entry {row_id} is marked unverified.")
+    if "recipe" not in entry or not isinstance(entry["recipe"], Mapping):
+        raise ValueError(f"VARX oracle entry {row_id} is missing a 'recipe' mapping.")
+    _validate_varx_recipe(entry["recipe"])
     return {
         "oracle_capability": ORACLE_CAPABILITY_VERIFIED_VARX,
         "oracle_verified": True,
@@ -354,10 +530,6 @@ def evaluate_varx_oracle_forecast(
             "Cannot evaluate VARX oracle forecast on unverified opaque shim metadata."
         )
     recipe = oracle_entry["recipe"] if "recipe" in oracle_entry else oracle_entry
-    if not _is_verified_varx_recipe(recipe):
-        raise ValueError(
-            "oracle_entry must carry a verified VARX recipe with 'mechanism', 'channels', and 'process'."
-        )
     if not isinstance(series, torch.Tensor) or series.ndim != 2:
         raise ValueError(
             f"series must be a 2-D Tensor [C, T], got {type(series).__name__} "
@@ -370,7 +542,7 @@ def evaluate_varx_oracle_forecast(
 
     channels, total_len = int(series.shape[0]), int(series.shape[1])
     lag_matrices, intercept, shared_effects, future_effects, past_effects, persistence = (
-        _parse_varx_process_tensors(recipe["process"], device=series.device)
+        _validate_varx_recipe(recipe, expected_channels=channels, device=series.device)
     )
     lag_order = int(lag_matrices.shape[0])
     n_targets = int(lag_matrices.shape[1])
@@ -386,23 +558,6 @@ def evaluate_varx_oracle_forecast(
         )
 
     layout = recipe["channels"]
-    if len(layout) != channels:
-        raise ValueError(
-            f"VARX recipe channel layout has {len(layout)} entries, expected C={channels}."
-        )
-    expected_total_channels = n_targets + n_shared + n_targets * (n_future + n_past)
-    if expected_total_channels != channels:
-        raise ValueError(
-            f"VARX process dimensions N={n_targets}, S={n_shared}, F={n_future}, H={n_past} "
-            f"imply {expected_total_channels} channels, got C={channels}."
-        )
-
-    seen_channels: set[int] = set()
-    seen_targets: set[int] = set()
-    seen_shared: set[int] = set()
-    seen_future: set[tuple[int, int]] = set()
-    seen_past: set[tuple[int, int]] = set()
-
     series_f64 = series.to(dtype=torch.float64)  # [C, T]
     y_mat = torch.empty((total_len, n_targets), dtype=torch.float64, device=series.device)
     shared_mat = torch.empty((total_len, n_shared), dtype=torch.float64, device=series.device)
@@ -414,72 +569,16 @@ def evaluate_varx_oracle_forecast(
     )
 
     for item in layout:
-        if not isinstance(item, Mapping):
-            raise ValueError("VARX channel layout entry must be a mapping.")
-        ch = item.get("channel")
-        if isinstance(ch, bool) or not isinstance(ch, int) or ch < 0 or ch >= channels:
-            raise ValueError(f"Invalid VARX channel index {ch!r} for C={channels}.")
-        if ch in seen_channels:
-            raise ValueError(f"Duplicate VARX channel index {ch} in recipe layout.")
-        seen_channels.add(ch)
-        kind = item.get("kind")
+        ch = int(item["channel"])
+        kind = item["kind"]
         if kind == "target":
-            s_idx = item.get("series")
-            if isinstance(s_idx, bool) or not isinstance(s_idx, int) or not (0 <= s_idx < n_targets):
-                raise ValueError(f"Invalid target series index {s_idx!r}.")
-            if s_idx in seen_targets:
-                raise ValueError(f"Duplicate target series index {s_idx}.")
-            seen_targets.add(s_idx)
-            y_mat[:, s_idx] = series_f64[ch]
+            y_mat[:, int(item["series"])] = series_f64[ch]
         elif kind == "shared":
-            k_idx = item.get("index")
-            if isinstance(k_idx, bool) or not isinstance(k_idx, int) or not (0 <= k_idx < n_shared):
-                raise ValueError(f"Invalid shared regressor index {k_idx!r}.")
-            if k_idx in seen_shared:
-                raise ValueError(f"Duplicate shared regressor index {k_idx}.")
-            seen_shared.add(k_idx)
-            shared_mat[:, k_idx] = series_f64[ch]
+            shared_mat[:, int(item["index"])] = series_f64[ch]
         elif kind == "future":
-            s_idx, k_idx = item.get("series"), item.get("index")
-            if (
-                isinstance(s_idx, bool)
-                or not isinstance(s_idx, int)
-                or not (0 <= s_idx < n_targets)
-                or isinstance(k_idx, bool)
-                or not isinstance(k_idx, int)
-                or not (0 <= k_idx < n_future)
-            ):
-                raise ValueError(f"Invalid future regressor coordinates ({s_idx!r}, {k_idx!r}).")
-            if (s_idx, k_idx) in seen_future:
-                raise ValueError(f"Duplicate future regressor coordinates ({s_idx}, {k_idx}).")
-            seen_future.add((s_idx, k_idx))
-            future_mat[:, s_idx, k_idx] = series_f64[ch]
-        elif kind == "past":
-            s_idx, k_idx = item.get("series"), item.get("index")
-            if (
-                isinstance(s_idx, bool)
-                or not isinstance(s_idx, int)
-                or not (0 <= s_idx < n_targets)
-                or isinstance(k_idx, bool)
-                or not isinstance(k_idx, int)
-                or not (0 <= k_idx < n_past)
-            ):
-                raise ValueError(f"Invalid past regressor coordinates ({s_idx!r}, {k_idx!r}).")
-            if (s_idx, k_idx) in seen_past:
-                raise ValueError(f"Duplicate past regressor coordinates ({s_idx}, {k_idx}).")
-            seen_past.add((s_idx, k_idx))
-            past_mat[:, s_idx, k_idx] = series_f64[ch]
+            future_mat[:, int(item["series"]), int(item["index"])] = series_f64[ch]
         else:
-            raise ValueError(f"Unknown VARX channel kind {kind!r}.")
-
-    if (
-        len(seen_channels) != channels
-        or len(seen_targets) != n_targets
-        or len(seen_shared) != n_shared
-        or len(seen_future) != n_targets * n_future
-        or len(seen_past) != n_targets * n_past
-    ):
-        raise ValueError("VARX channel layout does not completely cover all targets and regressors.")
+            past_mat[:, int(item["series"]), int(item["index"])] = series_f64[ch]
 
     history_state = [y_mat[t] for t in range(origin - lag_order, origin)]
     past_hat = past_mat[origin - 1].clone()  # [N, H]
@@ -536,22 +635,36 @@ class SynForecastRustBuilder:
 
     def _has_native_for_family(self, mod: Any, family: str) -> bool:
         if family == "varx":
-            return all(
-                _resolve_mod_attr(mod, name, "groups") is not None
-                for name in ("GroupPrior", "VARXSpec", "VARXTruth")
+            gp = _resolve_mod_attr(mod, "GroupPrior", "groups")
+            vs = _resolve_mod_attr(mod, "VARXSpec", "groups")
+            vt = _resolve_mod_attr(mod, "VARXTruth", "groups")
+            return callable(gp) and callable(vs) and vt is not None and callable(
+                getattr(vt, "from_recipe", None)
             )
         if family == "copula":
-            return _resolve_mod_attr(mod, "CopulaGenerator", "generators.copula") is not None
-        if family in ("hawkes_exp", "hawkes_power_law"):
-            return (
-                _resolve_mod_attr(mod, "HawkesProcessGenerator", "generators.hawkes_process")
-                is not None
-            )
-        if family == "inar":
-            return _resolve_mod_attr(mod, "INARGenerator", "generators.inar") is not None
-        if family == "multiplicative_ets":
-            return _resolve_mod_attr(mod, "ETSGenerator", "generators.ets") is not None
-        return False
+            cop = _resolve_mod_attr(mod, "CopulaGenerator", "generators.copula")
+            return callable(cop)
+        sub_map = {
+            "hawkes_exp": ("HawkesProcessGenerator", "generators.hawkes_process"),
+            "hawkes_power_law": ("HawkesProcessGenerator", "generators.hawkes_process"),
+            "inar": ("INARGenerator", "generators.inar"),
+            "multiplicative_ets": ("ETSGenerator", "generators.ets"),
+        }
+        if family not in sub_map:
+            return False
+        cls_name, suffix = sub_map[family]
+        cls = _resolve_mod_attr(mod, cls_name, suffix)
+        if not callable(cls):
+            return False
+        lib_mod = getattr(mod, "_lib", None)
+        batch_mod = getattr(lib_mod, "batch", None) if lib_mod is not None else None
+        has_multi_batch = (
+            batch_mod is not None
+            and callable(getattr(batch_mod, "generate_multi_batch", None))
+            and callable(getattr(cls, "_get_batch_params", None))
+        )
+        has_gen_values = callable(getattr(cls, "generate_values", None))
+        return has_multi_batch or has_gen_values
 
     def _build_native_batch_series(
         self,
@@ -563,111 +676,183 @@ class SynForecastRustBuilder:
         total_len: int,
         split_seed: int,
         n_workers: int,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, list[dict[str, Any]]]:
         import numpy as np
 
-        if family == "hawkes_exp":
-            cls = _resolve_mod_attr(mod, "HawkesProcessGenerator", "generators.hawkes_process")
-            gen = cls(
-                min_length=total_len,
-                max_length=total_len,
-                freq=1,
-                kernel="exponential",
-                baseline_intensity=0.5,
-                excitation_amplitude=0.3,
-                decay_rate=1.0,
-                seed=split_seed,
-            )
-        elif family == "hawkes_power_law":
-            cls = _resolve_mod_attr(mod, "HawkesProcessGenerator", "generators.hawkes_process")
-            # Subcritical branching ratio: 0.25 / (1.0 * (1.5 - 1.0)) = 0.5 < 1.0.
-            gen = cls(
-                min_length=total_len,
-                max_length=total_len,
-                freq=1,
-                kernel="power_law",
-                baseline_intensity=0.5,
-                excitation_amplitude=0.25,
-                decay_rate=1.0,
-                power_law_exponent=1.5,
-                seed=split_seed,
-            )
-        elif family == "inar":
-            cls = _resolve_mod_attr(mod, "INARGenerator", "generators.inar")
-            gen = cls(
-                min_length=total_len,
-                max_length=total_len,
-                freq=1,
-                p=1,
-                alpha=[0.5],
-                innovation_type="poisson",
-                innovation_mean=5.0,
-                seed=split_seed,
-            )
-        elif family == "multiplicative_ets":
-            cls = _resolve_mod_attr(mod, "ETSGenerator", "generators.ets")
-            gen = cls(
-                min_length=total_len,
-                max_length=total_len,
-                freq=1,
-                error_type="mul",
-                trend_type=None,
-                seasonal_type="mul",
-                seasonal_period=12,
-                level=100.0,
-                alpha=0.3,
-                gamma=0.1,
-                noise_std=0.05,
-                seed=split_seed,
-            )
-        else:
-            raise ValueError(f"Family {family!r} is not a Rust multi-batch generator.")
-
-        n_series = num_trajectories * channels
         lib_mod = getattr(mod, "_lib", None)
         batch_mod = getattr(lib_mod, "batch", None) if lib_mod is not None else None
-        gen_type = getattr(gen, "_batch_gen_type", None)
-        batch_params = gen._get_batch_params() if hasattr(gen, "_get_batch_params") else None
+        has_multi_batch = batch_mod is not None and callable(
+            getattr(batch_mod, "generate_multi_batch", None)
+        )
 
-        if batch_mod is not None and hasattr(batch_mod, "generate_multi_batch") and gen_type is not None and batch_params is not None:
-            scalar_params, array_params = batch_params
-            np_rng = np.random.default_rng(split_seed)
-            lengths = np.full(n_series, total_len, dtype=np.int32)
-            gen_seeds = np_rng.integers(0, 2**63, size=n_series, dtype=np.uint64)
-            pi_seeds = np_rng.integers(0, 2**63, size=3 * n_series, dtype=np.uint64)
-            plan = gen._overlay_plan(total_len) if hasattr(gen, "_overlay_plan") else None
-            if plan is None:
-                overlays_mod = getattr(lib_mod, "overlays", None)
-                if overlays_mod is not None and hasattr(overlays_mod, "OverlayPlan"):
-                    plan = overlays_mod.OverlayPlan({"base_weight": 1.0})
-                else:
-                    base_mod = _resolve_mod_attr(mod, "base")
-                    plan = getattr(base_mod, "_NO_OVERLAYS", None) if base_mod is not None else None
-            spec = {
-                "gen_type": int(gen_type),
-                "scalar_params": np.asarray(scalar_params, dtype=np.float64),
-                "array_params": [np.asarray(a, dtype=np.float64) for a in array_params],
-                "lengths": lengths,
-                "gen_seeds": gen_seeds,
-                "pi_seeds": pi_seeds,
-                "plan": plan,
-            }
-            grouped = batch_mod.generate_multi_batch([spec], n_workers=max(1, n_workers))
-            if len(grouped) != 1 or len(grouped[0]) != n_series:
-                raise ValueError(
-                    f"synforecast.generate_multi_batch returned unexpected cardinality for {family!r}."
-                )
-            flat = [np.asarray(item["values"], dtype=np.float32) for item in grouped[0]]
-        else:
-            vals = gen.generate_values(n_series=n_series, n_jobs=max(1, n_workers))
-            if len(vals) != n_series:
-                raise ValueError(
-                    f"synforecast.generate_values returned {len(vals)} series, expected {n_series}."
-                )
-            flat = [np.asarray(v, dtype=np.float32) for v in vals]
+        # Build one generator instance & spec per trajectory for real parameter diversity.
+        gens: list[Any] = []
+        specs: list[dict[str, Any]] = []
+        row_params: list[dict[str, Any]] = []
 
-        arr = np.stack(flat, axis=0).reshape(num_trajectories, channels, total_len)
-        return torch.as_tensor(arr, dtype=torch.float32)
+        for row_i in range(num_trajectories):
+            row_seed = rng_derive_seed(split_seed, row_i)
+            np_rng = np.random.default_rng(row_seed)
+            if family == "hawkes_exp":
+                cls = _resolve_mod_attr(mod, "HawkesProcessGenerator", "generators.hawkes_process")
+                mu = float(np_rng.uniform(0.2, 1.2))
+                decay = float(np_rng.uniform(0.6, 2.5))
+                branching = float(np_rng.uniform(0.1, 0.8))
+                alpha = branching * decay
+                params = {
+                    "row_id": row_i,
+                    "kernel": "exponential",
+                    "baseline_intensity": mu,
+                    "excitation_amplitude": alpha,
+                    "decay_rate": decay,
+                }
+                gen = cls(
+                    min_length=total_len,
+                    max_length=total_len,
+                    freq=1,
+                    kernel="exponential",
+                    baseline_intensity=mu,
+                    excitation_amplitude=alpha,
+                    decay_rate=decay,
+                    seed=row_seed,
+                )
+            elif family == "hawkes_power_law":
+                cls = _resolve_mod_attr(mod, "HawkesProcessGenerator", "generators.hawkes_process")
+                mu = float(np_rng.uniform(0.2, 1.0))
+                decay = float(np_rng.uniform(0.6, 2.0))
+                exponent = float(np_rng.uniform(1.3, 2.6))
+                # Guarantee strictly subcritical branching ratio alpha / (beta * (p - 1)) < 0.8.
+                branching = float(np_rng.uniform(0.1, 0.8))
+                alpha = branching * decay * (exponent - 1.0)
+                params = {
+                    "row_id": row_i,
+                    "kernel": "power_law",
+                    "baseline_intensity": mu,
+                    "excitation_amplitude": alpha,
+                    "decay_rate": decay,
+                    "power_law_exponent": exponent,
+                }
+                gen = cls(
+                    min_length=total_len,
+                    max_length=total_len,
+                    freq=1,
+                    kernel="power_law",
+                    baseline_intensity=mu,
+                    excitation_amplitude=alpha,
+                    decay_rate=decay,
+                    power_law_exponent=exponent,
+                    seed=row_seed,
+                )
+            elif family == "inar":
+                cls = _resolve_mod_attr(mod, "INARGenerator", "generators.inar")
+                alpha_val = float(np_rng.uniform(0.15, 0.8))
+                innov_mean = float(np_rng.uniform(1.5, 10.0))
+                params = {
+                    "row_id": row_i,
+                    "p": 1,
+                    "alpha": [alpha_val],
+                    "innovation_mean": innov_mean,
+                }
+                gen = cls(
+                    min_length=total_len,
+                    max_length=total_len,
+                    freq=1,
+                    p=1,
+                    alpha=[alpha_val],
+                    innovation_type="poisson",
+                    innovation_mean=innov_mean,
+                    seed=row_seed,
+                )
+            elif family == "multiplicative_ets":
+                cls = _resolve_mod_attr(mod, "ETSGenerator", "generators.ets")
+                period = int(np_rng.choice([4, 6, 7, 12, 24]))
+                level = float(np_rng.uniform(20.0, 200.0))
+                alpha_s = float(np_rng.uniform(0.1, 0.5))
+                gamma_s = float(np_rng.uniform(0.05, 0.25))
+                noise_std = float(np_rng.uniform(0.01, 0.08))
+                params = {
+                    "row_id": row_i,
+                    "seasonal_period": period,
+                    "level": level,
+                    "alpha": alpha_s,
+                    "gamma": gamma_s,
+                    "noise_std": noise_std,
+                }
+                gen = cls(
+                    min_length=total_len,
+                    max_length=total_len,
+                    freq=1,
+                    error_type="mul",
+                    trend_type=None,
+                    seasonal_type="mul",
+                    seasonal_period=period,
+                    level=level,
+                    alpha=alpha_s,
+                    gamma=gamma_s,
+                    noise_std=noise_std,
+                    seed=row_seed,
+                )
+            else:
+                raise ValueError(f"Family {family!r} is not a Rust multi-batch generator.")
+            gens.append(gen)
+            row_params.append(params)
+
+            gen_type = getattr(gen, "_batch_gen_type", None)
+            batch_params = gen._get_batch_params() if callable(getattr(gen, "_get_batch_params", None)) else None
+            if has_multi_batch and gen_type is not None and batch_params is not None:
+                scalar_params, array_params = batch_params
+                lengths = np.full(channels, total_len, dtype=np.int32)
+                gen_seeds = np_rng.integers(0, 2**63, size=channels, dtype=np.uint64)
+                pi_seeds = np_rng.integers(0, 2**63, size=3 * channels, dtype=np.uint64)
+                plan = gen._overlay_plan(total_len) if callable(getattr(gen, "_overlay_plan", None)) else None
+                if plan is None:
+                    overlays_mod = getattr(lib_mod, "overlays", None)
+                    if overlays_mod is not None and hasattr(overlays_mod, "OverlayPlan"):
+                        plan = overlays_mod.OverlayPlan({"base_weight": 1.0})
+                    else:
+                        base_mod = _resolve_mod_attr(mod, "base", "base")
+                        plan = getattr(base_mod, "_NO_OVERLAYS", None) if base_mod is not None else None
+                specs.append(
+                    {
+                        "gen_type": int(gen_type),
+                        "scalar_params": np.asarray(scalar_params, dtype=np.float64),
+                        "array_params": [np.asarray(a, dtype=np.float64) for a in array_params],
+                        "lengths": lengths,
+                        "gen_seeds": gen_seeds,
+                        "pi_seeds": pi_seeds,
+                        "plan": plan,
+                    }
+                )
+
+        if specs and len(specs) == num_trajectories:
+            grouped = batch_mod.generate_multi_batch(specs, n_workers=max(1, n_workers))
+            if len(grouped) != num_trajectories:
+                raise ValueError(
+                    f"synforecast.generate_multi_batch returned {len(grouped)} groups, "
+                    f"expected {num_trajectories} for {family!r}."
+                )
+            rows = []
+            for row_i, gen_results in enumerate(grouped):
+                if len(gen_results) != channels:
+                    raise ValueError(
+                        f"synforecast.generate_multi_batch row {row_i} returned "
+                        f"{len(gen_results)} series, expected channels={channels}."
+                    )
+                rows.append(
+                    np.stack([np.asarray(item["values"], dtype=np.float32) for item in gen_results], axis=0)
+                )
+            return torch.as_tensor(np.stack(rows, axis=0), dtype=torch.float32), row_params
+
+        rows = []
+        for row_i, gen in enumerate(gens):
+            vals = gen.generate_values(n_series=channels, n_jobs=max(1, n_workers))
+            if len(vals) != channels:
+                raise ValueError(
+                    f"synforecast.generate_values row {row_i} returned {len(vals)} series, "
+                    f"expected channels={channels}."
+                )
+            rows.append(np.stack([np.asarray(v, dtype=np.float32) for v in vals], axis=0))
+        return torch.as_tensor(np.stack(rows, axis=0), dtype=torch.float32), row_params
 
     def _build_native_copula(
         self,
@@ -735,9 +920,15 @@ class SynForecastRustBuilder:
             )
         n_fixed = int(nt_range[0])
         lag_order = int(spec_kw["lag_order"])
-        total_ch = n_fixed + int(spec_kw["n_shared"]) + n_fixed * (
-            int(spec_kw["n_future"]) + int(spec_kw["n_past"])
-        )
+        n_sh = int(spec_kw["n_shared"])
+        n_fu = int(spec_kw["n_future"])
+        n_pa = int(spec_kw["n_past"])
+        if n_fixed < 1 or lag_order < 1 or n_sh < 0 or n_fu < 0 or n_pa < 0:
+            raise ValueError(
+                f"Invalid VARX dimensions: n_targets={n_fixed}, lag_order={lag_order}, "
+                f"n_shared={n_sh}, n_future={n_fu}, n_past={n_pa}."
+            )
+        total_ch = n_fixed + n_sh + n_fixed * (n_fu + n_pa)
         if total_ch != channels:
             raise ValueError(
                 f"VARX channel configuration implies {total_ch} channels, expected channels={channels}."
@@ -820,33 +1011,39 @@ class SynForecastRustBuilder:
         mod = self._get_module()
         split_seed = rng_derive_seed(master_seed, _stable_str_seed_id("synforecast", family, split))
 
-        has_native = self._has_native_for_family(mod, family)
         has_shim = hasattr(mod, "generate_family")
-        if backend_mode == "native":
-            if not has_native:
-                raise AttributeError(
-                    f"Supplied 'synforecast' backend does not expose native APIs for family={family!r}."
-                )
-            resolved_mode = "native"
-        elif backend_mode == "shim":
+        if backend_mode == "shim":
             if not has_shim:
                 raise AttributeError(
                     "Supplied 'synforecast' backend does not expose shim method 'generate_family'."
                 )
             resolved_mode = "protocol_shim"
         else:
-            if has_native:
+            has_native = self._has_native_for_family(mod, family)
+            if backend_mode == "native":
+                if not has_native:
+                    raise AttributeError(
+                        f"Supplied 'synforecast' backend does not expose complete native APIs for family={family!r}."
+                    )
+                resolved_mode = "native"
+            elif has_native:
                 resolved_mode = "native"
             elif has_shim:
                 resolved_mode = "protocol_shim"
             else:
                 raise AttributeError(
-                    f"Supplied 'synforecast' backend exposes neither native APIs for {family!r} "
+                    f"Supplied 'synforecast' backend exposes neither complete native APIs for {family!r} "
                     "nor shim method 'generate_family'."
                 )
 
+        if varx_kwargs is not None and (family != "varx" or resolved_mode != "native"):
+            raise ValueError(
+                "varx_kwargs is only supported when family='varx' and resolved backend_mode='native'."
+            )
+
         recipe_version: int | None = None
         oracle_payload: dict[str, Any] | None = None
+        extra_companion_json: dict[str, Any] | None = None
         if resolved_mode == "native":
             if family == "varx":
                 raw_data, oracle_payload, recipe_version = self._build_native_varx(
@@ -870,7 +1067,7 @@ class SynForecastRustBuilder:
                 )
                 has_oracle = False
             else:
-                raw_data = self._build_native_batch_series(
+                raw_data, row_params = self._build_native_batch_series(
                     mod,
                     family=family,
                     num_trajectories=num_trajectories,
@@ -879,6 +1076,7 @@ class SynForecastRustBuilder:
                     split_seed=split_seed,
                     n_workers=n_workers,
                 )
+                extra_companion_json = {"synforecast_params": row_params}
                 has_oracle = False
             gen_version = str(getattr(mod, "__version__", "8e13c9b7"))
         else:
@@ -903,15 +1101,25 @@ class SynForecastRustBuilder:
             if has_oracle:
                 assert isinstance(oracle_meta, Mapping)
                 entries = oracle_meta.get("entries")
-                if (
+                is_verified = (
                     family == "varx"
+                    and oracle_meta.get("oracle_verified") is not False
+                    and oracle_meta.get("oracle_capability") != ORACLE_CAPABILITY_OPAQUE_SHIM
                     and isinstance(entries, list)
                     and len(entries) == num_trajectories
                     and all(
-                        isinstance(e, Mapping) and _is_verified_varx_recipe(e.get("recipe"))
-                        for e in entries
+                        isinstance(e, Mapping)
+                        and e.get("oracle_verified") is not False
+                        and e.get("oracle_capability") != ORACLE_CAPABILITY_OPAQUE_SHIM
+                        and (
+                            "row_id" not in e
+                            or (not isinstance(e["row_id"], bool) and int(e["row_id"]) == idx)
+                        )
+                        and _is_verified_varx_recipe(e.get("recipe"), expected_channels=channels)
+                        for idx, e in enumerate(entries)
                     )
-                ):
+                )
+                if is_verified:
                     oracle_payload = {
                         "oracle_type": "VARXTruth",
                         "oracle_capability": ORACLE_CAPABILITY_VERIFIED_VARX,
@@ -958,6 +1166,7 @@ class SynForecastRustBuilder:
             equation_families=(family,),
             equation_family_ids=torch.zeros((num_trajectories,), dtype=torch.int64),
             oracle_payload=oracle_payload,
+            extra_companion_json=extra_companion_json,
             benchmark_tag=None,
             saw_text=False,
             has_oracle=has_oracle,

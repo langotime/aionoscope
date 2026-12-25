@@ -581,7 +581,9 @@ def test_ode_skew_product_channels_and_deterministic_retry(tmp_path: Path) -> No
     orig_sim = _simulate_sparse_monomial_batch
     call_counter = [0]
 
-    def _flaky_sim(primary_spec, *, partner_spec, slot_seeds, total_len, burn_in, device):
+    def _flaky_sim(
+        primary_spec, *, partner_spec, slot_seeds, total_len, burn_in, device, couple_scale=1.0
+    ):
         out = orig_sim(
             primary_spec,
             partner_spec=partner_spec,
@@ -589,6 +591,7 @@ def test_ode_skew_product_channels_and_deterministic_retry(tmp_path: Path) -> No
             total_len=total_len,
             burn_in=burn_in,
             device=device,
+            couple_scale=couple_scale,
         )
         call_counter[0] += 1
         if call_counter[0] == 1 and out.shape[0] > 0:
@@ -602,7 +605,7 @@ def test_ode_skew_product_channels_and_deterministic_retry(tmp_path: Path) -> No
     try:
         ode_mod._simulate_sparse_monomial_batch = _flaky_sim
         call_counter[0] = 0
-        t1, p1, _, d1 = _simulate_group_with_retries(
+        t1, p1, c1, _, d1 = _simulate_group_with_retries(
             "lorenz",
             need=4,
             channels=3,
@@ -616,7 +619,7 @@ def test_ode_skew_product_channels_and_deterministic_retry(tmp_path: Path) -> No
             max_abs_bound=1e4,
         )
         call_counter[0] = 0
-        t2, p2, _, d2 = _simulate_group_with_retries(
+        t2, p2, c2, _, d2 = _simulate_group_with_retries(
             "lorenz",
             need=4,
             channels=3,
@@ -632,6 +635,7 @@ def test_ode_skew_product_channels_and_deterministic_retry(tmp_path: Path) -> No
         assert d1 == 1 and d2 == 1
         torch.testing.assert_close(t1, t2, rtol=0.0, atol=0.0)
         torch.testing.assert_close(p1, p2)
+        torch.testing.assert_close(c1, c2)
     finally:
         ode_mod._simulate_sparse_monomial_batch = old
 
@@ -873,7 +877,11 @@ def test_synforecast_missing_dep_simulated_and_native_protocol_mocks(
         )
         assert m.generator_version == "0.9.9-mock"
         assert m.extra_dict()["backend_mode"] == "native"
+        with ShardBankReader(tmp_path / f"nat_{fam}") as reader:
+            row_params = reader.read_companion_json("synforecast_params")
+            assert isinstance(row_params, list) and len(row_params) == 3
     assert len(calls["multi_batch"]) == 4
+    assert all(len(specs) == 3 for specs, _ in calls["multi_batch"])
 
     m_cop = builder.build_bank(
         tmp_path / "nat_copula",
@@ -1099,5 +1107,283 @@ def test_hardened_protocol_shims_validation(tmp_path: Path) -> None:
         tmp_path / "sym_ok", num_trajectories=3, channels=1, total_len=16, min_history_len=4
     )
     assert m_s.extra_dict()["backend_mode"] == "protocol_shim"
+
+
+def test_review_round1_regressions(tmp_path: Path) -> None:
+    """Targeted regressions covering all 3-seat code review findings (H1-H3, M1-M8, L1-L9)."""
+    import math
+    from aiono.offline.gp_bank import _build_cosine_basis, _eval_cov_matrix, _periodic_product_cosine_terms, _sample_gp_trajectory
+
+    # 1. Codex M7 / Seat 1 M3 / Claude L1-L3: manifest companions (fullmatch, case-fold, shapes, allow_nan=False, JSON list len).
+    data = torch.randn((6, 4, 16), dtype=torch.float32)
+    ch_shape = torch.arange(24, dtype=torch.int64).reshape(6, 4)
+    m_2d = write_shard_bank(
+        tmp_path / "comp_2d",
+        data=data,
+        generator_name="shape_test",
+        master_seed=1,
+        split="train",
+        extra_companion_tensors={"channel_family_ids": ch_shape},
+    )
+    with ShardBankReader(tmp_path / "comp_2d") as reader:
+        loaded_2d = reader.read_companion_tensor("channel_family_ids")
+        assert loaded_2d is not None and loaded_2d.shape == (6, 4)
+        torch.testing.assert_close(loaded_2d, ch_shape)
+    assert m_2d.companion_shape("channel_family_ids") == (6, 4)
+    for bad_name in ("foo\n", "Parent_Trajectory_Ids"):
+        with pytest.raises(ValueError):
+            write_shard_bank(
+                tmp_path / "bad_name",
+                data=data,
+                generator_name="t",
+                master_seed=1,
+                split="train",
+                extra_companion_json={bad_name: {"ok": True}},
+            )
+    with pytest.raises(ValueError, match="zero-width"):
+        write_shard_bank(
+            tmp_path / "zero_w",
+            data=data,
+            generator_name="t",
+            master_seed=1,
+            split="train",
+            extra_companion_tensors={"empty_cols": torch.empty((6, 0), dtype=torch.int64)},
+        )
+    with pytest.raises(ValueError, match="list length"):
+        write_shard_bank(
+            tmp_path / "bad_list_len",
+            data=data,
+            generator_name="t",
+            master_seed=1,
+            split="train",
+            extra_companion_json={"bad_list": [1, 2, 3]},
+        )
+    with pytest.raises(ValueError):
+        write_shard_bank(
+            tmp_path / "nan_json",
+            data=data,
+            generator_name="t",
+            master_seed=1,
+            split="train",
+            extra_companion_json={"nan_obj": {"v": float("nan")}},
+        )
+
+    # 2. Codex M8: staging rejects escaping symlinks inside source bank.
+    outside_secret = tmp_path / "outside.json"
+    outside_secret.write_text('{"secret":1}\n', encoding="utf-8")
+    sym_bank = tmp_path / "sym_bank"
+    write_shard_bank(sym_bank, data=data, generator_name="t", master_seed=1, split="train")
+    (sym_bank / "meta" / "escape.json").symlink_to(outside_secret)
+    with pytest.raises(ValueError, match="symlink"):
+        stage_shard_bank_to_local(sym_bank, tmp_path / "sym_dst", verify_sha256=True)
+
+    # 3. Codex M2 / Claude L4: full-precision periodic Fourier covariance error at L=2048 < 1e-12.
+    cos_terms = _periodic_product_cosine_terms([("periodic", 0.5, 25.7, 1.0, 1.0)])
+    assert cos_terms is not None
+    t_idx = torch.arange(2048, dtype=torch.float64)
+    p_basis = _build_cosine_basis(cos_terms, t_idx)
+    row0_recon = p_basis[:, 0] @ p_basis
+    row0_exact = torch.exp(-2.0 * (torch.sin(math.pi * t_idx / 25.7) / 0.5).square())
+    assert float((row0_recon - row0_exact).abs().max().item()) < 1e-12
+
+    # 4. Codex H3 / Seat 1 M2 / Claude L5: cholesky_fallback=False NEVER runs dense Cholesky.
+    m_nochol = build_exact_gp_bank(
+        tmp_path / "gp_nochol",
+        split="train",
+        num_trajectories=64,
+        channels=2,
+        total_len=64,
+        min_history_len=16,
+        kernels=("linear", "periodic"),
+        max_terms=3,
+        cholesky_fallback=False,
+        master_seed=42,
+    )
+    assert m_nochol.extra_dict()["num_cholesky_fallback"] == 0
+
+    # Also test sum-mode periodic harmonic overflow with cholesky_fallback=False.
+    res_ov = _sample_gp_trajectory(
+        [("linear", 1.0, 10.0, 1.0, 0.5), ("periodic", 0.05, 25.7, 1.0, 0.5)],
+        "sum",
+        64,
+        2,
+        noise_var=0.05,
+        clip_tol=1e-10,
+        cholesky_fallback=False,
+        rng=torch.Generator().manual_seed(7),
+        device=torch.device("cpu"),
+    )
+    assert res_ov.used_cholesky is False
+
+    # 5. Codex M4 / Claude L7 / L1: pad_factor enforced strictly; pure linear works at large T; noise_var=(0,0) works.
+    with pytest.raises(ValueError, match="FFT budget"):
+        build_exact_gp_bank(
+            tmp_path / "gp_pad_too_small",
+            total_len=17,
+            kernels=("rbf",),
+            max_pad_factor=2,
+            max_fft_len=64,
+        )
+    m_lin_zero = build_exact_gp_bank(
+        tmp_path / "gp_lin_zero",
+        num_trajectories=4,
+        channels=1,
+        total_len=16,
+        min_history_len=4,
+        kernels=("linear",),
+        noise_var_range=(0.0, 0.0),
+        max_fft_len=4,  # allowed because no smooth FFT kernel is requested
+    )
+    assert m_lin_zero.extra_dict()["num_cholesky_fallback"] == 0
+    assert m_lin_zero.extra_dict()["is_exact_bank"] is True
+
+    # 6. Codex H1 & M1 & M3 / Claude M2 & M3: ODE duplicate guard, channel_family_ids, per-row skew partner,
+    #    and full-length val rossler->genesio skew succeeds cleanly.
+    with pytest.raises(ValueError, match="Duplicate ODE family"):
+        build_chaotic_ode_bank(
+            tmp_path / "ode_dup",
+            catalog="extended",
+            families=("lorenz", "lorenz"),
+            num_trajectories=2,
+            channels=3,
+            total_len=32,
+        )
+    m_wide = build_chaotic_ode_bank(
+        tmp_path / "ode_wide",
+        split="train",
+        catalog="extended",
+        families=("lorenz", "chen", "lu"),
+        skew_prob=1.0,
+        num_trajectories=6,
+        channels=8,
+        total_len=32,
+        min_history_len=8,
+        burn_in=20,
+        master_seed=42,
+    )
+    with ShardBankReader(tmp_path / "ode_wide") as reader:
+        ch_ids = reader.read_companion_tensor("channel_family_ids")
+        p_ids = reader.read_companion_tensor("skew_partner_family_ids")
+        assert ch_ids is not None and ch_ids.shape == (6, 8)
+        assert p_ids is not None and torch.all(p_ids >= 0)
+        # First 3 channels of every row are the skew response partner (3-D autonomous polynomial).
+        torch.testing.assert_close(ch_ids[:, 0], p_ids)
+        torch.testing.assert_close(ch_ids[:, 6], p_ids)
+
+    m_val_h1 = build_chaotic_ode_bank(
+        tmp_path / "ode_val_h1",
+        split="val",
+        catalog="extended",
+        skew_prob=0.3,
+        num_trajectories=256,
+        channels=4,
+        total_len=576,
+        min_history_len=64,
+        burn_in=200,
+        master_seed=42,
+    )
+    assert m_val_h1.num_trajectories == 256
+
+    # 7. Codex H2 & M5 / Seat 1 M1 / Claude M1 & L9: strict VARX recipe validation & partial native detection.
+    valid_ser, valid_rec = _make_varx_fixture(total_len=16, n_past=0, n_future=1, n_shared=0)
+    bad_empty = {"entries": [{"row_id": 0, "recipe": {"mechanism": "varx", "channels": [{}], "process": {}}}]}
+    bad_role_rec = json.loads(json.dumps(valid_rec))
+    bad_role_rec["channels"][2]["role"] = "past"  # contradicts kind="future"
+    bad_overlay_rec = json.loads(json.dumps(valid_rec))
+    bad_overlay_rec["overlays"] = {"kind": "shift"}
+    bad_ver_rec = json.loads(json.dumps(valid_rec))
+    bad_ver_rec["version"] = 1
+    for label, payload in (
+        ("empty", bad_empty),
+        ("role", {"entries": [{"row_id": 0, "recipe": bad_role_rec}]}),
+        ("overlay", {"entries": [{"row_id": 0, "recipe": bad_overlay_rec}]}),
+        ("version", {"entries": [{"row_id": 0, "recipe": bad_ver_rec}]}),
+    ):
+        shim = types.SimpleNamespace(
+            generate_family=lambda _p=payload, **kw: (
+                valid_ser.float().unsqueeze(0),
+                _p,
+            )
+        )
+        m_bad = SynForecastRustBuilder(module=shim).build_bank(
+            tmp_path / f"varx_bad_{label}",
+            family="varx",
+            num_trajectories=1,
+            channels=4,
+            total_len=16,
+            min_history_len=4,
+            backend_mode="shim",
+        )
+        assert m_bad.extra_dict()["oracle_capability"] == ORACLE_CAPABILITY_OPAQUE_SHIM
+        assert m_bad.extra_dict()["oracle_verified"] is False
+    with pytest.raises(ValueError, match="contradictory role"):
+        evaluate_varx_oracle_forecast(bad_role_rec, valid_ser, origin=4, horizon=2)
+
+    partial_mod = types.SimpleNamespace(
+        INARGenerator=object,  # incomplete native stub
+        generate_family=lambda **kw: torch.zeros(
+            (kw["num_trajectories"], kw["channels"], kw["total_len"])
+        ),
+    )
+    m_auto = SynForecastRustBuilder(module=partial_mod).build_bank(
+        tmp_path / "auto_fallback",
+        family="inar",
+        num_trajectories=2,
+        channels=2,
+        total_len=16,
+        min_history_len=4,
+        backend_mode="auto",
+    )
+    assert m_auto.extra_dict()["backend_mode"] == "protocol_shim"
+    with pytest.raises(ValueError, match="varx_kwargs is only supported"):
+        SynForecastRustBuilder(module=partial_mod).build_bank(
+            tmp_path / "bad_vkw",
+            family="inar",
+            num_trajectories=2,
+            channels=2,
+            total_len=16,
+            min_history_len=4,
+            backend_mode="shim",
+            varx_kwargs={"lag_order": 2},
+        )
+
+
+def test_real_synforecast_optional_integration(tmp_path: Path) -> None:
+    """Opt-in integration test exercising the real pinned Nixtla/synforecast package."""
+    sf = pytest.importorskip("synforecast")
+    builder = SynForecastRustBuilder()
+    for fam in ("hawkes_exp", "hawkes_power_law", "inar", "multiplicative_ets", "copula"):
+        m = builder.build_bank(
+            tmp_path / f"real_{fam}",
+            family=fam,
+            num_trajectories=2,
+            channels=2,
+            total_len=32,
+            min_history_len=4,
+            backend_mode="native",
+        )
+        assert m.extra_dict()["backend_mode"] == "native"
+    m_varx = builder.build_bank(
+        tmp_path / "real_varx",
+        family="varx",
+        num_trajectories=2,
+        channels=4,
+        total_len=32,
+        min_history_len=4,
+        backend_mode="native",
+        varx_kwargs={"lag_order": 2},
+    )
+    assert m_varx.extra_dict()["oracle_verified"] is True
+    with ShardBankReader(tmp_path / "real_varx") as reader:
+        ometa = reader.read_oracle_meta()
+        assert ometa is not None
+        entry = select_varx_oracle_entry(ometa, 0)
+        row = reader.read_batch(shard_ids=[0], local_row_ids=[0], crop_offsets=[0], crop_len=32)[0]
+        truth = sf.VARXTruth.from_recipe(entry["recipe"])
+        grp = sf.Group(group_id=0, timestamps=None, values=row.double().numpy(), roles=(), recipe=entry["recipe"])
+        ref = torch.as_tensor(truth.forecast_group(grp, origin=8, h=5), dtype=torch.float64)
+        got = evaluate_varx_oracle_forecast(entry, row, origin=8, horizon=5)
+        torch.testing.assert_close(got, ref, atol=1e-12, rtol=1e-12)
+
 
 

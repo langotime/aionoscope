@@ -1256,3 +1256,22 @@ def test_cuda_phase7a_structured_gp_and_extended_ode(tmp_path) -> None:
             assert float(batch.abs().max().item()) <= 1e4
             assert float(batch.std(dim=-1).min().item()) > 1e-7
 
+    # 3. Full-length val skew regression (Codex H1: rossler -> genesio at T=576, burn_in=200).
+    m_val_full = build_chaotic_ode_bank(
+        tmp_path / "ode_cuda_val_full",
+        split="val",
+        catalog="extended",
+        skew_prob=0.3,
+        num_trajectories=256,
+        channels=4,
+        total_len=576,
+        min_history_len=64,
+        burn_in=200,
+        master_seed=42,
+        device=device,
+    )
+    assert m_val_full.num_trajectories == 256
+    with ShardBankReader(tmp_path / "ode_cuda_val_full", allowed_splits=("val",)) as reader:
+        ch_fams = reader.read_companion_tensor("channel_family_ids")
+        assert ch_fams is not None and ch_fams.shape == (256, 4)
+

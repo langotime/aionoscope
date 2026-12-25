@@ -40,6 +40,7 @@ _STATIONARY_KERNELS = _SMOOTH_STATIONARY_KERNELS | {"periodic"}
 _MAX_FOURIER_MODES = 256
 _MAX_PURE_FOURIER_MODES = 1024
 _PERIODIC_TAIL_TOL = 1e-14
+_PERIODIC_DROP_BUDGET = 1e-12
 _WOOD_CHAN_CHUNK = 32
 _INV_SQRT2 = 0.7071067811865476
 
@@ -203,7 +204,36 @@ def _periodic_product_cosine_terms(
     so ``prod k_per(tau) ~= sum_r alpha_r cos(omega_r tau)``. Returns ``None`` if
     any factor exceeds the harmonic cap or the expanded real basis exceeds ``max_modes``.
     """
-    modes: dict[float, float] = {0.0: 1.0}
+    modes: dict[float, list[float]] = {0.0: [1.0, 0.0]}  # bucket -> [alpha, exact_omega]
+    dropped_mass = 0.0
+
+    def _add_mode(target: dict[float, list[float]], omega: float, alpha: float) -> None:
+        nonlocal dropped_mass
+        if alpha <= 0.0:
+            return
+        if alpha < 1e-16:
+            dropped_mass += alpha
+            return
+        # Use rounded bucket key only to fold exact DC / identical frequencies;
+        # keep unrounded float64 angular frequency to prevent phase drift at large T.
+        if abs(omega) < 1e-14:
+            bucket = target.setdefault(0.0, [0.0, 0.0])
+            bucket[0] += alpha
+            return
+        key = round(omega, 14)
+        existing = target.get(key)
+        if existing is None:
+            target[key] = [alpha, omega]
+        elif abs(existing[1] - omega) <= 1e-14:
+            existing[0] += alpha
+        else:
+            # Extremely close distinct frequencies: preserve exact unrounded key.
+            sub = target.get(omega)
+            if sub is None:
+                target[omega] = [alpha, omega]
+            else:
+                sub[0] += alpha
+
     for _, ls, period, _, _ in periodic_terms:
         if period <= 0.0:
             raise ValueError(f"periodic period must be > 0, got {period}.")
@@ -211,26 +241,22 @@ def _periodic_product_cosine_terms(
         if c_weights is None:
             return None
         base_omega = 2.0 * math.pi / period
-        next_modes: dict[float, float] = {}
+        next_modes: dict[float, list[float]] = {}
         c0 = c_weights[0]
-        for omega_prev, alpha_prev in modes.items():
-            key0 = round(omega_prev, 12)
-            next_modes[key0] = next_modes.get(key0, 0.0) + alpha_prev * c0
+        for alpha_prev, omega_prev in modes.values():
+            _add_mode(next_modes, omega_prev, alpha_prev * c0)
             for order in range(1, len(c_weights)):
                 wk = order * base_omega
                 half_prod = 0.5 * alpha_prev * c_weights[order]
-                if half_prod < 1e-16:
-                    continue
-                k_plus = round(omega_prev + wk, 12)
-                k_minus = round(abs(omega_prev - wk), 12)
-                next_modes[k_plus] = next_modes.get(k_plus, 0.0) + half_prod
-                next_modes[k_minus] = next_modes.get(k_minus, 0.0) + half_prod
-        # Count resulting real basis features (DC=1, each positive frequency=2).
-        modes = {omega: alpha for omega, alpha in next_modes.items() if alpha >= 1e-16}
-        num_real_basis = sum(1 if omega == 0.0 else 2 for omega in modes)
+                _add_mode(next_modes, omega_prev + wk, half_prod)
+                _add_mode(next_modes, abs(omega_prev - wk), half_prod)
+        if dropped_mass > _PERIODIC_DROP_BUDGET:
+            return None
+        num_real_basis = sum(1 if omega == 0.0 else 2 for _, omega in next_modes.values())
         if num_real_basis > max_modes:
             return None
-    return [(alpha, omega) for omega, alpha in sorted(modes.items())]
+        modes = next_modes
+    return [(alpha, omega) for alpha, omega in sorted(modes.values(), key=lambda item: item[1])]
 
 
 def _build_linear_basis(t_norm: torch.Tensor, degree: int) -> torch.Tensor:
@@ -280,7 +306,13 @@ def _adaptive_circulant_eigvals(
     """
     min_embed_len = 2 * max(total_len, 2)
     start_m = 1 << (min_embed_len - 1).bit_length()
-    cap_m = max(start_m, min(max_pad_factor * max(total_len, 2), max_fft_len))
+    cap_m = min(max_pad_factor * max(total_len, 2), max_fft_len)
+    if cap_m < start_m:
+        raise ValueError(
+            f"FFT budget min(max_pad_factor*T={max_pad_factor * max(total_len, 2)}, "
+            f"max_fft_len={max_fft_len})={cap_m} is below the required power-of-two "
+            f"Toeplitz circulant embedding length {start_m} for total_len={total_len}."
+        )
 
     best_eigvals: torch.Tensor | None = None
     best_m = start_m
@@ -575,23 +607,71 @@ def _sample_gp_trajectory(
                     fft_len=smooth_m,
                 )
 
-        # Pre-check Jacobi-Anger periodic expansions; fall back cleanly if harmonic cap exceeded.
+        # Pre-check Jacobi-Anger periodic expansions; honor cholesky_fallback=False cleanly.
         periodic_bases: list[tuple[float, torch.Tensor]] = []
-        for _, ls, period, _, weight in periodic_terms:
-            cos_terms = _periodic_product_cosine_terms([("periodic", ls, period, 1.0, 1.0)])
+        overflow_periodic_terms: list[tuple[str, float, float, float, float]] = []
+        for term in periodic_terms:
+            _, ls, period, _, weight = term
+            cos_terms = _periodic_product_cosine_terms(
+                [("periodic", ls, period, 1.0, 1.0)], max_modes=_MAX_PURE_FOURIER_MODES
+            )
             if cos_terms is None:
-                cov = _eval_cov_matrix(terms, combine_mode, t_idx, noise_var=noise_var)
-                samples, used_jitter = _cholesky_sample(cov, channels, rng=rng)
-                return _GPSampleResult(
-                    samples=samples,
-                    applied_clipped_mass=0.0,
-                    pre_fallback_neg_mass=0.0,
-                    used_cholesky=True,
-                    used_jitter=used_jitter,
-                    solver_mode="cholesky_fallback",
-                    fft_len=0,
-                )
-            periodic_bases.append((weight, _build_cosine_basis(cos_terms, t_idx)))
+                if cholesky_fallback:
+                    cov = _eval_cov_matrix(terms, combine_mode, t_idx, noise_var=noise_var)
+                    samples, used_jitter = _cholesky_sample(cov, channels, rng=rng)
+                    return _GPSampleResult(
+                        samples=samples,
+                        applied_clipped_mass=0.0,
+                        pre_fallback_neg_mass=0.0,
+                        used_cholesky=True,
+                        used_jitter=used_jitter,
+                        solver_mode="cholesky_fallback",
+                        fft_len=0,
+                    )
+                overflow_periodic_terms.append(term)
+            else:
+                periodic_bases.append((weight, _build_cosine_basis(cos_terms, t_idx)))
+
+        if overflow_periodic_terms:
+            # Best-effort Wood-Chan on smooth + overflowing periodic terms without dense Cholesky.
+            stat_all = [*smooth_terms, *overflow_periodic_terms]
+            draws, stat_m, stat_clip = _sample_stationary_group(
+                stat_all,
+                "sum",
+                total_len,
+                channels,
+                nugget=noise_var,
+                clip_tol=clip_tol,
+                max_pad_factor=max_pad_factor,
+                max_fft_len=max_fft_len,
+                rng=rng,
+                device=device,
+            )
+            acc = draws
+            if linear_terms:
+                lin_weight = sum(weight for *_, weight in linear_terms)
+                if lin_weight > 0.0:
+                    lin_basis = _build_linear_basis(t_norm, degree=1)
+                    z_lin = torch.randn((channels, 2), generator=rng, device=device, dtype=torch.float64)
+                    acc = acc + math.sqrt(lin_weight) * (z_lin @ lin_basis)
+            for weight, p_basis in periodic_bases:
+                if weight > 0.0:
+                    z_per = torch.randn(
+                        (channels, int(p_basis.shape[0])),
+                        generator=rng,
+                        device=device,
+                        dtype=torch.float64,
+                    )
+                    acc = acc + math.sqrt(weight) * (z_per @ p_basis)
+            return _GPSampleResult(
+                samples=acc.contiguous(),
+                applied_clipped_mass=stat_clip,
+                pre_fallback_neg_mass=stat_clip,
+                used_cholesky=False,
+                used_jitter=0.0,
+                solver_mode="structured_wood_chan" if (linear_terms or periodic_bases) else "wood_chan",
+                fft_len=stat_m,
+            )
 
         acc = torch.zeros((channels, total_len), dtype=torch.float64, device=device)  # [C, T]
         if smooth_terms:
@@ -672,17 +752,36 @@ def _sample_gp_trajectory(
     smooth_terms = [t for t in terms if t[0] in _SMOOTH_STATIONARY_KERNELS]
 
     if linear_degree == 0 and not periodic_terms:
-        # Pure smooth stationary product.
-        draws, m_len, clipped_frac = _sample_stationary_group(
+        # Pure smooth stationary product: pre-check circulant embedding before FFT draws.
+        if total_len == 1:
+            var0 = float(
+                _eval_cov_matrix(
+                    smooth_terms,
+                    "product",
+                    torch.zeros((1,), dtype=torch.float64, device=device),
+                    noise_var=noise_var,
+                )[0, 0].item()
+            )
+            draws = torch.randn(
+                (channels, 1), generator=rng, device=device, dtype=torch.float64
+            ) * math.sqrt(max(0.0, var0))
+            return _GPSampleResult(
+                samples=draws,
+                applied_clipped_mass=0.0,
+                pre_fallback_neg_mass=0.0,
+                used_cholesky=False,
+                used_jitter=0.0,
+                solver_mode="wood_chan",
+                fft_len=0,
+            )
+        eigvals, m_len, clipped_frac = _adaptive_circulant_eigvals(
             smooth_terms,
             "product",
             total_len,
-            channels,
             nugget=noise_var,
             clip_tol=clip_tol,
             max_pad_factor=max_pad_factor,
             max_fft_len=max_fft_len,
-            rng=rng,
             device=device,
         )
         if clipped_frac > clip_tol and cholesky_fallback:
@@ -697,6 +796,9 @@ def _sample_gp_trajectory(
                 solver_mode="cholesky_fallback",
                 fft_len=m_len,
             )
+        draws = _draw_from_circulant_eigvals(
+            eigvals, m_len, total_len, channels, rng=rng, device=device
+        )
         return _GPSampleResult(
             samples=draws,
             applied_clipped_mass=clipped_frac,
@@ -719,29 +821,30 @@ def _sample_gp_trajectory(
             else:
                 cos_terms = None
         if cos_terms is None:
-            if not cholesky_fallback and linear_degree == 0:
-                # Best-effort Wood-Chan when caller explicitly forbids Cholesky fallback.
-                stat_all = [*periodic_terms, *smooth_terms]
-                draws, m_len, clipped_frac = _sample_stationary_group(
+            if not cholesky_fallback:
+                # Honor cholesky_fallback=False strictly for BOTH linear_degree==0 and >0.
+                stat_all = [
+                    (name, ls, period, rq_alpha, 1.0)
+                    for name, ls, period, rq_alpha, _ in (*periodic_terms, *smooth_terms)
+                ]
+                lin_only_basis = _build_linear_basis(t_norm, degree=linear_degree) * math.sqrt(
+                    prod_weight
+                )
+                return _sample_basis_modulated(
+                    lin_only_basis,
                     stat_all,
-                    "product",
                     total_len,
                     channels,
-                    nugget=noise_var,
+                    noise_var=noise_var,
                     clip_tol=clip_tol,
+                    cholesky_fallback=False,
+                    full_terms=terms,
+                    combine_mode=combine_mode,
+                    solver_mode="wood_chan" if linear_degree == 0 else "structured_wood_chan",
                     max_pad_factor=max_pad_factor,
                     max_fft_len=max_fft_len,
                     rng=rng,
                     device=device,
-                )
-                return _GPSampleResult(
-                    samples=draws,
-                    applied_clipped_mass=clipped_frac,
-                    pre_fallback_neg_mass=clipped_frac,
-                    used_cholesky=False,
-                    used_jitter=0.0,
-                    solver_mode="wood_chan",
-                    fft_len=m_len,
                 )
             cov = _eval_cov_matrix(terms, combine_mode, t_idx, noise_var=noise_var)
             samples, used_jitter = _cholesky_sample(cov, channels, rng=rng)
@@ -862,13 +965,6 @@ def build_exact_gp_bank(
         raise ValueError("max_pad_factor must be >= 2.")
     if max_fft_len < 4:
         raise ValueError("max_fft_len must be >= 4.")
-    if total_len > 1:
-        min_required_fft = 1 << (2 * max(total_len, 2) - 1).bit_length()
-        if max_fft_len < min_required_fft:
-            raise ValueError(
-                f"max_fft_len ({max_fft_len}) must be >= {min_required_fft} "
-                f"for total_len={total_len} (Toeplitz circulant floor 2*T)."
-            )
     fam_tuple = tuple(kernels)
     if not fam_tuple:
         raise ValueError("kernels must be non-empty.")
@@ -877,6 +973,27 @@ def build_exact_gp_bank(
         raise ValueError(
             f"Unsupported GP kernels {unknown}; allowed={SUPPORTED_EXACT_GP_KERNELS}."
         )
+    if lengthscale_range[0] <= 0.0 or lengthscale_range[0] > lengthscale_range[1]:
+        raise ValueError(f"Invalid lengthscale_range {lengthscale_range}; require 0 < low <= high.")
+    if period_range[0] <= 0.0 or period_range[0] > period_range[1]:
+        raise ValueError(f"Invalid period_range {period_range}; require 0 < low <= high.")
+    if noise_var_range[0] < 0.0 or noise_var_range[0] > noise_var_range[1]:
+        raise ValueError(f"Invalid noise_var_range {noise_var_range}; require 0 <= low <= high.")
+    if noise_var_range[0] == 0.0 and noise_var_range[1] > 0.0:
+        raise ValueError(
+            "noise_var_range uses log-uniform sampling; pass (0.0, 0.0) for a fixed zero nugget "
+            "or a strictly positive lower bound."
+        )
+    needs_fft = any(k in _SMOOTH_STATIONARY_KERNELS for k in fam_tuple)
+    if needs_fft and total_len > 1:
+        min_required_fft = 1 << (2 * max(total_len, 2) - 1).bit_length()
+        cap_m = min(max_pad_factor * max(total_len, 2), max_fft_len)
+        if cap_m < min_required_fft:
+            raise ValueError(
+                f"FFT budget min(max_pad_factor*T={max_pad_factor * max(total_len, 2)}, "
+                f"max_fft_len={max_fft_len})={cap_m} must be >= {min_required_fft} "
+                f"for total_len={total_len} (Toeplitz circulant floor 2*T)."
+            )
 
     target_device = torch.device(device)
     from ..core.rng import rng_derive_seed
@@ -912,7 +1029,9 @@ def build_exact_gp_bank(
 
     ls_lo, ls_hi = math.log(lengthscale_range[0]), math.log(lengthscale_range[1])
     per_lo, per_hi = math.log(period_range[0]), math.log(period_range[1])
-    nv_lo, nv_hi = math.log(noise_var_range[0]), math.log(noise_var_range[1])
+    fixed_zero_noise = noise_var_range[0] == 0.0 and noise_var_range[1] == 0.0
+    nv_lo = 0.0 if fixed_zero_noise else math.log(noise_var_range[0])
+    nv_hi = 0.0 if fixed_zero_noise else math.log(noise_var_range[1])
 
     for idx in range(num_trajectories):
         n_terms = int(torch.randint(1, max_terms + 1, (1,), generator=cpu_gen).item())
@@ -941,7 +1060,11 @@ def build_exact_gp_bank(
             weight = 1.0 / float(n_terms) if combine_mode == "sum" else 1.0
             terms.append((k_name, ls, period, rq_alpha, weight))
 
-        noise_var = math.exp(nv_lo + (nv_hi - nv_lo) * float(torch.rand((), generator=cpu_gen).item()))
+        noise_var = (
+            0.0
+            if fixed_zero_noise
+            else math.exp(nv_lo + (nv_hi - nv_lo) * float(torch.rand((), generator=cpu_gen).item()))
+        )
         result = _sample_gp_trajectory(
             terms,
             combine_mode,

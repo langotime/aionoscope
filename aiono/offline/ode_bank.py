@@ -53,6 +53,7 @@ class ODESystemSpec:
     init_center: tuple[float, ...]
     init_scale: float
     param_jitter_std: float
+    max_abs: float = 1e4
     forcing_omega: float = 0.0
     monomial_eqs: MonomialEquations = ()
 
@@ -154,6 +155,7 @@ ODE_SYSTEM_SPECS: dict[str, ODESystemSpec] = {
         init_center=(0.0, 1.0, 25.0),
         init_scale=3.0,
         param_jitter_std=0.05,
+        max_abs=120.0,
         monomial_eqs=(
             ((-10.0, (_X,)), (10.0, (_Y,))),
             ((28.0, (_X,)), (-1.0, (_X, _Z)), (-1.0, (_Y,))),
@@ -172,6 +174,7 @@ ODE_SYSTEM_SPECS: dict[str, ODESystemSpec] = {
         init_center=(1.0, 0.0, 10.0),
         init_scale=1.0,
         param_jitter_std=0.04,
+        max_abs=120.0,
         monomial_eqs=(
             ((-35.0, (_X,)), (35.0, (_Y,))),
             ((-7.0, (_X,)), (-1.0, (_X, _Z)), (28.0, (_Y,))),
@@ -203,6 +206,7 @@ ODE_SYSTEM_SPECS: dict[str, ODESystemSpec] = {
         init_center=(0.0, 0.0),
         init_scale=1.2,
         param_jitter_std=0.05,
+        max_abs=30.0,
         monomial_eqs=(
             ((1.0, (_Y,)),),
             ((2.0, (_Y,)), (-2.0, (_X, _X, _Y)), (-1.0, (_X,))),
@@ -246,6 +250,7 @@ ODE_SYSTEM_SPECS: dict[str, ODESystemSpec] = {
         init_center=(1.0, 1.0, 15.0),
         init_scale=2.0,
         param_jitter_std=0.04,
+        max_abs=120.0,
         monomial_eqs=(
             ((-36.0, (_X,)), (36.0, (_Y,))),
             ((-1.0, (_X, _Z)), (20.0, (_Y,))),
@@ -264,6 +269,7 @@ ODE_SYSTEM_SPECS: dict[str, ODESystemSpec] = {
         init_center=(0.0, 5.0, 0.0),
         init_scale=0.4,
         param_jitter_std=0.03,
+        max_abs=30.0,
         monomial_eqs=(
             ((1.0, (_Y,)),),
             ((-1.0, (_X,)), (1.0, (_Y, _Z))),
@@ -282,6 +288,7 @@ ODE_SYSTEM_SPECS: dict[str, ODESystemSpec] = {
         init_center=(0.4, 0.3, 0.1),
         init_scale=0.35,
         param_jitter_std=0.03,
+        max_abs=30.0,
         monomial_eqs=(
             ((1.0, (_Y, _Z)),),
             ((1.0, (_X,)), (-1.0, (_Y,))),
@@ -300,6 +307,7 @@ ODE_SYSTEM_SPECS: dict[str, ODESystemSpec] = {
         init_center=(0.4, 0.3, 0.1),
         init_scale=0.35,
         param_jitter_std=0.03,
+        max_abs=30.0,
         monomial_eqs=(
             ((1.0, (_Y, _Z)),),
             ((1.0, (_X,)), (-1.0, (_Y,))),
@@ -318,6 +326,7 @@ ODE_SYSTEM_SPECS: dict[str, ODESystemSpec] = {
         init_center=(0.5, 0.5, 0.5),
         init_scale=0.25,
         param_jitter_std=0.03,
+        max_abs=25.0,
         monomial_eqs=(
             ((1.0, (_Y, _Z)),),
             ((1.0, (_X, _X)), (-1.0, (_Y,))),
@@ -336,6 +345,7 @@ ODE_SYSTEM_SPECS: dict[str, ODESystemSpec] = {
         init_center=(0.5, 0.5, 0.5),
         init_scale=0.2,
         param_jitter_std=0.02,
+        max_abs=20.0,
         monomial_eqs=(
             ((0.4, (_X,)), (1.0, (_Z,))),
             ((1.0, (_X, _Z)), (-1.0, (_Y,))),
@@ -354,6 +364,7 @@ ODE_SYSTEM_SPECS: dict[str, ODESystemSpec] = {
         init_center=(0.5, 0.5, 0.5),
         init_scale=0.2,
         param_jitter_std=0.02,
+        max_abs=20.0,
         monomial_eqs=(
             ((-1.0, (_Y,)), (1.0, (_Z, _Z))),
             ((1.0, (_X,)), (0.5, (_Y,))),
@@ -372,6 +383,7 @@ ODE_SYSTEM_SPECS: dict[str, ODESystemSpec] = {
         init_center=(0.5, 0.5, 0.5),
         init_scale=0.25,
         param_jitter_std=0.03,
+        max_abs=25.0,
         monomial_eqs=(
             ((2.0, (_Z,)),),
             ((-2.0, (_Y,)), (1.0, (_Z,))),
@@ -390,6 +402,7 @@ ODE_SYSTEM_SPECS: dict[str, ODESystemSpec] = {
         init_center=(0.5, 0.5, 0.5),
         init_scale=0.25,
         param_jitter_std=0.03,
+        max_abs=25.0,
         monomial_eqs=(
             ((-2.0, (_Y,)),),
             ((1.0, (_X,)), (1.0, (_Z, _Z))),
@@ -408,6 +421,7 @@ ODE_SYSTEM_SPECS: dict[str, ODESystemSpec] = {
         init_center=(0.5, 0.5, 0.5),
         init_scale=0.25,
         param_jitter_std=0.03,
+        max_abs=25.0,
         monomial_eqs=(
             ((1.0, (_X, _Y)), (-1.0, (_Z,))),
             ((1.0, (_X,)), (-1.0, (_Y,))),
@@ -426,6 +440,7 @@ ODE_SYSTEM_SPECS: dict[str, ODESystemSpec] = {
         init_center=(0.1, 0.0, 0.0),
         init_scale=0.25,
         param_jitter_std=0.03,
+        max_abs=25.0,
         monomial_eqs=(
             ((1.0, (_Y,)),),
             ((1.0, (_X,)), (-0.75, (_Y,)), (-1.0, (_X, _Z))),
@@ -444,6 +459,7 @@ ODE_SYSTEM_SPECS: dict[str, ODESystemSpec] = {
         init_center=(1.0, 0.0, 4.5),
         init_scale=0.6,
         param_jitter_std=0.03,
+        max_abs=60.0,
         monomial_eqs=(
             ((-2.0, (_X,)), (6.7, (_Y,)), (-1.0, (_Y, _Z))),
             ((1.0, (_X,)),),
@@ -462,6 +478,7 @@ ODE_SYSTEM_SPECS: dict[str, ODESystemSpec] = {
         init_center=(1.0, 0.0),
         init_scale=0.4,
         param_jitter_std=0.05,
+        max_abs=30.0,
         forcing_omega=1.1,
         monomial_eqs=(
             ((1.0, (_Y,)),),
@@ -480,6 +497,7 @@ ODE_SYSTEM_SPECS: dict[str, ODESystemSpec] = {
         init_center=(1.0, 0.0),
         init_scale=0.4,
         param_jitter_std=0.05,
+        max_abs=30.0,
         forcing_omega=1.2,
         monomial_eqs=(
             ((1.0, (_Y,)),),
@@ -498,6 +516,7 @@ ODE_SYSTEM_SPECS: dict[str, ODESystemSpec] = {
         init_center=(1.0, 1.0),
         init_scale=0.2,
         param_jitter_std=0.03,
+        max_abs=25.0,
         forcing_omega=0.81,
         monomial_eqs=(
             ((0.4, ()), (-2.2, (_X,)), (1.0, (_X, _X, _Y)), (0.05, (_U,))),
@@ -517,6 +536,7 @@ ODE_SYSTEM_SPECS: dict[str, ODESystemSpec] = {
         init_center=(0.0, 0.0, 0.5),
         init_scale=1.2,
         param_jitter_std=0.04,
+        max_abs=80.0,
         monomial_eqs=(
             ((-1.0, (_Y,)), (-1.0, (_Z,))),
             ((1.0, (_X,)), (0.2, (_Y,))),
@@ -548,6 +568,7 @@ ODE_SYSTEM_SPECS: dict[str, ODESystemSpec] = {
         init_center=(0.1, 0.1, 0.1),
         init_scale=0.08,
         param_jitter_std=0.02,
+        max_abs=15.0,
         monomial_eqs=(
             ((1.0, (_Y,)),),
             ((1.0, (_Z,)),),
@@ -566,6 +587,7 @@ ODE_SYSTEM_SPECS: dict[str, ODESystemSpec] = {
         init_center=(-1.0, 0.0, 0.0),
         init_scale=0.6,
         param_jitter_std=0.03,
+        max_abs=60.0,
         monomial_eqs=(
             ((-1.89, (_X,)), (-4.0, (_Y,)), (-4.0, (_Z,)), (-1.0, (_Y, _Y))),
             ((-1.89, (_Y,)), (-4.0, (_Z,)), (-4.0, (_X,)), (-1.0, (_Z, _Z))),
@@ -584,6 +606,7 @@ ODE_SYSTEM_SPECS: dict[str, ODESystemSpec] = {
         init_center=(0.0, 0.0),
         init_scale=0.35,
         param_jitter_std=0.04,
+        max_abs=20.0,
         forcing_omega=0.2,
         monomial_eqs=(
             ((1.0, (_X,)), (-1.0 / 3.0, (_X, _X, _X)), (-1.0, (_Y,)), (0.5, ()), (0.3, (_U,))),
@@ -629,6 +652,7 @@ ODE_SYSTEM_SPECS: dict[str, ODESystemSpec] = {
         init_center=(0.1, 0.0, 0.0),
         init_scale=0.08,
         param_jitter_std=0.02,
+        max_abs=15.0,
         monomial_eqs=(
             ((1.0, (_X, _Z)), (-0.7, (_X,)), (-3.5, (_Y,))),
             ((3.5, (_X,)), (1.0, (_Y, _Z)), (-0.7, (_Y,))),
@@ -655,6 +679,7 @@ ODE_SYSTEM_SPECS: dict[str, ODESystemSpec] = {
         init_center=(1.0, 1.0, 0.0),
         init_scale=0.4,
         param_jitter_std=0.03,
+        max_abs=60.0,
         monomial_eqs=(
             ((1.0, (_Y,)), (-3.0, (_X,)), (2.7, (_Y, _Z))),
             ((1.7, (_Y,)), (-1.0, (_X, _Z)), (1.0, (_Z,))),
@@ -740,6 +765,7 @@ def _simulate_sparse_monomial_batch(
     total_len: int,
     burn_in: int,
     device: torch.device,
+    couple_scale: float = 1.0,
 ) -> torch.Tensor:
     """Simulate a batch of autonomous/forced/skew polynomial systems in ``float64`` RK4.
 
@@ -824,7 +850,11 @@ def _simulate_sparse_monomial_batch(
                 + (math.log(1.5) - math.log(0.6))
                 * float(torch.rand((), generator=gen, dtype=torch.float64).item())
             )
-            kappa = 0.05 + 0.20 * float(torch.rand((), generator=gen, dtype=torch.float64).item())
+            # Attenuate coupling deterministically on retry attempts so sensitive pairs
+            # (e.g. rossler -> genesio) remain inside the response basin.
+            kappa = couple_scale * (
+                0.03 + 0.12 * float(torch.rand((), generator=gen, dtype=torch.float64).item())
+            )
             coef_cpu[row_i, 3:, :] *= rate
             coef_cpu[row_i, 3, couple_slot] = kappa
             rsp_c = torch.tensor(partner_spec.init_center, dtype=torch.float64)
@@ -1115,16 +1145,21 @@ def _simulate_group_with_retries(
     device: torch.device,
     max_abs_bound: float,
     max_retries: int = 16,
-) -> tuple[torch.Tensor, torch.Tensor, int, int]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
     """Deterministically simulate ``need`` valid rows for one family with per-group retries.
+
+    Selects at most one skew partner per row (reused across independently
+    initialized channel groups within that row) so ``skew_prob`` is strictly
+    per-row and ``skew_partner_family_ids`` is complete for every channel count.
 
     Returns:
         ``(trajectories [need, C, T] float32, skew_partner_ids [need] int64,
-           num_skew_rows, num_diverged_retried)``.
+           channel_family_ids [need, C] int64, num_skew_rows, num_diverged_retried)``.
     """
     from ..core.rng import rng_derive_seed
 
     spec = ODE_SYSTEM_SPECS[fam_name]
+    primary_id = fam_to_id[fam_name]
     can_skew = (
         skew_prob > 0.0
         and spec.is_polynomial
@@ -1135,46 +1170,40 @@ def _simulate_group_with_retries(
 
     out_rows = torch.zeros((need, channels, total_len), dtype=torch.float32)  # [need, C, T]
     partner_ids = torch.full((need,), -1, dtype=torch.int64)  # [need]
+    channel_fam_ids = torch.full((need, channels), primary_id, dtype=torch.int64)  # [need, C]
     num_diverged = 0
 
-    # Pre-assign skew partners deterministically per row so group counts match channel budget.
-    # For each row, we generate independent groups until we accumulate >= `channels` dims.
-    row_group_plans: list[list[tuple[str | None, int]]] = []
-    for row_i in range(need):
-        dims_acc = 0
-        grp_idx = 0
-        plan: list[tuple[str | None, int]] = []
-        while dims_acc < channels:
-            partner: str | None = None
-            if can_skew:
-                p_seed = rng_derive_seed(
-                    split_seed,
-                    _stable_str_seed_id("ode_skew_plan", fam_name, str(row_i), str(grp_idx)),
-                )
-                p_gen = torch.Generator(device="cpu").manual_seed(p_seed)
-                if float(torch.rand((), generator=p_gen).item()) < skew_prob:
-                    p_idx = int(torch.randint(0, len(eligible_skew_pool), (1,), generator=p_gen).item())
-                    partner = eligible_skew_pool[p_idx]
-            grp_dims = spec.phys_dims + (ODE_SYSTEM_SPECS[partner].phys_dims if partner else 0)
-            plan.append((partner, grp_dims))
-            if partner is not None and partner_ids[row_i].item() == -1:
-                partner_ids[row_i] = fam_to_id[partner]
-            dims_acc += grp_dims
-            grp_idx += 1
-        row_group_plans.append(plan)
-
-    # Group pending (row_i, grp_idx, col_start, col_end, partner) by partner for batched GPU RK4.
+    # One deterministic skew partner decision per row (reused across all groups in that row).
     pending: list[tuple[int, int, int, int, str | None]] = []
-    for row_i, plan in enumerate(row_group_plans):
+    for row_i in range(need):
+        partner: str | None = None
+        if can_skew:
+            p_seed = rng_derive_seed(
+                split_seed,
+                _stable_str_seed_id("ode_skew_plan", fam_name, str(row_i)),
+            )
+            p_gen = torch.Generator(device="cpu").manual_seed(p_seed)
+            if float(torch.rand((), generator=p_gen).item()) < skew_prob:
+                p_idx = int(torch.randint(0, len(eligible_skew_pool), (1,), generator=p_gen).item())
+                partner = eligible_skew_pool[p_idx]
+                partner_ids[row_i] = fam_to_id[partner]
+        partner_spec = ODE_SYSTEM_SPECS[partner] if partner is not None else None
+        grp_dims = spec.phys_dims + (partner_spec.phys_dims if partner_spec is not None else 0)
         col = 0
-        for grp_idx, (partner, grp_dims) in enumerate(plan):
+        grp_idx = 0
+        while col < channels:
             end = min(channels, col + grp_dims)
+            if partner is not None and partner_spec is not None:
+                rsp_end = min(end, col + partner_spec.phys_dims)
+                channel_fam_ids[row_i, col:rsp_end] = fam_to_id[partner]
             pending.append((row_i, grp_idx, col, end, partner))
             col = end
+            grp_idx += 1
 
     for attempt in range(max_retries + 1):
         if not pending:
             break
+        couple_scale = 0.5 ** min(attempt, 6)
         by_partner: dict[str | None, list[tuple[int, int, int, int]]] = {}
         for row_i, grp_idx, col, end, partner in pending:
             by_partner.setdefault(partner, []).append((row_i, grp_idx, col, end))
@@ -1194,36 +1223,50 @@ def _simulate_group_with_retries(
                 )
                 for row_i, grp_idx, _, _ in items
             ]
+            partner_spec = ODE_SYSTEM_SPECS[partner] if partner is not None else None
             if spec.is_polynomial:
                 traj_batch = _simulate_sparse_monomial_batch(
                     spec,
-                    partner_spec=ODE_SYSTEM_SPECS[partner] if partner is not None else None,
+                    partner_spec=partner_spec,
                     slot_seeds=slot_seeds,
                     total_len=total_len,
                     burn_in=burn_in,
                     device=device,
+                    couple_scale=couple_scale,
                 )  # [B, out_dims, T] float64
             else:
-                chunks: list[torch.Tensor] = []
-                for s_val in slot_seeds:
-                    s_gen = torch.Generator(device=device).manual_seed(s_val)
-                    chunks.append(
-                        _simulate_ode_family(
-                            fam_name,
-                            1,
-                            total_len,
-                            burn_in=burn_in,
-                            rng=s_gen,
-                            device=device,
-                        )
-                    )
-                traj_batch = torch.cat(chunks, dim=0)  # [B, phys_dims, T] float64
+                batch_key = ",".join(f"{r}:{g}" for r, g, _, _ in items)
+                batch_seed = rng_derive_seed(
+                    split_seed,
+                    _stable_str_seed_id("ode_nonpoly", fam_name, str(attempt), batch_key),
+                )
+                b_gen = torch.Generator(device=device).manual_seed(batch_seed)
+                traj_batch = _simulate_ode_family(
+                    fam_name,
+                    len(items),
+                    total_len,
+                    burn_in=burn_in,
+                    rng=b_gen,
+                    device=device,
+                )  # [B, phys_dims, T] float64
 
             finite_ok = torch.isfinite(traj_batch).all(dim=(1, 2))
-            bound_ok = traj_batch.abs().amax(dim=(1, 2)) <= max_abs_bound
+            if partner_spec is not None:
+                rsp_lim = min(partner_spec.max_abs, max_abs_bound)
+                drv_lim = min(spec.max_abs, max_abs_bound)
+                rsp_d = partner_spec.phys_dims
+                bound_ok = (
+                    (traj_batch[:, :rsp_d, :].abs().amax(dim=(1, 2)) <= rsp_lim)
+                    & (traj_batch[:, rsp_d:, :].abs().amax(dim=(1, 2)) <= drv_lim)
+                )
+            else:
+                lim = min(spec.max_abs, max_abs_bound)
+                bound_ok = traj_batch.abs().amax(dim=(1, 2)) <= lim
             safe_batch = torch.where(torch.isfinite(traj_batch), traj_batch, 0.0)
-            std_ok = (safe_batch.std(dim=-1).amin(dim=-1) > 1e-7) if total_len > 1 else torch.ones(
-                (int(traj_batch.shape[0]),), dtype=torch.bool, device=device
+            std_ok = (
+                (safe_batch.std(dim=-1).amin(dim=-1) > 1e-7)
+                if total_len > 1
+                else torch.ones((int(traj_batch.shape[0]),), dtype=torch.bool, device=device)
             )
             valid_mask = (finite_ok & bound_ok & std_ok).to(device="cpu").tolist()
             cpu_batch = traj_batch.to(device="cpu", dtype=torch.float32)
@@ -1242,7 +1285,7 @@ def _simulate_group_with_retries(
             f"after {max_retries + 1} attempts."
         )
     num_skew_rows = int((partner_ids >= 0).sum().item())
-    return out_rows, partner_ids, num_skew_rows, num_diverged
+    return out_rows, partner_ids, channel_fam_ids, num_skew_rows, num_diverged
 
 
 def _build_legacy_default_ode_bank(
@@ -1402,6 +1445,10 @@ def build_chaotic_ode_bank(
         raise ValueError(
             f"Unsupported ODE families {unknown} for catalog={catalog!r}; allowed={allowed_pool}."
         )
+    if (catalog == "extended" or skew_prob > 0.0) and len(set(fam_tuple)) != len(fam_tuple):
+        raise ValueError(
+            f"Duplicate ODE family names are not allowed for catalog={catalog!r}: {fam_tuple}."
+        )
 
     # Unconditional forbidden_families check matching both exact names and equivalence classes.
     forbidden_set = set(forbidden_families)
@@ -1490,6 +1537,7 @@ def build_chaotic_ode_bank(
     all_traj: list[torch.Tensor] = []
     all_fam_ids: list[torch.Tensor] = []
     all_partner_ids: list[torch.Tensor] = []
+    all_ch_fam_ids: list[torch.Tensor] = []
     total_skew_rows = 0
     total_diverged = 0
 
@@ -1497,7 +1545,7 @@ def build_chaotic_ode_bank(
         need = base_count + (1 if fam_idx < rem else 0)
         if need == 0:
             continue
-        fam_tensor, fam_partners, fam_skew, fam_div = _simulate_group_with_retries(
+        fam_tensor, fam_partners, fam_ch_ids, fam_skew, fam_div = _simulate_group_with_retries(
             fam_name,
             need=need,
             channels=channels,
@@ -1513,12 +1561,14 @@ def build_chaotic_ode_bank(
         all_traj.append(fam_tensor)
         all_fam_ids.append(torch.full((need,), fam_idx, dtype=torch.int64))
         all_partner_ids.append(fam_partners)
+        all_ch_fam_ids.append(fam_ch_ids)
         total_skew_rows += fam_skew
         total_diverged += fam_div
 
     data = torch.cat(all_traj, dim=0).contiguous()  # [N, C, total_len]
     eq_ids = torch.cat(all_fam_ids, dim=0).contiguous()  # [N]
     skew_partner_ids = torch.cat(all_partner_ids, dim=0).contiguous()  # [N]
+    channel_fam_ids = torch.cat(all_ch_fam_ids, dim=0).contiguous()  # [N, C]
     parent_ids = torch.arange(num_trajectories, dtype=torch.int64)  # [N]
 
     extra: dict[str, Any] = {
@@ -1548,7 +1598,10 @@ def build_chaotic_ode_bank(
         equation_families=fam_tuple,
         equation_family_ids=eq_ids,
         parent_trajectory_ids=parent_ids,
-        extra_companion_tensors={"skew_partner_family_ids": skew_partner_ids},
+        extra_companion_tensors={
+            "skew_partner_family_ids": skew_partner_ids,
+            "channel_family_ids": channel_fam_ids,
+        },
         benchmark_tag=None,
         saw_text=False,
         has_oracle=False,
