@@ -685,3 +685,20 @@ def test_event_views_invalidate_dense_contract_and_mask_events_in_model_input() 
         Observation(x=int_binary, y={}, meta={"process": {"process": "D"}}, contract=int_contract)
     )
     assert torch.equal(int_out.x, int_binary)
+
+    # Codex H2 regression: dropped-contract firewall survives nested ViewChain and standalone views,
+    # and NormalizeView/ColoredNoiseView reject EventStreamView inputs cleanly.
+    from aiono import ColoredNoiseView
+
+    nested_dropped = ViewChain(ViewChain(EventStreamView()))(contracted_state)
+    with pytest.raises(ValueError, match="dropped ChannelContract"):
+        ModelInput.from_observation(nested_dropped)
+    with pytest.raises(TypeError, match="EventStreamView"):
+        ColoredNoiseView(alpha=1.0, noise_std=0.0)(EventStreamView()(contracted_state))
+    with pytest.raises(TypeError, match="EventStreamView"):
+        NormalizeView()(EventStreamView()(contracted_state))
+    clipped_dropped = ClippingView(min_value=-10.0, max_value=10.0)(
+        EventStreamView()(contracted_state)
+    )
+    with pytest.raises(ValueError, match="dropped ChannelContract"):
+        ModelInput.from_observation(clipped_dropped)

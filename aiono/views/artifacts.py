@@ -503,7 +503,14 @@ class DiscretizationView(View):
     ) -> torch.Tensor:
         device = signal.device
         with torch.amp.autocast(device_type=_autocast_device_type(device), enabled=False):
-            work_x = signal if signal.is_floating_point() else signal.to(torch.float32)
+            work_x = (
+                signal.to(dtype=torch.float32)
+                if (
+                    not signal.is_floating_point()
+                    or signal.dtype in (torch.float16, torch.bfloat16)
+                )
+                else signal
+            )
             low, high = self.value_range
             span = high - low
 
@@ -511,6 +518,7 @@ class DiscretizationView(View):
                 clamped = work_x.clamp(low, high)
                 step = span / float(num_levels - 1)
                 quant = torch.round((clamped - low) / step) * step + low
+                quant = torch.where(torch.isfinite(work_x), quant, work_x)
             elif self.mode == "power_law":
                 half = 0.5 * span
                 center = 0.5 * (low + high)
@@ -521,6 +529,7 @@ class DiscretizationView(View):
                 comp_q = torch.round((comp + 1.0) / step) * step - 1.0
                 inv = torch.sign(comp_q) * (torch.expm1(comp_q.abs() * log_denom) / self.mu_law)
                 quant = inv * half + center
+                quant = torch.where(torch.isfinite(work_x), quant, work_x)
             elif self.mode == "fixed_quantile":
                 probs = (
                     torch.arange(num_levels, device=device, dtype=torch.float32) + 0.5
@@ -529,7 +538,7 @@ class DiscretizationView(View):
                 edges = 0.5 * (centers[:-1] + centers[1:])  # [Q - 1]
                 bins = torch.bucketize(work_x.contiguous(), edges)  # [B, C, L]
                 mapped = centers[bins]
-                quant = torch.where(torch.isnan(work_x), work_x, mapped)
+                quant = torch.where(torch.isfinite(work_x), mapped, work_x)
             else:
                 # mode in ("causal_minmax", "causal_quantile"): requires ChannelContract.
                 if contract is None:
@@ -989,6 +998,11 @@ class VariatePermutationView(View):
                 raise ValueError(
                     "y['covariate_roles'] must be a 2-D Tensor [B, C_cov], "
                     f"got {type(cov_roles).__name__} with shape {getattr(cov_roles, 'shape', None)}."
+                )
+            if cov_roles.shape[0] != batch_size:
+                raise ValueError(
+                    f"y['covariate_roles'] batch size {cov_roles.shape[0]} "
+                    f"does not match signal batch size {batch_size}."
                 )
             num_cov = int(cov_roles.shape[1])
             roles_meta = process_meta.get("covariate_roles")

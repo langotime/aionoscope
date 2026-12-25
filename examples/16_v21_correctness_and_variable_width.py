@@ -13,7 +13,6 @@ from aiono import (
     JumpDiffusionNode,
     ModelInput,
     NormalizeView,
-    Observation,
     ProcessState,
     SpectralGPNode,
     ViewChain,

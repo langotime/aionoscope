@@ -950,3 +950,104 @@ def test_calendar_proxy_nonexact_and_pairwise_gate_single_driver() -> None:
         CovariateEffectsNode(history_len=32, modes=("pairwise_gate",))(
             st_pg, rng=torch.Generator().manual_seed(33)
         )
+
+    # Codex M1 + Claude L4 + Neon M3: decoy paired with modified intermediate stays non-exact under custom keep_exact_families.
+    st_dec = ProcessState(
+        batch_size=16,
+        device=torch.device("cpu"),
+        data={"latent": torch.randn(16, 1, 96)},
+        y={},
+        meta={},
+    )
+    LinkedDriversNode(
+        seq_len=64,
+        history_len=32,
+        roles=("genuine_driver", "indirect_cause", "independent_decoy"),
+        families=("calendar",),
+        channel_families=("calendar", "calendar", "calendar"),
+        known_future_override=(True, True, True),
+        origin_frac_range=(0.5, 0.5),
+    )(st_dec, rng=torch.Generator().manual_seed(41))
+    CovariateEffectsNode(history_len=32)(st_dec, rng=torch.Generator().manual_seed(42))
+    HistoryCropNode(history_len=32)(st_dec, rng=torch.Generator().manual_seed(43))
+    before_dec = st_dec.data["latent"].clone()
+    CovariateForecastNode(
+        keep_exact_families=("calendar",),
+        sigma_base_range=(0.5, 0.5),
+        gain_range=(1.0, 1.0),
+        offset_range=(0.0, 0.0),
+    )(st_dec, rng=torch.Generator().manual_seed(44))
+    after_dec = st_dec.data["latent"]
+    # Both intermediate genuine_driver (1) and paired modified decoy (3) get noise; raw indirect_cause (2) stays exact!
+    assert float((after_dec[:, 1, 32:] - before_dec[:, 1, 32:]).abs().max().item()) > 0.1
+    assert float((after_dec[:, 3, 32:] - before_dec[:, 3, 32:]).abs().max().item()) > 0.1
+    torch.testing.assert_close(after_dec[:, 2, 32:], before_dec[:, 2, 32:], rtol=0.0, atol=0.0)
+
+    # Codex M3: alternating active genuine drivers [True, False, True, False] still execute pairwise_gate cleanly.
+    batch_size = 8
+    origin = torch.full((batch_size,), 64, dtype=torch.int64)
+    tgt_base = torch.zeros((batch_size, 1, 96))
+    cov_sig = torch.ones((batch_size, 4, 96))
+    cov_c = ChannelContract(
+        channel_mask=torch.tensor([[True, False, True, False]] * batch_size, dtype=torch.bool),
+        target_mask=torch.zeros((batch_size, 4), dtype=torch.bool),
+        known_future_mask=torch.zeros((batch_size, 4), dtype=torch.bool),
+        is_binary=torch.zeros((batch_size, 4), dtype=torch.bool),
+        obs_mask=torch.ones((batch_size, 4, 96), dtype=torch.bool),
+        origin=origin,
+        future_cutoff=origin[:, None].expand(batch_size, 4),
+    )
+    st_alt = ProcessState(
+        batch_size=batch_size,
+        device=torch.device("cpu"),
+        data={
+            "latent": tgt_base.clone(),
+            "channel_contract": ChannelContract.default_univariate(batch_size, 1, 96, "cpu").replace(
+                origin=origin, future_cutoff=origin[:, None]
+            ),
+            "covariates": cov_sig,
+            "covariate_contract": cov_c,
+        },
+        y={},
+        meta={},
+    )
+    CovariateEffectsNode(
+        history_len=32, modes=("pairwise_gate",), edge_prob=1.0, enable_lead=False
+    )(st_alt, rng=torch.Generator().manual_seed(51))
+    assert float((st_alt.data["latent"][:, 0, :] - tgt_base[:, 0, :]).abs().max().item()) > 0.0
+    assert bool(st_alt.meta["covariate_effects"]["effective_edge_mask"][:, 0, [0, 2]].all().item())
+    assert not bool(st_alt.meta["covariate_effects"]["effective_edge_mask"][:, 0, [1, 3]].any().item())
+
+    # Codex M2 + Claude M3 + Codex L3: standalone NormalizeView preserves perm metadata; lost perm or invalid inv_perm fails fast.
+    from aiono import NormalizeView, build_v21_covariate_pipeline
+
+    v21 = build_v21_covariate_pipeline(
+        seq_len=64, history_len=32, num_targets=4, active_channels_range=(2, 4),
+        permute_channels=True, origin_frac_range=(0.5, 0.5),
+    )
+    clean_p = v21(batch_size=32, device=torch.device("cpu"), batch_seed=99)["clean"]
+    norm_p = NormalizeView()(clean_p)
+    shuf_p = shuffle_covariates_matched(
+        norm_p, rng=torch.Generator().manual_seed(3), mode="covariates_only_stratified"
+    )
+    assert shuf_p.meta["control"]["unpermuted_for_shuffle"] is True
+
+    corrupted_meta = {**clean_p.meta, "views": []}
+    with pytest.raises(ValueError, match="permutation metadata"):
+        shuffle_covariates_matched(
+            clean_p.with_updates(meta=corrupted_meta),
+            rng=torch.Generator().manual_seed(3),
+            mode="per_channel_independent",
+        )
+    bad_inv = clean_p.view_meta("VariatePermutationView")["inv_perm"].clone()
+    bad_inv[0, 0] = -1
+    bad_meta = {
+        **clean_p.meta,
+        "views": [{**clean_p.view_meta("VariatePermutationView"), "inv_perm": bad_inv}],
+    }
+    with pytest.raises(ValueError, match="valid permutations"):
+        shuffle_covariates_matched(
+            clean_p.with_updates(meta=bad_meta),
+            rng=torch.Generator().manual_seed(3),
+            mode="per_channel_independent",
+        )

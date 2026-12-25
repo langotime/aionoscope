@@ -846,7 +846,8 @@ class AdditiveETSNode(ProcessNode):
             ]  # [B, C, H + L]
             recorded_period: int | torch.Tensor = period
         else:
-            # Exact O(B * C * T) strided doubling scan for per-(b, c) seasonal periods m.
+            # Exact strided doubling scan for per-(b, c) seasonal periods m:
+            # O(B * C * T * log(T / m_min)) work, O(B * C * T) memory, O(log(T / m_min)) depth.
             p_lo, p_hi = self.seasonal_period_range
             m = torch.randint(
                 p_lo, p_hi + 1, shape_bc, generator=rng, device=device, dtype=torch.int64
@@ -1462,8 +1463,10 @@ class NonSinusoidalWaveNode(ProcessNode):
         p_f64 = period.to(dtype=torch.float64)  # [B, C, 1]
         ph0_f64 = phase0.to(dtype=torch.float64)  # [B, C, 1]
         frac_f64 = torch.remainder(t_f64 / p_f64 + ph0_f64, 1.0)  # [B, C, H + L]
+        # Use float32 predecessor of 1.0 (math.nextafter(1.0, 0.0) rounds back to 1.0 in fp32).
+        fp32_below_one = 1.0 - 2.0**-24
         frac = frac_f64.to(dtype=torch.float32).clamp(
-            min=0.0, max=math.nextafter(1.0, 0.0)
+            min=0.0, max=fp32_below_one
         )  # [B, C, H + L]
         signal = torch.zeros_like(frac)
 

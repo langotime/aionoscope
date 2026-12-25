@@ -1588,6 +1588,7 @@ class PackedMixtureNode(ProcessOp):
                 "functional_coupling",
                 "linear_coupling",
                 "regime_coupling",
+                "packed_mixtures",
                 "tier1_params",
                 "covariate_drivers",
                 "covariate_roles",

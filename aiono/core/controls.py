@@ -47,13 +47,14 @@ def _derangement_perm_cpu(
 
 
 def _extract_variate_permutation(
-    meta: dict[str, object],
+    obs: Observation,
     *,
     batch_size: int,
     channels: int,
     device: torch.device,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """Return ``(perm, inv_perm)`` if ``meta`` came through one ``VariatePermutationView``."""
+    """Return ``(perm, inv_perm)`` if ``obs.meta`` came through one ``VariatePermutationView``."""
+    meta = obs.meta
     entries: list[dict[str, object]] = []
     views = meta.get("views")
     if isinstance(views, list):
@@ -65,6 +66,18 @@ def _extract_variate_permutation(
     elif meta.get("view") == "VariatePermutationView":
         entries = [meta]
     if not entries:
+        proc_meta = meta.get("process")
+        proc_canon = (
+            isinstance(proc_meta, dict)
+            and proc_meta.get("channel_coordinates") == "canonical"
+        )
+        if "channel_roles" in obs.y or proc_canon:
+            raise ValueError(
+                "Observation appears to have been permuted by VariatePermutationView "
+                "(y['channel_roles'] or canonical process tag present), but permutation "
+                "metadata ('perm'/'inv_perm') was lost by an intermediate view. "
+                "Wrap views in ViewChain so permutation metadata is preserved."
+            )
         return None
     if len(entries) > 1 or any(entry.get("stacked_permutation") is True for entry in entries):
         raise ValueError(
@@ -93,6 +106,13 @@ def _extract_variate_permutation(
     expected = torch.arange(channels, device=device, dtype=torch.int64)[None, :].expand(
         batch_size, channels
     )
+    sorted_p, _ = torch.sort(perm, dim=1)
+    sorted_inv, _ = torch.sort(inv_perm, dim=1)
+    if bool(torch.any((sorted_p != expected) | (sorted_inv != expected)).item()):
+        raise ValueError(
+            "VariatePermutationView 'perm' and 'inv_perm' must each be valid permutations "
+            f"of 0..{channels - 1}."
+        )
     if bool(torch.any(torch.gather(perm, dim=1, index=inv_perm) != expected).item()):
         raise ValueError(
             "VariatePermutationView 'perm' and 'inv_perm' are not mutual inverses."
@@ -154,7 +174,7 @@ def shuffle_covariates_matched(
         )
 
     perm_pair = _extract_variate_permutation(
-        obs.meta, batch_size=batch_size, channels=channels, device=device
+        obs, batch_size=batch_size, channels=channels, device=device
     )
     if perm_pair is not None:
         view_perm, view_inv_perm = perm_pair

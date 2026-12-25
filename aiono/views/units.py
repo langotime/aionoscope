@@ -9,7 +9,13 @@ from ..core.rng import rng_make_generator
 from ..core.types import LatentState, Observation
 from ..core.utils import utils_extract_process_meta
 from .base import View
-from ._signal import views_extract_contract, views_extract_signal, views_invalidate_binary
+from ._signal import (
+    views_extract_contract,
+    views_extract_signal,
+    views_has_event_stream,
+    views_invalidate_binary,
+    views_propagate_firewall_meta,
+)
 
 
 class UnitsAbsoluteView(View):
@@ -277,6 +283,7 @@ class ClippingView(View):
             "spec": spec,
             "process": process_meta,
         }
+        views_propagate_firewall_meta(input_state, meta)
         return input_state.with_updates(x=observed_signal, meta=meta, contract=output_contract)
 
 
@@ -343,6 +350,10 @@ class NormalizeView(View):
         """
         if isinstance(input_state, LatentState):
             raise TypeError("NormalizeView expects an Observation, got LatentState.")
+        if views_has_event_stream(input_state.meta):
+            raise TypeError(
+                "NormalizeView expects a dense signal Observation [B, C, L], not EventStreamView output."
+            )
 
         process_meta = utils_extract_process_meta(input_state.meta)
         contract = input_state.contract
@@ -438,4 +449,5 @@ class NormalizeView(View):
                     "scope": self.scope,
                 }
 
+        views_propagate_firewall_meta(input_state, meta)
         return input_state.with_updates(x=observed_signal, meta=meta, contract=contract)

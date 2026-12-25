@@ -10,7 +10,13 @@ from ..core.types import LatentState, Observation
 from ..processes._tier1_common import next_7_smooth, parseval_unit_variance_irfft
 from .base import View
 from ._enabled import views_resolve_enabled_mask
-from ._signal import views_extract_contract, views_extract_signal, views_invalidate_binary as _invalidate_binary
+from ._signal import (
+    views_extract_contract,
+    views_extract_signal,
+    views_has_event_stream,
+    views_invalidate_binary as _invalidate_binary,
+    views_propagate_firewall_meta,
+)
 
 
 def _enabled_any(mask: torch.Tensor) -> bool:
@@ -115,6 +121,7 @@ class GaussianNoiseView(View):
             "spec": spec,
             "process": process_meta,
         }
+        views_propagate_firewall_meta(input_state, meta)
         return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
@@ -197,6 +204,7 @@ class UniformNoiseView(View):
             "spec": spec,
             "process": process_meta,
         }
+        views_propagate_firewall_meta(input_state, meta)
         return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
@@ -277,6 +285,7 @@ class LaplaceNoiseView(View):
             "spec": spec,
             "process": process_meta,
         }
+        views_propagate_firewall_meta(input_state, meta)
         return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
@@ -380,6 +389,7 @@ class RandomWalkNoiseView(View):
             "spec": spec,
             "process": process_meta,
         }
+        views_propagate_firewall_meta(input_state, meta)
         return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
@@ -417,6 +427,10 @@ class ColoredNoiseView(View):
         rng: torch.Generator | None = None,
     ) -> Observation:
         signal, labels, process_meta = views_extract_signal(input_state, name="ColoredNoiseView")
+        if isinstance(input_state, Observation) and views_has_event_stream(input_state.meta):
+            raise TypeError(
+                "ColoredNoiseView expects a dense signal Observation [B, C, L], not EventStreamView output."
+            )
         contract = views_extract_contract(input_state, signal, name="ColoredNoiseView")
 
         batch_size, channels, seq_len = signal.shape
@@ -532,6 +546,7 @@ class ColoredNoiseView(View):
             "spec": spec,
             "process": process_meta,
         }
+        views_propagate_firewall_meta(input_state, meta)
         return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
@@ -726,4 +741,5 @@ class BaselineWanderView(View):
             "spec": spec,
             "process": process_meta,
         }
+        views_propagate_firewall_meta(input_state, meta)
         return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)

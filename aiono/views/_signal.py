@@ -78,3 +78,40 @@ def views_invalidate_binary(
     else:
         channel_applied = applied_mask  # [B, C]
     return contract.replace(is_binary=contract.is_binary & ~channel_applied)
+
+
+def _iter_view_entries(meta: dict[str, Any]) -> list[dict[str, Any]]:
+    views = meta.get("views")
+    if isinstance(views, list):
+        return [entry for entry in views if isinstance(entry, dict)]
+    if meta.get("view") is not None:
+        return [meta]
+    return []
+
+
+def views_has_event_stream(meta: dict[str, Any]) -> bool:
+    """Return True if ``meta`` originates from ``EventStreamView``."""
+    return any(entry.get("view") == "EventStreamView" for entry in _iter_view_entries(meta))
+
+
+def views_propagate_firewall_meta(
+    input_state: LatentState | Observation,
+    meta: dict[str, Any],
+) -> dict[str, Any]:
+    """Preserve dropped-contract and ``VariatePermutationView`` metadata across standalone views."""
+    if not isinstance(input_state, Observation) or not isinstance(input_state.meta, dict):
+        return meta
+    in_meta = input_state.meta
+    entries = _iter_view_entries(in_meta)
+    dropped = in_meta.get("contract_dropped") is True or any(
+        entry.get("contract_dropped") is True for entry in entries
+    )
+    if dropped:
+        meta["contract_dropped"] = True
+
+    perm_entries = [entry for entry in entries if entry.get("view") == "VariatePermutationView"]
+    if perm_entries:
+        prior_views = list(meta.get("views", [])) if isinstance(meta.get("views"), list) else []
+        if not any(isinstance(e, dict) and e.get("view") == "VariatePermutationView" for e in prior_views):
+            meta["views"] = [*perm_entries, *prior_views]
+    return meta

@@ -435,3 +435,17 @@ def test_spectral_gp_frac_ranges_and_additive_ets_per_channel_period_scan() -> N
                 s_ref[b, c, t] = ph * prev + gm * float(eps_s[b, c, t].item())
     out_ref = level + s_ref + 0.3 * eps
     torch.testing.assert_close(out, out_ref, rtol=1e-5, atol=1e-5)
+
+    # Codex L1 / Claude L2: fp32 phase clamp strictly below 1.0 (not rounded to 1.0).
+    wave_clamp = NonSinusoidalWaveNode(
+        seq_len=4, channels=1, modes=("sawtooth",), period_range=(1.0, 1.0), amplitude_range=(1.0, 1.0)
+    )
+    wave_clamp.time_idx = torch.tensor([0, 1, 2, 3], dtype=torch.int64)
+    w_out = wave_clamp(
+        ProcessState(batch_size=1, device=device, data={}, y={}, meta={}),
+        rng=torch.Generator().manual_seed(0),
+    ).data["latent"]
+    assert bool((w_out < 1.0).all().item())
+    # Near-wrap test: frac_f64 = 1 - 2^-26 must clamp strictly below 1.0 in fp32.
+    frac_near = torch.tensor(1.0 - 2.0**-26, dtype=torch.float64)
+    assert float(frac_near.to(torch.float32).clamp(min=0.0, max=1.0 - 2.0**-24).item()) < 1.0

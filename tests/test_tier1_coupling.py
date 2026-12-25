@@ -648,3 +648,82 @@ def test_cointegration_root_and_preserve_residuals_stationarity() -> None:
         origins=[64, 256],
         seed=29,
     )
+
+    # Codex M5: CointegrationRootNode stationary OU init has no t=0 transient even at history_len=0.
+    cr_stat = CointegrationRootNode(seq_len=64, history_len=0, channels=2, rank=1, spread_ratio_range=(0.5, 0.5), spread_phi_range=(0.94, 0.94))(
+        ProcessState(batch_size=2048, device=device, data={}, y={}, meta={}),
+        rng=torch.Generator().manual_seed(7),
+    )
+    x_s = cr_stat.data["latent"]
+    l_s = cr_stat.meta["cointegration_root"]["loadings"]
+    orth_s = x_s - torch.einsum("bcr,brt->bct", l_s, torch.einsum("bcr,bct->brt", l_s, x_s))
+    var_t0 = float(orth_s[:, :, 0].var().item())
+    var_tend = float(orth_s[:, :, -1].var().item())
+    assert 0.5 * var_tend <= var_t0 <= 1.8 * var_tend
+
+    # Claude H1 / M1 + Neon M2: flat-prefix steep sigmoid & high-mean saturation stay bounded.
+    t_grid = torch.linspace(0.0, 1.0, 384)[None, None, :]
+    sig_flat_jump = 0.58 * torch.sigmoid(50.0 * (t_grid - 0.45)).expand(8, 2, 384).contiguous()
+    fc_out = FunctionalCouplingNode(
+        modes=("abs", "softplus", "piecewise_linear", "tanh"),
+        history_len=128,
+        tail_shock_prob=0.0,
+    )(
+        ProcessState(batch_size=8, device=device, data={"latent": sig_flat_jump}, y={}, meta={}),
+        rng=torch.Generator().manual_seed(3),
+    ).data["latent"]
+    assert float(fc_out.abs().max().item()) < 20.0
+
+    cp_out = CointegrationCouplingNode(rank=1, preserve_residuals=True, history_len=128)(
+        ProcessState(batch_size=8, device=device, data={"latent": sig_flat_jump}, y={}, meta={}),
+        rng=torch.Generator().manual_seed(4),
+    ).data["latent"]
+    assert float(cp_out.abs().max().item()) < 20.0
+
+    # Codex M4: prefix scaling never consumes contract-unavailable prefix timestamps [4:8].
+    x_unavail_a = torch.randn((1, 2, 12), generator=torch.Generator().manual_seed(5))
+    x_unavail_b = x_unavail_a.clone()
+    x_unavail_b[:, :, 4:8] += 100.0
+    c_early = ChannelContract.default_univariate(1, 2, 12, device).replace(
+        origin=torch.tensor([10], dtype=torch.int64),
+        future_cutoff=torch.full((1, 2), 4, dtype=torch.int64),
+    )
+    from aiono import Observation
+
+    for op in (
+        FunctionalCouplingNode(history_len=8, tail_shock_prob=0.0),
+        CointegrationCouplingNode(rank=1, preserve_residuals=True, history_len=8),
+        CausalLaggedSCMNode(history_len=8, num_hops=1, min_lag=1, max_lag=2),
+    ):
+        oa = op(
+            ProcessState(batch_size=1, device=device, data={"latent": x_unavail_a, "channel_contract": c_early}, y={}, meta={}),
+            rng=torch.Generator().manual_seed(11),
+        )
+        ob = op(
+            ProcessState(batch_size=1, device=device, data={"latent": x_unavail_b, "channel_contract": c_early}, y={}, meta={}),
+            rng=torch.Generator().manual_seed(11),
+        )
+        mia = ModelInput.from_observation(
+            Observation(x=oa.data["latent"], y={}, meta={}, contract=oa.data["channel_contract"])
+        )
+        mib = ModelInput.from_observation(
+            Observation(x=ob.data["latent"], y={}, meta={}, contract=ob.data["channel_contract"])
+        )
+        torch.testing.assert_close(mia.x, mib.x, rtol=0.0, atol=0.0)
+
+    # Codex M6: RegimeCouplingNode with self_weight > 0 propagates lagged missingness separately from self obs.
+    r_obs = torch.ones((1, 2, 12), dtype=torch.bool)
+    r_obs[0, 1, 5] = False
+    r_c = ChannelContract.default_univariate(1, 2, 12, device).replace(obs_mask=r_obs)
+    r_out = RegimeCouplingNode(lag=2, self_weight=0.3)(
+        ProcessState(
+            batch_size=1,
+            device=device,
+            data={"latent": torch.randn(1, 2, 12), "channel_contract": r_c},
+            y={},
+            meta={},
+        ),
+        rng=torch.Generator().manual_seed(7),
+    )
+    assert bool(r_out.data["channel_contract"].obs_mask[0, 0, 5].item())
+    assert not bool(r_out.data["channel_contract"].obs_mask[0, 0, 7].item())

@@ -240,6 +240,34 @@ def test_colored_noise_view_oversampled_parseval_no_boundary_wrap() -> None:
     assert torch.isfinite(out_len1.x).all()
 
 
+def test_discretization_nonfinite_and_bf16_causal_quantile() -> None:
+    device = torch.device("cpu")
+    # Codex L2: observed +inf stays non-finite (unavailable in ModelInput) across all modes.
+    sig = torch.tensor([[[0.1, float("inf"), -0.2, 0.5]]], dtype=torch.float32)
+    contract = ChannelContract.default_univariate(1, 1, 4, device)
+    for mode in ("uniform", "power_law", "fixed_quantile", "causal_minmax", "causal_quantile"):
+        out = DiscretizationView(mode=mode, num_levels=4)(
+            Observation(x=sig, y={}, meta={"process": {"process": "D"}}, contract=contract),
+            rng=torch.Generator().manual_seed(0),
+        )
+        assert not torch.isfinite(out.x[0, 0, 1])
+        mi = ModelInput.from_observation(out)
+        assert mi.available_mask is not None and not bool(mi.available_mask[0, 0, 1].item())
+
+    # Claude L3: bfloat16 input works cleanly with causal_quantile (no searchsorted dtype mismatch).
+    sig_bf16 = torch.randn((2, 2, 24), generator=torch.Generator().manual_seed(3)).to(torch.bfloat16)
+    out_bf16 = DiscretizationView(mode="causal_quantile", num_levels=4)(
+        Observation(
+            x=sig_bf16,
+            y={},
+            meta={"process": {"process": "D"}},
+            contract=ChannelContract.default_univariate(2, 2, 24, device),
+        ),
+        rng=torch.Generator().manual_seed(0),
+    )
+    assert torch.isfinite(out_bf16.x).all()
+
+
 def test_discretization_preserves_binary_values_and_fixed_quantile_nan() -> None:
     device = torch.device("cpu")
     sig = torch.tensor([[[0.2, 1.5, -0.7, 2.0], [0.0, 1.0, 0.0, 1.0]]], dtype=torch.float32)
