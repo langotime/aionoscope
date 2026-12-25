@@ -106,8 +106,10 @@ theorem applyInterventions_prefix {B C L : ℕ}
     have hnot : ¬ s.tStart ≤ t.val := by have := hafter s (by simp); omega
     simp [applyChannelIntervention, hnot]
 
-/-- Distractor invariance: for any target structural equation `targetEq` reading only
-non-decoy channels, any sequence of `do(independent_decoy)` interventions yields `Δ_target = 0`. -/
+/-- Conditional distractor invariance (frame lemma): for any target structural equation `targetEq`
+satisfying `hdeps` (ignoring decoy channels), any sequence of `do(independent_decoy)` interventions
+yields `Δ_target = 0`. See `distractor_invariance_genuine_sum` below for a concrete instantiation
+that discharges `hdeps` directly. -/
 theorem distractor_invariance {B C L : ℕ}
     (isDecoy : Fin C → Bool)
     (targetEq : (Fin B → Fin C → Fin L → ℝ) → Fin B → Fin L → ℝ)
@@ -127,6 +129,47 @@ theorem distractor_invariance {B C L : ℕ}
     have hd := hdecoy s hs c heqc
     simp_all
   simp [heq]
+
+/-- Concrete instantiation discharging `hdeps`: a target equation combining background `yBg`,
+additive effects summed strictly over non-decoy (`genuine_driver`) channels, and multiplicative
+effects multiplied strictly over non-decoy channels is unconditionally invariant under any
+sequence of `do(independent_decoy)` interventions. -/
+theorem distractor_invariance_genuine_sum {B C L : ℕ}
+    (isDecoy : Fin C → Bool)
+    (yBg : Fin B → Fin L → ℝ)
+    (addEff mulEff : Fin C → ℝ → ℝ)
+    (x : Fin B → Fin C → Fin L → ℝ)
+    (channelMask : Fin B → Fin C → Bool)
+    (batchPerm : Equiv.Perm (Fin B))
+    (specs : List (InterventionSpec B L))
+    (hdecoy : ∀ s ∈ specs, ∀ c : Fin C, c.val = s.targetChannel → isDecoy c = true) :
+    let targetEq (z : Fin B → Fin C → Fin L → ℝ) (b : Fin B) (t : Fin L) : ℝ :=
+      (yBg b t + ∑ c : Fin C, if isDecoy c then 0 else addEff c (z b c t)) *
+        (∏ c : Fin C, if isDecoy c then 1 else mulEff c (z b c t))
+    targetEq (applyInterventions x channelMask batchPerm specs) - targetEq x = 0 := by
+  let teq (z : Fin B → Fin C → Fin L → ℝ) (b : Fin B) (t : Fin L) : ℝ :=
+    (yBg b t + ∑ c : Fin C, if isDecoy c then 0 else addEff c (z b c t)) *
+      (∏ c : Fin C, if isDecoy c then 1 else mulEff c (z b c t))
+  change teq (applyInterventions x channelMask batchPerm specs) - teq x = 0
+  refine distractor_invariance isDecoy teq ?_ x channelMask batchPerm specs hdecoy
+  intro x₁ x₂ hag
+  funext b t
+  have hadd :
+      (∑ c : Fin C, if isDecoy c then 0 else addEff c (x₁ b c t)) =
+        (∑ c : Fin C, if isDecoy c then 0 else addEff c (x₂ b c t)) := by
+    refine Finset.sum_congr rfl fun c _ => ?_
+    cases hd : isDecoy c
+    · simp [hag b c t hd]
+    · simp
+  have hmul :
+      (∏ c : Fin C, if isDecoy c then 1 else mulEff c (x₁ b c t)) =
+        (∏ c : Fin C, if isDecoy c then 1 else mulEff c (x₂ b c t)) := by
+    refine Finset.prod_congr rfl fun c _ => ?_
+    cases hd : isDecoy c
+    · simp [hag b c t hd]
+    · simp
+  dsimp only [teq]
+  rw [hadd, hmul]
 
 /-! ### 2. Sparse vs. dense event effect parity (`LongRangePrecedentNode`) -/
 
@@ -640,163 +683,277 @@ theorem causalEnvelopeScan_prefix_parity {u₁ u₂ : ℕ → ℝ} (ρ envPrev :
     simp only [envelopeRun]
     rw [ih (by omega), hag k (by omega)]
 
-/-- `LongRangePrecedentNode` factual prefix parity: intervening on `[t₀, ∞)` leaves
-`y_chunk` strictly identical for all `t < t₀`. -/
-theorem longRange_prefix_parity {u₁ u₂ : ℕ → ℝ}
-    (yBg : ℕ → ℝ) (ρ signedAmp reboundFrac dipSignedAlpha : ℝ) (effTail : ℕ)
-    {n t₀ t : ℕ} (ht : t < n) (hpre : t < t₀)
-    (hag : ∀ s, s < t₀ → u₁ s = u₂ s) :
-    let e₁ := causalEnvelopeScan u₁ ρ 0 0 effTail n t
-    let e₂ := causalEnvelopeScan u₂ ρ 0 0 effTail n t
-    let add₁ := signedAmp * e₁
-    let add₂ := signedAmp * e₂
-    let mul₁ := 1 + clip (-0.7) 1.5 (dipSignedAlpha * u₁ t)
-    let mul₂ := 1 + clip (-0.7) 1.5 (dipSignedAlpha * u₂ t)
-    (yBg t + add₁) * mul₁ = (yBg t + add₂) * mul₂ ∧
-      signedAmp * (u₁ t - reboundFrac * (e₁ - u₁ t)) =
-        signedAmp * (u₂ t - reboundFrac * (e₂ - u₂ t)) := by
-  have he := causalEnvelopeScan_prefix_parity ρ 0 0 effTail ht hpre hag
-  have hu := hag t hpre
-  simp [he, hu]
+/-- Exact mode enum mirroring `SUPPORTED_LONG_RANGE_EFFECT_MODES`. -/
+inductive LongRangeEffectMode where
+  | stepShift
+  | expDecay
+  | reboundPulse
+  | multiplicativeDip
+  deriving DecidableEq, Repr
 
-/-- `CausalKernelCouplingNode` prefix parity across all 3 modes:
-1. sparse causal integer taps (`lag ≥ 1`),
-2. infinite-support exponential `adstock` via `blelloch_affine_scan` (delay `d ≥ 1`),
-3. exogenous causal FIR (`unfold` + `einsum`, tap `j ∈ [0, K)`). -/
-theorem causalKernelCoupling_prefix_parity {x₁ x₂ : ℕ → ℝ}
-    (selfW parentBeta lam adGain : ℝ) (lag d K : ℕ) (w fir zImp : ℕ → ℝ)
-    {T t₀ t : ℕ} (_ht : t < T) (hpre : t < t₀)
-    (hag : ∀ s, s < t₀ → x₁ s = x₂ s) :
-    let delayed (x : ℕ → ℝ) (s : ℕ) : ℝ := if d ≤ s then x (s - d) else 0
-    let tapOut (x : ℕ → ℝ) : ℝ :=
-      selfW * x t + parentBeta * (if lag ≤ t then w 0 * x (t - lag) else 0)
-    let adOut (x : ℕ → ℝ) : ℝ :=
+/-- `LongRangePrecedentNode` factual prefix parity across `G` genuine drivers with arbitrary
+per-driver modes (`step_shift`, `exp_decay`, `rebound_pulse`, `multiplicative_dip`) combined via
+`(yBg + ∑_g add_g) * ∏_g mul_g`. Intervening on `[t₀, ∞)` leaves `y_chunk` identical for `t < t₀`. -/
+theorem longRange_prefix_parity {G : ℕ}
+    (u₁ u₂ : Fin G → ℕ → ℝ)
+    (modes : Fin G → LongRangeEffectMode)
+    (yBg : ℕ → ℝ)
+    (ρ signedAmp reboundFrac dipSignedAlpha : Fin G → ℝ)
+    (effTail : ℕ)
+    {n t₀ t : ℕ} (ht : t < n) (hpre : t < t₀)
+    (hag : ∀ g s, s < t₀ → u₁ g s = u₂ g s) :
+    let addEff (u : Fin G → ℕ → ℝ) (g : Fin G) : ℝ :=
+      let env := causalEnvelopeScan (u g) (ρ g) 0 0 effTail n t
+      match modes g with
+      | .stepShift => signedAmp g * u g t
+      | .expDecay => signedAmp g * env
+      | .reboundPulse => signedAmp g * (u g t - reboundFrac g * (env - u g t))
+      | .multiplicativeDip => 0
+    let mulEff (u : Fin G → ℕ → ℝ) (g : Fin G) : ℝ :=
+      match modes g with
+      | .multiplicativeDip => 1 + clip (-0.7) 1.5 (dipSignedAlpha g * u g t)
+      | _ => 1
+    (yBg t + ∑ g : Fin G, addEff u₁ g) * (∏ g : Fin G, mulEff u₁ g) =
+      (yBg t + ∑ g : Fin G, addEff u₂ g) * (∏ g : Fin G, mulEff u₂ g) := by
+  have hadd : ∀ g : Fin G,
+      (let env := causalEnvelopeScan (u₁ g) (ρ g) 0 0 effTail n t
+       match modes g with
+       | .stepShift => signedAmp g * u₁ g t
+       | .expDecay => signedAmp g * env
+       | .reboundPulse => signedAmp g * (u₁ g t - reboundFrac g * (env - u₁ g t))
+       | .multiplicativeDip => 0) =
+      (let env := causalEnvelopeScan (u₂ g) (ρ g) 0 0 effTail n t
+       match modes g with
+       | .stepShift => signedAmp g * u₂ g t
+       | .expDecay => signedAmp g * env
+       | .reboundPulse => signedAmp g * (u₂ g t - reboundFrac g * (env - u₂ g t))
+       | .multiplicativeDip => 0) := by
+    intro g
+    have he := causalEnvelopeScan_prefix_parity (ρ g) 0 0 effTail ht hpre (hag g)
+    have hu := hag g t hpre
+    cases modes g <;> simp [he, hu]
+  have hmul : ∀ g : Fin G,
+      (match modes g with
+       | .multiplicativeDip => 1 + clip (-0.7) 1.5 (dipSignedAlpha g * u₁ g t)
+       | _ => 1) =
+      (match modes g with
+       | .multiplicativeDip => 1 + clip (-0.7) 1.5 (dipSignedAlpha g * u₂ g t)
+       | _ => 1) := by
+    intro g
+    have hu := hag g t hpre
+    cases modes g <;> simp [hu]
+  dsimp only
+  have hsum :
+      (∑ g : Fin G,
+          match modes g with
+          | .stepShift => signedAmp g * u₁ g t
+          | .expDecay => signedAmp g * causalEnvelopeScan (u₁ g) (ρ g) 0 0 effTail n t
+          | .reboundPulse =>
+            signedAmp g * (u₁ g t - reboundFrac g * (causalEnvelopeScan (u₁ g) (ρ g) 0 0 effTail n t - u₁ g t))
+          | .multiplicativeDip => 0) =
+      (∑ g : Fin G,
+          match modes g with
+          | .stepShift => signedAmp g * u₂ g t
+          | .expDecay => signedAmp g * causalEnvelopeScan (u₂ g) (ρ g) 0 0 effTail n t
+          | .reboundPulse =>
+            signedAmp g * (u₂ g t - reboundFrac g * (causalEnvelopeScan (u₂ g) (ρ g) 0 0 effTail n t - u₂ g t))
+          | .multiplicativeDip => 0) :=
+    Finset.sum_congr rfl fun g _ => hadd g
+  have hprod :
+      (∏ g : Fin G,
+          match modes g with
+          | .multiplicativeDip => 1 + clip (-0.7) 1.5 (dipSignedAlpha g * u₁ g t)
+          | _ => 1) =
+      (∏ g : Fin G,
+          match modes g with
+          | .multiplicativeDip => 1 + clip (-0.7) 1.5 (dipSignedAlpha g * u₂ g t)
+          | _ => 1) :=
+    Finset.prod_congr rfl fun g _ => hmul g
+  exact congrArg₂ (· * ·) (congrArg (yBg t + ·) hsum) hprod
+
+/-- `CausalKernelCouplingNode` prefix parity across all 3 modes with **independent** child (`x`),
+parent (`p`, `pAd`), and exogenous impulse (`zImp`) streams (note: observation/missingness masks
+are not modeled here):
+1. multi-tap sparse causal integer taps (`numTaps` weighted parents with `lag k ≥ 1`, normalized
+   by `√tapNorm`),
+2. infinite-support exponential `adstock` via `blelloch_affine_scan` (distinct parent `pAd`,
+   delay `d ≥ 1`),
+3. causal exogenous FIR (`unfold` + `einsum`, tap `j ∈ [0, K)`, distinct `zImp₁`, `zImp₂`). -/
+theorem causalKernelCoupling_prefix_parity {numTaps K : ℕ}
+    {x₁ x₂ : ℕ → ℝ} {p₁ p₂ : Fin numTaps → ℕ → ℝ} {pAd₁ pAd₂ zImp₁ zImp₂ : ℕ → ℝ}
+    (selfW parentBeta lam adGain tapNorm : ℝ)
+    (lags : Fin numTaps → ℕ) (w : Fin numTaps → ℝ)
+    (d : ℕ) (fir : ℕ → ℝ)
+    {T t₀ t : ℕ} (hpre : t < t₀)
+    (hx : ∀ s, s < t₀ → x₁ s = x₂ s)
+    (hp : ∀ k s, s < t₀ → p₁ k s = p₂ k s)
+    (hpAd : ∀ s, s < t₀ → pAd₁ s = pAd₂ s)
+    (hz : ∀ s, s < t₀ → zImp₁ s = zImp₂ s) :
+    let delayed (p : ℕ → ℝ) (s : ℕ) : ℝ := if d ≤ s then p (s - d) else 0
+    let tapOut (x : ℕ → ℝ) (p : Fin numTaps → ℕ → ℝ) : ℝ :=
       selfW * x t + parentBeta *
-        ((hillisSteele (fun s => AffineOp.mk lam ((1 - lam) * delayed x s))
+        ((∑ k : Fin numTaps, if lags k ≤ t then w k * p k (t - lags k) else 0) / tapNorm)
+    let adOut (x pAd : ℕ → ℝ) : ℝ :=
+      selfW * x t + parentBeta *
+        ((hillisSteele (fun s => AffineOp.mk lam ((1 - lam) * delayed pAd s))
           (Nat.clog 2 T) t).eval 0 * adGain)
-    let firOut (x : ℕ → ℝ) : ℝ :=
-      selfW * x t + parentBeta * ∑ j : Fin K, if j.val ≤ t then fir j.val * zImp (t - j.val) else 0
-    tapOut x₁ = tapOut x₂ ∧ adOut x₁ = adOut x₂ ∧ firOut x₁ = firOut x₂ := by
+    let firOut (x zImp : ℕ → ℝ) : ℝ :=
+      selfW * x t + parentBeta *
+        ∑ j : Fin K, if j.val ≤ t then fir j.val * zImp (t - j.val) else 0
+    tapOut x₁ p₁ = tapOut x₂ p₂ ∧ adOut x₁ pAd₁ = adOut x₂ pAd₂ ∧
+      firOut x₁ zImp₁ = firOut x₂ zImp₂ := by
   dsimp only
   refine ⟨?_, ?_, ?_⟩
-  · rw [hag t hpre]
-    by_cases hlag : lag ≤ t
-    · simp [hlag, hag (t - lag) (by omega)]
-    · simp [hlag]
-  · rw [hag t hpre]
+  · rw [hx t hpre]
+    have hsum :
+        (∑ k : Fin numTaps, if lags k ≤ t then w k * p₁ k (t - lags k) else 0) =
+          (∑ k : Fin numTaps, if lags k ≤ t then w k * p₂ k (t - lags k) else 0) := by
+      refine Finset.sum_congr rfl fun k _ => ?_
+      by_cases hlag : lags k ≤ t
+      · simp [hlag, hp k (t - lags k) (by omega)]
+      · simp [hlag]
+    rw [hsum]
+  · rw [hx t hpre]
     have hhs :
-        (hillisSteele (fun s => AffineOp.mk lam ((1 - lam) * (if d ≤ s then x₁ (s - d) else 0)))
+        (hillisSteele (fun s => AffineOp.mk lam ((1 - lam) * (if d ≤ s then pAd₁ (s - d) else 0)))
           (Nat.clog 2 T) t) =
-        (hillisSteele (fun s => AffineOp.mk lam ((1 - lam) * (if d ≤ s then x₂ (s - d) else 0)))
+        (hillisSteele (fun s => AffineOp.mk lam ((1 - lam) * (if d ≤ s then pAd₂ (s - d) else 0)))
           (Nat.clog 2 T) t) := by
       refine hillisSteele_causal (Nat.clog 2 T) t fun s hs => ?_
       by_cases hd : d ≤ s
-      · simp [hd, hag (s - d) (by omega)]
+      · simp [hd, hpAd (s - d) (by omega)]
       · simp [hd]
     rw [hhs]
-  · rw [hag t hpre]
+  · rw [hx t hpre]
+    have hfir :
+        (∑ j : Fin K, if j.val ≤ t then fir j.val * zImp₁ (t - j.val) else 0) =
+          (∑ j : Fin K, if j.val ≤ t then fir j.val * zImp₂ (t - j.val) else 0) := by
+      refine Finset.sum_congr rfl fun j _ => ?_
+      by_cases hj : j.val ≤ t
+      · simp [hj, hz (t - j.val) (by omega)]
+      · simp [hj]
+    rw [hfir]
 
-/-- Prefix-`H` sample mean & variance used in `CausalLaggedSCMNode`. -/
-noncomputable def prefixStd (H : ℕ) (x : ℕ → ℝ) : ℝ :=
-  if H = 0 then 0
+/-- Windowed sample std over `[start, stop)` used by `CausalLaggedSCMNode` (`0` when empty). -/
+noncomputable def windowStd (start stop : ℕ) (x : ℕ → ℝ) : ℝ :=
+  let len := stop - start
+  if len = 0 then 0
   else
-    let mean := (∑ s ∈ Finset.range H, x s) / (H : ℝ)
-    let var := (∑ s ∈ Finset.range H, (x s - mean) ^ 2) / (H : ℝ)
+    let mean := (∑ s ∈ Finset.Ico start stop, x s) / (len : ℝ)
+    let var := (∑ s ∈ Finset.Ico start stop, (x s - mean) ^ 2) / (len : ℝ)
     Real.sqrt var
 
-/-- One-layer lagged SCM update with prefix-`H` variance stabilization (mirrors
-`CausalLaggedSCMNode` depth propagation). -/
-noncomputable def scmLayerStep (H : ℕ) (selfW parentBeta : ℝ) (lag : ℕ)
+/-- Simplified single-layer linear `CausalLaggedSCMNode` update matching Python's exact
+variance-stabilization guards (`coupling.py:2021-2028`): `parentBeta = √(1 - selfW²)`,
+`inStd > 1e-4`, `rawStd > 1e-4`, count `≥ 2`, and `scale ∈ [0.25, 4.0]` (fallback `1.0`).
+Note: nonlinear/gated mechanisms, multi-parent sums, availability masks, latent drives,
+and multi-layer depth induction are outside this single-layer model. -/
+noncomputable def scmLayerStep (H matureStart : ℕ) (selfW : ℝ) (lag : ℕ)
     (parent x : ℕ → ℝ) (t : ℕ) : ℝ :=
-  let raw := selfW * x t + parentBeta * (if lag ≤ t then parent (t - lag) else 0)
-  let inStd := prefixStd H x
-  let rawStd := prefixStd H (fun s =>
-    selfW * x s + parentBeta * (if lag ≤ s then parent (s - lag) else 0))
-  if rawStd > 0 then raw * (inStd / rawStd) else raw
+  let parentBeta := Real.sqrt (1 - selfW ^ 2)
+  let rawFn (s : ℕ) : ℝ := selfW * x s + parentBeta * (if lag ≤ s then parent (s - lag) else 0)
+  let inStd := windowStd 0 H x
+  let rawStd := windowStd matureStart H rawFn
+  let scale :=
+    if H ≥ 2 ∧ H - matureStart ≥ 2 ∧ inStd > 1e-4 ∧ rawStd > 1e-4
+    then clip 0.25 4 (inStd / rawStd)
+    else 1
+  rawFn t * scale
 
-/-- `CausalLaggedSCMNode` exact factual prefix parity under the explicit precondition
+/-- Exact factual prefix parity for `scmLayerStep` under the explicit precondition
 `t₀ ≥ historyLen`. -/
-theorem causalLaggedSCM_prefix_parity {H : ℕ} (selfW parentBeta : ℝ) (lag : ℕ)
+theorem causalLaggedSCM_prefix_parity {H matureStart : ℕ} (selfW : ℝ) (lag : ℕ)
     {p₁ p₂ x₁ x₂ : ℕ → ℝ} {t₀ t : ℕ}
     (ht₀ : H ≤ t₀) (hpre : t < t₀)
     (hp : ∀ s, s < t₀ → p₁ s = p₂ s)
     (hx : ∀ s, s < t₀ → x₁ s = x₂ s) :
-    scmLayerStep H selfW parentBeta lag p₁ x₁ t =
-      scmLayerStep H selfW parentBeta lag p₂ x₂ t := by
-  have hstd_congr : ∀ {f₁ f₂ : ℕ → ℝ}, (∀ s, s < H → f₁ s = f₂ s) →
-      prefixStd H f₁ = prefixStd H f₂ := by
-    intro f₁ f₂ hfg
-    unfold prefixStd
-    by_cases hH : H = 0
-    · simp [hH]
-    · simp only [hH, ↓reduceIte]
-      have hsum : ∑ s ∈ Finset.range H, f₁ s = ∑ s ∈ Finset.range H, f₂ s :=
-        Finset.sum_congr rfl fun s hs => hfg s (Finset.mem_range.mp hs)
-      have hvar : ∑ s ∈ Finset.range H, (f₁ s - (∑ k ∈ Finset.range H, f₁ k) / (H : ℝ)) ^ 2 =
-          ∑ s ∈ Finset.range H, (f₂ s - (∑ k ∈ Finset.range H, f₂ k) / (H : ℝ)) ^ 2 := by
+    scmLayerStep H matureStart selfW lag p₁ x₁ t =
+      scmLayerStep H matureStart selfW lag p₂ x₂ t := by
+  have hstd_congr : ∀ {a b : ℕ} {f₁ f₂ : ℕ → ℝ}, b ≤ H →
+      (∀ s, s < H → f₁ s = f₂ s) →
+      windowStd a b f₁ = windowStd a b f₂ := by
+    intro a b f₁ f₂ hb hfg
+    unfold windowStd
+    dsimp only
+    by_cases hlen : b - a = 0
+    · simp [hlen]
+    · simp only [hlen, ↓reduceIte]
+      have hsum : ∑ s ∈ Finset.Ico a b, f₁ s = ∑ s ∈ Finset.Ico a b, f₂ s :=
+        Finset.sum_congr rfl fun s hs => hfg s (lt_of_lt_of_le (Finset.mem_Ico.mp hs).2 hb)
+      have hvar : ∑ s ∈ Finset.Ico a b,
+            (f₁ s - (∑ k ∈ Finset.Ico a b, f₁ k) / ((b - a : ℕ) : ℝ)) ^ 2 =
+          ∑ s ∈ Finset.Ico a b,
+            (f₂ s - (∑ k ∈ Finset.Ico a b, f₂ k) / ((b - a : ℕ) : ℝ)) ^ 2 := by
         rw [hsum]
         refine Finset.sum_congr rfl fun s hs => ?_
-        rw [hfg s (Finset.mem_range.mp hs)]
+        rw [hfg s (lt_of_lt_of_le (Finset.mem_Ico.mp hs).2 hb)]
       rw [hvar]
   unfold scmLayerStep
   dsimp only
   have hraw_t :
-      selfW * x₁ t + parentBeta * (if lag ≤ t then p₁ (t - lag) else 0) =
-        selfW * x₂ t + parentBeta * (if lag ≤ t then p₂ (t - lag) else 0) := by
+      selfW * x₁ t + Real.sqrt (1 - selfW ^ 2) * (if lag ≤ t then p₁ (t - lag) else 0) =
+        selfW * x₂ t + Real.sqrt (1 - selfW ^ 2) * (if lag ≤ t then p₂ (t - lag) else 0) := by
     rw [hx t hpre]
     by_cases hlag : lag ≤ t
     · simp [hlag, hp (t - lag) (by omega)]
     · simp [hlag]
   have hraw_pre : ∀ s, s < H →
-      selfW * x₁ s + parentBeta * (if lag ≤ s then p₁ (s - lag) else 0) =
-        selfW * x₂ s + parentBeta * (if lag ≤ s then p₂ (s - lag) else 0) := by
+      selfW * x₁ s + Real.sqrt (1 - selfW ^ 2) * (if lag ≤ s then p₁ (s - lag) else 0) =
+        selfW * x₂ s + Real.sqrt (1 - selfW ^ 2) * (if lag ≤ s then p₂ (s - lag) else 0) := by
     intro s hs
     have hst : s < t₀ := lt_of_lt_of_le hs ht₀
     rw [hx s hst]
     by_cases hlag : lag ≤ s
     · simp [hlag, hp (s - lag) (by omega)]
     · simp [hlag]
-  rw [hraw_t, hstd_congr (fun s hs => hx s (lt_of_lt_of_le hs ht₀)), hstd_congr hraw_pre]
+  rw [hraw_t, hstd_congr le_rfl (fun s hs => hx s (lt_of_lt_of_le hs ht₀)),
+    hstd_congr le_rfl hraw_pre]
 
-/-- Minimal counterexample showing why `t₀ < historyLen` breaks `CausalLaggedSCMNode` prefix
-parity via prefix-`H` normalization: with `H = 2, t₀ = 1`, modifying `x` at `t = 1` alters
-`prefixStd 2 x` and changes the normalized output at `t = 0`. -/
+/-- Python-reachable counterexample showing why `t₀ < historyLen` breaks `CausalLaggedSCMNode`
+prefix parity via prefix-`H` variance stabilization: `H = 2, matureStart = 0, selfW = 3/5 ∈ [0, 1),
+parentBeta = √(1 - (3/5)²) = 4/5, lag = 1, p = [5, 0]`, `x₁ = [1, 1]` vs `x₂ = [1, 5]`.
+`x₁` falls back to `scale = 1` (`inStd = 0 ≤ 1e-4`), yielding `out₁(0) = 3/5 = 0.6`, whereas `x₂`
+has `inStd = 2, rawStd = 16/5 = 3.2`, so `scale = 5/8 ∈ [0.25, 4]`, yielding `out₂(0) = 3/8 = 0.375`. -/
 theorem causalLaggedSCM_prefix_counterexample :
     let x₁ : ℕ → ℝ := fun _ => 1
     let x₂ : ℕ → ℝ := fun t => if t = 1 then 5 else 1
-    let p : ℕ → ℝ := fun _ => 0
-    (∀ s, s < 1 → x₁ s = x₂ s) ∧
-      prefixStd 2 x₁ = 0 ∧
-      prefixStd 2 x₂ = 2 ∧
-      scmLayerStep 2 1 1 1 p x₁ 0 = 1 ∧
-      scmLayerStep 2 1 1 1 p x₂ 0 = 1 ∧
-      -- With non-zero rawStd (parent active at t = 0 with lag 1 -> visible at t = 1),
-      -- changing x₂ at t = 1 alters out at t = 0:
-      let p' : ℕ → ℝ := fun t => if t = 0 then 2 else 0
-      scmLayerStep 2 1 1 1 p' x₁ 0 ≠ scmLayerStep 2 1 1 1 p' x₂ 0 := by
-  have hx1_std : prefixStd 2 (fun _ : ℕ => (1 : ℝ)) = 0 := by
-    norm_num [prefixStd, Finset.sum_range_succ]
-  have hx2_std : prefixStd 2 (fun t : ℕ => if t = 1 then (5 : ℝ) else 1) = 2 := by
-    norm_num [prefixStd, Finset.sum_range_succ]
+    let p : ℕ → ℝ := fun t => if t = 0 then 5 else 0
+    (0 ≤ (3 / 5 : ℝ) ∧ (3 / 5 : ℝ) < 1) ∧
+      (∀ s, s < 1 → x₁ s = x₂ s) ∧
+      scmLayerStep 2 0 (3 / 5) 1 p x₁ 0 = 3 / 5 ∧
+      scmLayerStep 2 0 (3 / 5) 1 p x₂ 0 = 3 / 8 ∧
+      scmLayerStep 2 0 (3 / 5) 1 p x₁ 0 ≠ scmLayerStep 2 0 (3 / 5) 1 p x₂ 0 := by
+  have hbeta : Real.sqrt (1 - (3 / 5 : ℝ) ^ 2) = 4 / 5 := by
+    rw [show (1 - (3 / 5 : ℝ) ^ 2) = (4 / 5 : ℝ) ^ 2 by norm_num,
+      Real.sqrt_sq (by norm_num : (0 : ℝ) ≤ 4 / 5)]
+  have hico2 : Finset.Ico 0 2 = ({0, 1} : Finset ℕ) := by decide
+  have hx1_std : windowStd 0 2 (fun _ : ℕ => (1 : ℝ)) = 0 := by
+    norm_num [windowStd, hico2]
+  have hx2_std : windowStd 0 2 (fun t : ℕ => if t = 1 then (5 : ℝ) else 1) = 2 := by
+    norm_num [windowStd, hico2]
     rw [show (4 : ℝ) = 2 ^ 2 by norm_num, Real.sqrt_sq (by norm_num : (0 : ℝ) ≤ 2)]
-  refine ⟨fun s hs => by interval_cases s; simp, hx1_std, hx2_std, ?_, ?_, ?_⟩
-  · simp only [scmLayerStep, one_mul, hx1_std]
-    rw [show (fun s : ℕ => (1 : ℝ) + if 1 ≤ s then (0 : ℝ) else 0) = fun _ => 1 by
-      funext s; split_ifs <;> ring]
-    simp [hx1_std]
-  · simp only [scmLayerStep, one_mul, hx2_std]
-    rw [show (fun s : ℕ => (if s = 1 then (5 : ℝ) else 1) + if 1 ≤ s then (0 : ℝ) else 0) =
-        fun s => if s = 1 then 5 else 1 by funext s; split_ifs <;> ring]
-    simp [hx2_std]
-  · have hr1 : prefixStd 2 (fun s =>
-        (1 : ℝ) + if 1 ≤ s then if s - 1 = 0 then 2 else 0 else 0) = 1 := by
-      norm_num [prefixStd, Finset.sum_range_succ]
-    have hr2 : prefixStd 2 (fun s =>
-        (if s = 1 then (5 : ℝ) else 1) + if 1 ≤ s then if s - 1 = 0 then 2 else 0 else 0) = 3 := by
-      norm_num [prefixStd, Finset.sum_range_succ]
-      rw [show (9 : ℝ) = 3 ^ 2 by norm_num, Real.sqrt_sq (by norm_num : (0 : ℝ) ≤ 3)]
-    simp only [scmLayerStep, one_mul, hx1_std, hx2_std, hr1, hr2]
+  have hraw2_std : windowStd 0 2 (fun s : ℕ =>
+      (3 / 5 : ℝ) * (if s = 1 then 5 else 1) +
+        (4 / 5 : ℝ) * (if 1 ≤ s then (if s - 1 = 0 then 5 else 0) else 0)) = 16 / 5 := by
+    norm_num [windowStd, hico2]
+    rw [show (256 : ℝ) = 16 ^ 2 by norm_num, show (25 : ℝ) = 5 ^ 2 by norm_num,
+      Real.sqrt_sq (by norm_num : (0 : ℝ) ≤ 16), Real.sqrt_sq (by norm_num : (0 : ℝ) ≤ 5)]
+  have hclip_val : clip 0.25 4 ((2 : ℝ) / (16 / 5 : ℝ)) = 5 / 8 := by
+    norm_num [clip]
+  have h1 : scmLayerStep 2 0 (3 / 5) 1 (fun t => if t = 0 then 5 else 0) (fun _ => 1) 0 = 3 / 5 := by
+    unfold scmLayerStep
+    dsimp only
+    rw [hbeta, hx1_std]
     norm_num
+  have h2 : scmLayerStep 2 0 (3 / 5) 1 (fun t => if t = 0 then 5 else 0)
+      (fun t => if t = 1 then 5 else 1) 0 = 3 / 8 := by
+    unfold scmLayerStep
+    dsimp only
+    rw [hbeta, hx2_std, hraw2_std, hclip_val]
+    norm_num
+  refine ⟨by norm_num, fun s hs => by interval_cases s; simp, h1, h2, ?_⟩
+  rw [h1, h2]
+  norm_num
 
 /-! ### 5. `CausalTimeWarpView` laws & compositional metadata counterexample -/
 
@@ -811,20 +968,21 @@ theorem causalWarpTau_zero (maxLag : ℝ) (dtau : ℕ → ℝ) :
   simp [causalWarpTau]
 
 theorem causalWarpTau_bounds {maxLag : ℝ} (hml : 0 ≤ maxLag) (dtau : ℕ → ℝ) (t : ℕ) :
-    0 ≤ causalWarpTau maxLag dtau t ∧ causalWarpTau maxLag dtau t ≤ (t : ℝ) := by
+    max 0 ((t : ℝ) - maxLag) ≤ causalWarpTau maxLag dtau t ∧
+      causalWarpTau maxLag dtau t ≤ (t : ℝ) := by
   unfold causalWarpTau
   by_cases ht : t = 0
-  · simp [ht]
+  · simp [ht, hml]
   · simp only [ht, ↓reduceIte]
     have hord : max 0 ((t : ℝ) - maxLag) ≤ (t : ℝ) := max_le (Nat.cast_nonneg t) (by linarith)
-    exact ⟨le_trans (le_max_left 0 _) (lo_le_clip hord _), clip_le_hi _ _ _⟩
+    exact ⟨lo_le_clip hord _, clip_le_hi _ _ _⟩
 
 theorem causalWarpTau_monotone {maxLag : ℝ} (hml : 0 ≤ maxLag) {dtau : ℕ → ℝ}
     (hnn : ∀ s, 0 ≤ dtau s) : Monotone (causalWarpTau maxLag dtau) := by
   intro t₁ t₂ hle
   by_cases h1 : t₁ = 0
   · rw [h1, causalWarpTau_zero]
-    exact (causalWarpTau_bounds hml dtau t₂).1
+    exact le_trans (le_max_left 0 _) (causalWarpTau_bounds hml dtau t₂).1
   · have h2 : t₂ ≠ 0 := by omega
     simp only [causalWarpTau, h1, h2, ↓reduceIte]
     have ht_le : (t₁ : ℝ) ≤ (t₂ : ℝ) := Nat.cast_le.mpr hle
@@ -856,23 +1014,44 @@ noncomputable def warpInterp (isDiscrete : Bool) (x : ℕ → ℝ) (tau : ℝ) :
   let frac := clip 0 1 (tau - (fi : ℝ))
   if isDiscrete then x fi else (1 - frac) * x fi + frac * x ci
 
-/-- Compositional metadata counterexample: when a future-only intervention causes
-`LongRangePrecedentNode` to flip `is_binary` from `true` to `false` across the whole channel,
-`CausalTimeWarpView` switches from `floor` to linear interpolation at earlier timestamp `t < t₀`,
-changing the warped value despite identical factual prefix signal `x`. -/
+/-- Strict backward causality of `CausalTimeWarpView`: at every step `t`, `warpInterp` reads only
+indices `s ≤ t` (and only `x 0` at `t = 0`). -/
+theorem warpInterp_causal {maxLag : ℝ} (hml : 0 ≤ maxLag) (dtau : ℕ → ℝ)
+    (isDiscrete : Bool) {x₁ x₂ : ℕ → ℝ} (t : ℕ)
+    (hag : ∀ s, s ≤ t → x₁ s = x₂ s) :
+    Nat.floor (causalWarpTau maxLag dtau t) ≤ t ∧
+      Nat.ceil (causalWarpTau maxLag dtau t) ≤ t ∧
+      warpInterp isDiscrete x₁ (causalWarpTau maxLag dtau t) =
+        warpInterp isDiscrete x₂ (causalWarpTau maxLag dtau t) := by
+  have hle : causalWarpTau maxLag dtau t ≤ (t : ℝ) := (causalWarpTau_bounds hml dtau t).2
+  have hfl : Nat.floor (causalWarpTau maxLag dtau t) ≤ t := Nat.floor_le_of_le hle
+  have hcl : Nat.ceil (causalWarpTau maxLag dtau t) ≤ t := Nat.ceil_le.mpr hle
+  refine ⟨hfl, hcl, ?_⟩
+  unfold warpInterp
+  dsimp only
+  rw [hag _ hfl, hag _ hcl]
+
+/-- Interpolation sensitivity witness (and compositional `is_binary`-flip mechanism):
+in `LongRangePrecedentNode`, a future-only `constant=2` intervention sets the whole-channel flag
+`is_binary := false` even on `[0, t₀)`. When composed with
+`CausalTimeWarpView(skip_rows_with_known_future=False)`, earlier warped values switch from `floor`
+to linear interpolation (`0 ≠ 1/2` at `τ = 1/2`). (Note: `CausalTimeWarpView` defaults to
+`skip_rows_with_known_future=True`, which skips `known_future` rows emitted by
+`LongRangePrecedentNode`.) -/
 theorem causalTimeWarp_isBinary_flip_counterexample :
     let x : ℕ → ℝ := fun k => if k = 0 then 0 else 1
     let tau : ℝ := 1 / 2
-    warpInterp true x tau = 0 ∧
-      warpInterp false x tau = 1 / 2 ∧
-      warpInterp true x tau ≠ warpInterp false x tau := by
+    let flagAfter (isNonEmptyFutureInterv : Bool) : Bool := !isNonEmptyFutureInterv
+    warpInterp (flagAfter false) x tau = 0 ∧
+      warpInterp (flagAfter true) x tau = 1 / 2 ∧
+      warpInterp (flagAfter false) x tau ≠ warpInterp (flagAfter true) x tau := by
   have hfl : Nat.floor (1 / 2 : ℝ) = 0 := by
     rw [Nat.floor_eq_zero]; norm_num
   have hcl : Nat.ceil (1 / 2 : ℝ) = 1 := by
     exact Nat.ceil_eq_iff (by norm_num) |>.mpr ⟨by norm_num, by norm_num⟩
   have hfrac : clip 0 1 ((1 / 2 : ℝ) - (0 : ℝ)) = 1 / 2 := by
     rw [sub_zero]; exact clip_eq_self (by norm_num) (by norm_num)
-  simp only [warpInterp, hfl, hcl, Nat.cast_zero, hfrac]
+  simp only [warpInterp, hfl, hcl, Nat.cast_zero, hfrac, Bool.not_false, Bool.not_true]
   norm_num
 
 /-! ### 6. Stateless chunk-invariance principle -/
@@ -931,12 +1110,24 @@ theorem runChunks_eq_runChunk {Carry Seed : Type*} (step : Carry → ℝ → ℝ
     simp only [runChunks, List.sum_cons, runChunk_split, ih]
 
 /-- Any two chunk partitions of the same total length `T` produce strictly identical trajectories
-and carries. -/
+and carries over exact `ℝ`. (Note: in IEEE-754 `float64`, parallel prefix scans can reassociate
+across chunk boundaries under extreme cancellation — e.g. `1e16` inputs in
+`LongRangePrecedentNode`.) -/
 theorem stateless_chunk_invariant {Carry Seed : Type*} (step : Carry → ℝ → ℝ × Carry)
     (g : Seed → ℕ → ℕ → ℕ → ℝ) (seed : Seed) (b c : ℕ)
     (carry : Carry) (chunks₁ chunks₂ : List ℕ) (hsum : chunks₁.sum = chunks₂.sum) :
     runChunks step g seed b c 0 carry chunks₁ =
       runChunks step g seed b c 0 carry chunks₂ := by
   rw [runChunks_eq_runChunk, runChunks_eq_runChunk, hsum]
+
+/-- Concrete instantiation for `LongRangePrecedentNode`'s stationary AR(1) recurrence
+`y_t = φ * y_{t-1} + σ * g(seed, b, c, t)` over exact `ℝ`. -/
+theorem ar1_chunk_invariant {Seed : Type*} (φ σ : ℝ)
+    (g : Seed → ℕ → ℕ → ℕ → ℝ) (seed : Seed) (b c : ℕ)
+    (y0 : ℝ) (chunks₁ chunks₂ : List ℕ) (hsum : chunks₁.sum = chunks₂.sum) :
+    let arStep (y eps : ℝ) : ℝ × ℝ := let y' := φ * y + σ * eps; (y', y')
+    runChunks arStep g seed b c 0 y0 chunks₁ =
+      runChunks arStep g seed b c 0 y0 chunks₂ :=
+  stateless_chunk_invariant _ g seed b c y0 chunks₁ chunks₂ hsum
 
 end Aiono.Causal

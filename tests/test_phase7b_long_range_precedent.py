@@ -990,3 +990,197 @@ def test_end_to_end_pipeline_controls_adapter_mixture_slicing_and_pool() -> None
             max_batches=2,
             interventions=(InterventionSpec(target_channel=2, mode="permute_batch"),),
         )
+
+
+def test_phase_l2_scm_prefix_warp_grouped_dip_and_chunk_regressions() -> None:
+    from aiono.processes.coupling import CausalLaggedSCMNode
+    from aiono.views.v2_views import CausalTimeWarpView
+
+    # 1. CausalLaggedSCMNode prefix parity requires t0 >= history_len (Codex H1 / Claude M2).
+    scm = CausalLaggedSCMNode(
+        history_len=2,
+        num_hops=1,
+        min_lag=1,
+        max_lag=1,
+        edge_prob=1.0,
+        self_weight=0.6,
+        mechanisms=("linear",),
+    )
+    x_base = torch.tensor(
+        [[[5.0, 0.0, 0.0, 0.0], [1.0, 1.0, 0.0, 0.0]]],
+        dtype=torch.float32,
+    )
+    x_early = x_base.clone()
+    x_early[0, 1, 1] = 5.0
+    x_late = x_base.clone()
+    x_late[0, 1, 2] = 9.0
+    out_base = scm(ProcessState(data={"latent": x_base}, y={}, meta={}, device=torch.device("cpu"), batch_size=1), rng=_make_gen(1)).data["latent"]
+    out_early = scm(ProcessState(data={"latent": x_early}, y={}, meta={}, device=torch.device("cpu"), batch_size=1), rng=_make_gen(1)).data["latent"]
+    out_late = scm(ProcessState(data={"latent": x_late}, y={}, meta={}, device=torch.device("cpu"), batch_size=1), rng=_make_gen(1)).data["latent"]
+    assert not torch.allclose(out_base[0, :, 0], out_early[0, :, 0])
+    assert torch.equal(out_base[0, :, :2], out_late[0, :, :2])
+
+    # 2. Compositional is_binary flip under future-only do(channel) affects CausalTimeWarpView
+    #    when skip_rows_with_known_future=False (default True skips known_future rows), and
+    #    GroupedForecastBatch(binary_mode="declared", norm_scope="history") (Codex M3 / Claude M5).
+    lr_node = LongRangePrecedentNode(
+        seq_len=32,
+        horizon=8,
+        num_targets=1,
+        num_genuine_precedents=1,
+        num_distractor_precedents=0,
+        distance_range=(4, 8),
+        width_range=(1, 2),
+        extra_hist_events_range=(0, 0),
+        post_event_prob=1.0,
+        effect_modes=("step_shift",),
+        background_seasonal_prob=0.0,
+        chunk_size=16,
+    )
+    st_f = _run_node(lr_node, batch_size=1, seed=21)
+    st_cf = _run_node(
+        lr_node,
+        batch_size=1,
+        seed=21,
+        interventions=(InterventionSpec(target_channel=1, mode="constant", value=2.0, t_start=12, t_end=16),),
+    )
+    assert bool(st_f.data["channel_contract"].is_binary[0, 1].item()) is True
+    assert bool(st_cf.data["channel_contract"].is_binary[0, 1].item()) is False
+    # Make a pulse boundary visible before t_start=12 so floor vs linear interpolation differs.
+    x_f = st_f.data["latent"].clone()
+    x_cf = st_cf.data["latent"].clone()
+    x_f[0, 1, :12] = torch.tensor([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0])
+    x_cf[0, 1, :12] = x_f[0, 1, :12]
+    obs_f = DenseLatentView()(
+        ProcessState(
+            data={"latent": x_f, "channel_contract": st_f.data["channel_contract"]},
+            y={},
+            meta={},
+            device=torch.device("cpu"),
+            batch_size=1,
+        ).to_latent_state()
+        if hasattr(st_f, "to_latent_state")
+        else aiono.core.types.LatentState(
+            centers=torch.empty((1, 0)),
+            latent=x_f,
+            events=None,
+            y={},
+            meta={},
+            contract=st_f.data["channel_contract"],
+        )
+    )
+    obs_cf = DenseLatentView()(
+        aiono.core.types.LatentState(
+            centers=torch.empty((1, 0)),
+            latent=x_cf,
+            events=None,
+            y={},
+            meta={},
+            contract=st_cf.data["channel_contract"],
+        )
+    )
+    warp_active = CausalTimeWarpView(warp_prob=1.0, min_speed=0.75, skip_rows_with_known_future=False)
+    warp_default = CausalTimeWarpView(warp_prob=1.0, min_speed=0.75)
+    assert not torch.allclose(
+        warp_active(obs_f, rng=_make_gen(3)).x[0, 1, :12],
+        warp_active(obs_cf, rng=_make_gen(3)).x[0, 1, :12],
+    )
+    assert torch.equal(
+        warp_default(obs_f, rng=_make_gen(3)).x[0, 1, :12],
+        warp_default(obs_cf, rng=_make_gen(3)).x[0, 1, :12],
+    )
+
+    gb_f = to_grouped_forecast_batch(
+        ModelInput.from_observation(obs_f),
+        context_len=12,
+        horizon=8,
+        binary_mode="declared",
+        norm_scope="history",
+    )
+    gb_cf = to_grouped_forecast_batch(
+        ModelInput.from_observation(obs_cf),
+        context_len=12,
+        horizon=8,
+        binary_mode="declared",
+        norm_scope="history",
+    )
+    assert bool(gb_f.transformed_mask[1].item()) is False
+    assert bool(gb_cf.transformed_mask[1].item()) is True
+    assert not torch.allclose(gb_f.x[1, :12], gb_cf.x[1, :12])
+
+    # 3. Multiplicative dip saturation when intervention pushes u > 1 (Codex M4).
+    dip_node = LongRangePrecedentNode(
+        seq_len=32,
+        horizon=8,
+        num_targets=1,
+        num_genuine_precedents=1,
+        num_distractor_precedents=0,
+        distance_range=(4, 8),
+        width_range=(1, 1),
+        extra_hist_events_range=(0, 0),
+        post_event_prob=0.0,
+        effect_modes=("multiplicative_dip",),
+        dip_alpha_range=(0.55, 0.55),
+        background_seasonal_prob=0.0,
+        chunk_size=16,
+    )
+    st_dip_base = _run_node(
+        dip_node,
+        batch_size=1,
+        seed=5,
+        interventions=(InterventionSpec(target_channel=1, mode="zero", t_start=0, t_end=32),),
+    )
+    st_dip_sat = _run_node(
+        dip_node,
+        batch_size=1,
+        seed=5,
+        interventions=(
+            InterventionSpec(target_channel=1, mode="constant", value=2.0, t_start=10, t_end=11),
+        ),
+    )
+    sign_val = float(st_dip_base.meta["long_range_precedent"]["effect_signs"][0, 0].item())
+    base_y10 = float(st_dip_base.data["latent"][0, 0, 10].item())
+    sat_y10 = float(st_dip_sat.data["latent"][0, 0, 10].item())
+    expected_factor = 1.0 + max(-0.7, min(1.5, sign_val * 0.55 * 2.0))
+    assert math.isclose(sat_y10, base_y10 * expected_factor, rel_tol=1e-5, abs_tol=1e-5)
+
+    # 4. IEEE-754 float64 parallel-scan reassociation across chunk sizes on 1e16 cancellation (Codex M1).
+    reassoc_node_1 = LongRangePrecedentNode(
+        seq_len=16,
+        horizon=4,
+        num_targets=1,
+        num_genuine_precedents=2,
+        num_distractor_precedents=0,
+        distance_range=(4, 8),
+        width_range=(1, 1),
+        extra_hist_events_range=(0, 0),
+        effect_modes=("exp_decay",),
+        effect_amplitude_range=(1.0, 1.0),
+        decay_tau_range=(4.0, 4.0),
+        chunk_size=1,
+    )
+    reassoc_node_16 = LongRangePrecedentNode(
+        seq_len=16,
+        horizon=4,
+        num_targets=1,
+        num_genuine_precedents=2,
+        num_distractor_precedents=0,
+        distance_range=(4, 8),
+        width_range=(1, 1),
+        extra_hist_events_range=(0, 0),
+        effect_modes=("exp_decay",),
+        effect_amplitude_range=(1.0, 1.0),
+        decay_tau_range=(4.0, 4.0),
+        chunk_size=16,
+    )
+    rep1 = torch.zeros(16, dtype=torch.float64)
+    rep1[0] = 1e16
+    rep2 = torch.zeros(16, dtype=torch.float64)
+    rep2[2] = -6065306597126335.0
+    specs_reassoc = (
+        InterventionSpec(target_channel=1, mode="replace_tensor", replacement=rep1),
+        InterventionSpec(target_channel=2, mode="replace_tensor", replacement=rep2),
+    )
+    out_c1 = _run_node(reassoc_node_1, batch_size=1, seed=55, interventions=specs_reassoc).data["latent"]
+    out_c16 = _run_node(reassoc_node_16, batch_size=1, seed=55, interventions=specs_reassoc).data["latent"]
+    assert not torch.allclose(out_c1[0, 0, 2], out_c16[0, 0, 2], atol=1e-3, rtol=1e-3)

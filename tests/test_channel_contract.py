@@ -724,3 +724,19 @@ def test_model_input_fail_closed_without_contract_and_no_markers() -> None:
     assert unmasked.available_mask is None
     assert unmasked.event_mask is None
     assert unmasked.x is dense_x
+
+    # Standalone top-level contract_dropped marker and contract_omitted / require_streaming precedence.
+    for dropped_meta in ({"contract_dropped": True}, {"contract_dropped": True, "views": []}):
+        dropped_obs = Observation(x=dense_x, y={}, meta=dropped_meta, contract=None)
+        with pytest.raises(ValueError, match="dropped ChannelContract"):
+            ModelInput.from_observation(dropped_obs)
+        with pytest.raises(ValueError, match="require_streaming=True.*dropped ChannelContract"):
+            ModelInput.from_observation(dropped_obs, require_streaming=True)
+
+    omitted_obs = Observation(
+        x=dense_x, y={}, meta={"process": {"contract_omitted": True}}, contract=None
+    )
+    with pytest.raises(ValueError, match="omitted ChannelContract"):
+        ModelInput.from_observation(omitted_obs)
+    with pytest.raises(ValueError, match="require_streaming=True.*omitted ChannelContract"):
+        ModelInput.from_observation(omitted_obs, require_streaming=True)

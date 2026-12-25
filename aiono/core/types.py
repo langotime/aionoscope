@@ -926,9 +926,9 @@ class ModelInput:
             )
 
         event_mask: torch.Tensor | None = None
-        contract_dropped = False
-        contract_omitted = False
         meta = observation.meta if isinstance(observation.meta, dict) else {}
+        contract_dropped = meta.get("contract_dropped") is True
+        contract_omitted = False
         proc_meta = meta.get("process")
         if isinstance(proc_meta, dict):
             if proc_meta.get("contract_omitted") is True or "long_range_precedent" in proc_meta:

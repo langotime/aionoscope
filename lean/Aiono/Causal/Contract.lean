@@ -1,6 +1,7 @@
 module
 
 public import Mathlib.Algebra.BigOperators.Fin
+public import Mathlib.Analysis.Real.Sqrt
 public import Mathlib.Basic.Real.Basic
 public import Mathlib.Data.Fin.Basic
 public import Mathlib.Logic.Equiv.Defs
@@ -86,7 +87,7 @@ theorem active_role_partition (ct : ChannelContract C L) (c : Fin C)
   · left; simp [isTargetRole, isKnownFutureRole, isPastOnlyRole, hact, ht, hk]
   · exfalso; exact hdisj ⟨ht, hk⟩
 
-theorem channelRole_eq_some_iff (ct : ChannelContract C L) (c : Fin C) :
+theorem channelRole_isSome_eq_channelMask (ct : ChannelContract C L) (c : Fin C) :
     (ct.channelRole c).isSome = ct.channelMask c := by
   unfold channelRole
   cases h : ct.channelMask c
@@ -490,7 +491,24 @@ theorem fromObservation_streaming_ok_firewall {C L : ℕ} (obs : Observation C L
           · exfalso; exact (hasActiveKnownFuture_eq_false_iff ct).mp hkf c ⟨hfa.1.1.1, hc⟩
         exact lt_of_lt_of_le hfa.1.2 (ct.effCutoff_le_origin_of_not_knownFuture c hkf_c)
 
-/-! ### 4. `GroupedForecastBatch` streaming firewall -/
+/-- End-to-end `fromObservation` non-interference: two observations sharing contract and metadata
+whose signals agree on all `ct.avail c t = true` entries yield strictly identical
+`fromObservation obs true fill req` results. (Note: Python also carries an opaque UUID
+`alignment_token` and `event_mask` which must agree across compared observations.) -/
+theorem fromObservation_mask_noninterference {C L : ℕ}
+    (obs₁ obs₂ : Observation C L) (ct : ChannelContract C L)
+    (fill : Option ℝ) (requireStreaming : Bool)
+    (hct₁ : obs₁.contract = some ct) (hct₂ : obs₂.contract = some ct)
+    (hof : obs₁.hasOriginFittedTransform = obs₂.hasOriginFittedTransform)
+    (hag : ∀ c t, ct.avail c t = true → obs₁.xRaw c t = obs₂.xRaw c t) :
+    fromObservation obs₁ true fill requireStreaming =
+      fromObservation obs₂ true fill requireStreaming := by
+  have hm := ct.maskSignal_congr fill hag
+  have hs := ct.sanitizeContract_congr hag
+  have hf := ct.finiteAvail_congr hag
+  simp only [fromObservation, hct₁, hct₂, hof, hm, hs, hf, ↓reduceIte]
+
+/-! ### 4. `GroupedForecastBatch` streaming firewall (projection of Python guards) -/
 
 inductive GroupedNormScope where
   | history
@@ -527,19 +545,75 @@ def groupedPresent {C L : ℕ} (ct : ChannelContract C L) (miAvail : Fin C → F
     miAvail c t && ct.finiteAvail xRaw c t
   else false
 
-/-- Streaming guard mirror of `to_grouped_forecast_batch(..., streaming=true)`. -/
+/-- Re-masked grouped window value: exposes `xRaw` strictly where `groupedPresent = true`, even
+when the caller constructed `ModelInput` with `mask_unavailable = false`. -/
+def groupedValue {C L : ℕ} (fill : Option ℝ) (ct : ChannelContract C L)
+    (miAvail : Fin C → Fin L → Bool) (xRaw : Fin C → Fin L → Option ℝ)
+    (contextLen : ℕ) (c : Fin C) (j : ℕ) : Option ℝ :=
+  if h : 0 ≤ windowSrc ct.origin contextLen j ∧ windowSrc ct.origin contextLen j < (L : ℤ) then
+    let t : Fin L := ⟨(windowSrc ct.origin contextLen j).toNat, by omega⟩
+    if groupedPresent ct miAvail xRaw contextLen c j then xRaw c t else fill
+  else fill
+
+/-- Even on `mask_unavailable = false` inputs, perturbing any entry outside `ct.avail` leaves
+`groupedPresent` and `groupedValue` strictly identical. -/
+theorem grouped_noninterference {C L : ℕ} (fill : Option ℝ) (ct : ChannelContract C L)
+    (miAvail : Fin C → Fin L → Bool) {x₁ x₂ : Fin C → Fin L → Option ℝ}
+    (contextLen : ℕ) (c : Fin C) (j : ℕ)
+    (hag : ∀ c' t', ct.avail c' t' = true → x₁ c' t' = x₂ c' t') :
+    groupedPresent ct miAvail x₁ contextLen c j = groupedPresent ct miAvail x₂ contextLen c j ∧
+      groupedValue fill ct miAvail x₁ contextLen c j =
+        groupedValue fill ct miAvail x₂ contextLen c j := by
+  have hfa := congrFun (congrFun (ct.finiteAvail_congr hag) c)
+  have hpres :
+      groupedPresent ct miAvail x₁ contextLen c j =
+        groupedPresent ct miAvail x₂ contextLen c j := by
+    unfold groupedPresent
+    dsimp only
+    split_ifs with hb
+    · rw [hfa ⟨(windowSrc ct.origin contextLen j).toNat, by omega⟩]
+    · rfl
+  refine ⟨hpres, ?_⟩
+  unfold groupedValue
+  dsimp only
+  by_cases hb : 0 ≤ windowSrc ct.origin contextLen j ∧ windowSrc ct.origin contextLen j < (L : ℤ)
+  · simp only [hb, and_self, ↓reduceDIte]
+    rw [hpres]
+    cases hp : groupedPresent ct miAvail x₂ contextLen c j
+    · rfl
+    · simp only [↓reduceIte]
+      unfold groupedPresent at hp
+      dsimp only at hp
+      simp only [hb, and_self, ↓reduceDIte, Bool.and_eq_true] at hp
+      have hf := hp.2
+      unfold ChannelContract.finiteAvail at hf
+      simp only [Bool.and_eq_true] at hf
+      exact hag c ⟨(windowSrc ct.origin contextLen j).toNat, by omega⟩ hf.1
+  · simp only [hb, ↓reduceDIte]
+
+/-- Projection of `to_grouped_forecast_batch(..., streaming=true)` validation guards
+(omits `reject_raw_categorical`, tensor shape, and device checks). -/
 def checkGroupedStreaming {C L : ℕ} (mi : ModelInput C L)
-    (normScope : GroupedNormScope) (binaryMode : BinaryDetectionMode) :
+    (normScope : GroupedNormScope) (binaryMode : BinaryDetectionMode)
+    (useArcsinh : Bool := false) :
     Except GroupedError (ChannelContract C L) :=
   match mi.contract, mi.availableMask with
   | none, _ => .error .missingContract
   | some _, none => .error .missingAvailableMask
   | some ct, some _ =>
-    if mi.hasOriginFittedTransform then .error .streamingOriginFitted
+    if normScope == .none && useArcsinh then .error .arcsinhRequiresNorm
+    else if mi.hasOriginFittedTransform then .error .streamingOriginFitted
     else if normScope != .none then .error .streamingRequiresNormNone
     else if binaryMode != .declared then .error .streamingRequiresDeclaredBinary
     else if hasActiveKnownFuture ct then .error .streamingActiveKnownFuture
     else .ok ct
+
+theorem groupedStreaming_rejects_arcsinh_no_norm {C L : ℕ} (mi : ModelInput C L)
+    (ct : ChannelContract C L) (am : Fin C → Fin L → Bool)
+    (binaryMode : BinaryDetectionMode)
+    (hct : mi.contract = some ct) (ham : mi.availableMask = some am) :
+    checkGroupedStreaming mi .none binaryMode true = .error .arcsinhRequiresNorm := by
+  simp [checkGroupedStreaming, hct, ham]
 
 /-- When `streaming = true`, active `known_future` channels are unconditionally rejected. -/
 theorem groupedStreaming_rejects_knownFuture {C L : ℕ} (mi : ModelInput C L)
@@ -549,7 +623,7 @@ theorem groupedStreaming_rejects_knownFuture {C L : ℕ} (mi : ModelInput C L)
     (hof : mi.hasOriginFittedTransform = false)
     (hns : normScope = .none) (hbm : binaryMode = .declared)
     (hkf : ∃ c, ct.channelMask c = true ∧ ct.knownFutureMask c = true) :
-    checkGroupedStreaming mi normScope binaryMode = .error .streamingActiveKnownFuture := by
+    checkGroupedStreaming mi normScope binaryMode false = .error .streamingActiveKnownFuture := by
   have hkft : hasActiveKnownFuture ct = true := (hasActiveKnownFuture_eq_true_iff ct).mpr hkf
   simp [checkGroupedStreaming, hct, ham, hof, hns, hbm, hkft]
 
@@ -558,9 +632,9 @@ a strictly pre-origin source index `0 ≤ src < origin` (zero future target or c
 theorem groupedStreaming_visible_lt_origin {C L : ℕ} (mi : ModelInput C L)
     (ct : ChannelContract C L) (am : Fin C → Fin L → Bool)
     (xRaw : Fin C → Fin L → Option ℝ)
-    (normScope : GroupedNormScope) (binaryMode : BinaryDetectionMode)
+    (normScope : GroupedNormScope) (binaryMode : BinaryDetectionMode) (useArcsinh : Bool)
     (contextLen : ℕ)
-    (hok : checkGroupedStreaming mi normScope binaryMode = .ok ct)
+    (hok : checkGroupedStreaming mi normScope binaryMode useArcsinh = .ok ct)
     (ham : mi.availableMask = some am)
     (c : Fin C) (j : ℕ)
     (hpres : groupedPresent ct am xRaw contextLen c j = true) :
@@ -572,38 +646,42 @@ theorem groupedStreaming_visible_lt_origin {C L : ℕ} (mi : ModelInput C L)
   | some ct' =>
     rw [hct, ham] at hok
     dsimp only at hok
-    cases hof : mi.hasOriginFittedTransform with
-    | true => simp [hof] at hok
+    cases hwa : (normScope == .none && useArcsinh) with
+    | true => simp [hwa] at hok
     | false =>
-      simp only [hof, Bool.false_eq_true, ↓reduceIte] at hok
-      cases hns : normScope with
-      | history => simp [hns] at hok
-      | allAvailable => simp [hns] at hok
-      | none =>
-        simp only [hns, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte] at hok
-        cases hbm : binaryMode with
-        | valueBased => simp [hbm] at hok
-        | declared =>
-          simp only [hbm, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte] at hok
-          cases hkf : hasActiveKnownFuture ct' with
-          | true => simp [hkf] at hok
-          | false =>
-            simp only [hkf, Bool.false_eq_true, ↓reduceIte, Except.ok.injEq] at hok
-            subst hok
-            unfold groupedPresent at hpres
-            dsimp only at hpres
-            split_ifs at hpres with hb
-            · simp only [Bool.and_eq_true] at hpres
-              have hfa := hpres.2
-              unfold ChannelContract.finiteAvail ChannelContract.avail at hfa
-              simp only [Bool.and_eq_true, decide_eq_true_eq] at hfa
-              have hkf_c : ct'.knownFutureMask c = false := by
-                cases hc : ct'.knownFutureMask c
-                · rfl
-                · exfalso; exact (hasActiveKnownFuture_eq_false_iff ct').mp hkf c ⟨hfa.1.1.1, hc⟩
-              have hlt : (windowSrc ct'.origin contextLen j).toNat < ct'.origin :=
-                lt_of_lt_of_le hfa.1.2 (ct'.effCutoff_le_origin_of_not_knownFuture c hkf_c)
-              exact ⟨hb.1, by omega⟩
+      simp only [hwa, Bool.false_eq_true, ↓reduceIte] at hok
+      cases hof : mi.hasOriginFittedTransform with
+      | true => simp [hof] at hok
+      | false =>
+        simp only [hof, Bool.false_eq_true, ↓reduceIte] at hok
+        cases hns : normScope with
+        | history => simp [hns] at hok
+        | allAvailable => simp [hns] at hok
+        | none =>
+          simp only [hns, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte] at hok
+          cases hbm : binaryMode with
+          | valueBased => simp [hbm] at hok
+          | declared =>
+            simp only [hbm, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte] at hok
+            cases hkf : hasActiveKnownFuture ct' with
+            | true => simp [hkf] at hok
+            | false =>
+              simp only [hkf, Bool.false_eq_true, ↓reduceIte, Except.ok.injEq] at hok
+              subst hok
+              unfold groupedPresent at hpres
+              dsimp only at hpres
+              split_ifs at hpres with hb
+              · simp only [Bool.and_eq_true] at hpres
+                have hfa := hpres.2
+                unfold ChannelContract.finiteAvail ChannelContract.avail at hfa
+                simp only [Bool.and_eq_true, decide_eq_true_eq] at hfa
+                have hkf_c : ct'.knownFutureMask c = false := by
+                  cases hc : ct'.knownFutureMask c
+                  · rfl
+                  · exfalso; exact (hasActiveKnownFuture_eq_false_iff ct').mp hkf c ⟨hfa.1.1.1, hc⟩
+                have hlt : (windowSrc ct'.origin contextLen j).toNat < ct'.origin :=
+                  lt_of_lt_of_le hfa.1.2 (ct'.effCutoff_le_origin_of_not_knownFuture c hkf_c)
+                exact ⟨hb.1, by omega⟩
 
 /-! ### 5. `TargetEncodeCategoricalView(mode = "causal_expanding")` causality -/
 
@@ -755,11 +833,11 @@ theorem targetEncodeCausalExpanding_noninterference {C L : ℕ} (pw : ℝ) (ct :
       dsimp only
       rw [hsumK, hcntK]
 
-/-- Exact anchor-shift invariance in `ℝ`: the centered expanding sum `(sc_k - nc_k * mu_c)` and
-variance `(s2 / n - mu^2)` in `TargetEncodeCategoricalView(mode="causal_expanding",
-standardize_targets=true)` are mathematically independent of the anchor choice `anchor : ℝ`.
-(Python anchors to `first_pos` strictly to avoid IEEE-754 catastrophic cancellation on high-offset
-signals such as `1e16 + delta`.) -/
+/-- Exact anchor-shift invariance in `ℝ` for the centered numerator `(sc_k - nc_k * mu_c)`,
+two-pass variance, AND one-pass variance `(s2 / n - mu ^ 2)` used in
+`TargetEncodeCategoricalView(mode="causal_expanding", standardize_targets=true)`.
+Note: the final standardized output is NOT strictly anchor-invariant over `float64` (or even
+exact `ℝ` when Python's `min_std_c = 16 * eps64 * max(excl_maxabs, |anchor|)` guard triggers). -/
 theorem causalExpandingStd_anchor_invariant {n : ℕ} (y : Fin n → ℝ) (m mc : Fin n → ℝ)
     (anchor : ℝ)
     (hn : ∑ i : Fin n, m i ≠ 0) :
@@ -769,9 +847,11 @@ theorem causalExpandingStd_anchor_invariant {n : ℕ} (y : Fin n → ℝ) (m mc 
     let nc := ∑ i : Fin n, mc i * m i
     let sc := ∑ i : Fin n, mc i * m i * y i
     let scA := ∑ i : Fin n, mc i * m i * (y i - anchor)
-    let var := (∑ i : Fin n, m i * (y i - mu) ^ 2) / totN
-    let varA := (∑ i : Fin n, m i * ((y i - anchor) - muA) ^ 2) / totN
-    scA - nc * muA = sc - nc * mu ∧ varA = var := by
+    let varTwo := (∑ i : Fin n, m i * (y i - mu) ^ 2) / totN
+    let varTwoA := (∑ i : Fin n, m i * ((y i - anchor) - muA) ^ 2) / totN
+    let varOne := (∑ i : Fin n, m i * y i ^ 2) / totN - mu ^ 2
+    let varOneA := (∑ i : Fin n, m i * (y i - anchor) ^ 2) / totN - muA ^ 2
+    scA - nc * muA = sc - nc * mu ∧ varTwoA = varTwo ∧ varOne = varTwo ∧ varOneA = varTwo := by
   dsimp only
   have hmu : (∑ i : Fin n, m i * (y i - anchor)) / (∑ i : Fin n, m i) =
       (∑ i : Fin n, m i * y i) / (∑ i : Fin n, m i) - anchor := by
@@ -783,11 +863,198 @@ theorem causalExpandingStd_anchor_invariant {n : ℕ} (y : Fin n → ℝ) (m mc 
   have hsc : (∑ i : Fin n, mc i * m i * (y i - anchor)) =
       (∑ i : Fin n, mc i * m i * y i) - (∑ i : Fin n, mc i * m i) * anchor := by
     simp_rw [mul_sub, Finset.sum_sub_distrib, ← Finset.sum_mul]
-  refine ⟨?_, ?_⟩
-  · rw [hsc, hmu]; ring
-  · rw [hmu]
+  have hone_eq_two : ∀ (z : Fin n → ℝ),
+      let muZ := (∑ i : Fin n, m i * z i) / (∑ i : Fin n, m i)
+      (∑ i : Fin n, m i * z i ^ 2) / (∑ i : Fin n, m i) - muZ ^ 2 =
+        (∑ i : Fin n, m i * (z i - muZ) ^ 2) / (∑ i : Fin n, m i) := by
+    intro z
+    dsimp only
+    have hexp :
+        ∑ i : Fin n, m i * (z i - (∑ j : Fin n, m j * z j) / ∑ j : Fin n, m j) ^ 2 =
+          (∑ i : Fin n, m i * z i ^ 2) -
+            2 * ((∑ j : Fin n, m j * z j) / ∑ j : Fin n, m j) * (∑ i : Fin n, m i * z i) +
+            ((∑ j : Fin n, m j * z j) / ∑ j : Fin n, m j) ^ 2 * (∑ i : Fin n, m i) := by
+      have hterm : ∀ i : Fin n,
+          m i * (z i - (∑ j : Fin n, m j * z j) / ∑ j : Fin n, m j) ^ 2 =
+            m i * z i ^ 2 -
+              2 * ((∑ j : Fin n, m j * z j) / ∑ j : Fin n, m j) * (m i * z i) +
+              ((∑ j : Fin n, m j * z j) / ∑ j : Fin n, m j) ^ 2 * m i := by
+        intro i; ring
+      simp_rw [hterm, Finset.sum_add_distrib, Finset.sum_sub_distrib, ← Finset.mul_sum]
+    rw [hexp]
+    field_simp [hn]
+    ring
+  have htwo_eq :
+      (∑ i : Fin n, m i * (y i - anchor - (∑ i : Fin n, m i * (y i - anchor)) / ∑ i : Fin n, m i) ^ 2) /
+        ∑ i : Fin n, m i =
+      (∑ i : Fin n, m i * (y i - (∑ i : Fin n, m i * y i) / ∑ i : Fin n, m i) ^ 2) /
+        ∑ i : Fin n, m i := by
+    rw [hmu]
     congr 1
     refine Finset.sum_congr rfl fun i _ => ?_
     ring
+  refine ⟨by rw [hsc, hmu]; ring, htwo_eq, hone_eq_two y, ?_⟩
+  rw [hone_eq_two (fun i => y i - anchor), htwo_eq]
+
+/-- Per-target exact-`ℝ` standardized expanding encoding matching the `std_enc_acc` summand in
+`TargetEncodeCategoricalView(mode="causal_expanding", standardize_targets=true)` (using exact
+`std > 0` in place of Python's `float64` `16 * eps64 * max(excl_maxabs, |anchor|)` guard, and
+retaining the `excl_n > 0` empty-history guard matching `has_tc_hist_p`). -/
+noncomputable def targetEncodeCausalExpandingStdOne {C L : ℕ} (pw : ℝ) (ct : ChannelContract C L)
+    (y : Fin C → Fin L → Option ℝ) (codes : Fin C → Fin L → Option ℕ)
+    (catC tc : Fin C) (t : Fin L) : ℝ :=
+  let mask (s : Fin L) : ℝ := if s.val < t.val ∧ tgtAllowed ct y tc s = true then 1 else 0
+  let exclN : ℝ := ∑ s : Fin L, mask s
+  if exclN = 0 then 0
+  else
+    let firstOpt : Option (Fin L) :=
+      let S := Finset.univ.filter fun s : Fin L => tgtAllowed ct y tc s = true
+      if h : S.Nonempty then some (S.min' h) else none
+    let anchor : ℝ := match firstOpt with | none => 0 | some fp => (y tc fp).getD 0
+    let yc (s : Fin L) : ℝ := (y tc s).getD 0 - anchor
+    let muC : ℝ := (∑ s : Fin L, mask s * yc s) / exclN
+    let varC : ℝ := (∑ s : Fin L, mask s * (yc s) ^ 2) / exclN - muC ^ 2
+    let stdC : ℝ := max 0 varC
+    let scaleC : ℝ := if exclN > 1 ∧ stdC > 0 then Real.sqrt stdC else 1
+    match codes catC t with
+    | none => 0
+    | some k =>
+      let mCat (s : Fin L) : ℝ :=
+        if s.val < t.val ∧ catObsAllowed ct codes catC s = true ∧
+            tgtAllowed ct y tc s = true ∧ codes catC s = some k
+        then 1 else 0
+      let ncK : ℝ := ∑ s : Fin L, mCat s
+      let scK : ℝ := ∑ s : Fin L, mCat s * yc s
+      ((scK - ncK * muC) / scaleC) / (pw + ncK)
+
+/-- Strict causality for the exact-`ℝ` standardized multi-target expanding encoder: even though
+`first_pos` / `anchor` are computed across the entire row, whenever `excl_n(t) > 0` the anchor
+cancels algebraically (leaving zero dependence on `y tc s` for `s ≥ min t (min origin (futureCutoff tc))`),
+and when `excl_n(t) = 0` the `has_tc_hist_p` guard returns `0` unconditionally. -/
+theorem targetEncodeCausalExpandingStdOne_noninterference {C L : ℕ} (pw : ℝ)
+    (ct : ChannelContract C L)
+    {y₁ y₂ : Fin C → Fin L → Option ℝ} {codes₁ codes₂ : Fin C → Fin L → Option ℕ}
+    (catC tc : Fin C) (t : Fin L)
+    (hcode_now : codes₁ catC t = codes₂ catC t)
+    (hcode_past : ∀ s : Fin L, s.val < t.val → s.val < ct.effCutoff catC →
+      codes₁ catC s = codes₂ catC s)
+    (hy_past : ∀ s : Fin L, s.val < min t.val (min ct.origin (ct.futureCutoff tc)) →
+      y₁ tc s = y₂ tc s) :
+    targetEncodeCausalExpandingStdOne pw ct y₁ codes₁ catC tc t =
+      targetEncodeCausalExpandingStdOne pw ct y₂ codes₂ catC tc t := by
+  have htgt_eq : ∀ s : Fin L, s.val < t.val →
+      tgtAllowed ct y₁ tc s = tgtAllowed ct y₂ tc s := by
+    intro s hs
+    unfold tgtAllowed
+    by_cases hcut : s.val < min ct.origin (ct.futureCutoff tc)
+    · rw [hy_past s (lt_min hs hcut)]
+    · simp [hcut]
+  have hmask_eq : ∀ s : Fin L,
+      (if s.val < t.val ∧ tgtAllowed ct y₁ tc s = true then (1 : ℝ) else 0) =
+        (if s.val < t.val ∧ tgtAllowed ct y₂ tc s = true then (1 : ℝ) else 0) := by
+    intro s
+    by_cases hs : s.val < t.val
+    · simp [hs, htgt_eq s hs]
+    · simp [hs]
+  unfold targetEncodeCausalExpandingStdOne
+  dsimp only
+  have hn_eq : (∑ s : Fin L, if s.val < t.val ∧ tgtAllowed ct y₁ tc s = true then (1 : ℝ) else 0) =
+      (∑ s : Fin L, if s.val < t.val ∧ tgtAllowed ct y₂ tc s = true then (1 : ℝ) else 0) :=
+    Finset.sum_congr rfl fun s _ => hmask_eq s
+  rw [hn_eq]
+  by_cases hn0 : (∑ s : Fin L, if s.val < t.val ∧ tgtAllowed ct y₂ tc s = true then (1 : ℝ) else 0) = 0
+  · simp only [hn0, ↓reduceIte]
+  · simp only [hn0, ↓reduceIte]
+    let m : Fin L → ℝ := fun s => if s.val < t.val ∧ tgtAllowed ct y₂ tc s = true then 1 else 0
+    let yStd (y : Fin C → Fin L → Option ℝ) (s : Fin L) : ℝ := (y tc s).getD 0
+    have hsum_m_y : ∑ s : Fin L, m s * yStd y₁ s = ∑ s : Fin L, m s * yStd y₂ s := by
+      refine Finset.sum_congr rfl fun s _ => ?_
+      dsimp only [m, yStd]
+      split_ifs with hcond
+      · have hta := hcond.2
+        unfold tgtAllowed at hta
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hta
+        rw [hy_past s (lt_min hcond.1 hta.2)]
+      · simp
+    have hvar_eq : ∀ (y : Fin C → Fin L → Option ℝ) (anc : ℝ),
+        let muA := (∑ s : Fin L, m s * (yStd y s - anc)) / ∑ s : Fin L, m s
+        (∑ s : Fin L, m s * (yStd y s - anc) ^ 2) / ∑ s : Fin L, m s - muA ^ 2 =
+          (∑ s : Fin L, m s * (yStd y s - (∑ j : Fin L, m j * yStd y j) / ∑ j : Fin L, m j) ^ 2) /
+            ∑ s : Fin L, m s :=
+      fun y anc => (causalExpandingStd_anchor_invariant (yStd y) m (fun _ => 0) anc hn0).2.2.2
+    have hvar_y12 :
+        (∑ s : Fin L, m s * (yStd y₁ s - (∑ j : Fin L, m j * yStd y₁ j) / ∑ j : Fin L, m j) ^ 2) /
+            ∑ s : Fin L, m s =
+        (∑ s : Fin L, m s * (yStd y₂ s - (∑ j : Fin L, m j * yStd y₂ j) / ∑ j : Fin L, m j) ^ 2) /
+            ∑ s : Fin L, m s := by
+      rw [hsum_m_y]
+      congr 1
+      refine Finset.sum_congr rfl fun s _ => ?_
+      dsimp only [m, yStd]
+      split_ifs with hcond
+      · have hta := hcond.2
+        unfold tgtAllowed at hta
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hta
+        rw [hy_past s (lt_min hcond.1 hta.2)]
+      · simp
+    have hm_rw : ∀ (s : Fin L),
+        (if s.val < t.val ∧ tgtAllowed ct y₁ tc s = true then (1 : ℝ) else 0) = m s := hmask_eq
+    have hstep_var :
+        ∀ (y : Fin C → Fin L → Option ℝ) (anc : ℝ),
+          ((∑ x : Fin L, m x * ((y tc x).getD 0 - anc) ^ 2) / ∑ s : Fin L, m s) -
+              ((∑ x : Fin L, m x * ((y tc x).getD 0 - anc)) / ∑ s : Fin L, m s) ^ 2 =
+            (∑ s : Fin L, m s * (yStd y s - (∑ j : Fin L, m j * yStd y j) / ∑ j : Fin L, m j) ^ 2) /
+              ∑ s : Fin L, m s := hvar_eq
+    simp_rw [hm_rw]
+    rw [hstep_var y₁, hstep_var y₂, hvar_y12, hcode_now]
+    cases codes₂ catC t with
+    | none => rfl
+    | some k =>
+      dsimp only
+      let mc : Fin L → ℝ := fun s =>
+        if s.val < t.val ∧ catObsAllowed ct codes₂ catC s = true ∧
+            tgtAllowed ct y₂ tc s = true ∧ codes₂ catC s = some k
+        then 1 else 0
+      have hmc_eq : ∀ s : Fin L,
+          (if s.val < t.val ∧ catObsAllowed ct codes₁ catC s = true ∧
+              tgtAllowed ct y₁ tc s = true ∧ codes₁ catC s = some k
+          then (1 : ℝ) else 0) = mc s := by
+        intro s
+        dsimp only [mc]
+        by_cases hs : s.val < t.val
+        · have hcat : catObsAllowed ct codes₁ catC s = catObsAllowed ct codes₂ catC s := by
+            unfold catObsAllowed
+            by_cases hc : s.val < ct.effCutoff catC
+            · rw [hcode_past s hs hc]
+            · simp [hc]
+          have htgt := htgt_eq s hs
+          by_cases hc : s.val < ct.effCutoff catC
+          · rw [hcat, htgt, hcode_past s hs hc]
+          · simp [catObsAllowed, hc]
+        · simp [hs]
+      have hmc_m : ∀ s : Fin L, mc s * m s = mc s := by
+        intro s; dsimp only [mc, m]; split_ifs <;> simp_all
+      have hnum : ∀ (y : Fin C → Fin L → Option ℝ) (anc : ℝ),
+          (∑ s : Fin L, mc s * ((y tc s).getD 0 - anc)) -
+            (∑ s : Fin L, mc s) *
+              ((∑ s : Fin L, m s * ((y tc s).getD 0 - anc)) / ∑ s : Fin L, m s) =
+          (∑ s : Fin L, mc s * yStd y s) -
+            (∑ s : Fin L, mc s) * ((∑ s : Fin L, m s * yStd y s) / ∑ s : Fin L, m s) := by
+        intro y anc
+        have h := (causalExpandingStd_anchor_invariant (yStd y) m mc anc hn0).1
+        dsimp only [yStd] at h ⊢
+        simpa [hmc_m] using h
+      simp_rw [hmc_eq]
+      rw [hnum y₁, hnum y₂]
+      have hsum_mc_y : ∑ s : Fin L, mc s * yStd y₁ s = ∑ s : Fin L, mc s * yStd y₂ s := by
+        refine Finset.sum_congr rfl fun s _ => ?_
+        dsimp only [mc, yStd]
+        split_ifs with hcond
+        · have hta := hcond.2.2.1
+          unfold tgtAllowed at hta
+          simp only [Bool.and_eq_true, decide_eq_true_eq] at hta
+          rw [hy_past s (lt_min hcond.1 hta.2)]
+        · simp
+      rw [hsum_mc_y, hsum_m_y]
 
 end Aiono.Causal
