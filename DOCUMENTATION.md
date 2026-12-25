@@ -712,3 +712,27 @@ See `examples/21_v21_long_range_precedent_and_summary.py` (and Jupyter-safe matc
     *   `extract_grouped_supervision` uses direct 3D indexing (`O(N_targets * horizon)`).
     *   `SuperBatchPool` retains `pool_steps * batch_size` full rows in memory; size `pool_steps` accordingly at `1M`.
 *   **Benchmark command:** `uv run python -m scripts.bench_phase7b_long_range --seq-lens 65536 262144 1048576 --batch-size 4 --horizon 512 --chunk-size 32768`.
+
+### Verified Dual Nebius Spot GPU Results (`4ef05ff`, `batch_size=4, C=6, horizon=512, chunk_size=32768`)
+
+| Pool | Run ID | Job ID | CUDA `pytest` | `repo_checks` + `examples/21` (`8k / 65k / 1M bf16`) |
+|---|---|---|---|---|
+| **H200 Spot** (`gpu-h200-sxm`) | `aionoscope-p7b-r2-h200-4ef05ff` | `aijob-e00rccxfqc0dm9vn5r` | **350 passed / 1 skipped / 0 failed** (`80s`) | **PASS** (`7s`) |
+| **H100 Spot** (`gpu-h100-sxm`) | `aionoscope-p7b-r2-h100-4ef05ff` | `aijob-e00tyg4a43p8ze58b6` | **350 passed / 1 skipped / 0 failed** (`81s`) | **PASS** (`7s`) |
+
+*(Peak VRAM MiB below includes cached `Observation + ModelInput` baseline for isolated stages `S3`, `S4a`, and `S4b`.)*
+
+| `L` | Dtype | GPU | `S1_node` | `S2_pipe+MI` | Base | `S3_grp8k+sup` | `S4a_full_none` | `S4b_full_hist` |
+|---:|---|---|---:|---:|---:|---:|---:|---:|
+| 65,536 | `float32` | H200 | `20.16 ms / 39.54 MiB` | `22.10 ms / 39.54 MiB` | `15.52 MiB` | `0.92 ms / 28.02 MiB` | `0.70 ms / 75.02 MiB` | `0.97 ms / 138.53 MiB` |
+| 65,536 | `float32` | H100 | `20.30 ms / 39.54 MiB` | `21.92 ms / 39.54 MiB` | `15.52 MiB` | `0.94 ms / 28.02 MiB` | `0.74 ms / 75.02 MiB` | `1.03 ms / 138.53 MiB` |
+| 65,536 | `bfloat16` | H200 | `20.03 ms / 37.54 MiB` | `22.13 ms / 37.54 MiB` | `10.52 MiB` | `0.92 ms / 20.52 MiB` | `0.57 ms / 67.52 MiB` | `0.99 ms / 136.53 MiB` |
+| 65,536 | `bfloat16` | H100 | `20.57 ms / 37.54 MiB` | `23.29 ms / 37.54 MiB` | `10.52 MiB` | `0.93 ms / 20.52 MiB` | `0.60 ms / 67.52 MiB` | `1.05 ms / 136.53 MiB` |
+| 262,144 | `float32` | H200 | `54.00 ms / 57.54 MiB` | `55.71 ms / 86.02 MiB` | `60.02 MiB` | `0.91 ms / 110.02 MiB` | `0.68 ms / 298.02 MiB` | `1.34 ms / 550.03 MiB` |
+| 262,144 | `float32` | H100 | `54.93 ms / 57.54 MiB` | `56.23 ms / 86.02 MiB` | `60.02 MiB` | `0.95 ms / 110.02 MiB` | `0.77 ms / 298.02 MiB` | `1.58 ms / 550.03 MiB` |
+| 262,144 | `bfloat16` | H200 | `54.13 ms / 45.54 MiB` | `54.95 ms / 56.02 MiB` | `36.02 MiB` | `0.94 ms / 74.02 MiB` | `0.64 ms / 262.02 MiB` | `1.34 ms / 538.03 MiB` |
+| 262,144 | `bfloat16` | H100 | `54.75 ms / 45.54 MiB` | `55.79 ms / 56.02 MiB` | `36.02 MiB` | `0.99 ms / 74.02 MiB` | `0.73 ms / 262.02 MiB` | `1.59 ms / 538.03 MiB` |
+| 1,048,576 | `float32` | H200 | `179.22 ms / 137.30 MiB` | `183.89 ms / 344.02 MiB` | `240.02 MiB` | `1.18 ms / 440.02 MiB` | `1.91 ms / 1,192.02 MiB` | `4.13 ms / 2,200.03 MiB` |
+| 1,048,576 | `float32` | H100 | `181.89 ms / 137.30 MiB` | `184.86 ms / 344.02 MiB` | `240.02 MiB` | `1.27 ms / 440.02 MiB` | `2.27 ms / 1,192.02 MiB` | `5.10 ms / 2,200.03 MiB` |
+| 1,048,576 | `bfloat16` | H200 | `180.24 ms / 89.30 MiB` | `179.17 ms / 224.02 MiB` | `144.02 MiB` | `1.10 ms / 296.02 MiB` | `1.77 ms / 1,048.02 MiB` | `4.07 ms / 2,152.03 MiB` |
+| 1,048,576 | `bfloat16` | H100 | `182.81 ms / 89.30 MiB` | `185.11 ms / 224.02 MiB` | `144.02 MiB` | `1.20 ms / 296.02 MiB` | `2.07 ms / 1,048.02 MiB` | `4.98 ms / 2,152.03 MiB` |
