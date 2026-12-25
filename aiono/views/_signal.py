@@ -66,18 +66,25 @@ def views_invalidate_binary(
     contract: ChannelContract | None,
     applied_mask: torch.Tensor | bool,
 ) -> ChannelContract | None:
-    """Clear ``is_binary`` on channels affected by a potentially non-binary transform."""
+    """Clear ``is_binary`` and ``is_categorical`` on channels altered by a continuous transform."""
     if contract is None:
         return None
+    assert contract.is_categorical is not None
     if isinstance(applied_mask, bool):
         if not applied_mask:
             return contract
-        return contract.replace(is_binary=torch.zeros_like(contract.is_binary))
+        return contract.replace(
+            is_binary=torch.zeros_like(contract.is_binary),
+            is_categorical=torch.zeros_like(contract.is_categorical),
+        )
     if applied_mask.ndim == 1:
         channel_applied = applied_mask[:, None].expand_as(contract.is_binary)  # [B, C]
     else:
         channel_applied = applied_mask  # [B, C]
-    return contract.replace(is_binary=contract.is_binary & ~channel_applied)
+    return contract.replace(
+        is_binary=contract.is_binary & ~channel_applied,
+        is_categorical=contract.is_categorical & ~channel_applied,
+    )
 
 
 def _iter_view_entries(meta: dict[str, Any]) -> list[dict[str, Any]]:
@@ -97,8 +104,10 @@ def views_has_event_stream(meta: dict[str, Any]) -> bool:
 def views_propagate_firewall_meta(
     input_state: LatentState | Observation,
     meta: dict[str, Any],
+    *,
+    propagate_perm: bool = True,
 ) -> dict[str, Any]:
-    """Preserve dropped-contract and ``VariatePermutationView`` metadata across standalone views."""
+    """Preserve dropped-contract, ``VariatePermutationView``, and origin-fitted transform metadata."""
     if not isinstance(input_state, Observation) or not isinstance(input_state.meta, dict):
         return meta
     in_meta = input_state.meta
@@ -109,9 +118,23 @@ def views_propagate_firewall_meta(
     if dropped:
         meta["contract_dropped"] = True
 
-    perm_entries = [entry for entry in entries if entry.get("view") == "VariatePermutationView"]
-    if perm_entries:
-        prior_views = list(meta.get("views", [])) if isinstance(meta.get("views"), list) else []
-        if not any(isinstance(e, dict) and e.get("view") == "VariatePermutationView" for e in prior_views):
-            meta["views"] = [*perm_entries, *prior_views]
+    origin_fitted = in_meta.get("firewall_has_origin_fitted_transform") is True or any(
+        entry.get("firewall_has_origin_fitted_transform") is True
+        or entry.get("view") == "NormalizeView"
+        or (entry.get("view") == "ECGLeadsView" and entry.get("causal_only") is False)
+        or (
+            entry.get("view") == "TargetEncodeCategoricalView"
+            and entry.get("mode") == "history_only"
+        )
+        for entry in entries
+    )
+    if origin_fitted:
+        meta["firewall_has_origin_fitted_transform"] = True
+
+    if propagate_perm:
+        perm_entries = [entry for entry in entries if entry.get("view") == "VariatePermutationView"]
+        if perm_entries:
+            prior_views = list(meta.get("views", [])) if isinstance(meta.get("views"), list) else []
+            if not any(isinstance(e, dict) and e.get("view") == "VariatePermutationView" for e in prior_views):
+                meta["views"] = [*perm_entries, *prior_views]
     return meta

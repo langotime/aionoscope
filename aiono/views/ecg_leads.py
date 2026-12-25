@@ -351,6 +351,7 @@ class ECGLeadsView(View):
                 obs_mask=lead_obs_mask,
                 origin=lead_origin,
                 future_cutoff=lead_future_cutoff,
+                is_categorical=torch.zeros((batch_size, num_leads), device=device, dtype=torch.bool),
             )
 
         samples = {
@@ -365,6 +366,7 @@ class ECGLeadsView(View):
             "view": "ECGLeadsView",
             "seed": seed,
             "causal_only": self.causal_only,
+            "firewall_has_origin_fitted_transform": not self.causal_only,
             "A0": meta_A0,
             "A": mixing_matrix,
             "jitter_std": jitter_std,

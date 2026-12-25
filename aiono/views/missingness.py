@@ -14,6 +14,7 @@ from ..core.samplers import (
 from ..core.rng import rng_make_generator
 from ..core.types import LatentState, Observation
 from ..core.utils import utils_extract_process_meta
+from ._signal import views_propagate_firewall_meta
 from .base import View
 
 
@@ -433,6 +434,7 @@ class MissingnessView(View):
             )  # [B, C, L]
             output_contract = input_contract.replace(obs_mask=new_obs_mask)
 
+        views_propagate_firewall_meta(input_state, meta)
         return input_state.with_updates(
             x=observed_signal,
             meta=meta,

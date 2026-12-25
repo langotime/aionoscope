@@ -153,6 +153,7 @@ def _clone_data_value(value: Any) -> Any:
     if isinstance(value, torch.Tensor):
         return value.detach().clone() if value.requires_grad else value.clone()
     if isinstance(value, ChannelContract):
+        assert value.is_categorical is not None
         return ChannelContract._construct_unchecked(
             channel_mask=value.channel_mask.clone(),
             target_mask=value.target_mask.clone(),
@@ -161,6 +162,7 @@ def _clone_data_value(value: Any) -> Any:
             obs_mask=value.obs_mask.clone(),
             origin=value.origin.clone(),
             future_cutoff=value.future_cutoff.clone(),
+            is_categorical=value.is_categorical.clone(),
         )
     if isinstance(value, EventBatch):
         return EventBatch(
@@ -184,11 +186,13 @@ def _data_values_equal(first: Any, second: Any) -> bool:
     if isinstance(first, torch.Tensor) and isinstance(second, torch.Tensor):
         return _tensors_equal_nan(first, second)
     if isinstance(first, ChannelContract) and isinstance(second, ChannelContract):
+        assert first.is_categorical is not None and second.is_categorical is not None
         return (
             _tensors_equal_nan(first.channel_mask, second.channel_mask)
             and _tensors_equal_nan(first.target_mask, second.target_mask)
             and _tensors_equal_nan(first.known_future_mask, second.known_future_mask)
             and _tensors_equal_nan(first.is_binary, second.is_binary)
+            and _tensors_equal_nan(first.is_categorical, second.is_categorical)
             and _tensors_equal_nan(first.obs_mask, second.obs_mask)
             and _tensors_equal_nan(first.origin, second.origin)
             and _tensors_equal_nan(first.future_cutoff, second.future_cutoff)
@@ -604,6 +608,7 @@ def _snapshot_structure(value: Any) -> Any:
             _snapshot_structure(value.obs_mask),
             _snapshot_structure(value.origin),
             _snapshot_structure(value.future_cutoff),
+            _snapshot_structure(value.is_categorical),
         )
     if isinstance(value, EventBatch):
         return (
@@ -657,6 +662,7 @@ def _check_structure_preserved(
                 cur.obs_mask,
                 cur.origin,
                 cur.future_cutoff,
+                cur.is_categorical,
             ),
             strict=True,
         ):
@@ -790,6 +796,7 @@ def _contract_select(
         )
     mask_2d = mask[:, None]  # [B, 1]
     mask_3d = mask[:, None, None]  # [B, 1, 1]
+    assert base.is_categorical is not None and other.is_categorical is not None
     return ChannelContract(
         channel_mask=torch.where(mask_2d, other.channel_mask, base.channel_mask),
         target_mask=torch.where(mask_2d, other.target_mask, base.target_mask),
@@ -800,6 +807,7 @@ def _contract_select(
         obs_mask=torch.where(mask_3d, other.obs_mask, base.obs_mask),
         origin=torch.where(mask, other.origin, base.origin),
         future_cutoff=torch.where(mask_2d, other.future_cutoff, base.future_cutoff),
+        is_categorical=torch.where(mask_2d, other.is_categorical, base.is_categorical),
     )
 
 
@@ -942,6 +950,9 @@ def _assemble_packed_values(
                 obs_mask=torch.cat([c.obs_mask for c in contracts], dim=0).index_select(0, inv_perm),
                 origin=torch.cat([c.origin for c in contracts], dim=0).index_select(0, inv_perm),
                 future_cutoff=torch.cat([c.future_cutoff for c in contracts], dim=0).index_select(0, inv_perm),
+                is_categorical=torch.cat(
+                    [c.is_categorical for c in contracts if c.is_categorical is not None], dim=0
+                ).index_select(0, inv_perm),
             )
         channel_mask = torch.empty((batch_size, channels), dtype=torch.bool, device=resolved_device)  # [B, C]
         target_mask = torch.empty((batch_size, channels), dtype=torch.bool, device=resolved_device)  # [B, C]
@@ -950,7 +961,9 @@ def _assemble_packed_values(
         obs_mask = torch.empty((batch_size, channels, seq_len), dtype=torch.bool, device=resolved_device)  # [B, C, L]
         origin = torch.empty((batch_size,), dtype=torch.int64, device=resolved_device)  # [B]
         future_cutoff = torch.empty((batch_size, channels), dtype=torch.int64, device=resolved_device)  # [B, C]
+        is_categorical = torch.empty((batch_size, channels), dtype=torch.bool, device=resolved_device)  # [B, C]
         for (row_indices, _), val in zip(entries, contracts, strict=True):
+            assert val.is_categorical is not None
             channel_mask[row_indices] = val.channel_mask
             target_mask[row_indices] = val.target_mask
             known_future_mask[row_indices] = val.known_future_mask
@@ -958,6 +971,7 @@ def _assemble_packed_values(
             obs_mask[row_indices] = val.obs_mask
             origin[row_indices] = val.origin
             future_cutoff[row_indices] = val.future_cutoff
+            is_categorical[row_indices] = val.is_categorical
         return ChannelContract._construct_unchecked(
             channel_mask=channel_mask,
             target_mask=target_mask,
@@ -966,6 +980,7 @@ def _assemble_packed_values(
             obs_mask=obs_mask,
             origin=origin,
             future_cutoff=future_cutoff,
+            is_categorical=is_categorical,
         )
 
     return _scatter_values(
@@ -1043,6 +1058,7 @@ def _scatter_values(
         obs_mask = torch.empty((batch_size, channels, seq_len), dtype=torch.bool, device=resolved_device)  # [B, C, L]
         origin = torch.empty((batch_size,), dtype=torch.int64, device=resolved_device)  # [B]
         future_cutoff = torch.empty((batch_size, channels), dtype=torch.int64, device=resolved_device)  # [B, C]
+        is_categorical = torch.empty((batch_size, channels), dtype=torch.bool, device=resolved_device)  # [B, C]
         for row_indices, val in entries:
             expected_rows = int(row_indices.shape[0])
             if not isinstance(val, ChannelContract):
@@ -1065,6 +1081,7 @@ def _scatter_values(
                     f"PackedMixtureNode ChannelContract '{key}' device mismatch: "
                     f"{val.channel_mask.device} vs {resolved_device}."
                 )
+            assert val.is_categorical is not None
             channel_mask[row_indices] = val.channel_mask
             target_mask[row_indices] = val.target_mask
             known_future_mask[row_indices] = val.known_future_mask
@@ -1072,6 +1089,7 @@ def _scatter_values(
             obs_mask[row_indices] = val.obs_mask
             origin[row_indices] = val.origin
             future_cutoff[row_indices] = val.future_cutoff
+            is_categorical[row_indices] = val.is_categorical
         return ChannelContract._construct_unchecked(
             channel_mask=channel_mask,
             target_mask=target_mask,
@@ -1080,6 +1098,7 @@ def _scatter_values(
             obs_mask=obs_mask,
             origin=origin,
             future_cutoff=future_cutoff,
+            is_categorical=is_categorical,
         )
 
     if isinstance(first_val, EventBatch):

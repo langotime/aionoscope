@@ -52,6 +52,7 @@ class UnitsAbsoluteView(View):
             "units": "absolute",
             "process": process_meta,
         }
+        views_propagate_firewall_meta(input_state, meta)
         return Observation(x=observed_signal, y=labels, meta=meta, contract=contract)
 
 
@@ -177,6 +178,7 @@ class UnitsPercentOfCapacityView(View):
             "spec": spec,
             "process": process_meta,
         }
+        views_propagate_firewall_meta(input_state, meta)
         return Observation(x=observed_signal, y=labels, meta=meta, contract=output_contract)
 
 
@@ -263,9 +265,18 @@ class ClippingView(View):
             min=min_value[:, None, None],
             max=max_value[:, None, None],
         )  # [B, C, L]
-        output_contract = views_invalidate_binary(
-            contract, (min_value > 0.0) | (max_value < 1.0)
-        )
+        if contract is not None:
+            assert contract.is_categorical is not None
+            cat_mask = contract.is_categorical[:, :, None]  # [B, C, 1]
+            observed_signal = torch.where(cat_mask, input_state.x, observed_signal)  # [B, C, L]
+            bin_applied = (
+                ((min_value > 0.0) | (max_value < 1.0))[:, None] & ~contract.is_categorical
+            )  # [B, C]
+            output_contract = contract.replace(
+                is_binary=contract.is_binary & ~bin_applied,
+            )
+        else:
+            output_contract = None
         samples = {
             "min_value": min_value,
             "max_value": max_value,
@@ -359,6 +370,7 @@ class NormalizeView(View):
         contract = input_state.contract
         meta: dict[str, Any] = {
             "view": "NormalizeView",
+            "firewall_has_origin_fitted_transform": True,
             "process": process_meta,
         }
         if contract is None:
@@ -417,7 +429,10 @@ class NormalizeView(View):
             std = var.sqrt()  # [B, C, 1]
             max_abs = safe_x.abs().amax(dim=-1, keepdim=True)  # [B, C, 1]
             min_std = 16.0 * torch.finfo(work_x.dtype).eps * max_abs  # [B, C, 1]
-            active = (contract.channel_mask & ~contract.is_binary)[:, :, None]  # [B, C, 1]
+            assert contract.is_categorical is not None
+            active = (
+                contract.channel_mask & ~contract.is_binary & ~contract.is_categorical
+            )[:, :, None]  # [B, C, 1]
             nonconst_mask = active & (count > 0) & (std > min_std)  # [B, C, 1]
             const_mask = active & (count > 0) & (std <= min_std)  # [B, C, 1]
             transform_mask = (

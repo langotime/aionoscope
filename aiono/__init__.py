@@ -39,6 +39,7 @@ from .core.types import (
     Observation,
     SUPPORTED_INTERVENTION_MODES,
     apply_channel_intervention,
+    sanitize_category_codes,
 )
 from .datasets.hybrid import (
     HybridBatchPlan,
@@ -65,8 +66,10 @@ from .processes.coupling import (
 )
 from .processes.covariates import (
     BINARY_DRIVER_FAMILIES,
+    CATEGORICAL_DRIVER_FAMILIES,
     CONTINUOUS_DRIVER_FAMILIES,
     COVARIATE_ROLE_TO_ID,
+    DEFAULT_DRIVER_FAMILIES,
     EXACT_FORECAST_FAMILIES,
     SUPPORTED_COVARIATE_ROLES,
     SUPPORTED_DRIVER_FAMILIES,
@@ -139,6 +142,7 @@ from .views.artifacts import (
     DiscretizationView,
     FutureCutoffView,
     PersistentSampleHoldView,
+    TargetEncodeCategoricalView,
     VariatePermutationView,
 )
 from .views.dense import DenseLatentView
@@ -182,8 +186,10 @@ __all__ = [
     "BalancedHybridRouter",
     "BaselineWanderView",
     "BernoulliSampler",
+    "CATEGORICAL_DRIVER_FAMILIES",
     "CONTINUOUS_DRIVER_FAMILIES",
     "COVARIATE_ROLE_TO_ID",
+    "DEFAULT_DRIVER_FAMILIES",
     "CategoricalSampler",
     "CausalLaggedSCMNode",
     "ChannelContract",
@@ -300,6 +306,7 @@ __all__ = [
     "SynthPipeline",
     "Switch",
     "TSINode",
+    "TargetEncodeCategoricalView",
     "TimeJitterNode",
     "TimeShiftNode",
     "AIONO_BASIC_COMPONENTS_BASELINE_SAMPLING_FREQUENCY_HZ",

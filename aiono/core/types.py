@@ -381,6 +381,64 @@ def apply_channel_intervention(
     return out
 
 
+def sanitize_category_codes(
+    values: torch.Tensor,
+    *,
+    max_valid_code: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Map raw category tensor values to safe ``int64`` indices in ``[0, max_valid_code + 1]``.
+
+    Valid codes are finite integer-valued entries in ``[0, max_valid_code]``.
+    Any NaN, inf, negative, fractional, or out-of-range value maps to the
+    reserved invalid/unknown bucket ``max_valid_code + 1`` before any indexing or
+    gather (preventing CUDA device-side asserts).
+
+    Returns:
+        ``(safe_codes: int64[...], is_valid: bool[...])``.
+    """
+    if isinstance(max_valid_code, bool) or not isinstance(max_valid_code, int) or max_valid_code < 0:
+        raise ValueError(
+            f"max_valid_code must be a non-negative int, got {max_valid_code!r}."
+        )
+    unknown_bucket = max_valid_code + 1
+    if values.is_floating_point():
+        work = (
+            values.to(dtype=torch.float64)
+            if values.dtype in (torch.float16, torch.bfloat16)
+            else values
+        )
+        is_finite = torch.isfinite(work)
+        is_int = work == torch.floor(work)
+        in_range = (work >= 0.0) & (work <= float(max_valid_code))
+        is_valid = is_finite & is_int & in_range
+        safe_val = torch.where(is_valid, work, torch.zeros_like(work))
+        codes = torch.where(
+            is_valid,
+            safe_val.to(dtype=torch.int64),
+            torch.full(values.shape, unknown_bucket, dtype=torch.int64, device=values.device),
+        )
+        return codes, is_valid
+    if values.dtype == torch.bool:
+        codes_i64 = values.to(dtype=torch.int64)
+        is_valid = codes_i64 <= max_valid_code
+        codes = torch.where(
+            is_valid,
+            codes_i64,
+            torch.full(values.shape, unknown_bucket, dtype=torch.int64, device=values.device),
+        )
+        return codes, is_valid
+    if values.dtype in (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8):
+        codes_i64 = values.to(dtype=torch.int64)
+        is_valid = (codes_i64 >= 0) & (codes_i64 <= max_valid_code)
+        codes = torch.where(
+            is_valid,
+            codes_i64,
+            torch.full(values.shape, unknown_bucket, dtype=torch.int64, device=values.device),
+        )
+        return codes, is_valid
+    raise TypeError(f"Unsupported category tensor dtype {values.dtype}.")
+
+
 @dataclass(frozen=True)
 class ChannelContract:
     """Model-visible availability and masking contract for multivariate time series.
@@ -397,9 +455,30 @@ class ChannelContract:
     obs_mask: torch.Tensor  # bool[B, C, L]
     origin: torch.Tensor  # int64[B]
     future_cutoff: torch.Tensor  # int64[B, C]
+    is_categorical: torch.Tensor | None = None  # bool[B, C]
 
     def __post_init__(self) -> None:
         """Validate shapes, dtypes, device alignment, subset rules, and index bounds."""
+        if not isinstance(self.channel_mask, torch.Tensor):
+            raise TypeError(
+                "ChannelContract.channel_mask must be a torch.Tensor, "
+                f"got {type(self.channel_mask).__name__}."
+            )
+        if self.channel_mask.ndim != 2:
+            raise ValueError(
+                "ChannelContract.channel_mask must have shape [B, C], "
+                f"got {tuple(self.channel_mask.shape)}."
+            )
+        if self.channel_mask.dtype != torch.bool:
+            raise ValueError(
+                "ChannelContract.channel_mask must have dtype torch.bool, "
+                f"got {self.channel_mask.dtype}."
+            )
+        if self.is_categorical is None:
+            object.__setattr__(self, "is_categorical", torch.zeros_like(self.channel_mask))
+        is_categorical = self.is_categorical
+        assert is_categorical is not None
+
         tensor_fields = (
             ("channel_mask", self.channel_mask),
             ("target_mask", self.target_mask),
@@ -408,19 +487,15 @@ class ChannelContract:
             ("obs_mask", self.obs_mask),
             ("origin", self.origin),
             ("future_cutoff", self.future_cutoff),
+            ("is_categorical", is_categorical),
         )
-        for field_name, tensor in tensor_fields:
+        for field_name, tensor in tensor_fields[1:]:
             if not isinstance(tensor, torch.Tensor):
                 raise TypeError(
                     f"ChannelContract.{field_name} must be a torch.Tensor, "
                     f"got {type(tensor).__name__}."
                 )
 
-        if self.channel_mask.ndim != 2:
-            raise ValueError(
-                "ChannelContract.channel_mask must have shape [B, C], "
-                f"got {tuple(self.channel_mask.shape)}."
-            )
         batch_size, channels = self.channel_mask.shape
 
         if self.target_mask.shape != (batch_size, channels):
@@ -437,6 +512,11 @@ class ChannelContract:
             raise ValueError(
                 "ChannelContract.is_binary must match channel_mask shape "
                 f"{(batch_size, channels)}, got {tuple(self.is_binary.shape)}."
+            )
+        if is_categorical.shape != (batch_size, channels):
+            raise ValueError(
+                "ChannelContract.is_categorical must match channel_mask shape "
+                f"{(batch_size, channels)}, got {tuple(is_categorical.shape)}."
             )
         if self.obs_mask.ndim != 3 or self.obs_mask.shape[:2] != (batch_size, channels):
             raise ValueError(
@@ -455,10 +535,10 @@ class ChannelContract:
             )
 
         for field_name, tensor in (
-            ("channel_mask", self.channel_mask),
             ("target_mask", self.target_mask),
             ("known_future_mask", self.known_future_mask),
             ("is_binary", self.is_binary),
+            ("is_categorical", is_categorical),
             ("obs_mask", self.obs_mask),
         ):
             if tensor.dtype != torch.bool:
@@ -489,6 +569,9 @@ class ChannelContract:
         bad_target = torch.any(self.target_mask & ~self.channel_mask)
         bad_known = torch.any(self.known_future_mask & ~self.channel_mask)
         bad_disjoint = torch.any(self.target_mask & self.known_future_mask)
+        bad_cat_subset = torch.any(is_categorical & ~self.channel_mask)
+        bad_cat_binary = torch.any(is_categorical & self.is_binary)
+        bad_cat_target = torch.any(is_categorical & self.target_mask)
         if self.origin.numel() > 0:
             bad_origin = torch.any((self.origin < 0) | (self.origin > seq_len))
         else:
@@ -498,7 +581,18 @@ class ChannelContract:
         else:
             bad_cutoff = torch.tensor(False, dtype=torch.bool, device=device)
 
-        flags = torch.stack([bad_target, bad_known, bad_disjoint, bad_origin, bad_cutoff])
+        flags = torch.stack(
+            [
+                bad_target,
+                bad_known,
+                bad_disjoint,
+                bad_cat_subset,
+                bad_cat_binary,
+                bad_cat_target,
+                bad_origin,
+                bad_cutoff,
+            ]
+        )
         if torch.any(flags):
             flag_list = flags.tolist()
             if flag_list[0]:
@@ -513,9 +607,21 @@ class ChannelContract:
                 )
             if flag_list[3]:
                 raise ValueError(
-                    f"ChannelContract.origin values must lie in [0, {seq_len}]."
+                    "ChannelContract.is_categorical must be a subset of channel_mask."
                 )
             if flag_list[4]:
+                raise ValueError(
+                    "ChannelContract.is_categorical must be disjoint from is_binary."
+                )
+            if flag_list[5]:
+                raise ValueError(
+                    "ChannelContract.is_categorical must be disjoint from target_mask."
+                )
+            if flag_list[6]:
+                raise ValueError(
+                    f"ChannelContract.origin values must lie in [0, {seq_len}]."
+                )
+            if flag_list[7]:
                 raise ValueError(
                     f"ChannelContract.future_cutoff values must lie in [0, {seq_len}]."
                 )
@@ -531,6 +637,7 @@ class ChannelContract:
         obs_mask: torch.Tensor,
         origin: torch.Tensor,
         future_cutoff: torch.Tensor,
+        is_categorical: torch.Tensor,
     ) -> ChannelContract:
         """Internal constructor bypassing ``__post_init__`` sync checks for already-valid tensors."""
         instance = object.__new__(cls)
@@ -541,6 +648,7 @@ class ChannelContract:
         object.__setattr__(instance, "obs_mask", obs_mask)
         object.__setattr__(instance, "origin", origin)
         object.__setattr__(instance, "future_cutoff", future_cutoff)
+        object.__setattr__(instance, "is_categorical", is_categorical)
         return instance
 
     def replace(
@@ -553,6 +661,7 @@ class ChannelContract:
         obs_mask: torch.Tensor | None = None,
         origin: torch.Tensor | None = None,
         future_cutoff: torch.Tensor | None = None,
+        is_categorical: torch.Tensor | None = None,
     ) -> ChannelContract:
         """Return a validated copy with selected fields replaced."""
         next_channel = self.channel_mask if channel_mask is None else channel_mask
@@ -564,21 +673,22 @@ class ChannelContract:
         next_obs = self.obs_mask if obs_mask is None else obs_mask
         next_origin = self.origin if origin is None else origin
         next_cutoff = self.future_cutoff if future_cutoff is None else future_cutoff
+        next_cat = self.is_categorical if is_categorical is None else is_categorical
+        assert self.is_categorical is not None and next_cat is not None
 
-        # Fast path when only is_binary/obs_mask change with matching shape, dtype, and device.
+        # Fast path restricted strictly to obs_mask-only updates so is_binary/is_categorical
+        # changes always revalidate disjointness and subset invariants.
         if (
             channel_mask is None
             and target_mask is None
             and known_future_mask is None
+            and is_binary is None
+            and is_categorical is None
             and origin is None
             and future_cutoff is None
-            and isinstance(next_binary, torch.Tensor)
             and isinstance(next_obs, torch.Tensor)
-            and next_binary.dtype == torch.bool
             and next_obs.dtype == torch.bool
-            and next_binary.shape == self.is_binary.shape
             and next_obs.shape == self.obs_mask.shape
-            and next_binary.device == self.channel_mask.device
             and next_obs.device == self.channel_mask.device
         ):
             return self._construct_unchecked(
@@ -589,6 +699,7 @@ class ChannelContract:
                 obs_mask=next_obs,
                 origin=next_origin,
                 future_cutoff=next_cutoff,
+                is_categorical=next_cat,
             )
 
         return ChannelContract(
@@ -599,10 +710,12 @@ class ChannelContract:
             obs_mask=next_obs,
             origin=next_origin,
             future_cutoff=next_cutoff,
+            is_categorical=next_cat,
         )
 
     def slice_batch(self, indices: torch.Tensor | slice) -> ChannelContract:
         """Select a subset of batch rows across all contract tensors."""
+        assert self.is_categorical is not None
         if isinstance(indices, torch.Tensor):
             if indices.ndim != 1:
                 raise ValueError(
@@ -631,10 +744,12 @@ class ChannelContract:
             obs_mask=self.obs_mask[indices],  # [B', C, L]
             origin=self.origin[indices],  # [B']
             future_cutoff=self.future_cutoff[indices],  # [B', C]
+            is_categorical=self.is_categorical[indices],  # [B', C]
         )
 
     def permute_channels(self, perm: torch.Tensor) -> ChannelContract:
         """Permute channels per batch row using ``out[b, i] = self[b, perm[b, i]]``."""
+        assert self.is_categorical is not None
         if not isinstance(perm, torch.Tensor):
             raise TypeError(
                 f"ChannelContract.permute_channels expects a torch.Tensor, got {type(perm).__name__}."
@@ -676,6 +791,7 @@ class ChannelContract:
             obs_mask=torch.gather(self.obs_mask, dim=1, index=perm_3d),  # [B, C, L]
             origin=self.origin,  # [B]
             future_cutoff=torch.gather(self.future_cutoff, dim=1, index=perm),  # [B, C]
+            is_categorical=torch.gather(self.is_categorical, dim=1, index=perm),  # [B, C]
         )
 
     def validate_for_signal(self, signal: torch.Tensor, *, name: str) -> None:
@@ -729,6 +845,9 @@ class ChannelContract:
             future_cutoff=torch.full(
                 (batch_size, channels), seq_len, dtype=torch.int64, device=target_device
             ),
+            is_categorical=torch.zeros(
+                (batch_size, channels), dtype=torch.bool, device=target_device
+            ),
         )
 
 
@@ -736,21 +855,23 @@ class ChannelContract:
 class ModelInput:
     """Strict allowlisted model-facing view of an Observation.
 
-    Only ``x``, ``contract``, ``event_mask``, and ``available_mask`` cross this
-    boundary so hidden labels (``y``) and process/causal provenance (``meta``)
-    cannot leak into model inputs. Unavailable positions (padded channels,
-    ``~obs_mask``, non-finite float values, post-``origin`` targets/past-only
-    covariates, post-``future_cutoff`` known-future covariates, and masked event
-    rows) are filled with ``0.0`` or ``NaN`` (``unavailable_fill``) in ``x``;
-    when ``mask_unavailable=True``, ``contract.obs_mask`` is sanitized to
-    ``available_mask`` while ``Observation.x`` and ``Observation.contract``
-    remain untouched for supervision.
+    Only ``x``, ``contract``, ``event_mask``, ``available_mask``, and
+    ``has_origin_fitted_transform`` cross this boundary so hidden labels (``y``)
+    and process/causal provenance (``meta``) cannot leak into model inputs.
+    Unavailable positions (padded channels, ``~obs_mask``, non-finite float
+    values, post-``origin`` targets/past-only covariates, post-``future_cutoff``
+    known-future covariates, and masked event rows) are filled with ``0.0`` or
+    ``NaN`` (``unavailable_fill``) in ``x``; when ``mask_unavailable=True``,
+    ``contract.obs_mask`` is sanitized to ``available_mask`` while
+    ``Observation.x`` and ``Observation.contract`` remain untouched for
+    supervision.
     """
 
     x: torch.Tensor  # [B, C, L] or packed event tensor [B, E, 2+P]
     contract: ChannelContract | None
     event_mask: torch.Tensor | None = None  # bool[B, E] for EventStreamView
     available_mask: torch.Tensor | None = None  # bool[B, C, L] for dense contracts
+    has_origin_fitted_transform: bool = False
 
     @classmethod
     def from_observation(
@@ -759,6 +880,7 @@ class ModelInput:
         *,
         mask_unavailable: bool = True,
         unavailable_fill: Literal["zero", "nan"] = "zero",
+        require_streaming: bool = False,
     ) -> ModelInput:
         """Construct a sanitized ModelInput from an Observation without exposing y or meta."""
         if not isinstance(observation, Observation):
@@ -773,6 +895,10 @@ class ModelInput:
         if not isinstance(mask_unavailable, bool):
             raise TypeError(
                 f"mask_unavailable must be a bool, got {type(mask_unavailable).__name__}."
+            )
+        if not isinstance(require_streaming, bool):
+            raise TypeError(
+                f"require_streaming must be a bool, got {type(require_streaming).__name__}."
             )
         if unavailable_fill not in ("zero", "nan"):
             raise ValueError(
@@ -799,6 +925,7 @@ class ModelInput:
         event_mask: torch.Tensor | None = None
         contract_dropped = False
         meta = observation.meta if isinstance(observation.meta, dict) else {}
+        has_origin_fitted_transform = meta.get("firewall_has_origin_fitted_transform") is True
         views = meta.get("views")
         view_entries: list[dict[str, Any]] = []
         if isinstance(views, list):
@@ -809,6 +936,16 @@ class ModelInput:
         for entry in view_entries:
             if entry.get("contract_dropped") is True:
                 contract_dropped = True
+            if (
+                entry.get("firewall_has_origin_fitted_transform") is True
+                or entry.get("view") == "NormalizeView"
+                or (entry.get("view") == "ECGLeadsView" and entry.get("causal_only") is False)
+                or (
+                    entry.get("view") == "TargetEncodeCategoricalView"
+                    and entry.get("mode") == "history_only"
+                )
+            ):
+                has_origin_fitted_transform = True
             if entry.get("view") == "EventStreamView":
                 candidate_mask = entry.get("mask")
                 if not isinstance(candidate_mask, torch.Tensor) or candidate_mask.dtype != torch.bool:
@@ -884,11 +1021,30 @@ class ModelInput:
                 fill_tensor,
             )  # [B, E, 2+P]
 
+        if require_streaming:
+            if has_origin_fitted_transform:
+                raise ValueError(
+                    "ModelInput.from_observation(require_streaming=True) rejects observations "
+                    "with origin-fitted or non-causal upstream transforms "
+                    "(e.g. TargetEncodeCategoricalView(mode='history_only'), NormalizeView, "
+                    "or ECGLeadsView(causal_only=False))."
+                )
+            if raw_contract is None:
+                raise ValueError(
+                    "ModelInput.from_observation(require_streaming=True) requires a ChannelContract."
+                )
+            if bool((raw_contract.channel_mask & raw_contract.known_future_mask).any().item()):
+                raise ValueError(
+                    "ModelInput.from_observation(require_streaming=True) rejects active "
+                    "known_future_mask channels."
+                )
+
         return cls(
             x=model_x,
             contract=model_contract,
             event_mask=event_mask,
             available_mask=available_mask,
+            has_origin_fitted_transform=has_origin_fitted_transform,
         )
 
 
@@ -1610,6 +1766,7 @@ class Observation:
         if self.contract is not None:
             raw_sliced_contract = self.contract.slice_batch(idx_obj)
             if clone_tensors:
+                assert raw_sliced_contract.is_categorical is not None
                 sliced_contract = ChannelContract._construct_unchecked(
                     channel_mask=raw_sliced_contract.channel_mask.clone(),
                     target_mask=raw_sliced_contract.target_mask.clone(),
@@ -1618,6 +1775,7 @@ class Observation:
                     obs_mask=raw_sliced_contract.obs_mask.clone(),
                     origin=raw_sliced_contract.origin.clone(),
                     future_cutoff=raw_sliced_contract.future_cutoff.clone(),
+                    is_categorical=raw_sliced_contract.is_categorical.clone(),
                 )
             else:
                 sliced_contract = raw_sliced_contract

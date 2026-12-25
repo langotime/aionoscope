@@ -91,6 +91,9 @@ def _propagate_contract_linear_mix(
     all_known = (~active | contract.known_future_mask[:, None, :]).all(dim=2)  # [B, C]
     out_known_future_mask = out_channel_mask & ~out_target_mask & all_known  # [B, C]
     out_is_binary = torch.zeros((batch_size, out_channels), dtype=torch.bool, device=device)  # [B, C]
+    out_is_categorical = torch.zeros(
+        (batch_size, out_channels), dtype=torch.bool, device=device
+    )  # [B, C]
 
     source_missing = (~src_obs | ~contract.channel_mask[:, :, None]).to(dtype=torch.float32)  # [B, K, T]
     has_missing = (
@@ -117,6 +120,7 @@ def _propagate_contract_linear_mix(
         is_binary=out_is_binary,
         obs_mask=out_obs_mask,
         future_cutoff=out_cutoff,
+        is_categorical=out_is_categorical,
     )
 
 
@@ -376,6 +380,7 @@ class VariableChannelCountNode(ProcessNode):
         active_counts = keep_mask.sum(dim=1)  # [B]
 
         out = torch.where(keep_mask[:, :, None], signal, torch.zeros_like(signal))  # [B, C, H + L]
+        assert contract.is_categorical is not None
         out_contract = ChannelContract._construct_unchecked(
             channel_mask=keep_mask,
             target_mask=contract.target_mask & keep_mask,
@@ -386,6 +391,7 @@ class VariableChannelCountNode(ProcessNode):
             future_cutoff=torch.where(
                 keep_mask, contract.future_cutoff, torch.zeros_like(contract.future_cutoff)
             ),
+            is_categorical=contract.is_categorical & keep_mask,
         )
         state.data[self.out_key] = out
         if self.contract_key is not None:
@@ -629,6 +635,7 @@ class LinearFactorCouplingNode(ProcessNode):
         state.data[self.out_key] = out
         if contract is not None and self.contract_key is not None:
             mixed_contract = _propagate_contract_linear_mix(contract, active_weights)
+            assert contract.is_categorical is not None and mixed_contract.is_categorical is not None
             state.data[self.contract_key] = ChannelContract._construct_unchecked(
                 channel_mask=torch.where(coupled_row[:, None], mixed_contract.channel_mask, contract.channel_mask),
                 target_mask=torch.where(coupled_row[:, None], mixed_contract.target_mask, contract.target_mask),
@@ -640,6 +647,9 @@ class LinearFactorCouplingNode(ProcessNode):
                 origin=contract.origin,
                 future_cutoff=torch.where(
                     coupled_row[:, None], mixed_contract.future_cutoff, contract.future_cutoff
+                ),
+                is_categorical=torch.where(
+                    coupled_row[:, None], mixed_contract.is_categorical, contract.is_categorical
                 ),
             )
         meta_payload: dict[str, object] = {
@@ -975,10 +985,16 @@ class FunctionalCouplingNode(ProcessNode):
                 out_obs & valid_src[:, :, None],
                 contract.obs_mask,
             )  # [B, C, H + L]
+            assert contract.is_categorical is not None
             out_is_binary = torch.where(
                 is_follower,
                 torch.zeros_like(contract.is_binary),
                 contract.is_binary,
+            )  # [B, C]
+            out_is_categorical = torch.where(
+                is_follower,
+                torch.zeros_like(contract.is_categorical),
+                contract.is_categorical,
             )  # [B, C]
             if self.tail_shock_prob > 0.0:
                 out_is_binary = torch.where(
@@ -986,12 +1002,18 @@ class FunctionalCouplingNode(ProcessNode):
                     torch.zeros_like(out_is_binary),
                     out_is_binary,
                 )
+                out_is_categorical = torch.where(
+                    tail_on[:, None],
+                    torch.zeros_like(out_is_categorical),
+                    out_is_categorical,
+                )
             state.data[self.contract_key] = contract.replace(
                 target_mask=out_target,
                 known_future_mask=out_known,
                 is_binary=out_is_binary,
                 obs_mask=out_obs,
                 future_cutoff=out_cutoff,
+                is_categorical=out_is_categorical,
             )
 
         out_mode_ids = torch.where(is_follower, mode_ids, torch.full_like(mode_ids, -1))  # [B, C]
@@ -1311,6 +1333,7 @@ class CausalLaggedSCMNode(ProcessNode):
                 per_src_cutoff.amin(dim=2),
                 torch.zeros((batch_size, channels), device=device, dtype=torch.int64),
             )  # [B, C]
+            assert contract.is_categorical is not None
             state.data[self.contract_key] = contract.replace(
                 target_mask=torch.where(coupled_row[:, None], out_target, contract.target_mask),
                 known_future_mask=torch.where(
@@ -1328,6 +1351,11 @@ class CausalLaggedSCMNode(ProcessNode):
                 ),
                 future_cutoff=torch.where(
                     coupled_row[:, None], out_cutoff, contract.future_cutoff
+                ),
+                is_categorical=torch.where(
+                    coupled_row[:, None],
+                    torch.zeros_like(contract.is_categorical),
+                    contract.is_categorical,
                 ),
             )
 
@@ -1691,6 +1719,7 @@ class CointegrationCouplingNode(ProcessNode):
                 mixed_contract = _propagate_contract_linear_mix(
                     contract, active_weights, obs_mask_source=dx_obs
                 )
+                assert contract.is_categorical is not None and mixed_contract.is_categorical is not None
                 state.data[self.contract_key] = ChannelContract._construct_unchecked(
                     channel_mask=torch.where(coupled_row[:, None], mixed_contract.channel_mask, contract.channel_mask),
                     target_mask=torch.where(coupled_row[:, None], mixed_contract.target_mask, contract.target_mask),
@@ -1703,8 +1732,12 @@ class CointegrationCouplingNode(ProcessNode):
                     future_cutoff=torch.where(
                         coupled_row[:, None], mixed_contract.future_cutoff, contract.future_cutoff
                     ),
+                    is_categorical=torch.where(
+                        coupled_row[:, None], mixed_contract.is_categorical, contract.is_categorical
+                    ),
                 )
             else:
+                assert contract.is_categorical is not None
                 out_contract = contract.replace(
                     is_binary=torch.where(
                         coupled_row[:, None],
@@ -1715,6 +1748,11 @@ class CointegrationCouplingNode(ProcessNode):
                         coupled_row[:, None, None],
                         torch.ones_like(contract.obs_mask) & valid_src[:, :, None],
                         contract.obs_mask,
+                    ),
+                    is_categorical=torch.where(
+                        coupled_row[:, None],
+                        torch.zeros_like(contract.is_categorical),
+                        contract.is_categorical,
                     ),
                 )
                 state.data[self.contract_key] = out_contract
@@ -1854,6 +1892,7 @@ class RegimeCouplingNode(ProcessNode):
                 out_target_mixed = mixed_contract.target_mask
                 out_known_mixed = mixed_contract.known_future_mask
                 out_cutoff_mixed = mixed_contract.future_cutoff
+            assert contract.is_categorical is not None and mixed_contract.is_categorical is not None
             state.data[self.contract_key] = ChannelContract._construct_unchecked(
                 channel_mask=torch.where(coupled_row[:, None], mixed_contract.channel_mask, contract.channel_mask),
                 target_mask=torch.where(coupled_row[:, None], out_target_mixed, contract.target_mask),
@@ -1865,6 +1904,9 @@ class RegimeCouplingNode(ProcessNode):
                 origin=contract.origin,
                 future_cutoff=torch.where(
                     coupled_row[:, None], out_cutoff_mixed, contract.future_cutoff
+                ),
+                is_categorical=torch.where(
+                    coupled_row[:, None], mixed_contract.is_categorical, contract.is_categorical
                 ),
             )
         state.meta["regime_coupling"] = {
@@ -1920,6 +1962,7 @@ class HistoryCropNode(ProcessNode):
             new_cutoff = (contract.future_cutoff - self.history_len).clamp(
                 min=0, max=cropped_len
             )  # [B, C]
+            assert contract.is_categorical is not None
             state.data[self.contract_key] = ChannelContract._construct_unchecked(
                 channel_mask=contract.channel_mask,
                 target_mask=contract.target_mask,
@@ -1928,5 +1971,6 @@ class HistoryCropNode(ProcessNode):
                 obs_mask=new_obs,
                 origin=new_origin,
                 future_cutoff=new_cutoff,
+                is_categorical=contract.is_categorical,
             )
         return state

@@ -41,8 +41,10 @@ from .coupling import (
 )
 from .covariates import (
     BINARY_DRIVER_FAMILIES,
+    CATEGORICAL_DRIVER_FAMILIES,
     CONTINUOUS_DRIVER_FAMILIES,
     COVARIATE_ROLE_TO_ID,
+    DEFAULT_DRIVER_FAMILIES,
     EXACT_FORECAST_FAMILIES,
     SUPPORTED_COVARIATE_ROLES,
     SUPPORTED_DRIVER_FAMILIES,
@@ -87,8 +89,10 @@ __all__ = [
     "AnalyticMorphPulseNode",
     "BINARY_DRIVER_FAMILIES",
     "BalancedHybridRouter",
+    "CATEGORICAL_DRIVER_FAMILIES",
     "CONTINUOUS_DRIVER_FAMILIES",
     "COVARIATE_ROLE_TO_ID",
+    "DEFAULT_DRIVER_FAMILIES",
     "CausalLaggedSCMNode",
     "CointegrationCouplingNode",
     "CointegrationRootNode",

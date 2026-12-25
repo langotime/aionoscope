@@ -34,6 +34,7 @@ from ..core.types import (
     InterventionSet,
     InterventionSpec,
     apply_channel_intervention,
+    sanitize_category_codes,
 )
 from ..core.utils import utils_invalidate_oracle_meta
 from ._scan import _fp32_no_autocast, blelloch_affine_scan
@@ -54,7 +55,7 @@ from .graph import (
     _stable_name_salt,
 )
 
-SUPPORTED_DRIVER_FAMILIES: tuple[str, ...] = (
+DEFAULT_DRIVER_FAMILIES: tuple[str, ...] = (
     "step",
     "gauss",
     "piecewise",
@@ -65,7 +66,9 @@ SUPPORTED_DRIVER_FAMILIES: tuple[str, ...] = (
     "rare_precedent",
     "calendar",
 )
+SUPPORTED_DRIVER_FAMILIES: tuple[str, ...] = (*DEFAULT_DRIVER_FAMILIES, "categorical")
 BINARY_DRIVER_FAMILIES: tuple[str, ...] = ("promo", "schedule", "rare_precedent")
+CATEGORICAL_DRIVER_FAMILIES: tuple[str, ...] = ("categorical",)
 CONTINUOUS_DRIVER_FAMILIES: tuple[str, ...] = (
     "step",
     "gauss",
@@ -85,7 +88,11 @@ _DRIVER_ANALYTICAL_SCALES: dict[str, float] = {
     "setpoint": 1.0,
     "rare_precedent": 1.0,
     "calendar": 1.0,
+    "categorical": 1.0,
 }
+_DEFAULT_CAT_NUM_CLASSES_RANGE: tuple[int, int] = (3, 12)
+_DEFAULT_CAT_UNSEEN_PROB: float = 0.25
+_DEFAULT_CAT_STAY_PROB_RANGE: tuple[float, float] = (0.75, 0.96)
 
 SUPPORTED_COVARIATE_ROLES: tuple[str, ...] = (
     "genuine_driver",
@@ -567,6 +574,107 @@ def _gen_calendar_driver(
     return signal, chosen_p
 
 
+def _validate_cat_params(
+    *,
+    cat_num_classes_range: tuple[int, int],
+    cat_unseen_prob: float,
+    cat_stay_prob_range: tuple[float, float],
+) -> tuple[tuple[int, int], float, tuple[float, float]]:
+    if (
+        len(cat_num_classes_range) != 2
+        or any(isinstance(v, bool) or not isinstance(v, int) for v in cat_num_classes_range)
+        or cat_num_classes_range[0] < 3
+        or cat_num_classes_range[1] < cat_num_classes_range[0]
+    ):
+        raise ValueError(
+            "cat_num_classes_range must satisfy 3 <= low <= high with int bounds, "
+            f"got {cat_num_classes_range!r}."
+        )
+    unseen_p = float(cat_unseen_prob)
+    if not math.isfinite(unseen_p) or not (0.0 <= unseen_p <= 1.0):
+        raise ValueError(f"cat_unseen_prob must lie in [0, 1], got {cat_unseen_prob!r}.")
+    stay_lo, stay_hi = validate_range(cat_stay_prob_range, name="cat_stay_prob_range", positive=True)
+    if stay_hi >= 1.0:
+        raise ValueError(f"cat_stay_prob_range high must be < 1.0, got {stay_hi}.")
+    return (int(cat_num_classes_range[0]), int(cat_num_classes_range[1])), unseen_p, (stay_lo, stay_hi)
+
+
+def _gen_categorical_driver(
+    batch_size: int,
+    channels: int,
+    total_len: int,
+    *,
+    origin: torch.Tensor,
+    num_classes_range: tuple[int, int],
+    unseen_prob: float,
+    stay_prob_range: tuple[float, float],
+    rng: torch.Generator,
+    device: torch.device,
+) -> torch.Tensor:
+    """Emit nominal discrete integer category codes ``0..K-1`` (plus optional post-origin unseen ``K``).
+
+    Generates persistent regime runs (75%) or repeating nominal schedules (25%)
+    with zero ordinal semantics; unseen category code ``K`` appears strictly at
+    ``t >= origin`` and handles ``origin == total_len`` without empty-range crashes.
+    """
+    k_lo, k_hi = num_classes_range
+    k_classes = torch.randint(
+        k_lo, k_hi + 1, (batch_size, channels), generator=rng, device=device, dtype=torch.int64
+    )  # [B, C]
+    stay_p = sample_uniform_range(stay_prob_range, (batch_size, channels), rng=rng, device=device)  # [B, C]
+    switches = torch.rand((batch_size, channels, total_len), generator=rng, device=device) > stay_p[:, :, None]
+    switches[:, :, 0] = False
+    seg_ids = torch.cumsum(switches.to(dtype=torch.int64), dim=-1)  # [B, C, T]
+    run_draws = torch.rand((batch_size, channels, total_len), generator=rng, device=device)  # [B, C, T]
+    run_codes = torch.floor(run_draws * k_classes[:, :, None].to(dtype=torch.float32)).to(dtype=torch.int64)
+    run_codes = torch.minimum(run_codes, k_classes[:, :, None] - 1)
+    markov_vals = torch.gather(run_codes, dim=-1, index=seg_ids)  # [B, C, T]
+
+    # Periodic nominal schedule branch over a randomly permuted cycle of 0..K-1.
+    max_period = max(2, min(total_len, 16))
+    sched_period = torch.randint(
+        2, max_period + 1, (batch_size, channels), generator=rng, device=device, dtype=torch.int64
+    )  # [B, C]
+    sched_phase = torch.floor(
+        torch.rand((batch_size, channels), generator=rng, device=device)
+        * sched_period.to(dtype=torch.float32)
+    ).to(dtype=torch.int64)  # [B, C]
+    time_idx = torch.arange(total_len, device=device, dtype=torch.int64)[None, None, :]  # [1, 1, T]
+    cyc_idx = torch.remainder(time_idx + sched_phase[:, :, None], sched_period[:, :, None])  # [B, C, T]
+    cyc_draws = torch.rand((batch_size, channels, max_period), generator=rng, device=device)
+    cyc_codes = torch.floor(cyc_draws * k_classes[:, :, None].to(dtype=torch.float32)).to(dtype=torch.int64)
+    cyc_codes = torch.minimum(cyc_codes, k_classes[:, :, None] - 1)
+    sched_vals = torch.gather(cyc_codes, dim=-1, index=cyc_idx)  # [B, C, T]
+
+    use_sched = torch.rand((batch_size, channels), generator=rng, device=device) < 0.25  # [B, C]
+    vals = torch.where(use_sched[:, :, None], sched_vals, markov_vals)  # [B, C, T]
+
+    if unseen_prob > 0.0:
+        max_w = max(1, min(6, total_len))
+        width_u = torch.randint(
+            1, max_w + 1, (batch_size, channels), generator=rng, device=device, dtype=torch.int64
+        )  # [B, C]
+        rem_f = (total_len - origin[:, None] - width_u).clamp(min=0)  # [B, C]
+        offset_u = torch.floor(
+            torch.rand((batch_size, channels), generator=rng, device=device)
+            * (rem_f.to(dtype=torch.float32) + 1.0)
+        ).to(dtype=torch.int64)
+        offset_u = torch.minimum(offset_u, rem_f)
+        start_u = origin[:, None] + offset_u  # [B, C]
+        fire_u = (
+            (torch.rand((batch_size, channels), generator=rng, device=device) < unseen_prob)
+            & ((total_len - origin[:, None]) >= width_u)
+        )  # [B, C]
+        post_u = (
+            fire_u[:, :, None]
+            & (time_idx >= start_u[:, :, None])
+            & (time_idx < (start_u + width_u)[:, :, None])
+        )  # [B, C, T]
+        vals = torch.where(post_u, k_classes[:, :, None], vals)
+
+    return vals.to(dtype=torch.float32)  # [B, C, T]
+
+
 def _sample_single_driver_family(
     fam_name: str,
     batch_size: int,
@@ -581,6 +689,9 @@ def _sample_single_driver_family(
     rare_count_range: tuple[int, int],
     rare_width_range: tuple[int, int],
     rare_post_prob: float,
+    cat_num_classes_range: tuple[int, int] = _DEFAULT_CAT_NUM_CLASSES_RANGE,
+    cat_unseen_prob: float = _DEFAULT_CAT_UNSEEN_PROB,
+    cat_stay_prob_range: tuple[float, float] = _DEFAULT_CAT_STAY_PROB_RANGE,
     rng: torch.Generator,
     device: torch.device,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -668,6 +779,21 @@ def _sample_single_driver_family(
             ),
             None,
         )
+    if fam_name == "categorical":
+        return (
+            _gen_categorical_driver(
+                batch_size,
+                channels,
+                total_len,
+                origin=origin,
+                num_classes_range=cat_num_classes_range,
+                unseen_prob=cat_unseen_prob,
+                stay_prob_range=cat_stay_prob_range,
+                rng=rng,
+                device=device,
+            ),
+            None,
+        )
     assert calendar_periods is not None
     return _gen_calendar_driver(
         batch_size,
@@ -693,15 +819,18 @@ def _generate_drivers_by_family_ids(
     rare_count_range: tuple[int, int],
     rare_width_range: tuple[int, int],
     rare_post_prob: float,
+    cat_num_classes_range: tuple[int, int] = _DEFAULT_CAT_NUM_CLASSES_RANGE,
+    cat_unseen_prob: float = _DEFAULT_CAT_UNSEEN_PROB,
+    cat_stay_prob_range: tuple[float, float] = _DEFAULT_CAT_STAY_PROB_RANGE,
     pack_families: bool = False,
     host_family_ids_cpu: torch.Tensor | None = None,
     rng: torch.Generator,
     device: torch.device,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Vectorized or packed generation of driver families selected by ``family_ids [B, C]``.
 
     Returns:
-        ``(drivers [B, C, T], is_binary [B, C], exact_mask [B, C], cal_periods [B, C], scales [B, C])``.
+        ``(drivers [B, C, T], is_binary [B, C], is_categorical [B, C], exact_mask [B, C], cal_periods [B, C], scales [B, C])``.
     """
     batch_size, channels = family_ids.shape
     num_families = len(families)
@@ -735,6 +864,7 @@ def _generate_drivers_by_family_ids(
 
         out_flat = torch.zeros((total_slots, total_len), device=device, dtype=torch.float32)
         is_binary_flat = torch.zeros((total_slots,), device=device, dtype=torch.bool)
+        is_cat_flat = torch.zeros((total_slots,), device=device, dtype=torch.bool)
         exact_mask_flat = torch.zeros((total_slots,), device=device, dtype=torch.bool)
         cal_periods_flat = torch.zeros((total_slots,), device=device, dtype=torch.int64)
         scales_flat = torch.ones((total_slots,), device=device, dtype=torch.float32)
@@ -746,7 +876,7 @@ def _generate_drivers_by_family_ids(
             m_count = int(f_idx.shape[0])
             origin_slots = (
                 origin.index_select(0, torch.div(f_idx, channels, rounding_mode="floor"))
-                if fam_name == "rare_precedent"
+                if fam_name in ("rare_precedent", "categorical")
                 else origin
             )
             cand, chosen_p = _sample_single_driver_family(
@@ -762,6 +892,9 @@ def _generate_drivers_by_family_ids(
                 rare_count_range=rare_count_range,
                 rare_width_range=rare_width_range,
                 rare_post_prob=rare_post_prob,
+                cat_num_classes_range=cat_num_classes_range,
+                cat_unseen_prob=cat_unseen_prob,
+                cat_stay_prob_range=cat_stay_prob_range,
                 rng=rng,
                 device=device,
             )
@@ -771,12 +904,15 @@ def _generate_drivers_by_family_ids(
             scales_flat[f_idx] = _DRIVER_ANALYTICAL_SCALES[fam_name]
             if fam_name in BINARY_DRIVER_FAMILIES:
                 is_binary_flat[f_idx] = True
+            if fam_name in CATEGORICAL_DRIVER_FAMILIES:
+                is_cat_flat[f_idx] = True
             if fam_name in EXACT_FORECAST_FAMILIES:
                 exact_mask_flat[f_idx] = True
 
         return (
             out_flat.reshape(batch_size, channels, total_len),
             is_binary_flat.reshape(batch_size, channels),
+            is_cat_flat.reshape(batch_size, channels),
             exact_mask_flat.reshape(batch_size, channels),
             cal_periods_flat.reshape(batch_size, channels),
             scales_flat.reshape(batch_size, channels),
@@ -784,6 +920,7 @@ def _generate_drivers_by_family_ids(
 
     out = torch.zeros((batch_size, channels, total_len), device=device, dtype=torch.float32)  # [B, C, T]
     is_binary = torch.zeros((batch_size, channels), device=device, dtype=torch.bool)  # [B, C]
+    is_categorical = torch.zeros((batch_size, channels), device=device, dtype=torch.bool)  # [B, C]
     exact_mask = torch.zeros((batch_size, channels), device=device, dtype=torch.bool)  # [B, C]
     cal_periods_out = torch.zeros((batch_size, channels), device=device, dtype=torch.int64)  # [B, C]
     scales_out = torch.ones((batch_size, channels), device=device, dtype=torch.float32)  # [B, C]
@@ -803,6 +940,9 @@ def _generate_drivers_by_family_ids(
             rare_count_range=rare_count_range,
             rare_width_range=rare_width_range,
             rare_post_prob=rare_post_prob,
+            cat_num_classes_range=cat_num_classes_range,
+            cat_unseen_prob=cat_unseen_prob,
+            cat_stay_prob_range=cat_stay_prob_range,
             rng=rng,
             device=device,
         )
@@ -816,10 +956,12 @@ def _generate_drivers_by_family_ids(
         )
         if fam_name in BINARY_DRIVER_FAMILIES:
             is_binary = is_binary | mask
+        if fam_name in CATEGORICAL_DRIVER_FAMILIES:
+            is_categorical = is_categorical | mask
         if fam_name in EXACT_FORECAST_FAMILIES:
             exact_mask = exact_mask | mask
 
-    return out, is_binary, exact_mask, cal_periods_out, scales_out
+    return out, is_binary, is_categorical, exact_mask, cal_periods_out, scales_out
 
 
 def _validate_rare_params(
@@ -922,6 +1064,49 @@ def _update_is_binary_after_intervention(
     return out
 
 
+def _intervention_preserves_categorical(spec: InterventionSpec, *, max_valid_code: int) -> bool:
+    """Return True only when ``spec`` preserves valid integer category codes without inspecting tensor values."""
+    if spec.mode == "zero":
+        return True
+    if spec.mode == "constant":
+        val = float(spec.value)
+        return math.isfinite(val) and val == math.floor(val) and 0.0 <= val <= float(max_valid_code)
+    if spec.mode == "shift":
+        return spec.value == 0.0
+    if spec.mode == "scale":
+        return spec.value in (0.0, 1.0)
+    # replace_tensor ALWAYS clears is_categorical without inspecting values; permute_batch uses donor flag.
+    return False
+
+
+def _update_is_categorical_after_intervention(
+    is_categorical: torch.Tensor,
+    spec: InterventionSpec,
+    *,
+    channel_mask: torch.Tensor,
+    batch_perm: torch.Tensor | None,
+    max_valid_code: int,
+) -> torch.Tensor:
+    """Update ``is_categorical [B, C]`` safely without leaking future/cross-row replacement values."""
+    ch = spec.target_channel
+    ch_valid = channel_mask[:, ch]  # [B]
+    if spec.mode == "permute_batch":
+        assert batch_perm is not None
+        donor_cat = is_categorical.index_select(0, batch_perm)[:, ch]  # [B]
+        full_window = spec.t_start is None and spec.t_end is None
+        next_col = donor_cat if full_window else (is_categorical[:, ch] & donor_cat)
+        out = is_categorical.clone()
+        out[:, ch] = torch.where(ch_valid, next_col, is_categorical[:, ch])
+        return out
+    if _intervention_preserves_categorical(spec, max_valid_code=max_valid_code):
+        return is_categorical
+    out = is_categorical.clone()
+    out[:, ch] = torch.where(
+        ch_valid, torch.zeros_like(is_categorical[:, ch]), is_categorical[:, ch]
+    )
+    return out
+
+
 class CovariateDriversNode(ProcessNode):
     """Pure-PyTorch GPU covariate driver generator emitting ``[B, C_cov, H + L]``.
 
@@ -938,7 +1123,7 @@ class CovariateDriversNode(ProcessNode):
         seq_len: int,
         history_len: int,
         num_covariates: int,
-        families: Sequence[str] = SUPPORTED_DRIVER_FAMILIES,
+        families: Sequence[str] = DEFAULT_DRIVER_FAMILIES,
         weights: Sequence[float] | None = None,
         channel_families: Sequence[str] | None = None,
         known_future_prob: float = 0.5,
@@ -947,6 +1132,9 @@ class CovariateDriversNode(ProcessNode):
         rare_count_range: tuple[int, int] = (1, 2),
         rare_width_range: tuple[int, int] = (1, 4),
         rare_post_prob: float = 0.5,
+        cat_num_classes_range: tuple[int, int] = _DEFAULT_CAT_NUM_CLASSES_RANGE,
+        cat_unseen_prob: float = _DEFAULT_CAT_UNSEEN_PROB,
+        cat_stay_prob_range: tuple[float, float] = _DEFAULT_CAT_STAY_PROB_RANGE,
         origin_frac_range: tuple[float, float] = (0.35, 0.75),
         sample_origin: bool = True,
         pack_families: bool = False,
@@ -1018,6 +1206,15 @@ class CovariateDriversNode(ProcessNode):
             rare_count_range=rare_count_range,
             rare_width_range=rare_width_range,
             rare_post_prob=rare_post_prob,
+        )
+        (
+            self.cat_num_classes_range,
+            self.cat_unseen_prob,
+            self.cat_stay_prob_range,
+        ) = _validate_cat_params(
+            cat_num_classes_range=cat_num_classes_range,
+            cat_unseen_prob=cat_unseen_prob,
+            cat_stay_prob_range=cat_stay_prob_range,
         )
         low_o, high_o = validate_range(origin_frac_range, name="origin_frac_range")
         if not (0.0 <= low_o <= high_o <= 1.0):
@@ -1178,22 +1375,27 @@ class CovariateDriversNode(ProcessNode):
             )  # [B * C_cov]
             ids = sampled.view(batch_size, self.num_covariates).to(dtype=torch.int64)  # [B, C_cov]
 
-        drivers, is_binary, exact_mask, cal_periods, driver_scales = _generate_drivers_by_family_ids(
-            ids,
-            families=self.families,
-            total_len=self.total_len,
-            history_len=self.history_len,
-            origin=origin,
-            calendar_periods=self.calendar_periods,
-            period_table_buf=self.calendar_periods_buf,
-            setpoint_levels_buf=self.setpoint_levels_buf,
-            rare_count_range=self.rare_count_range,
-            rare_width_range=self.rare_width_range,
-            rare_post_prob=self.rare_post_prob,
-            pack_families=self.pack_families,
-            host_family_ids_cpu=host_ids_cpu,
-            rng=rng,
-            device=device,
+        drivers, is_binary, is_categorical, exact_mask, cal_periods, driver_scales = (
+            _generate_drivers_by_family_ids(
+                ids,
+                families=self.families,
+                total_len=self.total_len,
+                history_len=self.history_len,
+                origin=origin,
+                calendar_periods=self.calendar_periods,
+                period_table_buf=self.calendar_periods_buf,
+                setpoint_levels_buf=self.setpoint_levels_buf,
+                rare_count_range=self.rare_count_range,
+                rare_width_range=self.rare_width_range,
+                rare_post_prob=self.rare_post_prob,
+                cat_num_classes_range=self.cat_num_classes_range,
+                cat_unseen_prob=self.cat_unseen_prob,
+                cat_stay_prob_range=self.cat_stay_prob_range,
+                pack_families=self.pack_families,
+                host_family_ids_cpu=host_ids_cpu,
+                rng=rng,
+                device=device,
+            )
         )
 
         if self.fixed_known_future_buf is not None:
@@ -1226,6 +1428,7 @@ class CovariateDriversNode(ProcessNode):
             obs_mask=obs_mask,
             origin=origin,
             future_cutoff=future_cutoff,
+            is_categorical=is_categorical,
         )
 
         state.data[self.out_key] = drivers
@@ -1236,6 +1439,7 @@ class CovariateDriversNode(ProcessNode):
             "driver_family_names": list(self.families),
             "calendar_periods": cal_periods,
             "driver_scales": driver_scales,
+            "cat_max_classes": self.cat_num_classes_range[1],
         }
         state.meta.setdefault("covariate_drivers", {})[self.node_name] = {
             "driver_family_names": list(self.families),
@@ -1244,6 +1448,8 @@ class CovariateDriversNode(ProcessNode):
             "rare_count_range": list(self.rare_count_range),
             "rare_width_range": list(self.rare_width_range),
             "rare_post_prob": self.rare_post_prob,
+            "cat_num_classes_range": list(self.cat_num_classes_range),
+            "cat_unseen_prob": self.cat_unseen_prob,
         }
         return state
 
@@ -1279,7 +1485,7 @@ class LinkedDriversNode(ProcessNode):
         history_len: int,
         roles: Sequence[str] | None = None,
         num_covariates: int = 5,
-        families: Sequence[str] = SUPPORTED_DRIVER_FAMILIES,
+        families: Sequence[str] = DEFAULT_DRIVER_FAMILIES,
         weights: Sequence[float] | None = None,
         channel_families: Sequence[str] | None = None,
         known_future_prob: float = 0.5,
@@ -1288,6 +1494,9 @@ class LinkedDriversNode(ProcessNode):
         rare_count_range: tuple[int, int] = (1, 2),
         rare_width_range: tuple[int, int] = (1, 4),
         rare_post_prob: float = 0.5,
+        cat_num_classes_range: tuple[int, int] = _DEFAULT_CAT_NUM_CLASSES_RANGE,
+        cat_unseen_prob: float = _DEFAULT_CAT_UNSEEN_PROB,
+        cat_stay_prob_range: tuple[float, float] = _DEFAULT_CAT_STAY_PROB_RANGE,
         origin_frac_range: tuple[float, float] = (0.35, 0.75),
         sample_origin: bool = True,
         confounder_phi_range: tuple[float, float] = (0.75, 0.94),
@@ -1366,11 +1575,11 @@ class LinkedDriversNode(ProcessNode):
             unknown_cf = [name for name in cf if name not in fam_tuple]
             if unknown_cf:
                 raise ValueError(f"channel_families entries {unknown_cf} must be in families={fam_tuple}.")
-            for idx in (*self.proxy_indices, *self.consequence_indices):
-                if cf[idx] in BINARY_DRIVER_FAMILIES:
+            for idx in (*self.proxy_indices, *self.consequence_indices, *self.indirect_indices):
+                if cf[idx] not in CONTINUOUS_DRIVER_FAMILIES:
                     raise ValueError(
                         f"Role '{resolved_roles[idx]}' at channel {idx} must use a continuous "
-                        f"driver family, got binary family '{cf[idx]}'."
+                        f"driver family, got '{cf[idx]}'."
                     )
             self.channel_families: tuple[str, ...] | None = cf
         else:
@@ -1417,6 +1626,15 @@ class LinkedDriversNode(ProcessNode):
             rare_count_range=rare_count_range,
             rare_width_range=rare_width_range,
             rare_post_prob=rare_post_prob,
+        )
+        (
+            self.cat_num_classes_range,
+            self.cat_unseen_prob,
+            self.cat_stay_prob_range,
+        ) = _validate_cat_params(
+            cat_num_classes_range=cat_num_classes_range,
+            cat_unseen_prob=cat_unseen_prob,
+            cat_stay_prob_range=cat_stay_prob_range,
         )
         low_o, high_o = validate_range(origin_frac_range, name="origin_frac_range")
         if not (0.0 <= low_o <= high_o <= 1.0):
@@ -1506,6 +1724,16 @@ class LinkedDriversNode(ProcessNode):
         self.register_buffer(
             "cont_table_buf",
             torch.tensor(cont_indices, dtype=torch.int64),
+            persistent=False,
+        )
+        non_cat_indices = [
+            idx for idx, f in enumerate(self.families) if f not in CATEGORICAL_DRIVER_FAMILIES
+        ]
+        self._non_cat_indices_tuple: tuple[int, ...] = tuple(non_cat_indices)
+        self._has_categorical_family: bool = "categorical" in self.families
+        self.register_buffer(
+            "non_cat_table_buf",
+            torch.tensor(non_cat_indices, dtype=torch.int64),
             persistent=False,
         )
         indirect_dst_set = {
@@ -1641,7 +1869,7 @@ class LinkedDriversNode(ProcessNode):
         host_ids_cpu: torch.Tensor | None = None
         if self.channel_families is not None:
             for c_idx, fam_name in enumerate(self.channel_families):
-                if c_idx in intermediate_set and fam_name in BINARY_DRIVER_FAMILIES:
+                if c_idx in intermediate_set and fam_name not in CONTINUOUS_DRIVER_FAMILIES:
                     raise ValueError(
                         f"Intermediate genuine_driver channel {c_idx} driven by 'indirect_cause' "
                         f"must use a continuous family, got '{fam_name}'."
@@ -1664,6 +1892,9 @@ class LinkedDriversNode(ProcessNode):
             cont_probs_cpu = host_probs_t[cont_table_cpu]
             cont_probs_cpu = cont_probs_cpu / cont_probs_cpu.sum().clamp(min=1e-12)
             host_ids_cpu = torch.empty((batch_size, self.num_covariates), dtype=torch.int64)
+            non_cat_table_cpu = torch.tensor(self._non_cat_indices_tuple, dtype=torch.int64)
+            non_cat_probs_cpu = host_probs_t[non_cat_table_cpu]
+            non_cat_probs_cpu = non_cat_probs_cpu / non_cat_probs_cpu.sum().clamp(min=1e-12)
             for c_idx, role in enumerate(self.roles):
                 if role == "independent_decoy" and c_idx in matched_decoy_pairs:
                     continue
@@ -1672,6 +1903,11 @@ class LinkedDriversNode(ProcessNode):
                         cont_probs_cpu, num_samples=batch_size, replacement=True, generator=cpu_gen
                     )
                     host_ids_cpu[:, c_idx] = cont_table_cpu[drawn]
+                elif role == "indirect_cause" and self._has_categorical_family:
+                    drawn = torch.multinomial(
+                        non_cat_probs_cpu, num_samples=batch_size, replacement=True, generator=cpu_gen
+                    )
+                    host_ids_cpu[:, c_idx] = non_cat_table_cpu[drawn]
                 else:
                     host_ids_cpu[:, c_idx] = torch.multinomial(
                         host_probs_t, num_samples=batch_size, replacement=True, generator=cpu_gen
@@ -1683,6 +1919,9 @@ class LinkedDriversNode(ProcessNode):
             cont_table = self.cont_table_buf.to(device=device, dtype=torch.int64)
             cont_probs = fam_probs[cont_table]
             cont_probs = cont_probs / cont_probs.sum().clamp(min=1e-12)
+            non_cat_table = self.non_cat_table_buf.to(device=device, dtype=torch.int64)
+            non_cat_probs = fam_probs[non_cat_table]
+            non_cat_probs = non_cat_probs / non_cat_probs.sum().clamp(min=1e-12)
             ids = torch.empty((batch_size, self.num_covariates), device=device, dtype=torch.int64)  # [B, C_cov]
             for c_idx, role in enumerate(self.roles):
                 if role == "independent_decoy" and c_idx in matched_decoy_pairs:
@@ -1692,6 +1931,11 @@ class LinkedDriversNode(ProcessNode):
                         cont_probs, num_samples=batch_size, replacement=True, generator=rng
                     )
                     ids[:, c_idx] = cont_table[drawn]
+                elif role == "indirect_cause" and self._has_categorical_family:
+                    drawn = torch.multinomial(
+                        non_cat_probs, num_samples=batch_size, replacement=True, generator=rng
+                    )
+                    ids[:, c_idx] = non_cat_table[drawn]
                 else:
                     ids[:, c_idx] = torch.multinomial(
                         fam_probs, num_samples=batch_size, replacement=True, generator=rng
@@ -1700,22 +1944,27 @@ class LinkedDriversNode(ProcessNode):
                 ids[:, dec_idx] = ids[:, gen_idx]
 
         # Generate independent raw driver trajectories from matched family IDs.
-        raw_drivers, is_binary, exact_mask, cal_periods, driver_scales = _generate_drivers_by_family_ids(
-            ids,
-            families=self.families,
-            total_len=self.total_len,
-            history_len=self.history_len,
-            origin=origin,
-            calendar_periods=self.calendar_periods,
-            period_table_buf=self.calendar_periods_buf,
-            setpoint_levels_buf=self.setpoint_levels_buf,
-            rare_count_range=self.rare_count_range,
-            rare_width_range=self.rare_width_range,
-            rare_post_prob=self.rare_post_prob,
-            pack_families=self.pack_families,
-            host_family_ids_cpu=host_ids_cpu,
-            rng=rng,
-            device=device,
+        raw_drivers, is_binary, is_categorical, exact_mask, cal_periods, driver_scales = (
+            _generate_drivers_by_family_ids(
+                ids,
+                families=self.families,
+                total_len=self.total_len,
+                history_len=self.history_len,
+                origin=origin,
+                calendar_periods=self.calendar_periods,
+                period_table_buf=self.calendar_periods_buf,
+                setpoint_levels_buf=self.setpoint_levels_buf,
+                rare_count_range=self.rare_count_range,
+                rare_width_range=self.rare_width_range,
+                rare_post_prob=self.rare_post_prob,
+                cat_num_classes_range=self.cat_num_classes_range,
+                cat_unseen_prob=self.cat_unseen_prob,
+                cat_stay_prob_range=self.cat_stay_prob_range,
+                pack_families=self.pack_families,
+                host_family_ids_cpu=host_ids_cpu,
+                rng=rng,
+                device=device,
+            )
         )
 
         # Confounded proxies and consequences are never exact future forecasts.
@@ -1862,6 +2111,7 @@ class LinkedDriversNode(ProcessNode):
 
                 drivers[:, dst_idx, :] = accum
                 is_binary[:, dst_idx] = False
+                is_categorical[:, dst_idx] = False
                 # Modified intermediate channels are no longer exact schedule/price/setpoint forecasts.
                 exact_mask[:, dst_idx] = False
 
@@ -1873,7 +2123,7 @@ class LinkedDriversNode(ProcessNode):
                     dec_accum = self_w_dst * raw_drivers[:, dec_idx, :]
                     for spec_item in matching:
                         src_idx = int(spec_item["src"])
-                        pseudo_src, _, _, _, _ = _generate_drivers_by_family_ids(
+                        pseudo_src, _, _, _, _, _ = _generate_drivers_by_family_ids(
                             ids[:, src_idx : src_idx + 1],
                             families=self.families,
                             total_len=self.total_len,
@@ -1885,6 +2135,9 @@ class LinkedDriversNode(ProcessNode):
                             rare_count_range=self.rare_count_range,
                             rare_width_range=self.rare_width_range,
                             rare_post_prob=self.rare_post_prob,
+                            cat_num_classes_range=self.cat_num_classes_range,
+                            cat_unseen_prob=self.cat_unseen_prob,
+                            cat_stay_prob_range=self.cat_stay_prob_range,
                             pack_families=False,
                             rng=rng,
                             device=device,
@@ -1895,6 +2148,7 @@ class LinkedDriversNode(ProcessNode):
                         dec_accum = dec_accum + spec_item["weights"][:, None] * shifted_pseudo
                     drivers[:, dec_idx, :] = dec_accum
                     is_binary[:, dec_idx] = False
+                    is_categorical[:, dec_idx] = False
                     exact_mask[:, dec_idx] = False
 
         # Re-sync paired decoy availability masks AFTER indirect constraints (when override not given).
@@ -1981,6 +2235,7 @@ class LinkedDriversNode(ProcessNode):
             obs_mask=obs_mask,
             origin=origin,
             future_cutoff=future_cutoff,
+            is_categorical=is_categorical,
         )
 
         state.data[self.out_key] = drivers
@@ -1993,6 +2248,7 @@ class LinkedDriversNode(ProcessNode):
             "exact_mask": exact_mask,
             "driver_scales": driver_scales,
             "calendar_periods": cal_periods,
+            "cat_max_classes": self.cat_num_classes_range[1],
             "genuine_indices": list(self.genuine_indices),
             "proxy_indices": list(self.proxy_indices),
             "consequence_indices": list(self.consequence_indices),
@@ -2029,6 +2285,8 @@ class LinkedDriversNode(ProcessNode):
             "rare_count_range": list(self.rare_count_range),
             "rare_width_range": list(self.rare_width_range),
             "rare_post_prob": self.rare_post_prob,
+            "cat_num_classes_range": list(self.cat_num_classes_range),
+            "cat_unseen_prob": self.cat_unseen_prob,
         }
         if self.emit_role_label:
             state.y["covariate_roles"] = role_ids
@@ -2097,6 +2355,7 @@ def _compute_prefix_driver_stats(
     drivers: torch.Tensor,
     *,
     is_binary: torch.Tensor,
+    is_categorical: torch.Tensor | None = None,
     history_len: int,
     analytical_scales: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -2113,6 +2372,9 @@ def _compute_prefix_driver_stats(
         cont_scale = torch.where(raw_std > 0.1, raw_std, torch.ones_like(raw_std))  # [B, C_cov]
     thresh = torch.where(is_binary, torch.full_like(cont_thresh, 0.5), cont_thresh)
     std = torch.where(is_binary, torch.ones_like(cont_scale), cont_scale)
+    if is_categorical is not None:
+        thresh = torch.where(is_categorical, torch.zeros_like(thresh), thresh)
+        std = torch.where(is_categorical, torch.ones_like(std), std)
     return thresh, std
 
 
@@ -2163,6 +2425,9 @@ def _evaluate_covariate_targets_vectorized(
     tgt_valid: torch.Tensor,
     cov_valid: torch.Tensor,
     is_binary: torch.Tensor,
+    is_categorical: torch.Tensor | None = None,
+    cat_embed: torch.Tensor | None = None,
+    cat_max_classes: int = _DEFAULT_CAT_NUM_CLASSES_RANGE[1],
     known_future: torch.Tensor,
     future_cutoff: torch.Tensor,
     drv_thresh: torch.Tensor,
@@ -2214,6 +2479,12 @@ def _evaluate_covariate_targets_vectorized(
     g_drivers = drivers[:, g_idx_t, :]  # [B, G, T]
     g_valid = cov_valid[:, g_idx_t]  # [B, G]
     g_bin = is_binary[:, g_idx_t]  # [B, G]
+    g_cat = (
+        is_categorical[:, g_idx_t]
+        if is_categorical is not None
+        else torch.zeros_like(g_bin)
+    )  # [B, G]
+    use_cat_lookup = cat_embed is not None
     g_kf = known_future[:, g_idx_t]  # [B, G]
     g_fc = future_cutoff[:, g_idx_t]  # [B, G]
     g_thresh = drv_thresh[:, g_idx_t]  # [B, G]
@@ -2263,6 +2534,7 @@ def _evaluate_covariate_targets_vectorized(
         lags_c = edge_lags[:, :, g_sl]  # [B, C_tgt, g_c]
         drv_c = g_drivers[:, g_sl, :]  # [B, g_c, T]
         bin_c = g_bin[:, g_sl]  # [B, g_c]
+        cat_c = g_cat[:, g_sl]  # [B, g_c]
         kf_c = g_kf[:, g_sl]  # [B, g_c]
         fc_c = g_fc[:, g_sl]  # [B, g_c]
         thresh_c = g_thresh[:, g_sl]  # [B, g_c]
@@ -2299,6 +2571,14 @@ def _evaluate_covariate_targets_vectorized(
             eff_d,
             (eff_d - thresh_c[:, None, :, None]) / std_c[:, None, :, None],
         )  # [B, C_tgt, g_c, T]
+        if use_cat_lookup:
+            assert cat_embed is not None
+            safe_codes_c, _ = sanitize_category_codes(
+                eff_d, max_valid_code=cat_max_classes
+            )  # [B, C_tgt, g_c, T]
+            emb_c = cat_embed[:, :, g_sl, :]  # [B, C_tgt, g_c, K_max + 2]
+            cat_norm_d = torch.gather(emb_c, dim=3, index=safe_codes_c)  # [B, C_tgt, g_c, T]
+            raw_norm = torch.where(cat_c[:, None, :, None], cat_norm_d, raw_norm)
         # Mechanism-neutral zero at invalid lead/lag positions avoids artificial endpoint spikes.
         norm_d = torch.where(eff_valid, raw_norm, torch.zeros_like(raw_norm))  # [B, C_tgt, g_c, T]
 
@@ -2367,6 +2647,7 @@ def _evaluate_covariate_targets_vectorized(
             p_idx_3d = p_pos_c[:, :, None].expand(batch_size, g_c, total_len)  # [B, g_c, T]
             p_drivers = torch.gather(g_drivers, dim=1, index=p_idx_3d)  # [B, g_c, T]
             p_bin = torch.gather(g_bin, dim=1, index=p_pos_c)  # [B, g_c]
+            p_cat = torch.gather(g_cat, dim=1, index=p_pos_c)  # [B, g_c]
             p_thresh = torch.gather(g_thresh, dim=1, index=p_pos_c)  # [B, g_c]
             p_std = torch.gather(g_std, dim=1, index=p_pos_c)  # [B, g_c]
             p_padded = F.pad(p_drivers, (max_lag, 0))  # [B, g_c, T + max_lag]
@@ -2377,6 +2658,17 @@ def _evaluate_covariate_targets_vectorized(
                 eff_p,
                 (eff_p - p_thresh[:, None, :, None]) / p_std[:, None, :, None],
             )
+            if use_cat_lookup:
+                assert cat_embed is not None
+                safe_p_codes, _ = sanitize_category_codes(
+                    eff_p, max_valid_code=cat_max_classes
+                )  # [B, C_tgt, g_c, T]
+                p_pos_exp = p_pos_c[:, None, :, None].expand(
+                    batch_size, num_targets, g_c, cat_embed.shape[3]
+                )
+                p_emb = torch.gather(cat_embed, dim=2, index=p_pos_exp)  # [B, C_tgt, g_c, K_max + 2]
+                cat_norm_p = torch.gather(p_emb, dim=3, index=safe_p_codes)  # [B, C_tgt, g_c, T]
+                norm_p = torch.where(p_cat[:, None, :, None], cat_norm_p, norm_p)
             gate_b_raw = torch.where(
                 p_bin[:, None, :, None],
                 eff_p.clamp(0.0, 1.0),
@@ -2603,6 +2895,7 @@ class CovariateEffectsNode(ProcessNode):
                 obs_mask=torch.ones((batch_size, num_targets, total_len), dtype=torch.bool, device=device),
                 origin=cov_contract.origin,
                 future_cutoff=cov_contract.origin[:, None].expand(batch_size, num_targets),
+                is_categorical=torch.zeros((batch_size, num_targets), dtype=torch.bool, device=device),
             )
 
         # Enforce consistent shared origin when both contracts exist.
@@ -2628,6 +2921,9 @@ class CovariateEffectsNode(ProcessNode):
             drv_fam_ids = link_state["driver_family_ids"]
             exact_mask = link_state["exact_mask"]
             analytical_scales: torch.Tensor | None = link_state.get("driver_scales")
+            cat_max_classes = int(
+                link_state.get("cat_max_classes", _DEFAULT_CAT_NUM_CLASSES_RANGE[1])
+            )
             proxy_indices = list(link_state.get("proxy_indices", []))
             indirect_indices = list(link_state.get("indirect_indices", []))
         else:
@@ -2650,6 +2946,9 @@ class CovariateEffectsNode(ProcessNode):
                 torch.zeros((batch_size, num_cov), dtype=torch.bool, device=device),
             )
             analytical_scales = drv_meta.get("driver_scales")
+            cat_max_classes = int(
+                drv_meta.get("cat_max_classes", _DEFAULT_CAT_NUM_CLASSES_RANGE[1])
+            )
             proxy_indices = []
             indirect_indices = []
 
@@ -2855,10 +3154,31 @@ class CovariateEffectsNode(ProcessNode):
             )  # [B]
             conseq_weights = (c_sign * c_mag) / active_tgt_count[:, None, None].sqrt()
 
+        assert cov_contract.is_categorical is not None
+        assert tgt_contract.is_categorical is not None
+        has_categorical_effects = (
+            "categorical" in drv_fam_names
+            if drv_fam_names
+            else bool(cov_contract.is_categorical.any().item())
+        )
+        # Allocate and draw categorical effect lookup tables ONLY when categorical is configured
+        # so existing 9-family RNG streams remain 100% bit-identical.
+        cat_embed: torch.Tensor | None = None
+        if has_categorical_effects and num_genuine > 0:
+            cat_embed = torch.randn(
+                (batch_size, num_targets, num_genuine, cat_max_classes + 2),
+                generator=rng,
+                device=device,
+                dtype=torch.float32,
+            )  # [B, C_tgt, G, K_max + 2]
+            # Reserved invalid/unknown bucket (K_max + 1) stays mechanism-neutral (0.0).
+            cat_embed[:, :, :, -1] = 0.0
+
         # Step 0: Freeze factual prefix-H / analytical statistics (ZERO whole-window stats, ZERO drift under do()).
         drv_thresh, drv_std = _compute_prefix_driver_stats(
             cov_fact,
             is_binary=cov_contract.is_binary,
+            is_categorical=cov_contract.is_categorical,
             history_len=self.history_len,
             analytical_scales=analytical_scales,
         )
@@ -2915,6 +3235,7 @@ class CovariateEffectsNode(ProcessNode):
         intervened_cov_channels = {spec.target_channel for spec in cov_specs}
 
         cov_is_binary_out = cov_contract.is_binary.clone()  # [B, C_cov]
+        cov_is_categorical_out = cov_contract.is_categorical.clone()  # [B, C_cov]
         tgt_is_binary_out = tgt_contract.is_binary & ~target_confounded  # [B, C_tgt]
 
         # Step 1: Apply interventions to exogenous covariate channels.
@@ -2932,6 +3253,13 @@ class CovariateEffectsNode(ProcessNode):
                     spec,
                     channel_mask=cov_contract.channel_mask,
                     batch_perm=batch_perm,
+                )
+                cov_is_categorical_out = _update_is_categorical_after_intervention(
+                    cov_is_categorical_out,
+                    spec,
+                    channel_mask=cov_contract.channel_mask,
+                    batch_perm=batch_perm,
+                    max_valid_code=cat_max_classes,
                 )
 
         # Step 2: Recompute intermediate genuine_driver ONLY if a parent indirect_cause or dst itself was intervened.
@@ -2966,6 +3294,13 @@ class CovariateEffectsNode(ProcessNode):
                             channel_mask=cov_contract.channel_mask,
                             batch_perm=batch_perm,
                         )
+                        cov_is_categorical_out = _update_is_categorical_after_intervention(
+                            cov_is_categorical_out,
+                            spec,
+                            channel_mask=cov_contract.channel_mask,
+                            batch_perm=batch_perm,
+                            max_valid_code=cat_max_classes,
+                        )
 
         genuine_indices_tensor = (
             self._get_genuine_indices_tensor(genuine_indices, device)
@@ -2980,6 +3315,9 @@ class CovariateEffectsNode(ProcessNode):
             tgt_valid=tgt_contract.channel_mask,
             cov_valid=cov_contract.channel_mask,
             is_binary=cov_contract.is_binary,
+            is_categorical=cov_contract.is_categorical,
+            cat_embed=cat_embed,
+            cat_max_classes=cat_max_classes,
             known_future=cov_contract.known_future_mask,
             future_cutoff=cov_contract.future_cutoff,
             drv_thresh=drv_thresh,
@@ -3046,6 +3384,13 @@ class CovariateEffectsNode(ProcessNode):
                         channel_mask=cov_contract.channel_mask,
                         batch_perm=batch_perm,
                     )
+                    cov_is_categorical_out = _update_is_categorical_after_intervention(
+                        cov_is_categorical_out,
+                        spec,
+                        channel_mask=cov_contract.channel_mask,
+                        batch_perm=batch_perm,
+                        max_valid_code=cat_max_classes,
+                    )
 
         # Combine [targets, covariates] tensor and ChannelContract.
         out_x = torch.cat([targets_out, cov_work], dim=1)  # [B, C_tgt + C_cov, H + L]
@@ -3065,6 +3410,13 @@ class CovariateEffectsNode(ProcessNode):
             dim=1,
         )
         out_is_binary = torch.cat([tgt_is_binary_out, cov_is_binary_out], dim=1)
+        out_is_categorical = torch.cat(
+            [
+                torch.zeros((batch_size, num_targets), dtype=torch.bool, device=device),
+                cov_is_categorical_out,
+            ],
+            dim=1,
+        )
         out_obs_mask = torch.cat([tgt_contract.obs_mask, cov_contract.obs_mask], dim=1)
         shared_origin = cov_contract.origin
         tgt_cutoff = torch.minimum(tgt_contract.future_cutoff, shared_origin[:, None])
@@ -3078,6 +3430,7 @@ class CovariateEffectsNode(ProcessNode):
             obs_mask=out_obs_mask,
             origin=shared_origin,
             future_cutoff=out_cutoff,
+            is_categorical=out_is_categorical,
         )
 
         # Accurate per-row uncoupled calendar logging (single batched sync).
@@ -3316,11 +3669,13 @@ class CovariateForecastNode(ProcessNode):
             state, batch_size=batch_size, channels=channels, device=device
         )
 
+        assert contract.is_categorical is not None
         eligible = (
             contract.channel_mask
             & contract.known_future_mask
             & ~contract.target_mask
             & ~contract.is_binary
+            & ~contract.is_categorical
             & ~exempt
         )  # [B, C]
 
@@ -3373,7 +3728,7 @@ def build_tier1_covariate_pipeline(
     num_targets: int = 2,
     roles: Sequence[str] | None = None,
     num_covariates: int = 5,
-    driver_families: Sequence[str] = SUPPORTED_DRIVER_FAMILIES,
+    driver_families: Sequence[str] = DEFAULT_DRIVER_FAMILIES,
     effect_modes: Sequence[str] = SUPPORTED_EFFECT_MODES,
     origin_frac_range: tuple[float, float] = (0.35, 0.75),
     enable_lead: bool = True,
@@ -3645,7 +4000,7 @@ def build_v21_covariate_pipeline(
         "indirect_cause",
         "independent_decoy",
     ),
-    driver_families: Sequence[str] = SUPPORTED_DRIVER_FAMILIES,
+    driver_families: Sequence[str] = DEFAULT_DRIVER_FAMILIES,
     effect_modes: Sequence[str] = SUPPORTED_EFFECT_MODES,
     origin_frac_range: tuple[float, float] = (0.35, 0.75),
     enable_lead: bool = True,
@@ -3699,7 +4054,7 @@ def build_v21_fast_pipeline(
         "indirect_cause",
         "independent_decoy",
     ),
-    driver_families: Sequence[str] = SUPPORTED_DRIVER_FAMILIES,
+    driver_families: Sequence[str] = DEFAULT_DRIVER_FAMILIES,
     effect_modes: Sequence[str] = SUPPORTED_EFFECT_MODES,
     origin_frac_range: tuple[float, float] = (0.35, 0.75),
     enable_lead: bool = True,

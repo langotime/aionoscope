@@ -37,7 +37,13 @@ def main() -> None:
     # ModelInput firewall masks unavailable targets, past-only futures, and post-cutoff known-future values.
     model_input = ModelInput.from_observation(cutoff_fact)
     assert torch.isfinite(model_input.x).all()
-    assert set(model_input.__dataclass_fields__.keys()) == {"x", "contract", "event_mask"}
+    assert set(model_input.__dataclass_fields__.keys()) == {
+        "x",
+        "contract",
+        "event_mask",
+        "available_mask",
+        "has_origin_fitted_transform",
+    }
 
     # 2. True structural do(independent_decoy): targets stay bit-identically untouched (0.0 diff).
     decoy_ch = num_targets + roles.index("independent_decoy")

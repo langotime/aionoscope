@@ -28,25 +28,27 @@ from tests.test_causality_harness import assert_causal_operator
 
 
 def test_all_nine_driver_families_and_explicit_is_binary() -> None:
+    from aiono import DEFAULT_DRIVER_FAMILIES
+
     seq_len = 96
     history_len = 32
     node = CovariateDriversNode(
         seq_len=seq_len,
         history_len=history_len,
-        num_covariates=len(SUPPORTED_DRIVER_FAMILIES),
-        channel_families=SUPPORTED_DRIVER_FAMILIES,
+        num_covariates=len(DEFAULT_DRIVER_FAMILIES),
+        channel_families=DEFAULT_DRIVER_FAMILIES,
         origin_frac_range=(0.5, 0.5),
     )
     state = ProcessState(batch_size=16, device=torch.device("cpu"), data={}, y={}, meta={})
     out = node(state, rng=torch.Generator().manual_seed(11))
     drivers = out.data["covariates"]
     contract = out.data["covariate_contract"]
-    assert drivers.shape == (16, len(SUPPORTED_DRIVER_FAMILIES), history_len + seq_len)
+    assert drivers.shape == (16, len(DEFAULT_DRIVER_FAMILIES), history_len + seq_len)
     assert torch.isfinite(drivers).all()
     assert contract.origin.shape == (16,)
     assert torch.all(contract.origin == history_len + seq_len // 2)
 
-    for idx, fam in enumerate(SUPPORTED_DRIVER_FAMILIES):
+    for idx, fam in enumerate(DEFAULT_DRIVER_FAMILIES):
         if fam in BINARY_DRIVER_FAMILIES:
             assert bool(contract.is_binary[:, idx].all().item()), f"{fam} must be declared binary."
             vals = drivers[:, idx, :]

@@ -620,6 +620,7 @@ def _bench_hybrid_and_resume(
                             "target_mask",
                             "known_future_mask",
                             "is_binary",
+                            "is_categorical",
                             "obs_mask",
                             "origin",
                             "future_cutoff",

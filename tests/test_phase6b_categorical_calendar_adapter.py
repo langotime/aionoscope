@@ -1,0 +1,640 @@
+"""Tests for Phase 6B (Wave P1-B): categorical covariates, calendar timeline, and grouped adapter."""
+
+from __future__ import annotations
+
+import math
+
+import pytest
+import torch
+
+from aiono import (
+    ChannelContract,
+    ClippingView,
+    CovariateDriversNode,
+    CovariateEffectsNode,
+    CovariateForecastNode,
+    DEFAULT_DRIVER_FAMILIES,
+    DiscretizationView,
+    InterventionSpec,
+    LinkedDriversNode,
+    ModelInput,
+    NormalizeView,
+    Observation,
+    PackedMixtureNode,
+    ProcessState,
+    SUPPORTED_DRIVER_FAMILIES,
+    SamplingAggregationView,
+    TargetEncodeCategoricalView,
+    VariatePermutationView,
+    ViewChain,
+    build_v21_covariate_pipeline,
+    sanitize_category_codes,
+    shuffle_covariates_matched,
+)
+from aiono.views.noise import GaussianNoiseView
+from aiono.views.periodic import SineWaveView
+from aiono.views.trend import LinearTrendView
+from tests.test_causality_harness import assert_causal_operator
+
+
+def _make_contract(
+    batch_size: int,
+    channels: int,
+    seq_len: int,
+    *,
+    target_cols: tuple[int, ...] = (0,),
+    known_future_cols: tuple[int, ...] = (),
+    binary_cols: tuple[int, ...] = (),
+    cat_cols: tuple[int, ...] = (),
+    origin: int | list[int] | None = None,
+    device: torch.device | str = "cpu",
+) -> ChannelContract:
+    dev = torch.device(device)
+    ch = torch.ones((batch_size, channels), dtype=torch.bool, device=dev)
+    tgt = torch.zeros((batch_size, channels), dtype=torch.bool, device=dev)
+    kf = torch.zeros((batch_size, channels), dtype=torch.bool, device=dev)
+    bn = torch.zeros((batch_size, channels), dtype=torch.bool, device=dev)
+    cat = torch.zeros((batch_size, channels), dtype=torch.bool, device=dev)
+    for c in target_cols:
+        tgt[:, c] = True
+    for c in known_future_cols:
+        kf[:, c] = True
+    for c in binary_cols:
+        bn[:, c] = True
+    for c in cat_cols:
+        cat[:, c] = True
+    if origin is None:
+        ori = torch.full((batch_size,), seq_len // 2, dtype=torch.int64, device=dev)
+    elif isinstance(origin, int):
+        ori = torch.full((batch_size,), origin, dtype=torch.int64, device=dev)
+    else:
+        ori = torch.tensor(origin, dtype=torch.int64, device=dev)
+    fc = torch.where(
+        kf,
+        torch.full((batch_size, channels), seq_len, dtype=torch.int64, device=dev),
+        ori[:, None].expand(batch_size, channels),
+    )
+    return ChannelContract(
+        channel_mask=ch,
+        target_mask=tgt,
+        known_future_mask=kf,
+        is_binary=bn,
+        obs_mask=torch.ones((batch_size, channels, seq_len), dtype=torch.bool, device=dev),
+        origin=ori,
+        future_cutoff=fc,
+        is_categorical=cat,
+    )
+
+
+def test_channel_contract_is_categorical_invariants_and_propagation() -> None:
+    c = _make_contract(4, 3, 16, target_cols=(0,), binary_cols=(1,), cat_cols=(2,))
+    assert c.is_categorical is not None
+    assert tuple(c.is_categorical.shape) == (4, 3)
+    assert bool(c.is_categorical[:, 2].all().item())
+    assert not bool(c.is_categorical[:, :2].any().item())
+
+    # Default materialization when omitted.
+    c_default = ChannelContract(
+        channel_mask=c.channel_mask,
+        target_mask=c.target_mask,
+        known_future_mask=c.known_future_mask,
+        is_binary=c.is_binary,
+        obs_mask=c.obs_mask,
+        origin=c.origin,
+        future_cutoff=c.future_cutoff,
+    )
+    assert c_default.is_categorical is not None
+    assert not bool(c_default.is_categorical.any().item())
+
+    # Disjointness and subset checks (including via replace(), ensuring fast path doesn't bypass).
+    with pytest.raises(ValueError, match="subset of channel_mask"):
+        ch_drop = c.channel_mask.clone()
+        ch_drop[0, 2] = False
+        c.replace(channel_mask=ch_drop)
+    with pytest.raises(ValueError, match="disjoint from is_binary"):
+        bad_bin = c.is_binary.clone()
+        bad_bin[0, 2] = True
+        c.replace(is_binary=bad_bin)
+    with pytest.raises(ValueError, match="disjoint from target_mask"):
+        bad_cat = c.is_categorical.clone()
+        bad_cat[0, 0] = True
+        c.replace(is_categorical=bad_cat)
+    with pytest.raises(ValueError, match="disjoint from is_binary"):
+        bad_cat = c.is_categorical.clone()
+        bad_cat[0, 1] = True
+        c.replace(is_categorical=bad_cat)
+
+    # _construct_unchecked must require is_categorical explicitly.
+    with pytest.raises(TypeError):
+        ChannelContract._construct_unchecked(  # type: ignore[call-arg]
+            channel_mask=c.channel_mask,
+            target_mask=c.target_mask,
+            known_future_mask=c.known_future_mask,
+            is_binary=c.is_binary,
+            obs_mask=c.obs_mask,
+            origin=c.origin,
+            future_cutoff=c.future_cutoff,
+        )
+
+    # Slice, clone, permute, Observation.slice_batch, and shuffle_covariates_matched.
+    perm = torch.tensor([[2, 0, 1], [1, 2, 0], [2, 1, 0], [0, 2, 1]], dtype=torch.int64)
+    c_perm = c.permute_channels(perm)
+    assert torch.equal(c_perm.is_categorical, torch.gather(c.is_categorical, 1, perm))
+
+    x = torch.randn((4, 3, 16))
+    x[:, 1, :] = (torch.rand((4, 16)) > 0.5).float()
+    x[:, 2, :] = torch.randint(0, 5, (4, 16)).float()
+    obs = Observation(x=x, y={}, meta={"process": {"sample_rate_hz": 1.0}}, contract=c)
+    cloned = obs.slice_batch(torch.tensor([3, 1], dtype=torch.int64), clone_tensors=True)
+    assert cloned.contract is not None and cloned.contract.is_categorical is not None
+    assert cloned.contract.is_categorical.data_ptr() != c.is_categorical.data_ptr()
+    assert torch.equal(cloned.contract.is_categorical, c.is_categorical[[3, 1]])
+
+    # Heterogeneous categorical signature prevents cross-type shuffling in covariates_only_stratified.
+    cat_mixed = c.is_categorical.clone()
+    cat_mixed[0:2, 2] = True
+    cat_mixed[2:4, 2] = False
+    c_mixed = c.replace(is_categorical=cat_mixed)
+    obs_mixed = Observation(x=x, y={}, meta={}, contract=c_mixed)
+    shuf = shuffle_covariates_matched(
+        obs_mixed, rng=torch.Generator().manual_seed(7), mode="covariates_only_stratified"
+    )
+    assert shuf.contract is not None
+    assert torch.equal(shuf.contract.is_categorical, c_mixed.is_categorical)
+    # Row 0 must swap with row 1 (same is_categorical signature), never rows 2 or 3.
+    assert torch.equal(shuf.x[0, 2, :], x[1, 2, :])
+    assert torch.equal(shuf.x[2, 2, :], x[3, 2, :])
+
+    shuf_ind = shuffle_covariates_matched(
+        obs_mixed, rng=torch.Generator().manual_seed(8), mode="per_channel_independent"
+    )
+    assert shuf_ind.contract is not None and shuf_ind.contract.is_categorical is not None
+    assert int(shuf_ind.contract.is_categorical.sum().item()) == int(c_mixed.is_categorical.sum().item())
+
+
+def test_view_exemptions_and_invalidations_for_categorical_channels() -> None:
+    batch_size, channels, seq_len = 4, 3, 24
+    c = _make_contract(batch_size, channels, seq_len, target_cols=(0,), binary_cols=(1,), cat_cols=(2,))
+    x = torch.randn((batch_size, channels, seq_len)) * 5.0
+    x[:, 1, :] = torch.randint(0, 2, (batch_size, seq_len)).float()
+    x[:, 2, :] = torch.randint(0, 10, (batch_size, seq_len)).float()
+    obs = Observation(x=x, y={}, meta={"process": {"sample_rate_hz": 1.0}}, contract=c)
+
+    # NormalizeView skips categorical (and binary) channels.
+    norm_obs = NormalizeView(use_arcsinh=True)(obs)
+    assert torch.equal(norm_obs.x[:, 2, :], x[:, 2, :])
+    assert torch.equal(norm_obs.x[:, 1, :], x[:, 1, :])
+    assert norm_obs.contract is not None and torch.equal(norm_obs.contract.is_categorical, c.is_categorical)
+
+    # ClippingView skips categorical channels even when clipping ceiling is below category codes.
+    clip_obs = ClippingView(min_value=0.0, max_value=3.0)(obs)
+    assert torch.equal(clip_obs.x[:, 2, :], x[:, 2, :])
+    assert clip_obs.contract is not None and bool(clip_obs.contract.is_categorical[:, 2].all().item())
+    assert float(clip_obs.x[:, 0, :].max().item()) <= 3.0
+
+    # DiscretizationView exempts categorical from quantize, staircase, freeze, and duty cycle.
+    disc_obs = DiscretizationView(
+        num_levels=4,
+        mode="uniform",
+        value_range=(-2.0, 2.0),
+        staircase_stride=3,
+        freeze_prob=1.0,
+        freeze_length=4,
+        duty_period=4,
+        duty_cycle=0.5,
+    )(obs, rng=torch.Generator().manual_seed(1))
+    assert torch.equal(disc_obs.x[:, 2, :], x[:, 2, :])
+    assert disc_obs.contract is not None and bool(disc_obs.contract.is_categorical[:, 2].all().item())
+
+    # SamplingAggregationView clears is_categorical for mean & max when window > 1, preserves on downsample.
+    agg_mean = SamplingAggregationView(mode="mean", window=2)(obs)
+    agg_max = SamplingAggregationView(mode="max", window=2)(obs)
+    agg_down = SamplingAggregationView(mode="downsample", stride=2)(obs)
+    assert agg_mean.contract is not None and not bool(agg_mean.contract.is_categorical.any().item())
+    assert agg_max.contract is not None and not bool(agg_max.contract.is_categorical.any().item())
+    assert agg_down.contract is not None and bool(agg_down.contract.is_categorical[:, 2].all().item())
+
+    # Continuous signal views clear is_categorical centrally via views_invalidate_binary.
+    for view_op in (
+        GaussianNoiseView(noise_std=0.1),
+        LinearTrendView(seq_len=seq_len, slope=0.1, intercept=0.0),
+        SineWaveView(seq_len=seq_len, amplitude=1.0, frequency_hz=0.1, phase=0.0, offset=0.0),
+    ):
+        out_v = view_op(obs, rng=torch.Generator().manual_seed(3))
+        assert out_v.contract is not None
+        assert not bool(out_v.contract.is_categorical.any().item()), view_op.__class__.__name__
+
+
+def test_default_nine_families_unchanged_and_opt_in_categorical_driver() -> None:
+    assert len(DEFAULT_DRIVER_FAMILIES) == 9
+    assert "categorical" not in DEFAULT_DRIVER_FAMILIES
+    assert "categorical" in SUPPORTED_DRIVER_FAMILIES
+    assert set(SUPPORTED_DRIVER_FAMILIES) == {*DEFAULT_DRIVER_FAMILIES, "categorical"}
+
+    # Legacy v2.1 preset does not emit categorical covariates by default.
+    legacy = build_v21_covariate_pipeline(seq_len=64, history_len=32, permute_channels=False)
+    leg_obs = legacy(batch_size=8, device=torch.device("cpu"), batch_seed=19)["clean"]
+    assert leg_obs.contract is not None and not bool(leg_obs.contract.is_categorical.any().item())
+
+    # Opt-in categorical banned from proxy, consequence, indirect_cause, and intermediate genuine_driver.
+    for bad_role in ("confounded_proxy", "consequence", "indirect_cause"):
+        roles = ("genuine_driver", bad_role) if bad_role == "indirect_cause" else (bad_role,)
+        cf = ("step", "categorical") if bad_role == "indirect_cause" else ("categorical",)
+        with pytest.raises(ValueError, match="continuous"):
+            LinkedDriversNode(
+                seq_len=64,
+                history_len=32,
+                roles=roles,
+                families=("step", "categorical"),
+                channel_families=cf,
+            )
+    with pytest.raises(ValueError, match="continuous"):
+        node_int = LinkedDriversNode(
+            seq_len=64,
+            history_len=32,
+            roles=("genuine_driver", "indirect_cause"),
+            families=("step", "categorical"),
+            channel_families=("categorical", "step"),
+        )
+        node_int(
+            ProcessState(batch_size=4, device=torch.device("cpu"), data={}, y={}, meta={}),
+            rng=torch.Generator().manual_seed(1),
+        )
+
+    # Categorical unseen category K strictly at t >= origin, plus origin == total_len edge case.
+    for origin_frac in (0.5, 1.0):
+        drv_node = CovariateDriversNode(
+            seq_len=64,
+            history_len=32,
+            num_covariates=4,
+            families=("categorical",),
+            channel_families=("categorical",) * 4,
+            cat_num_classes_range=(3, 5),
+            cat_unseen_prob=1.0,
+            origin_frac_range=(origin_frac, origin_frac),
+            sample_origin=False,
+        )
+        st = drv_node(
+            ProcessState(batch_size=32, device=torch.device("cpu"), data={}, y={}, meta={}),
+            rng=torch.Generator().manual_seed(23),
+        )
+        vals = st.data["covariates"]
+        cc = st.data["covariate_contract"]
+        assert bool(cc.is_categorical.all().item())
+        assert not bool(cc.is_binary.any().item())
+        assert bool(torch.all(vals == torch.floor(vals)).item())
+        assert float(vals.min().item()) >= 0.0
+        assert float(vals.max().item()) <= 5.0
+        if origin_frac == 0.5:
+            # At least some rows emit unseen code >= 3 exclusively at t >= origin.
+            pre_max = vals[:, :, :64].amax(dim=-1)
+            post_max = vals[:, :, 64:].amax(dim=-1)
+            assert bool((post_max > pre_max).any().item())
+            # Unseen code never appears before origin.
+            for b in range(32):
+                for ch in range(4):
+                    pre_set = set(vals[b, ch, :64].to(torch.int64).tolist())
+                    post_only = set(vals[b, ch, 64:].to(torch.int64).tolist()) - pre_set
+                    if post_only:
+                        assert max(post_only) > max(pre_set)
+
+    # Packed family generation gathers per-slot origin for categorical cleanly (unseen code == 3 strictly >= origin).
+    packed_drv = CovariateDriversNode(
+        seq_len=64,
+        history_len=32,
+        num_covariates=4,
+        families=("step", "categorical"),
+        pack_families=True,
+        cat_num_classes_range=(3, 3),
+        cat_unseen_prob=1.0,
+        origin_frac_range=(0.25, 0.85),
+    )
+    st_pack = packed_drv(
+        ProcessState(batch_size=16, device=torch.device("cpu"), data={}, y={}, meta={}),
+        rng=torch.Generator().manual_seed(5),
+    )
+    pvals = st_pack.data["covariates"]
+    pcc = st_pack.data["covariate_contract"]
+    saw_unseen = False
+    for b in range(16):
+        ori = int(pcc.origin[b].item())
+        for ch in range(4):
+            if bool(pcc.is_categorical[b, ch].item()):
+                assert bool((pvals[b, ch, :ori] < 3.0).all().item())
+                if bool((pvals[b, ch, ori:] == 3.0).any().item()):
+                    saw_unseen = True
+    assert saw_unseen
+
+
+def test_categorical_effects_non_monotonic_sanitizer_interventions_and_forecast_exempt() -> None:
+    # Shared sanitizer checks.
+    raw = torch.tensor([0.0, 2.0, -1.0, 1.5, float("nan"), float("inf"), 13.0, 12.0])
+    codes, valid = sanitize_category_codes(raw, max_valid_code=12)
+    assert codes.tolist() == [0, 2, 13, 13, 13, 13, 13, 12]
+    assert valid.tolist() == [True, True, False, False, False, False, False, True]
+
+    # Non-monotonicity across many rows: mean correlation between code value and effect magnitude ~ 0.
+    batch_size, seq_len, history_len = 128, 64, 32
+    total_len = history_len + seq_len
+    base_tgt = torch.zeros((batch_size, 1, total_len))
+    tgt_c = _make_contract(batch_size, 1, total_len, target_cols=(0,), origin=history_len + 32)
+    cat_vals = (torch.arange(total_len)[None, None, :] % 8).expand(batch_size, 2, total_len).float()
+    cov_c = _make_contract(
+        batch_size, 2, total_len, target_cols=(), known_future_cols=(0, 1), cat_cols=(0, 1), origin=history_len + 32
+    )
+    eff_node = CovariateEffectsNode(
+        history_len=history_len,
+        modes=("additive_shift", "multiplicative_closure", "capacity_clip", "rebound", "pairwise_gate"),
+        edge_prob=1.0,
+        min_lag=0,
+        max_lag=0,
+        enable_lead=False,
+    )
+    st = ProcessState(
+        batch_size=batch_size,
+        device=torch.device("cpu"),
+        data={
+            "latent": base_tgt,
+            "channel_contract": tgt_c,
+            "covariates": cat_vals,
+            "covariate_contract": cov_c,
+            "_covariate_driver_meta": {
+                "driver_family_names": ["categorical"],
+                "driver_family_ids": torch.zeros((batch_size, 2), dtype=torch.int64),
+                "exact_mask": torch.zeros((batch_size, 2), dtype=torch.bool),
+                "cat_max_classes": 12,
+            },
+        },
+        y={},
+        meta={},
+    )
+    out = eff_node(st, rng=torch.Generator().manual_seed(42))
+    out_x = out.data["latent"]
+    out_c = out.data["channel_contract"]
+    assert torch.isfinite(out_x).all()
+    assert bool(out_c.is_categorical[:, 1:].all().item())
+
+    # Check mean Pearson correlation between numeric code 0..7 and target effect is near zero.
+    eff_series = out_x[:, 0, history_len : history_len + 8].double()  # [B, 8]
+    code_vec = torch.arange(8, dtype=torch.float64)
+    code_centered = code_vec - code_vec.mean()
+    eff_centered = eff_series - eff_series.mean(dim=1, keepdim=True)
+    denom = (eff_centered.square().sum(dim=1).sqrt() * code_centered.square().sum().sqrt())
+    valid_rows = denom > 1e-8
+    corrs = (eff_centered[valid_rows] * code_centered[None, :]).sum(dim=1) / denom[valid_rows]
+    assert abs(float(corrs.mean().item())) < 0.25
+
+    # Invalid/fractional/negative/OOB replace_tensor does not crash and clears is_categorical (no value inspection leak).
+    rep_bad = torch.full((batch_size, total_len), -3.5)
+    rep_bad[:, -4:] = float(999.0)
+    rep_good = torch.zeros((batch_size, total_len))
+    base_data = {
+        "latent": base_tgt,
+        "channel_contract": tgt_c,
+        "covariates": cat_vals,
+        "covariate_contract": cov_c,
+        "_covariate_driver_meta": {
+            "driver_family_names": ["categorical"],
+            "driver_family_ids": torch.zeros((batch_size, 2), dtype=torch.int64),
+            "exact_mask": torch.zeros((batch_size, 2), dtype=torch.bool),
+            "cat_max_classes": 12,
+        },
+    }
+    st_bad = ProcessState(
+        batch_size=batch_size,
+        device=torch.device("cpu"),
+        data=dict(base_data),
+        y={},
+        meta={},
+        interventions=(InterventionSpec(target_channel=1, mode="replace_tensor", replacement=rep_bad, t_start=history_len + 32),),
+    )
+    st_good = ProcessState(
+        batch_size=batch_size,
+        device=torch.device("cpu"),
+        data=dict(base_data),
+        y={},
+        meta={},
+        interventions=(InterventionSpec(target_channel=1, mode="replace_tensor", replacement=rep_good, t_start=history_len + 32),),
+    )
+    out_bad = eff_node(st_bad, rng=torch.Generator().manual_seed(42))
+    out_good = eff_node(st_good, rng=torch.Generator().manual_seed(42))
+    assert torch.isfinite(out_bad.data["latent"]).all()
+    assert not bool(out_bad.data["channel_contract"].is_categorical[:, 1].any().item())
+    assert torch.equal(
+        out_bad.data["channel_contract"].is_categorical,
+        out_good.data["channel_contract"].is_categorical,
+    )
+    # Pre-origin target effects are bit-identical under future-only replace_tensor.
+    torch.testing.assert_close(
+        out_bad.data["latent"][:, 0, : history_len + 32],
+        out_good.data["latent"][:, 0, : history_len + 32],
+        rtol=0.0,
+        atol=0.0,
+    )
+
+    # shift / fractional constant clear is_categorical; zero / valid integer constant preserve it.
+    for spec, expect_keep in (
+        (InterventionSpec(target_channel=1, mode="zero"), True),
+        (InterventionSpec(target_channel=1, mode="constant", value=3.0), True),
+        (InterventionSpec(target_channel=1, mode="constant", value=1.5), False),
+        (InterventionSpec(target_channel=1, mode="constant", value=99.0), False),
+        (InterventionSpec(target_channel=1, mode="shift", value=1.0), False),
+        (InterventionSpec(target_channel=1, mode="scale", value=2.0), False),
+    ):
+        st_sp = ProcessState(
+            batch_size=batch_size,
+            device=torch.device("cpu"),
+            data=dict(base_data),
+            y={},
+            meta={},
+            interventions=(spec,),
+        )
+        res_sp = eff_node(st_sp, rng=torch.Generator().manual_seed(42))
+        assert bool(res_sp.data["channel_contract"].is_categorical[:, 1].all().item()) is expect_keep
+
+    # CovariateForecastNode with keep_exact_families=() must NEVER corrupt categorical channels.
+    fcast = CovariateForecastNode(keep_exact_families=())
+    f_out = fcast(
+        ProcessState(
+            batch_size=batch_size,
+            device=torch.device("cpu"),
+            data={"latent": out_x.clone(), "channel_contract": out_c},
+            y={},
+            meta={},
+        ),
+        rng=torch.Generator().manual_seed(99),
+    )
+    torch.testing.assert_close(f_out.data["latent"][:, 1:, :], out_x[:, 1:, :], rtol=0.0, atol=0.0)
+
+    # Explicit pairwise_gate with categorical partner uses embedding lookup (never raw code clamp).
+    pair_node = CovariateEffectsNode(
+        history_len=history_len,
+        modes=("pairwise_gate",),
+        edge_prob=1.0,
+        min_lag=0,
+        max_lag=0,
+        enable_lead=False,
+    )
+    p_cats = torch.full((4, 2, total_len), 7.0)
+    p_cats[0, 1, :] = 10.0  # different code, both > 1.0 (would collapse identically under clamp(0,1))
+    p_out_a = pair_node(
+        ProcessState(
+            batch_size=4,
+            device=torch.device("cpu"),
+            data={
+                "latent": torch.zeros((4, 1, total_len)),
+                "channel_contract": _make_contract(4, 1, total_len, target_cols=(0,), origin=history_len + 32),
+                "covariates": torch.full((4, 2, total_len), 7.0),
+                "covariate_contract": _make_contract(
+                    4, 2, total_len, target_cols=(), known_future_cols=(0, 1), cat_cols=(0, 1), origin=history_len + 32
+                ),
+                "_covariate_driver_meta": {
+                    "driver_family_names": ["categorical"],
+                    "driver_family_ids": torch.zeros((4, 2), dtype=torch.int64),
+                    "exact_mask": torch.zeros((4, 2), dtype=torch.bool),
+                    "cat_max_classes": 12,
+                },
+            },
+            y={},
+            meta={},
+        ),
+        rng=torch.Generator().manual_seed(77),
+    )
+    p_out_b = pair_node(
+        ProcessState(
+            batch_size=4,
+            device=torch.device("cpu"),
+            data={
+                "latent": torch.zeros((4, 1, total_len)),
+                "channel_contract": _make_contract(4, 1, total_len, target_cols=(0,), origin=history_len + 32),
+                "covariates": p_cats,
+                "covariate_contract": _make_contract(
+                    4, 2, total_len, target_cols=(), known_future_cols=(0, 1), cat_cols=(0, 1), origin=history_len + 32
+                ),
+                "_covariate_driver_meta": {
+                    "driver_family_names": ["categorical"],
+                    "driver_family_ids": torch.zeros((4, 2), dtype=torch.int64),
+                    "exact_mask": torch.zeros((4, 2), dtype=torch.bool),
+                    "cat_max_classes": 12,
+                },
+            },
+            y={},
+            meta={},
+        ),
+        rng=torch.Generator().manual_seed(77),
+    )
+    assert float((p_out_a.data["latent"][0, 0] - p_out_b.data["latent"][0, 0]).abs().max().item()) > 0.0
+
+
+def test_target_encode_categorical_view_exact_causality_and_streaming() -> None:
+    # 1. Exact smoothed arithmetic with prior_weight != 1, empty history, and unseen category fallback.
+    prior_w = 4.0
+    # [B=2, C=2, L=6]: ch0=target, ch1=known_future categorical
+    x = torch.tensor(
+        [
+            [
+                [10.0, 20.0, 30.0, 999.0, 999.0, 999.0],  # origin=3; history=[10,20,30], global_mean=20
+                [0.0, 0.0, 1.0, 0.0, 2.0, -1.0],  # cat 0 seen twice (10,20 -> sum=30), cat 2 unseen, -1 invalid
+            ],
+            [
+                [5.0, 15.0, 25.0, 35.0, 45.0, 55.0],  # origin=0 -> empty history -> all 0.0
+                [0.0, 1.0, 0.0, 1.0, 2.0, 3.0],
+            ],
+        ],
+        dtype=torch.float32,
+    )
+    c = _make_contract(2, 2, 6, target_cols=(0,), known_future_cols=(1,), cat_cols=(1,), origin=[3, 0])
+    obs = Observation(x=x, y={}, meta={"process": {"sample_rate_hz": 1.0}}, contract=c)
+
+    te_hist = TargetEncodeCategoricalView(prior_weight=prior_w, mode="history_only", max_valid_code=12)
+    out_hist = te_hist(obs)
+    expected_cat0 = (prior_w * 20.0 + 30.0) / (prior_w + 2.0)  # 110/6
+    expected_cat1 = (prior_w * 20.0 + 30.0) / (prior_w + 1.0)  # 110/5 = 22.0
+    expected_unseen = 20.0
+    assert math.isclose(float(out_hist.x[0, 1, 0].item()), expected_cat0, rel_tol=1e-6)
+    assert math.isclose(float(out_hist.x[0, 1, 3].item()), expected_cat0, rel_tol=1e-6)
+    assert math.isclose(float(out_hist.x[0, 1, 2].item()), expected_cat1, rel_tol=1e-6)
+    assert math.isclose(float(out_hist.x[0, 1, 4].item()), expected_unseen, rel_tol=1e-6)
+    assert math.isclose(float(out_hist.x[0, 1, 5].item()), expected_unseen, rel_tol=1e-6)
+    assert torch.all(out_hist.x[1, 1, :] == 0.0)
+    assert out_hist.contract is not None and not bool(out_hist.contract.is_categorical.any().item())
+    assert torch.equal(out_hist.contract.obs_mask, c.obs_mask)
+
+    # Streaming guard on ModelInput catches history_only even through standalone downstream views.
+    mi_hist = ModelInput.from_observation(out_hist)
+    assert mi_hist.has_origin_fitted_transform is True
+    with pytest.raises(ValueError, match="origin-fitted"):
+        ModelInput.from_observation(out_hist, require_streaming=True)
+    chained_standalone = ClippingView(min_value=-100.0, max_value=100.0)(out_hist)
+    assert ModelInput.from_observation(chained_standalone).has_origin_fitted_transform is True
+
+    # 2. causal_expanding strictly excludes y[t] (same-timestamp test) and freezes at origin.
+    te_exp = TargetEncodeCategoricalView(prior_weight=prior_w, mode="causal_expanding", max_valid_code=12)
+    out_exp = te_exp(obs)
+    # t=0: no prior target -> 0.0
+    assert float(out_exp.x[0, 1, 0].item()) == 0.0
+    # t=1: only s=0 (y=10, cat=0) -> global=10, sum_0=10, cnt_0=1 -> (4*10+10)/(4+1)=10.0
+    assert math.isclose(float(out_exp.x[0, 1, 1].item()), 10.0, rel_tol=1e-6)
+    # t=2: s in {0,1} (y=10,20, cat=0,0); cat[2]=1 unseen -> global=15.0
+    assert math.isclose(float(out_exp.x[0, 1, 2].item()), 15.0, rel_tol=1e-6)
+    # t=3 == origin=3: s in {0,1,2} -> cat=0 matches history_only!
+    assert math.isclose(float(out_exp.x[0, 1, 3].item()), expected_cat0, rel_tol=1e-6)
+    # t=4,5 > origin: frozen at s < 3 -> unseen code 2 and invalid -1 get global=20.0
+    assert math.isclose(float(out_exp.x[0, 1, 4].item()), 20.0, rel_tol=1e-6)
+    assert math.isclose(float(out_exp.x[0, 1, 5].item()), 20.0, rel_tol=1e-6)
+    assert torch.all(out_exp.x[1, 1, :] == 0.0)
+    assert ModelInput.from_observation(out_exp).has_origin_fitted_transform is False
+
+    # Same-timestamp y[t] exclusion test: perturb y[t] only -> encoded[:, :, t] unchanged.
+    x_same = x.clone()
+    x_same[0, 0, 1] = -5000.0
+    out_exp_same = te_exp(Observation(x=x_same, y={}, meta={"process": {}}, contract=c))
+    assert float(out_exp_same.x[0, 1, 1].item()) == float(out_exp.x[0, 1, 1].item())
+
+    # Future target value AND missingness perturbation BEFORE encoding -> ModelInput bit-exact (both modes).
+    x_pert = x.clone()
+    x_pert[0, 0, 3:] = -777.0
+    obs_mask_pert = c.obs_mask.clone()
+    obs_mask_pert[0, 0, 4] = False
+    obs_pert = Observation(
+        x=x_pert, y={}, meta={"process": {}}, contract=c.replace(obs_mask=obs_mask_pert)
+    )
+    for te_view in (te_hist, te_exp):
+        mi_a = ModelInput.from_observation(te_view(obs))
+        mi_b = ModelInput.from_observation(te_view(obs_pert))
+        torch.testing.assert_close(mi_a.x, mi_b.x, rtol=0.0, atol=0.0)
+
+    # assert_causal_operator with contract.origin = L sweeping interior harness origins.
+    seq_full = 24
+    c_full = _make_contract(4, 2, seq_full, target_cols=(0,), known_future_cols=(), cat_cols=(1,), origin=seq_full)
+    base_sig = torch.stack(
+        [
+            torch.randn((4, seq_full), generator=torch.Generator().manual_seed(11)),
+            torch.randint(0, 5, (4, seq_full), generator=torch.Generator().manual_seed(12)).float(),
+        ],
+        dim=1,
+    )
+
+    def _op(sig: torch.Tensor, _rng: torch.Generator) -> torch.Tensor:
+        valid_sig = sig.clone()
+        valid_sig[:, 1, :] = torch.remainder(torch.round(valid_sig[:, 1, :]), 5.0).abs()
+        return te_exp(Observation(x=valid_sig, y={}, meta={"process": {}}, contract=c_full)).x[:, 1:2, :]
+
+    assert_causal_operator(_op, base_sig, origins=(1, 6, 12, 23))
+
+    # Multi-target standardization prevents large-scale target from dominating.
+    x_mt = torch.zeros((2, 3, 12))
+    x_mt[:, 0, :] = torch.linspace(-1.0, 1.0, 12)[None, :]
+    x_mt[:, 1, :] = torch.linspace(-1000.0, 1000.0, 12)[None, :]
+    x_mt[:, 2, :] = (torch.arange(12) % 3)[None, :].float()
+    c_mt = _make_contract(2, 3, 12, target_cols=(0, 1), known_future_cols=(2,), cat_cols=(2,), origin=8)
+    obs_mt = Observation(x=x_mt, y={}, meta={"process": {}}, contract=c_mt)
+    for mode in ("history_only", "causal_expanding"):
+        enc_mt = TargetEncodeCategoricalView(prior_weight=2.0, mode=mode)(obs_mt)
+        assert float(enc_mt.x[:, 2, :].abs().max().item()) < 5.0
+
+    # Permutation equivalence: ViewChain(perm, te) vs ViewChain(te, perm).
+    perm_view = VariatePermutationView(fixed_perm=torch.tensor([2, 0, 1], dtype=torch.int64))
+    enc_then_perm = ViewChain(TargetEncodeCategoricalView(prior_weight=2.0, mode="history_only"), perm_view)(obs_mt)
+    perm_then_enc = ViewChain(perm_view, TargetEncodeCategoricalView(prior_weight=2.0, mode="history_only"))(obs_mt)
+    torch.testing.assert_close(enc_then_perm.x, perm_then_enc.x, rtol=1e-6, atol=1e-6)
