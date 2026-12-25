@@ -32,3 +32,5 @@ uv run python -m scripts.harness_validate --skip-profile
 ```
 
 This command runs repository checks, the test suite, representative smoke runs, and compile checks. Transient validation artifacts go to `.artifacts/validation/`; stable generated docs belong under [docs/generated/index.md](generated/index.md).
+
+For the optional Lean 4 formalization package (`lean/`, pinned in `lean/lean-toolchain` and `lean/lakefile.toml`; not run by `harness_validate`), run `cd lean && lake build` (preceded by `lake exe cache get` inside `lean/` on a fresh checkout).

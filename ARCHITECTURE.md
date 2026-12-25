@@ -251,6 +251,20 @@ This pattern exists to vary mixture complexity without branching the pipeline gr
 *   `aiono.datasets`: iterable dataset wrappers (`SynthBatchIterableDataset`, `SuperBatchPool`, 3-stage hybrid `HybridBatchPlanner`, `HybridShardPrefetchDataset`, `PrefetchedShardBatch`, `PrefetchedShardTensor`, `make_hybrid_dataloader`).
 *   `aiono.offline`: Tier-2 offline shard bank manifests, NVMe staging, built-in PyTorch ODE/GP builders, optional lazy adapters (`aiono[offline]`), and `build_shards` CLI.
 
+## Formal Verification (Lean 4)
+
+The optional `lean/` package (Lean & Mathlib pinned in `lean/lean-toolchain` and `lean/lakefile.toml`, `warningAsError = true`, CI `axiom-audit: true` in `.github/workflows/lean.yml`) is intended to prove exact mathematical properties over `ℝ`/`ℤ`/`ℕ`/`Fin` with zero `sorry`, zero custom axioms, and no `native_decide`. See [AGENTS.md](AGENTS.md#required-synchronization-of-python-lean-and-human-readable-math) for the three-way Python ↔ Lean ↔ docs synchronization contract.
+
+*   **Root umbrella:** [lean/Aiono.lean](lean/Aiono.lean) (imports all active proof modules; currently `Aiono.Common`).
+*   **Phase L0 (landed):** [lean/Aiono/Common.lean](lean/Aiono/Common.lean) — two-sided `clip` algebraic laws (`clip_comp_clip`, plus `clip_comp_affine_nonneg` / `clip_comp_affine_nonpos` supporting the planned Phase L1 `blelloch_clamped_affine_scan`) and finite-sum / simplex inequalities (`sq_sum_le_card_mul_sum_sq`, `sum_sq_le_sq_sum_of_nonneg`, `sum_sq_pos_of_simplex`).
+*   **Planned L1–L4 module map** (tracked in `langotime/aionoscope#16`; not yet implemented):
+    *   `Scan` (Phase L1): `HillisSteele`, `Affine`, `Tropical`, `Markov`.
+    *   `Causal` (Phase L2 & L4): `Contract`, `Interventions`, `VARXOracle`.
+    *   `GP` (Phase L3): `Kernels`, `JacobiAnger`, `Circulant`.
+    *   `Calendar` (Phase L3): `Gregorian`.
+    *   `Stochastic` (Phase L4): `Variance`.
+    *   `ODE` (Phase L4): `Equivalence`.
+
 ## Extension Rules
 
 *   Add a new `Process` when you are changing latent content, event structure, labels, or process-owned randomness.

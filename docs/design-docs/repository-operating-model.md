@@ -20,6 +20,7 @@ This repository is organized for agent legibility as well as human readability.
 - Repository checks are implemented in `scripts/repo_checks.py`.
 - Representative smoke runs live in `scripts/smoke_examples.py`.
 - Compile and profiling probes live in `scripts/compile_check.py` and `scripts/profile_generation.py`.
+- Optional Lean 4 formalization proofs live in `lean/` and are checked separately with `cd lean && lake build` (plus `.github/workflows/lean.yml`).
 
 ## Artifacts
 
