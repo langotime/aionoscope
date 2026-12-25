@@ -12,7 +12,7 @@ Phase 2, Phase 3, Phase 5, Phase 6A, Phase 6B, Phase 6C, Phase 7A, or Phase 7B.
 
 Phase 1 (Tier-1 Online GPU Core), Phase 2 (Covariates, Causal Roles &
 Interventions), Phase 3 (Tier-2 Offline Shard Banks & Hybrid Prefetch
-Pipeline), Phase 5 (Aionoscope v2.1 Wave P0 Correctness, Contract
+Pipeline), Phase 5 (Aionoscope v2 Wave P0 Correctness, Contract
 Semantics & Hygiene Fixes), Phase 6A (Wave P1-A GPU Speedups & Super-Batch
 Pooling), Phase 6B (Wave P1-B Clean-Room Grouped Input Adapter,
 Calendar Timeline + CalendarProfileNode, and Categorical Covariates),
@@ -41,7 +41,7 @@ CauKerV2, and repositories lacking a verified license file):
   representation design inspired by src/simons/synth/mech.py at 6e90b7ed in
   aiono/offline/ode_bank.py (implemented clean-room with deterministic padded
   gather+sum fp64 RK4, zero scatter_add_); Lindley queueing observables in
-  FluidQueueNode (aiono/processes/roots_v21.py, inspired by
+  FluidQueueNode (aiono/processes/roots_v2.py, inspired by
   src/simons/synth/mech.py::queue_family at 6e90b7ed; Copyright 2026 Abel AI
   Lab — this product includes software developed at Abel AI Lab,
   https://abel.ai); super-batch pooling and quota-scheduling concepts in
@@ -90,7 +90,7 @@ CauKerV2, and repositories lacking a verified license file):
   unit-mean noise decomposition in ForecastPFNNode and Dirichlet simplex
   cross-fade mixup in RootDirichletMixupNode (inspired by
   src/data/augmentations.py::MixUpAugmenter at 5969ec6) in
-  aiono/processes/roots_v21.py.
+  aiono/processes/roots_v2.py.
 
 - birla-ai-labs/mix-dont-pick (pinned commit 6ba44a7)
   URL: https://github.com/birla-ai-labs/mix-dont-pick
@@ -111,7 +111,7 @@ CauKerV2, and repositories lacking a verified license file):
 - Intermittent demand literature (Croston 1972; Syntetos & Boylan 2005)
   Design reference: Clean-room GPU intermittent demand clusters (via
   parallel_markov_chain) and reflected decaying reservoir scan in
-  IntermittentDemandNode (aiono/processes/roots_v21.py).
+  IntermittentDemandNode (aiono/processes/roots_v2.py).
 
 - SpikeEventNode (aiono/processes/stochastic.py) is written clean-room without
   copying code from CauKerV2 and without global robust_normalize.

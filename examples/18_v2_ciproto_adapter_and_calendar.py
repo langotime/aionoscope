@@ -8,7 +8,7 @@ from aiono import (
     SUPPORTED_DRIVER_FAMILIES,
     TargetEncodeCategoricalView,
     build_calendar_features,
-    build_v21_ciproto_compatible_pipeline,
+    build_v2_ciproto_compatible_pipeline,
     extract_grouped_supervision,
     to_grouped_forecast_batch,
 )
@@ -26,8 +26,8 @@ def main() -> None:
     assert len(DEFAULT_DRIVER_FAMILIES) == 9 and "categorical" not in DEFAULT_DRIVER_FAMILIES
     assert "categorical" in SUPPORTED_DRIVER_FAMILIES
 
-    # 1. Clean-room ci-proto-compatible v2.1 preset (real calendar + opt-in categorical + NO NormalizeView).
-    pipe = build_v21_ciproto_compatible_pipeline(
+    # 1. Clean-room ci-proto-compatible v2 preset (real calendar + opt-in categorical + NO NormalizeView).
+    pipe = build_v2_ciproto_compatible_pipeline(
         seq_len=seq_len,
         history_len=history_len,
         num_targets=3,
@@ -103,7 +103,7 @@ def main() -> None:
         f"valid_targets={int(sup.num_valid_targets.item())} "
         f"hist_te_origin_fitted={mi_hist.has_origin_fitted_transform}"
     )
-    print("phase6b_v21_example_ok=True")
+    print("phase6b_v2_example_ok=True")
 
 
 if __name__ == "__main__":

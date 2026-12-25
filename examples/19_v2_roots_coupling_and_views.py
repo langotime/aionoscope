@@ -34,7 +34,7 @@ from aiono import (
 
 
 def main() -> None:
-    """Demonstrate Phase 6C: v2.1 online roots, bit-exact causal coupling, safe role planning, and views."""
+    """Demonstrate Phase 6C: v2 online roots, bit-exact causal coupling, safe role planning, and views."""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     seq_len = 96
     history_len = 64
@@ -168,7 +168,7 @@ def main() -> None:
         f"queue_shape={tuple(ls_q.latent.shape)} "
         f"origin_fitted={mi.has_origin_fitted_transform}"
     )
-    print("phase6c_v21_example_ok=True")
+    print("phase6c_v2_example_ok=True")
 
 
 if __name__ == "__main__":

@@ -24,9 +24,9 @@ This page is the public process catalog for fast navigation.
 - Tier-1 causal couplings & cropping (v2 Phase 1): `IdentityCouplingNode`, `LinearFactorCouplingNode`, `FunctionalCouplingNode`, `CausalLaggedSCMNode`, `CointegrationCouplingNode`, `RegimeCouplingNode`, `HistoryCropNode`.
 - Covariates, causal roles & interventions (v2 Phase 2): `CovariateDriversNode`, `LinkedDriversNode`, `CovariateEffectsNode`, `CovariateForecastNode`, `build_tier1_covariate_pipeline` (with `InterventionSpec` and `shuffle_covariates_matched`).
 - Tier-2 offline shard consumption (v2 Phase 3): `ShardPoolProcessNode`, `apply_prefix_h_normalization`, `build_hybrid_multivariate_pipeline` (fed by `aiono.offline` and `aiono.datasets.hybrid`).
-- Calendar, categorical & grouped adapter (v2.1 Phase 6B): `CalendarProfileNode`, `CalendarCovariateMergeNode`, `TargetEncodeCategoricalView`, `build_v21_ciproto_compatible_pipeline` (paired with `to_grouped_forecast_batch` / `extract_grouped_supervision`).
-- Extended online roots, bit-exact coupling & safe roles (v2.1 Phase 6C): `FluidQueueNode`, `IntermittentDemandNode`, `ForecastPFNNode`, `PerChannelRootMixtureNode`, `RootDirichletMixupNode`, `CausalKernelCouplingNode`, `PostCouplingRolePlanner`.
-- Offline banks & verified oracle (v2.1 Phase 7A): `build_exact_gp_bank` (structured Jacobi-Anger periodic + nugget split), `build_chaotic_ode_bank(catalog="extended")`, `SynForecastRustBuilder` (native/shim), `select_varx_oracle_entry`, `evaluate_varx_oracle_forecast`.
-- Ultra-long 3D sparse precedent generator (v2.1 Phase 7B): `LongRangePrecedentNode`, `build_v21_long_range_precedent_pipeline` (`L = 64k..1M`).
+- Calendar, categorical & grouped adapter (v2 Phase 6B): `CalendarProfileNode`, `CalendarCovariateMergeNode`, `TargetEncodeCategoricalView`, `build_v2_ciproto_compatible_pipeline` (paired with `to_grouped_forecast_batch` / `extract_grouped_supervision`).
+- Extended online roots, bit-exact coupling & safe roles (v2 Phase 6C): `FluidQueueNode`, `IntermittentDemandNode`, `ForecastPFNNode`, `PerChannelRootMixtureNode`, `RootDirichletMixupNode`, `CausalKernelCouplingNode`, `PostCouplingRolePlanner`.
+- Offline banks & verified oracle (v2 Phase 7A): `build_exact_gp_bank` (structured Jacobi-Anger periodic + nugget split), `build_chaotic_ode_bank(catalog="extended")`, `SynForecastRustBuilder` (native/shim), `select_varx_oracle_entry`, `evaluate_varx_oracle_forecast`.
+- Ultra-long 3D sparse precedent generator (v2 Phase 7B): `LongRangePrecedentNode`, `build_v2_long_range_precedent_pipeline` (`L = 64k..1M`).
 
 Use [ARCHITECTURE.md](../../ARCHITECTURE.md) for extension rules and [DOCUMENTATION.md](../../DOCUMENTATION.md) for runnable usage patterns.

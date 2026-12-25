@@ -9,7 +9,7 @@ from aiono import (
     ModelInput,
     ProcessState,
     SuperBatchPool,
-    build_v21_fast_pipeline,
+    build_v2_fast_pipeline,
 )
 
 
@@ -21,8 +21,8 @@ def main() -> None:
     batch_size = 16
     pool_steps = 4
 
-    # 1. Optimized v2.1 fast pipeline (defaults tuned from Nebius H200/H100 Spot ablations).
-    pipe = build_v21_fast_pipeline(
+    # 1. Optimized v2 fast pipeline (defaults tuned from Nebius H200/H100 Spot ablations).
+    pipe = build_v2_fast_pipeline(
         seq_len=seq_len,
         history_len=history_len,
         num_targets=4,
@@ -135,7 +135,7 @@ def main() -> None:
         ref_out.meta["covariate_effects"]["effective_edge_mask"],
     )
     print(f"edge_chunk_max_abs_diff={max_diff:.3e}")
-    print("phase6a_v21_example_ok=True")
+    print("phase6a_v2_example_ok=True")
 
 
 if __name__ == "__main__":

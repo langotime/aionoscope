@@ -1,4 +1,4 @@
-"""Clean-room grouped multivariate forecast adapter and v2.1 ``ci-proto``-compatible preset.
+"""Clean-room grouped multivariate forecast adapter and v2 ``ci-proto``-compatible preset.
 
 License firewall:
     100% clean-room PyTorch implementation targeting only public interface
@@ -611,7 +611,7 @@ def extract_grouped_supervision(
     )
 
 
-def build_v21_ciproto_compatible_pipeline(
+def build_v2_ciproto_compatible_pipeline(
     *,
     seq_len: int = 256,
     history_len: int = 128,
@@ -639,7 +639,7 @@ def build_v21_ciproto_compatible_pipeline(
     cat_num_classes_range: tuple[int, int] = (3, 12),
     pad_calendar_channels: bool = False,
 ) -> SynthPipeline:
-    """Build an Aionoscope v2.1 ``ci-proto``-compatible ``SynthPipeline``.
+    """Build an Aionoscope v2 ``ci-proto``-compatible ``SynthPipeline``.
 
     Combines ``CalendarProfileNode`` (+ synchronized discrete calendar covariates),
     variable active target width, opt-in ``"categorical"`` + binary + continuous
@@ -730,7 +730,7 @@ def build_v21_ciproto_compatible_pipeline(
         ]
     )
     process = ProcessGraph(
-        name="V21CiProtoCompatibleProcess",
+        name="V2CiProtoCompatibleProcess",
         outputs={"latent", "channel_contract"},
         base_meta={
             "seq_len": seq_len,

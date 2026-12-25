@@ -164,7 +164,7 @@ def main() -> None:
             f"ode_skew={m_ode.extra_dict()['num_skew_product']} "
             f"varx_f32_err={max_err:.2e}"
         )
-        print("phase7a_v21_example_ok=True")
+        print("phase7a_v2_example_ok=True")
 
 
 if __name__ == "__main__":

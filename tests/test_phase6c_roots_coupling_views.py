@@ -380,7 +380,7 @@ def test_fluid_queue_conservation_latency_and_guard() -> None:
     from aiono.core.types import ChannelContract, InterventionSpec
     from aiono.processes.covariates import CovariateDriversNode, CovariateEffectsNode
     from aiono.processes.graph import PackedMixtureNode, Parallel, ProcessGraph, Scope, Switch
-    from aiono.processes.roots_v21 import FluidQueueNode, QUEUE_OBSERVABLES
+    from aiono.processes.roots_v2 import FluidQueueNode, QUEUE_OBSERVABLES
 
     # Check exact physical conservation + no double-counted latency on simulated queue
     fq = FluidQueueNode(seq_len=128, history_len=32, channels=5, coupled_observables=True)
@@ -499,7 +499,7 @@ def test_fluid_queue_conservation_latency_and_guard() -> None:
 
 
 def test_intermittent_demand_and_forecast_pfn_roots() -> None:
-    from aiono.processes.roots_v21 import ForecastPFNNode, IntermittentDemandNode
+    from aiono.processes.roots_v2 import ForecastPFNNode, IntermittentDemandNode
 
     imd = IntermittentDemandNode(seq_len=128, history_len=32, channels=6)
     st_i = imd(_empty_state(8), rng=torch.Generator().manual_seed(61))
@@ -520,7 +520,7 @@ def test_per_channel_root_mixture_and_permutation_and_mixup() -> None:
     from aiono.processes.calendar import CalendarProfileNode
     from aiono.processes.covariates import CovariateDriversNode, CovariateEffectsNode
     from aiono.processes.graph import PackedMixtureNode, ProcessGraph
-    from aiono.processes.roots_v21 import (
+    from aiono.processes.roots_v2 import (
         FluidQueueNode,
         ForecastPFNNode,
         PerChannelRootMixtureNode,
@@ -824,7 +824,7 @@ def test_post_coupling_role_planner_blocks_future_target_leakage() -> None:
         PostCouplingRolePlanner,
     )
     from aiono.processes.graph import ProcessGraph
-    from aiono.processes.roots_v21 import FluidQueueNode
+    from aiono.processes.roots_v2 import FluidQueueNode
     from aiono.views.artifacts import VariatePermutationView
     from aiono.views.dense import DenseLatentView
 
@@ -935,7 +935,7 @@ def test_covariate_effects_multi_effect_and_target_forecast_proxy() -> None:
     from aiono.processes.graph import ProcessGraph
 
     g = ProcessGraph(
-        name="ce_v21",
+        name="ce_v2",
         outputs={"latent", "channel_contract"},
         graph=[
             SpectralGPNode(seq_len=96, history_len=48, channels=2),
@@ -975,7 +975,7 @@ def test_covariate_effects_multi_effect_and_target_forecast_proxy() -> None:
 
     # do(proxy) modifies observed proxy without touching targets
     g_no_fc = ProcessGraph(
-        name="ce_v21_do",
+        name="ce_v2_do",
         outputs={"latent", "channel_contract"},
         graph=[
             SpectralGPNode(seq_len=96, history_len=48, channels=2),
@@ -1292,7 +1292,7 @@ def test_super_batch_pool_slice_parity_phase6c() -> None:
     from aiono.processes.coupling import CausalKernelCouplingNode, HistoryCropNode
     from aiono.processes.covariates import PostCouplingRolePlanner
     from aiono.processes.graph import ProcessGraph
-    from aiono.processes.roots_v21 import (
+    from aiono.processes.roots_v2 import (
         FluidQueueNode,
         ForecastPFNNode,
         IntermittentDemandNode,
@@ -1551,7 +1551,7 @@ def test_r1_planner_stacked_scm_indirect_latent_duplicate_speed_and_guards() -> 
     from aiono.processes.coupling import CausalLaggedSCMNode, HistoryCropNode, VariableChannelCountNode
     from aiono.processes.covariates import CovariateDriversNode, CovariateEffectsNode, PostCouplingRolePlanner
     from aiono.processes.graph import ProcessGraph
-    from aiono.processes.roots_v21 import FluidQueueNode
+    from aiono.processes.roots_v2 import FluidQueueNode
     from aiono.views.dense import DenseLatentView
 
     seq_len, hist_len = 64, 32
@@ -1679,7 +1679,7 @@ def test_r1_rq_mixup_multi_effect_views_and_empty_seq() -> None:
     from aiono.processes.coupling import VariableChannelCountNode
     from aiono.processes.covariates import CovariateDriversNode, CovariateEffectsNode
     from aiono.processes.graph import ProcessGraph, Seq
-    from aiono.processes.roots_v21 import FluidQueueNode, RootDirichletMixupNode
+    from aiono.processes.roots_v2 import FluidQueueNode, RootDirichletMixupNode
     from aiono.views import (
         CausalTimeWarpView,
         CovariateDropoutView,
@@ -1953,7 +1953,7 @@ def test_r2_rq_long_seq_mixup_nan_adstock_nan_and_views_dtypes() -> None:
     from aiono.core.types import ChannelContract
     from aiono.processes.coupling import CausalKernelCouplingNode
     from aiono.processes.graph import ProcessNode
-    from aiono.processes.roots_v21 import RootDirichletMixupNode
+    from aiono.processes.roots_v2 import RootDirichletMixupNode
     from aiono.views import CausalTimeWarpView, ObservationLinkView, PrefixCensorAmpModView, RandomCausalFilterView
 
     # Codex M1 / Claude R2: RQ grid never shrinks below total_len (> 16,384 cap)
@@ -2103,7 +2103,7 @@ def test_r3_round4_history_guards_mixup_fp16_nan_filters_roles_rq_and_warp() -> 
         PostCouplingRolePlanner,
     )
     from aiono.processes.graph import ProcessGraph, ProcessNode, Seq
-    from aiono.processes.roots_v21 import PerChannelRootMixtureNode, RootDirichletMixupNode
+    from aiono.processes.roots_v2 import PerChannelRootMixtureNode, RootDirichletMixupNode
     from aiono.processes.shard_pool import ShardPoolProcessNode
     from aiono.views import (
         CausalTimeWarpView,
@@ -2399,7 +2399,7 @@ def test_r4_round5_anticipation_effects_history_wrappers_extremes_quad_and_cutof
         PostCouplingRolePlanner,
     )
     from aiono.processes.graph import Parallel, ProcessGraph, ProcessNode, Scope, Seq, Switch
-    from aiono.processes.roots_v21 import RootDirichletMixupNode
+    from aiono.processes.roots_v2 import RootDirichletMixupNode
     from aiono.views import (
         DenseLatentView,
         LeadingHistoryPadView,
@@ -2675,7 +2675,7 @@ def test_r5_round6_indirect_repeated_noop_cutoffs_mixup_int_fp64() -> None:
         PostCouplingRolePlanner,
     )
     from aiono.processes.graph import ProcessGraph, ProcessNode, Scope, Seq
-    from aiono.processes.roots_v21 import RootDirichletMixupNode
+    from aiono.processes.roots_v2 import RootDirichletMixupNode
     from aiono.views import (
         DenseLatentView,
         LeadingHistoryPadView,
@@ -2969,7 +2969,7 @@ def test_r6_round7_cov_scm_alignment_latent_stack_int_dtype_masked_std_and_views
         _compute_prefix_driver_stats,
     )
     from aiono.processes.graph import ProcessGraph, ProcessNode, Scope, Seq
-    from aiono.processes.roots_v21 import PerChannelRootMixtureNode
+    from aiono.processes.roots_v2 import PerChannelRootMixtureNode
     from aiono.views import (
         CovariateDropoutView,
         DenseLatentView,
@@ -3253,7 +3253,7 @@ def test_r7_round8_mixed_dag_reused_cov_driver_fill_overflow_scm_std_and_conseq(
         _compute_prefix_driver_stats,
     )
     from aiono.processes.graph import PackedMixtureNode, ProcessGraph, ProcessNode, Scope, Seq
-    from aiono.processes.roots_v21 import PerChannelRootMixtureNode
+    from aiono.processes.roots_v2 import PerChannelRootMixtureNode
     from aiono.views import ObservationLinkView, PrefixCensorAmpModView
 
     # Codex H14 / Claude High 1 / Seat 1 Low: mixed covariate+target SCM stacks & wrapped combos reject
@@ -3488,7 +3488,7 @@ def test_r8_round9_two_tgt_wrapped_cov_per_key_gen_cross_key_pairwise_and_promot
         _compute_prefix_driver_stats,
     )
     from aiono.processes.graph import PackedMixtureNode, ProcessGraph, ProcessNode, Scope, Seq
-    from aiono.processes.roots_v21 import PerChannelRootMixtureNode
+    from aiono.processes.roots_v2 import PerChannelRootMixtureNode
 
     # Codex H14 / Claude High 1 / Claude Low 2: two target SCMs followed by wrapped covariate SCM
     # (drivers kept OUTSIDE wrapper so detection cannot rely on covariate_roles!)
@@ -4117,7 +4117,7 @@ def test_r9_round10_cross_key_alias_single_ch_per_key_meta_and_extreme_num() -> 
 
 def test_r10_round11_source_sets_forecast_calendar_and_wrapper_lineage() -> None:
     from aiono.core.types import ChannelContract
-    from aiono.core.grouped_adapter import build_v21_ciproto_compatible_pipeline
+    from aiono.core.grouped_adapter import build_v2_ciproto_compatible_pipeline
     from aiono.processes.calendar import CalendarCovariateMergeNode, CalendarProfileNode
     from aiono.processes.coupling import IdentityCouplingNode
     from aiono.processes.covariates import (
@@ -4232,7 +4232,7 @@ def test_r10_round11_source_sets_forecast_calendar_and_wrapper_lineage() -> None
     )
     assert len(st_cm.meta["covariate_roles"]["role_names"]) == st_cm.meta["covariate_roles"]["num_covariates"]
     assert st_cm.meta["covariate_roles"]["role_ids"].shape[1] == st_cm.meta["covariate_roles"]["num_covariates"]
-    pipe_cal = build_v21_ciproto_compatible_pipeline(
+    pipe_cal = build_v2_ciproto_compatible_pipeline(
         num_targets=2, history_len=32, seq_len=64
     )
     ls_cal = pipe_cal(
@@ -7445,7 +7445,7 @@ def test_r20_round21_fluid_queue_owner_reevict_scope_standalone_slice_and_bounds
     )
     from aiono.processes.gp import SpectralGPNode
     from aiono.processes.graph import PackedMixtureNode, Parallel, ProcessNode, Scope, Switch
-    from aiono.processes.roots_v21 import FluidQueueNode
+    from aiono.processes.roots_v2 import FluidQueueNode
 
     # H1 (Codex H1 / L3 / Claude L2): Packed replacement reassembles observable_ids matching independent oracle
     st_fq0 = FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True)(
@@ -7615,7 +7615,7 @@ def test_r21_round22_crosskey_queue_inplace_nested_switch_valmode_and_f64_weight
     )
     from aiono.processes.gp import SpectralGPNode
     from aiono.processes.graph import PackedMixtureNode, Parallel, ProcessNode, Scope, Switch
-    from aiono.processes.roots_v21 import FluidQueueNode
+    from aiono.processes.roots_v2 import FluidQueueNode
 
     # H1 (Codex H1 / Claude H1): cross-key rename onto queue's key marks fluid_queue_coupled __stale__ (0 leaks)
     for route in ("top", "scope", "parallel", "var_ch", "post_packed"):
@@ -7810,7 +7810,7 @@ def test_r22_round23_fq_sha256_lineage_diagnostics_unrelated_wrappers_and_eager_
     )
     from aiono.processes.gp import SpectralGPNode
     from aiono.processes.graph import PackedMixtureNode, ProcessNode, Switch
-    from aiono.processes.roots_v21 import FluidQueueNode
+    from aiono.processes.roots_v2 import FluidQueueNode
 
     # H1 (Codex H1 / Claude L3): CovariateDriversNode / SpectralGPNode overwriting latent invalidate queue provenance
     st_ov = FluidQueueNode(seq_len=64, history_len=32, channels=2, coupled_observables=True)(
@@ -7992,7 +7992,7 @@ def test_r23_round24_tokens_obs_digest_contract_revoke_vcc_passthrough_and_t1() 
         PostCouplingRolePlanner,
     )
     from aiono.processes.graph import PackedMixtureNode, ProcessGraph, ProcessNode, Switch
-    from aiono.processes.roots_v21 import FluidQueueNode
+    from aiono.processes.roots_v2 import FluidQueueNode
     from aiono.views.dense import DenseLatentView
 
     # Seat 1 High: Packed/Switch wrapping a FluidQueue driver preserves ancestor tokens for Effects lead/reuse checks
@@ -8225,7 +8225,7 @@ def test_r24_round25_kf_authority_ledger_and_diagnostics() -> None:
     from aiono.processes.coupling import HistoryCropNode, IdentityCouplingNode, VariableChannelCountNode
     from aiono.processes.covariates import CovariateForecastNode, PostCouplingRolePlanner
     from aiono.processes.graph import PackedMixtureNode, ProcessGraph, ProcessNode, Switch, compute_fq_row_sha256
-    from aiono.processes.roots_v21 import FluidQueueNode
+    from aiono.processes.roots_v2 import FluidQueueNode
     from aiono.views.dense import DenseLatentView
 
     class _CopyCh0ToCh1(ProcessNode):
@@ -8467,7 +8467,7 @@ def test_r25_round26_managed_rows_scope_parallel_cross_key_and_slice() -> None:
         Seq,
         compute_fq_row_sha256,
     )
-    from aiono.processes.roots_v21 import FluidQueueNode
+    from aiono.processes.roots_v2 import FluidQueueNode
     from aiono.views.dense import DenseLatentView
 
     class _CopyCh0ToCh1(ProcessNode):
@@ -8718,7 +8718,7 @@ def test_r26_round27_scm_authority_nested_packed_and_scoped_diag() -> None:
     from aiono.processes.covariates import PostCouplingRolePlanner
     from aiono.processes.gp import SpectralGPNode
     from aiono.processes.graph import PackedMixtureNode, ProcessGraph, ProcessNode, Scope, Seq
-    from aiono.processes.roots_v21 import FluidQueueNode
+    from aiono.processes.roots_v2 import FluidQueueNode
     from aiono.views.dense import DenseLatentView
 
     class _CopyCh0ToCh1(ProcessNode):
@@ -8821,7 +8821,7 @@ def test_r27_round28_deferred_effects_and_scm_digest() -> None:
     from aiono.processes.covariates import CovariateEffectsNode, PostCouplingRolePlanner
     from aiono.processes.gp import SpectralGPNode
     from aiono.processes.graph import PackedMixtureNode, ProcessGraph, ProcessNode, Seq
-    from aiono.processes.roots_v21 import FluidQueueNode
+    from aiono.processes.roots_v2 import FluidQueueNode
     from aiono.views.dense import DenseLatentView
 
     class _CopyCh0ToCh1(ProcessNode):
@@ -8910,7 +8910,7 @@ def test_r28_round29_expected_signal_binding_and_cross_key_vcc_anchor() -> None:
     from aiono.processes.covariates import CovariateEffectsNode, PostCouplingRolePlanner
     from aiono.processes.gp import SpectralGPNode
     from aiono.processes.graph import PackedMixtureNode, ProcessGraph, ProcessNode, Seq
-    from aiono.processes.roots_v21 import FluidQueueNode
+    from aiono.processes.roots_v2 import FluidQueueNode
     from aiono.views.dense import DenseLatentView
 
     class _CopyCh0ToCh1(ProcessNode):

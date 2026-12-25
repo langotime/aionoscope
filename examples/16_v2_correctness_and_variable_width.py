@@ -16,21 +16,21 @@ from aiono import (
     ProcessState,
     SpectralGPNode,
     ViewChain,
-    build_v21_covariate_pipeline,
+    build_v2_covariate_pipeline,
     shuffle_covariates_matched,
 )
 
 
 def main() -> None:
-    """Demonstrate Aionoscope v2.1 Phase 5 correctness, variable-width, and hygiene upgrades."""
+    """Demonstrate Aionoscope v2 Phase 5 correctness, variable-width, and hygiene upgrades."""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     seq_len = 128
     history_len = 32
     batch_size = 16
 
-    # 1. v2.1 covariate preset: 6 covariates (2 genuine drivers), variable active targets,
+    # 1. v2 covariate preset: 6 covariates (2 genuine drivers), variable active targets,
     #    shared VariatePermutationView across clean/cutoff views, and sanitized ModelInput.
-    pipe = build_v21_covariate_pipeline(
+    pipe = build_v2_covariate_pipeline(
         seq_len=seq_len,
         history_len=history_len,
         num_targets=4,
@@ -53,7 +53,7 @@ def main() -> None:
     assert torch.equal(mi_zero.contract.obs_mask, mi_zero.available_mask)
     assert torch.isnan(mi_nan.x[~mi_zero.available_mask]).all()
     print(
-        f"v21_batch={tuple(clean_obs.x.shape)} "
+        f"v2_batch={tuple(clean_obs.x.shape)} "
         f"available_frac={float(mi_zero.available_mask.float().mean().item()):.3f}"
     )
 
@@ -132,7 +132,7 @@ def main() -> None:
     )
     assert isinstance(gp_obs.data["channel_contract"], ChannelContract)
     assert ets_state.meta["tier1_params"]["AdditiveETSNode"]["seasonal_period"].shape == (4, 2)
-    print("phase5_v21_example_ok=True")
+    print("phase5_v2_example_ok=True")
 
 
 if __name__ == "__main__":

@@ -530,7 +530,7 @@ def test_cuda_phase3_hybrid_shards_and_oracle_hygiene(tmp_path) -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device not available")
-def test_cuda_phase5_v21_p0_correctness_and_hygiene() -> None:
+def test_cuda_phase5_v2_p0_correctness_and_hygiene() -> None:
     from aiono import (
         AdditiveETSNode,
         CointegrationCouplingNode,
@@ -549,7 +549,7 @@ def test_cuda_phase5_v21_p0_correctness_and_hygiene() -> None:
         TSINode,
         VariableChannelCountNode,
         ViewChain,
-        build_v21_covariate_pipeline,
+        build_v2_covariate_pipeline,
         shuffle_covariates_matched,
     )
 
@@ -557,8 +557,8 @@ def test_cuda_phase5_v21_p0_correctness_and_hygiene() -> None:
     batch_size, seq_len, history_len = 16, 128, 32
     total_len = history_len + seq_len
 
-    # 1. v2.1 preset + shared VariatePermutationView + sanitized ModelInput + counterfactual + shuffle
-    pipe = build_v21_covariate_pipeline(
+    # 1. v2 preset + shared VariatePermutationView + sanitized ModelInput + counterfactual + shuffle
+    pipe = build_v2_covariate_pipeline(
         seq_len=seq_len,
         history_len=history_len,
         num_targets=4,
@@ -692,14 +692,14 @@ def test_cuda_phase6a_fast_pipeline_pooling_chunking_and_resume() -> None:
         LinkedDriversNode,
         ModelInput,
         SuperBatchPool,
-        build_v21_fast_pipeline,
+        build_v2_fast_pipeline,
     )
 
     device = torch.device("cuda:0")
     batch_size, seq_len, history_len = 16, 128, 32
     total_len = history_len + seq_len
 
-    pipe = build_v21_fast_pipeline(
+    pipe = build_v2_fast_pipeline(
         seq_len=seq_len,
         history_len=history_len,
         num_targets=4,
@@ -800,7 +800,7 @@ def test_cuda_phase6b_calendar_categorical_and_grouped_adapter() -> None:
         SuperBatchPool,
         TargetEncodeCategoricalView,
         build_calendar_features,
-        build_v21_ciproto_compatible_pipeline,
+        build_v2_ciproto_compatible_pipeline,
         extract_grouped_supervision,
         sample_calendar_timeline,
         to_grouped_forecast_batch,
@@ -866,9 +866,9 @@ def test_cuda_phase6b_calendar_categorical_and_grouped_adapter() -> None:
         torch.testing.assert_close(te_a.x, te_b.x, rtol=0.0, atol=0.0)
         assert te_a.x.device == device and torch.isfinite(te_a.x).all()
 
-    # 3. End-to-end build_v21_ciproto_compatible_pipeline + SuperBatchPool(pool_steps=4)
+    # 3. End-to-end build_v2_ciproto_compatible_pipeline + SuperBatchPool(pool_steps=4)
     #    + to_grouped_forecast_batch + extract_grouped_supervision on CUDA.
-    pipe = build_v21_ciproto_compatible_pipeline(
+    pipe = build_v2_ciproto_compatible_pipeline(
         seq_len=64,
         history_len=32,
         num_targets=3,
@@ -1320,10 +1320,13 @@ def test_phase7b_long_range_precedent_cuda_smoke() -> None:
             if dtype == torch.float32:
                 assert float((out_a.latent - out_b.latent).abs().max().item()) < 1e-5
             else:
-                # Exact <= 1 bf16 ULP tolerance across differing chunk scan trees.
-                u_a = out_a.latent.view(torch.uint16).to(torch.int32)
-                u_b = out_b.latent.view(torch.uint16).to(torch.int32)
-                assert int((u_a - u_b).abs().max().item()) <= 1
+                # Exact <= 1 bf16 ULP tolerance across differing chunk scan trees using
+                # signed-magnitude-to-ordered-int mapping so +0.0 and -0.0 both map to 0.
+                bits_a = out_a.latent.view(torch.uint16).to(torch.int32)
+                bits_b = out_b.latent.view(torch.uint16).to(torch.int32)
+                ord_a = torch.where((bits_a & 0x8000) != 0, 0x8000 - bits_a, bits_a)
+                ord_b = torch.where((bits_b & 0x8000) != 0, 0x8000 - bits_b, bits_b)
+                assert int((ord_a - ord_b).abs().max().item()) <= 1
 
     # Forced simultaneous overlapping events (horizon == width, fixed distance, post_event_prob=1.0)
     # and multiple multiplicative dips -> verified overlap + bit-exact CUDA replay vs fp64 ref (fp32 & bf16).
@@ -1367,8 +1370,12 @@ def test_phase7b_long_range_precedent_cuda_smoke() -> None:
             expected_mult = expected_mult * (1.0 + ov_meta["effect_signs"][:, g] * ov_meta["dip_alphas"][:, g])
         post_slice = r1.latent[:, 0, -32:].double()
         base_slice = zero_all.latent[:, 0, -32:].double()
-        tol = 1e-4 if ov_dtype == torch.float32 else 0.1
-        assert torch.allclose(post_slice, base_slice * expected_mult[:, None], atol=tol, rtol=tol)
+        # bf16 machine epsilon is 2^-7 (~0.0078125), unit roundoff u=2^-8 (~0.00391).
+        # Even with fp64 accumulation and single cast to bf16 on post/base, worst-case
+        # relative error is ~0.00784; rtol=0.025, atol=0.03 covers 4-factor bf16 rounding headroom.
+        atol = 1e-4 if ov_dtype == torch.float32 else 0.03
+        rtol = 1e-4 if ov_dtype == torch.float32 else 0.025
+        assert torch.allclose(post_slice, base_slice * expected_mult[:, None], atol=atol, rtol=rtol)
 
         # Causal check on CUDA: do(distractor, zero) == 0.0 vs do(genuine, zero) > 0.
         cf_dist = ov_graph(

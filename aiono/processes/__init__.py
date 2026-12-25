@@ -79,8 +79,8 @@ from .covariates import (
     PostCouplingRolePlanner,
     SUPPORTED_EFFECT_MODES,
     build_tier1_covariate_pipeline,
-    build_v21_covariate_pipeline,
-    build_v21_fast_pipeline,
+    build_v2_covariate_pipeline,
+    build_v2_fast_pipeline,
 )
 from .ecg import ECGProcess, ECGRhythmParams, ECGMorphologyParams
 from .gp import EXTENDED_GP_KERNELS, SpectralGPNode
@@ -89,10 +89,10 @@ from .long_range import (
     LONG_RANGE_ROLE_GENUINE,
     LongRangePrecedentNode,
     SUPPORTED_LONG_RANGE_EFFECT_MODES,
-    build_v21_long_range_precedent_pipeline,
+    build_v2_long_range_precedent_pipeline,
 )
 from .pulse_train import PulseTrainProcess
-from .roots_v21 import (
+from .roots_v2 import (
     FluidQueueNode,
     ForecastPFNNode,
     IntermittentDemandNode,
@@ -232,9 +232,9 @@ __all__ = [
     "build_hybrid_multivariate_pipeline",
     "build_tier1_covariate_pipeline",
     "build_tier1_root_mixture",
-    "build_v21_covariate_pipeline",
-    "build_v21_fast_pipeline",
-    "build_v21_long_range_precedent_pipeline",
+    "build_v2_covariate_pipeline",
+    "build_v2_fast_pipeline",
+    "build_v2_long_range_precedent_pipeline",
     "calendar_channel_names",
     "civil_from_days",
     "days_from_civil",

@@ -715,50 +715,13 @@ class LongRangePrecedentNode(ProcessNode):
         bg_seed = int(rng_bg_seed.initial_seed())
 
         # Partition and validate interventions without reconstructing full-L replace_tensor specs.
-        tgt_specs: list[InterventionSpec] = []
-        cov_specs: list[InterventionSpec] = []
-        matched_names: list[str] = []
-        if state.interventions:
-            for spec in state.interventions:
-                if spec.node_name == "targets":
-                    if spec.target_channel >= num_tgt:
-                        raise ValueError(
-                            f"InterventionSpec(node_name='targets') target_channel {spec.target_channel} "
-                            f"out of range for num_targets={num_tgt}."
-                        )
-                    tgt_specs.append(spec)
-                    if "targets" not in matched_names:
-                        matched_names.append("targets")
-                elif spec.node_name == "covariates":
-                    if spec.target_channel >= num_cov:
-                        raise ValueError(
-                            f"InterventionSpec(node_name='covariates') target_channel {spec.target_channel} "
-                            f"out of range for num_covariates={num_cov}."
-                        )
-                    cov_specs.append(spec)
-                    if "covariates" not in matched_names:
-                        matched_names.append("covariates")
-                elif spec.node_name is None or spec.node_name == self.node_name:
-                    if spec.target_channel >= total_ch:
-                        raise ValueError(
-                            f"InterventionSpec target_channel {spec.target_channel} out of range "
-                            f"for combined [targets, covariates] with C={total_ch}."
-                        )
-                    if spec.node_name is not None and spec.node_name not in matched_names:
-                        matched_names.append(spec.node_name)
-                    if spec.target_channel < num_tgt:
-                        tgt_specs.append(spec)
-                    else:
-                        # Avoid re-running InterventionSpec.__post_init__ (which allocates full-L isfinite temps).
-                        remapped = object.__new__(InterventionSpec)
-                        object.__setattr__(remapped, "target_channel", spec.target_channel - num_tgt)
-                        object.__setattr__(remapped, "mode", spec.mode)
-                        object.__setattr__(remapped, "value", spec.value)
-                        object.__setattr__(remapped, "replacement", spec.replacement)
-                        object.__setattr__(remapped, "t_start", spec.t_start)
-                        object.__setattr__(remapped, "t_end", spec.t_end)
-                        object.__setattr__(remapped, "node_name", spec.node_name)
-                        cov_specs.append(remapped)
+        tgt_specs, cov_specs, matched_names = _partition_interventions_for_effects(
+            state.interventions,
+            num_targets=num_tgt,
+            num_covariates=num_cov,
+            node_name=self.node_name,
+            preserve_replace_tensor_without_revalidation=True,
+        )
         if matched_names:
             tracked = state.meta.setdefault("_matched_intervention_nodes", [])
             for name in matched_names:
@@ -1453,7 +1416,7 @@ class LongRangePrecedentNode(ProcessNode):
         return state
 
 
-def build_v21_long_range_precedent_pipeline(
+def build_v2_long_range_precedent_pipeline(
     *,
     seq_len: int = 65536,
     horizon: int | None = 512,
@@ -1481,7 +1444,7 @@ def build_v21_long_range_precedent_pipeline(
     p_future_cut: float = 0.0,
     emit_role_label: bool = True,
 ) -> SynthPipeline:
-    """Build the Aionoscope v2.1 ``O(L)`` long-range precedent retrieval ``SynthPipeline``.
+    """Build the Aionoscope v2 ``O(L)`` long-range precedent retrieval ``SynthPipeline``.
 
     Chains ``DenseLatentView -> [FutureCutoffView] -> [VariatePermutationView]``
     with shared variate permutation across views, zero ``NormalizeView``, and
@@ -1519,7 +1482,7 @@ def build_v21_long_range_precedent_pipeline(
         emit_role_label=emit_role_label,
     )
     process = ProcessGraph(
-        name="V21LongRangePrecedentProcess",
+        name="V2LongRangePrecedentProcess",
         outputs={"latent", "channel_contract"},
         base_meta={
             "seq_len": seq_len,

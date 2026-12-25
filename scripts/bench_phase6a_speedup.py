@@ -1,4 +1,4 @@
-"""Isolated GPU ablation benchmark for Aionoscope v2.1 Phase 6A speedups.
+"""Isolated GPU ablation benchmark for Aionoscope v2 Phase 6A speedups.
 
 Measures:
   - Step 1: validate_branch_isolation=False, schedule_mode="deterministic_quota"
@@ -34,7 +34,7 @@ from aiono import (
     ProcessState,
     SuperBatchPool,
     build_hybrid_multivariate_pipeline,
-    build_v21_fast_pipeline,
+    build_v2_fast_pipeline,
 )
 from aiono.datasets.hybrid import PrefetchedShardBatch
 from aiono.offline import build_chaotic_ode_bank
@@ -101,7 +101,7 @@ def _bench_pipeline_step(
     pipeline_kwargs: dict[str, Any],
 ) -> dict[str, Any]:
     num_targets, roles = _shape_roles(channels)
-    pipe = build_v21_fast_pipeline(
+    pipe = build_v2_fast_pipeline(
         seq_len=seq_len,
         history_len=history_len,
         num_targets=num_targets,
@@ -174,7 +174,7 @@ def _bench_pool(
     pipeline_kwargs: dict[str, Any],
 ) -> dict[str, Any]:
     num_targets, roles = _shape_roles(channels)
-    pipe = build_v21_fast_pipeline(
+    pipe = build_v2_fast_pipeline(
         seq_len=seq_len,
         history_len=history_len,
         num_targets=num_targets,
@@ -663,7 +663,7 @@ def _bench_hybrid_and_resume(
 
 
 def _parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Benchmark Aionoscope v2.1 Phase 6A GPU speedups.")
+    parser = argparse.ArgumentParser(description="Benchmark Aionoscope v2 Phase 6A GPU speedups.")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--json-output", type=Path, default=None)
     parser.add_argument("--quick", action="store_true", help="Run a tiny CPU-safe smoke matrix.")
