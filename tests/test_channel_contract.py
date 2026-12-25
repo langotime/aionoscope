@@ -466,7 +466,47 @@ def test_normalize_view_is_causal_and_skips_padded_binary_missing_constant() -> 
     assert torch.isnan(out_a.x[0, 0, 1])
     torch.testing.assert_close(out_a.x[0, 1], x_a[0, 1])
     torch.testing.assert_close(out_a.x[0, 2], x_a[0, 2])
-    torch.testing.assert_close(out_a.x[0, 3], x_a[0, 3])
+    # Default center_constant_channels=True centers constant history (0.1) to 0.0 while preserving future deviations.
+    torch.testing.assert_close(out_a.x[0, 3, :4], torch.zeros(4, device=device))
+    assert "samples" in out_a.meta
+    assert out_a.meta["samples"]["loc"][0, 3].item() == pytest.approx(0.1)
+    assert out_a.meta["samples"]["scale"][0, 3].item() == pytest.approx(1.0)
+    assert out_a.meta["samples"]["use_arcsinh"] is False
+    assert out_a.meta["samples"]["scope"] == "history"
+
+    # center_constant_channels=False preserves 0.1 untouched.
+    out_noconst = NormalizeView(center_constant_channels=False)(
+        Observation(x=x_a, y={}, meta={"process": {"process": "D"}}, contract=contract)
+    )
+    torch.testing.assert_close(out_noconst.x[0, 3], x_a[0, 3])
+
+    # Future deviation on constant-history channel preserved when centered.
+    x_dev = x_a.clone()
+    x_dev[0, 3, 6] = 2.6
+    out_dev = NormalizeView(center_constant_channels=True)(
+        Observation(x=x_dev, y={}, meta={"process": {"process": "D"}}, contract=contract)
+    )
+    torch.testing.assert_close(out_dev.x[0, 3, 6], torch.tensor(2.5, device=device))
+
+    # use_arcsinh=True applies asinh after affine scaling on continuous channels only.
+    out_asinh = NormalizeView(use_arcsinh=True)(
+        Observation(x=x_a, y={}, meta={"process": {"process": "D"}}, contract=contract)
+    )
+    torch.testing.assert_close(out_asinh.x[0, 0, [0, 2, 3]], torch.asinh(expected))
+    torch.testing.assert_close(out_asinh.x[0, 2], x_a[0, 2])
+    assert out_asinh.meta["samples"]["use_arcsinh"] is True
+
+    # scope="all_available" includes known_future up to future_cutoff while keeping targets pre-origin.
+    x_kf = x_a.clone()
+    x_kf[0, 2, :] = torch.tensor([1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0], device=device)
+    c_kf = contract.replace(is_binary=torch.zeros((1, 4), dtype=torch.bool, device=device))
+    out_all = NormalizeView(scope="all_available")(
+        Observation(x=x_kf, y={}, meta={"process": {"process": "D"}}, contract=c_kf)
+    )
+    kf_vals = x_kf[0, 2, :8]
+    assert out_all.meta["samples"]["loc"][0, 2].item() == pytest.approx(float(kf_vals.mean().item()))
+    assert out_all.meta["samples"]["loc"][0, 0].item() == pytest.approx(float(hist_vals.mean().item()))
+    assert out_all.meta["samples"]["scope"] == "all_available"
 
 
 def test_ecg_leads_view_nan_isolation_padded_sources_and_delay_cutoffs() -> None:

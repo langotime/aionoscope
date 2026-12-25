@@ -745,6 +745,7 @@ class AdditiveETSNode(ProcessNode):
         history_len: int = 0,
         channels: int = 1,
         seasonal_period: int = 24,
+        seasonal_period_range: tuple[int, int] | None = None,
         alpha_range: tuple[float, float] = (0.05, 0.35),
         beta_range: tuple[float, float] = (0.005, 0.05),
         gamma_range: tuple[float, float] = (0.02, 0.2),
@@ -758,11 +759,27 @@ class AdditiveETSNode(ProcessNode):
         total_len = validate_tier1_dims(seq_len=seq_len, history_len=history_len, channels=channels)
         if seasonal_period < 2:
             raise ValueError(f"seasonal_period must be >= 2, got {seasonal_period}.")
+        if seasonal_period_range is not None:
+            if len(seasonal_period_range) != 2:
+                raise ValueError(
+                    f"seasonal_period_range must be a 2-tuple (low, high), got {seasonal_period_range!r}."
+                )
+            p_lo, p_hi = seasonal_period_range
+            if isinstance(p_lo, bool) or isinstance(p_hi, bool) or not isinstance(p_lo, int) or not isinstance(p_hi, int):
+                raise TypeError("seasonal_period_range entries must be ints.")
+            if p_lo < 2 or p_hi < p_lo:
+                raise ValueError(
+                    f"seasonal_period_range must satisfy 2 <= low <= high, got {seasonal_period_range!r}."
+                )
+            resolved_period_range: tuple[int, int] | None = (p_lo, p_hi)
+        else:
+            resolved_period_range = None
         self.seq_len = seq_len
         self.history_len = history_len
         self.total_len = total_len
         self.channels = channels
         self.seasonal_period = seasonal_period
+        self.seasonal_period_range = resolved_period_range
         self.alpha_range = validate_range(alpha_range, name="alpha_range", positive=True)
         self.beta_range = validate_range(beta_range, name="beta_range", positive=True)
         self.gamma_range = validate_range(gamma_range, name="gamma_range", positive=True)
@@ -812,20 +829,46 @@ class AdditiveETSNode(ProcessNode):
             level_step,
         )  # [B, C, H + L]
 
-        period = self.seasonal_period
-        num_blocks = math.ceil(self.total_len / period)
-        padded_len = num_blocks * period
-        s_in = F.pad(gamma[:, :, None] * eps_s, (0, padded_len - self.total_len))  # [B, C, K * m]
-        # Permute to [B, C, m, K] so the associative scan strides cleanly by seasonal period m.
-        s_grid = s_in.view(batch_size, self.channels, num_blocks, period).permute(0, 1, 3, 2)  # [B, C, m, K]
-        s_coeff = phi_s[:, :, None, None].expand_as(s_grid)  # [B, C, m, K]
-        s_init = torch.randn(
-            (batch_size, self.channels, period), generator=rng, device=device
-        ) * 0.5  # [B, C, m]
-        s_out = blelloch_affine_scan(s_coeff, s_grid, y0=s_init)  # [B, C, m, K]
-        seasonal = s_out.permute(0, 1, 3, 2).reshape(batch_size, self.channels, padded_len)[
-            :, :, : self.total_len
-        ]  # [B, C, H + L]
+        if self.seasonal_period_range is None:
+            period = self.seasonal_period
+            num_blocks = math.ceil(self.total_len / period)
+            padded_len = num_blocks * period
+            s_in = F.pad(gamma[:, :, None] * eps_s, (0, padded_len - self.total_len))  # [B, C, K * m]
+            # Permute to [B, C, m, K] so the associative scan strides cleanly by seasonal period m.
+            s_grid = s_in.view(batch_size, self.channels, num_blocks, period).permute(0, 1, 3, 2)  # [B, C, m, K]
+            s_coeff = phi_s[:, :, None, None].expand_as(s_grid)  # [B, C, m, K]
+            s_init = torch.randn(
+                (batch_size, self.channels, period), generator=rng, device=device
+            ) * 0.5  # [B, C, m]
+            s_out = blelloch_affine_scan(s_coeff, s_grid, y0=s_init)  # [B, C, m, K]
+            seasonal = s_out.permute(0, 1, 3, 2).reshape(batch_size, self.channels, padded_len)[
+                :, :, : self.total_len
+            ]  # [B, C, H + L]
+            recorded_period: int | torch.Tensor = period
+        else:
+            # Exact O(B * C * T) strided doubling scan for per-(b, c) seasonal periods m.
+            p_lo, p_hi = self.seasonal_period_range
+            m = torch.randint(
+                p_lo, p_hi + 1, shape_bc, generator=rng, device=device, dtype=torch.int64
+            )  # [B, C]
+            s_init_full = torch.randn(shape_bcl, generator=rng, device=device) * 0.5  # [B, C, H + L]
+            t_idx = torch.arange(self.total_len, device=device, dtype=torch.int64)[None, None, :]  # [1, 1, H + L]
+            u_in = gamma[:, :, None] * eps_s  # [B, C, H + L]
+            seasonal = torch.where(
+                t_idx < m[:, :, None],
+                phi_s[:, :, None] * s_init_full + u_in,
+                u_in,
+            )  # [B, C, H + L]
+            shift_step = 0
+            while (p_lo << shift_step) < self.total_len:
+                lag = (m << shift_step)[:, :, None]  # [B, C, 1]
+                has_prev = t_idx >= lag  # [B, C, H + L]
+                src_idx = (t_idx - lag).clamp(min=0)  # [B, C, H + L]
+                prev_val = torch.gather(seasonal, dim=-1, index=src_idx)  # [B, C, H + L]
+                a_pow = phi_s.pow(float(1 << shift_step))[:, :, None]  # [B, C, 1]
+                seasonal = torch.where(has_prev, seasonal + a_pow * prev_val, seasonal)
+                shift_step += 1
+            recorded_period = m
 
         signal = level + seasonal + 0.3 * eps  # [B, C, H + L]
         emit_root_outputs(
@@ -837,7 +880,13 @@ class AdditiveETSNode(ProcessNode):
         record_tier1_meta(
             state,
             node_key=self.node_name,
-            payload={"alpha": alpha, "beta": beta, "gamma": gamma, "phi": phi},
+            payload={
+                "alpha": alpha,
+                "beta": beta,
+                "gamma": gamma,
+                "phi": phi,
+                "seasonal_period": recorded_period,
+            },
         )
         return state
 

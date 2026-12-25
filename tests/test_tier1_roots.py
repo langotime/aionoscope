@@ -367,3 +367,71 @@ def test_oscillator_int64_time_idx_and_fp64_phase_accuracy_at_large_t() -> None:
     )
     assert int(cal_p.item()) == 7
     torch.testing.assert_close(cal_sig[:, :, :7], cal_sig[:, :, 140:147], rtol=1e-5, atol=1e-5)
+
+
+def test_spectral_gp_frac_ranges_and_additive_ets_per_channel_period_scan() -> None:
+    device = torch.device("cpu")
+    # 1. SpectralGPNode frac ranges scale by seq_len, clamp above Nyquist, and reject conflicts.
+    gp = SpectralGPNode(
+        seq_len=100,
+        lengthscale_frac_range=(0.005, 0.2),
+        period_frac_range=(0.01, 0.5),
+    )
+    assert gp.lengthscale_range == pytest.approx((1.0, 20.0))
+    assert gp.period_range == pytest.approx((2.0, 50.0))
+    with pytest.raises(ValueError, match="not both"):
+        SpectralGPNode(seq_len=64, lengthscale_range=(4.0, 8.0), lengthscale_frac_range=(0.1, 0.2))
+    with pytest.raises(ValueError, match="not both"):
+        SpectralGPNode(seq_len=64, period_range=(8.0, 16.0), period_frac_range=(0.1, 0.2))
+
+    # 2. AdditiveETSNode strided doubling scan matches scalar recurrence exactly per-(b, c).
+    seq_len, history_len, channels, batch_size = 48, 12, 3, 6
+    total_len = seq_len + history_len
+    ets = AdditiveETSNode(
+        seq_len=seq_len,
+        history_len=history_len,
+        channels=channels,
+        seasonal_period_range=(3, 11),
+    )
+    seed = 123
+    st = ProcessState(batch_size=batch_size, device=device, data={}, y={}, meta={})
+    out = ets(st, rng=torch.Generator().manual_seed(seed)).data["latent"]
+    params = st.meta["tier1_params"]["AdditiveETSNode"]
+    m_mat = params["seasonal_period"]  # [B, C]
+    assert m_mat.shape == (batch_size, channels)
+    assert bool(((m_mat >= 3) & (m_mat <= 11)).all().item())
+    assert torch.isfinite(out).all()
+
+    # Replay exact RNG stream and verify seasonal scan against explicit Python recurrence.
+    from aiono.processes._scan import blelloch_affine_scan
+    from aiono.processes._tier1_common import sample_uniform_range
+
+    g_ref = torch.Generator().manual_seed(seed)
+    shape_bc = (batch_size, channels)
+    shape_bcl = (batch_size, channels, total_len)
+    alpha = sample_uniform_range(ets.alpha_range, shape_bc, rng=g_ref, device=device)
+    beta = sample_uniform_range(ets.beta_range, shape_bc, rng=g_ref, device=device)
+    gamma = sample_uniform_range(ets.gamma_range, shape_bc, rng=g_ref, device=device)
+    phi = sample_uniform_range(ets.damping_range, shape_bc, rng=g_ref, device=device)
+    phi_s = sample_uniform_range(ets.seasonal_damping_range, shape_bc, rng=g_ref, device=device)
+    eps = torch.randn(shape_bcl, generator=g_ref, device=device)
+    eps_s = torch.randn(shape_bcl, generator=g_ref, device=device)
+    trend = blelloch_affine_scan(phi[:, :, None].expand(shape_bcl), beta[:, :, None] * eps)
+    prev_trend = torch.cat([torch.zeros((*shape_bc, 1), device=device), trend[:, :, :-1]], dim=-1)
+    level = blelloch_affine_scan(
+        torch.full(shape_bcl, 0.995, device=device),
+        phi[:, :, None] * prev_trend + alpha[:, :, None] * eps,
+    )
+    m_ref = torch.randint(3, 12, shape_bc, generator=g_ref, device=device, dtype=torch.int64)
+    s_init = torch.randn(shape_bcl, generator=g_ref, device=device) * 0.5
+    s_ref = torch.zeros(shape_bcl, device=device)
+    for b in range(batch_size):
+        for c in range(channels):
+            mb = int(m_ref[b, c].item())
+            ph = float(phi_s[b, c].item())
+            gm = float(gamma[b, c].item())
+            for t in range(total_len):
+                prev = float(s_init[b, c, t].item()) if t < mb else float(s_ref[b, c, t - mb].item())
+                s_ref[b, c, t] = ph * prev + gm * float(eps_s[b, c, t].item())
+    out_ref = level + s_ref + 0.3 * eps
+    torch.testing.assert_close(out, out_ref, rtol=1e-5, atol=1e-5)

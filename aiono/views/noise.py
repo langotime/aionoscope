@@ -7,6 +7,7 @@ import torch
 from ..core.samplers import ConstantSampler, SamplerLike, sampler_from_value, sampler_sample
 from ..core.rng import rng_make_generator
 from ..core.types import LatentState, Observation
+from ..processes._tier1_common import next_7_smooth, parseval_unit_variance_irfft
 from .base import View
 from ._enabled import views_resolve_enabled_mask
 from ._signal import views_extract_contract, views_extract_signal, views_invalidate_binary as _invalidate_binary
@@ -459,26 +460,56 @@ class ColoredNoiseView(View):
         if self.enabled_key is not None:
             noise_std = noise_std * enabled_mask.to(dtype=noise_std.dtype)  # [B]
 
-        white = torch.randn(
-            (batch_size, channels, seq_len),
-            generator=generator,
-            device=signal.device,
-            dtype=torch.float32,
-        )  # [B, C, L]
-        white_fft = torch.fft.rfft(white, dim=2)  # [B, C, F]
-        freqs = torch.arange(white_fft.shape[2], device=signal.device, dtype=torch.float32)  # [F]
-        freqs = torch.clamp(freqs, min=1.0)  # [F]
+        if contract is None:
+            # Preserve exact v1 FFT path when no ChannelContract is present.
+            white = torch.randn(
+                (batch_size, channels, seq_len),
+                generator=generator,
+                device=signal.device,
+                dtype=torch.float32,
+            )  # [B, C, L]
+            white_fft = torch.fft.rfft(white, dim=2)  # [B, C, F]
+            freqs = torch.arange(white_fft.shape[2], device=signal.device, dtype=torch.float32)  # [F]
+            freqs = torch.clamp(freqs, min=1.0)  # [F]
 
-        scale = freqs[None, None, :].pow(-alpha[:, None, None] / 2.0)  # [B, 1, F]
-        scale = scale.clone()
-        scale[:, :, 0] = 0.0
-        colored_fft = white_fft * scale  # [B, C, F]
-        colored = torch.fft.irfft(colored_fft, n=seq_len, dim=2)  # [B, C, L]
+            scale = freqs[None, None, :].pow(-alpha[:, None, None] / 2.0)  # [B, 1, F]
+            scale = scale.clone()
+            scale[:, :, 0] = 0.0
+            colored_fft = white_fft * scale  # [B, C, F]
+            colored = torch.fft.irfft(colored_fft, n=seq_len, dim=2)  # [B, C, L]
 
-        std = colored.std(dim=2, keepdim=True, unbiased=False)  # [B, C, 1]
-        if torch.any(std <= 0):
-            raise ValueError("ColoredNoiseView requires positive std for normalization.")
-        colored = colored / std  # [B, C, L]
+            std = colored.std(dim=2, keepdim=True, unbiased=False)  # [B, C, 1]
+            if torch.any(std <= 0):
+                raise ValueError("ColoredNoiseView requires positive std for normalization.")
+            colored = colored / std  # [B, C, L]
+            fft_len = seq_len
+            oversampled = False
+        elif seq_len < 2:
+            colored = torch.randn(
+                (batch_size, channels, seq_len),
+                generator=generator,
+                device=signal.device,
+                dtype=torch.float32,
+            )  # [B, C, L]
+            fft_len = seq_len
+            oversampled = False
+        else:
+            # Oversampled 7-smooth FFT with analytical Parseval unit variance removes
+            # both circular boundary wrap-around and stochastic std(dim=2) coupling.
+            fft_len = next_7_smooth(max(2 * seq_len, 64))
+            num_freqs = fft_len // 2 + 1
+            freqs = torch.arange(num_freqs, device=signal.device, dtype=torch.float32)  # [F]
+            psd = freqs[None, None, :].clamp(min=1.0).pow(-alpha[:, None, None])  # [B, 1, F]
+            psd = psd.clone()
+            psd[:, :, 0] = 0.0
+            full_colored = parseval_unit_variance_irfft(
+                psd.expand(batch_size, channels, num_freqs),
+                fft_len,
+                rng=generator,
+                device=signal.device,
+            )  # [B, C, fft_len]
+            colored = full_colored[:, :, :seq_len]  # [B, C, L]
+            oversampled = True
         colored = colored * noise_std[:, None, None]  # [B, C, L]
 
         observed_signal = signal + colored  # [B, C, L]
@@ -495,6 +526,8 @@ class ColoredNoiseView(View):
             "enabled_key": self.enabled_key,
             "alpha": alpha,
             "noise_std": noise_std,
+            "fft_len": fft_len,
+            "oversampled": oversampled,
             "samples": samples,
             "spec": spec,
             "process": process_meta,

@@ -30,6 +30,7 @@ from .base import View
 SUPPORTED_QUANT_MODES: tuple[str, ...] = (
     "uniform",
     "fixed_quantile",
+    "causal_minmax",
     "causal_quantile",
     "power_law",
 )
@@ -530,14 +531,16 @@ class DiscretizationView(View):
                 mapped = centers[bins]
                 quant = torch.where(torch.isnan(work_x), work_x, mapped)
             else:
-                # mode == "causal_quantile": strictly causal expanding min/max (cummin/cummax)
-                # over observed entries so perturbing t_0 never alters outputs for t < t_0,
-                # even when contract.origin == seq_len.
+                # mode in ("causal_minmax", "causal_quantile"): requires ChannelContract.
                 if contract is None:
                     raise ValueError(
-                        "DiscretizationView(mode='causal_quantile') requires a ChannelContract."
+                        f"DiscretizationView(mode={self.mode!r}) requires a ChannelContract."
                     )
-                obs = contract.obs_mask & contract.channel_mask[:, :, None]  # [B, C, L]
+                obs = (
+                    contract.obs_mask
+                    & contract.channel_mask[:, :, None]
+                    & torch.isfinite(work_x)
+                )  # [B, C, L]
                 pos_inf = torch.full_like(work_x, float("inf"))
                 neg_inf = torch.full_like(work_x, float("-inf"))
                 run_min = torch.cummin(torch.where(obs, work_x, pos_inf), dim=-1).values  # [B, C, L]
@@ -546,7 +549,7 @@ class DiscretizationView(View):
                 safe_min = torch.where(valid, run_min, torch.full_like(run_min, low))
                 safe_span = torch.where(valid, run_max - run_min, torch.full_like(run_min, span))
                 step = safe_span / float(num_levels - 1)
-                q_causal = (
+                q_minmax_vals = (
                     torch.round(
                         ((work_x - safe_min) / step.clamp(min=1e-6)).clamp(
                             0.0, float(num_levels - 1)
@@ -555,7 +558,67 @@ class DiscretizationView(View):
                     * step
                     + safe_min
                 )
-                quant = torch.where(valid, q_causal, work_x)
+                q_minmax = torch.where(valid, q_minmax_vals, work_x)
+
+                if self.mode == "causal_minmax":
+                    quant = q_minmax
+                else:
+                    # True strictly step-wise causal quantiles over dyadic checkpoints t_k = 8, 16, 32, ...
+                    # On [t_k, t_{k+1}), bin edges & centers depend strictly on observed finite x[..., :t_k],
+                    # falling back to causal_minmax whenever t < 8 or < 8 valid observations exist.
+                    seq_len = int(work_x.shape[-1])
+                    quant = q_minmax.clone()
+                    if seq_len > 8:
+                        center_probs = (
+                            torch.arange(num_levels, device=device, dtype=torch.float32) + 0.5
+                        ) / float(num_levels)  # [Q]
+                        edge_probs = (
+                            torch.arange(1, num_levels, device=device, dtype=torch.float32)
+                        ) / float(num_levels)  # [Q - 1]
+                        t_k = 8
+                        while t_k < seq_len:
+                            t_next = min(seq_len, t_k * 2)
+                            prefix = work_x[:, :, :t_k]  # [B, C, t_k]
+                            p_obs = obs[:, :, :t_k]  # [B, C, t_k]
+                            n_valid = p_obs.sum(dim=-1)  # [B, C]
+                            has_enough = n_valid >= 8  # [B, C]
+                            sorted_p, _ = torch.sort(
+                                torch.where(p_obs, prefix, torch.full_like(prefix, float("inf"))),
+                                dim=-1,
+                            )  # [B, C, t_k]
+                            max_idx = (n_valid - 1).clamp(min=0)  # [B, C]
+
+                            def _gather_quantiles(probs_1d: torch.Tensor) -> torch.Tensor:
+                                pos = probs_1d[None, None, :] * max_idx[:, :, None].to(
+                                    dtype=torch.float32
+                                )  # [B, C, K]
+                                lo = torch.floor(pos).to(dtype=torch.int64).clamp(0, t_k - 1)
+                                hi = torch.ceil(pos).to(dtype=torch.int64).clamp(0, t_k - 1)
+                                hi = torch.minimum(hi, max_idx[:, :, None])
+                                frac = (pos - lo.to(dtype=torch.float32)).clamp(0.0, 1.0)
+                                v_lo = torch.gather(sorted_p, dim=-1, index=lo)
+                                v_hi = torch.gather(sorted_p, dim=-1, index=hi)
+                                raw_q = v_lo + frac * (v_hi - v_lo)
+                                return torch.where(
+                                    has_enough[:, :, None] & torch.isfinite(raw_q),
+                                    raw_q,
+                                    torch.zeros_like(raw_q),
+                                )
+
+                            centers = _gather_quantiles(center_probs)  # [B, C, Q]
+                            edges = _gather_quantiles(edge_probs)  # [B, C, Q - 1]
+                            seg = work_x[:, :, t_k:t_next]  # [B, C, S]
+                            seg_obs = obs[:, :, t_k:t_next]  # [B, C, S]
+                            safe_seg = torch.where(seg_obs, seg, torch.zeros_like(seg)).contiguous()
+                            bins = torch.searchsorted(edges.contiguous(), safe_seg)  # [B, C, S]
+                            q_seg = torch.gather(
+                                centers, dim=-1, index=bins.clamp(0, num_levels - 1)
+                            )  # [B, C, S]
+                            use_q = has_enough[:, :, None] & seg_obs
+                            quant[:, :, t_k:t_next] = torch.where(
+                                use_q, q_seg, q_minmax[:, :, t_k:t_next]
+                            )
+                            t_k = t_next
 
             # Never corrupt declared binary channels ({0, 1}) with continuous bin centers.
             if contract is not None:

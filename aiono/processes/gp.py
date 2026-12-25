@@ -62,8 +62,10 @@ class SpectralGPNode(ProcessNode):
         channels: int = 1,
         kernels: Sequence[str] = SUPPORTED_GP_KERNELS,
         kernel_weights: Sequence[float] | None = None,
-        lengthscale_range: tuple[float, float] = (4.0, 64.0),
-        period_range: tuple[float, float] = (12.0, 128.0),
+        lengthscale_range: tuple[float, float] | None = None,
+        lengthscale_frac_range: tuple[float, float] | None = None,
+        period_range: tuple[float, float] | None = None,
+        period_frac_range: tuple[float, float] | None = None,
         periodic_smoothness_range: tuple[float, float] = (0.7, 2.5),
         num_harmonics: int = 8,
         hurst_range: tuple[float, float] = (0.15, 0.85),
@@ -114,15 +116,48 @@ class SpectralGPNode(ProcessNode):
                 f"hurst_range must stay strictly inside [0.1, 0.9], got {hurst_range}."
             )
 
+        if lengthscale_range is not None and lengthscale_frac_range is not None:
+            raise ValueError(
+                "Specify either lengthscale_range or lengthscale_frac_range, not both."
+            )
+        if period_range is not None and period_frac_range is not None:
+            raise ValueError(
+                "Specify either period_range or period_frac_range, not both."
+            )
+        if lengthscale_frac_range is not None:
+            ls_flo, ls_fhi = validate_range(
+                lengthscale_frac_range, name="lengthscale_frac_range", positive=True
+            )
+            ls_lo = max(1.0, ls_flo * float(seq_len))
+            ls_hi = max(ls_lo, ls_fhi * float(seq_len))
+            resolved_ls = (ls_lo, ls_hi)
+        else:
+            resolved_ls = validate_range(
+                (4.0, 64.0) if lengthscale_range is None else lengthscale_range,
+                name="lengthscale_range",
+                positive=True,
+            )
+        if period_frac_range is not None:
+            p_flo, p_fhi = validate_range(
+                period_frac_range, name="period_frac_range", positive=True
+            )
+            p_lo = max(2.0, p_flo * float(seq_len))
+            p_hi = max(p_lo, p_fhi * float(seq_len))
+            resolved_p = (p_lo, p_hi)
+        else:
+            resolved_p = validate_range(
+                (12.0, 128.0) if period_range is None else period_range,
+                name="period_range",
+                positive=True,
+            )
+
         self.seq_len = seq_len
         self.history_len = history_len
         self.total_len = total_len
         self.channels = channels
         self.kernels = kernel_tuple
-        self.lengthscale_range = validate_range(
-            lengthscale_range, name="lengthscale_range", positive=True
-        )
-        self.period_range = validate_range(period_range, name="period_range", positive=True)
+        self.lengthscale_range = resolved_ls
+        self.period_range = resolved_p
         self.periodic_smoothness_range = validate_range(
             periodic_smoothness_range, name="periodic_smoothness_range", positive=True
         )
