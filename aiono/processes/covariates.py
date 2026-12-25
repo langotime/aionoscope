@@ -1455,9 +1455,10 @@ class CovariateDriversNode(ProcessNode):
         tok_map = dict(state.meta.get("_signal_source_tokens", {}))
         tok_map[self.out_key] = [("id", next_src_id)]
         state.meta["_signal_source_tokens"] = tok_map
-        from .graph import invalidate_fq_if_owner
+        from .graph import invalidate_fq_if_owner, retire_fq_kf_authority
 
         invalidate_fq_if_owner(state.meta, self.out_key, data=state.data, contract_out_key=self.contract_out_key)
+        retire_fq_kf_authority(state.meta, self.contract_out_key)
         drv_meta_dict: dict[str, Any] = {
             "out_key": self.out_key,
             "source_id": next_src_id,
@@ -2352,9 +2353,10 @@ class LinkedDriversNode(ProcessNode):
         tok_map = dict(state.meta.get("_signal_source_tokens", {}))
         tok_map[self.out_key] = [("id", next_src_id)]
         state.meta["_signal_source_tokens"] = tok_map
-        from .graph import invalidate_fq_if_owner
+        from .graph import invalidate_fq_if_owner, retire_fq_kf_authority
 
         invalidate_fq_if_owner(state.meta, self.out_key, data=state.data, contract_out_key=self.contract_out_key)
+        retire_fq_kf_authority(state.meta, self.contract_out_key)
         cal_ex_by_key = dict(state.meta.get("_calendar_exempt_cov_mask_by_key", {}))
         cal_ex_by_key[self.out_key] = None
         state.meta["_calendar_exempt_cov_mask_by_key"] = cal_ex_by_key
@@ -4520,6 +4522,9 @@ class CovariateEffectsNode(ProcessNode):
         _record_required_history_len(state.meta, self.history_len)
         state.data[self.out_key] = out_x
         state.data[self.contract_out_key] = out_contract
+        from .graph import retire_fq_kf_authority
+
+        retire_fq_kf_authority(state.meta, self.contract_out_key)
         # Respect upstream exactness eviction (e.g. SCM on covariate_key) and prior noised masks
         # without altering CovariateEffectsNode's own structural output (Codex M2 / Claude M1 & L2).
         cov_exact_evicted = self.covariate_key in state.meta.get("_forecast_exact_evicted_keys", ())
@@ -4849,6 +4854,7 @@ class PostCouplingRolePlanner(ProcessNode):
         cov_active = active_ch & ~target_mask  # [B, C]
 
         # Strict structural eligibility for known_future_mask (zero future target leakage).
+        wrote_fq_auth_pc = False
         coupling_keys = set(_upstream_target_coupling_keys(state.meta))
         has_disqualifying_meta = (
             state.meta.get("_has_disqualifying_role_meta") is True
@@ -4951,6 +4957,7 @@ class PostCouplingRolePlanner(ProcessNode):
                     signal_key=self.out_key,
                     signal=signal,
                 )
+                wrote_fq_auth_pc = True
 
         known_future_mask = kf_eligible & (
             torch.rand((batch_size, channels), generator=rng, device=device) < self.known_future_prob
@@ -4984,8 +4991,18 @@ class PostCouplingRolePlanner(ProcessNode):
         )
         state.data[self.out_key] = signal
         state.data[self.contract_out_key] = out_contract
+        if not wrote_fq_auth_pc:
+            from .graph import retire_fq_kf_authority
+
+            retire_fq_kf_authority(state.meta, self.contract_out_key)
         _propagate_signal_lineage(
-            state.meta, in_key=self.in_key, out_key=self.out_key, carry_forecast_meta=True
+            state.meta,
+            in_key=self.in_key,
+            out_key=self.out_key,
+            carry_forecast_meta=True,
+            data=(state.data if self.out_key != self.in_key else None),
+            contract_out_key=self.contract_out_key,
+            incoming_signal=(signal if self.out_key != self.in_key else None),
         )
 
         channel_roles = torch.where(
@@ -5493,7 +5510,13 @@ class CovariateForecastNode(ProcessNode):
             contract_key=self.contract_key,
         )
         _propagate_signal_lineage(
-            state.meta, in_key=self.in_key, out_key=self.out_key, carry_forecast_meta=True
+            state.meta,
+            in_key=self.in_key,
+            out_key=self.out_key,
+            carry_forecast_meta=True,
+            data=(state.data if self.out_key != self.in_key else None),
+            contract_out_key=None,
+            incoming_signal=(out_x if self.out_key != self.in_key else None),
         )
         tok_after = state.meta.get("_signal_source_tokens", {})
         out_toks_fc = (

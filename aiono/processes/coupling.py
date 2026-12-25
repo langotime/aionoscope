@@ -454,6 +454,17 @@ class VariableChannelCountNode(ProcessNode):
         if self.contract_key is not None:
             from .graph import refresh_fq_kf_authority
 
+            if isinstance(state.meta.get("post_coupling_roles"), dict):
+                pcr_vc = state.meta["post_coupling_roles"]
+                pcr_kf_vc = pcr_vc.get("known_future_mask")
+                if (
+                    isinstance(pcr_kf_vc, torch.Tensor)
+                    and pcr_kf_vc.shape == out_contract.known_future_mask.shape
+                    and pcr_vc.get("contract_key", self.contract_key) == self.contract_key
+                ):
+                    pcr_vc_cp = dict(pcr_vc)
+                    pcr_vc_cp["known_future_mask"] = out_contract.known_future_mask.clone()
+                    state.meta["post_coupling_roles"] = pcr_vc_cp
             refresh_fq_kf_authority(
                 state.meta,
                 in_key=self.in_key,
@@ -463,7 +474,13 @@ class VariableChannelCountNode(ProcessNode):
                 contract_key=self.contract_key,
             )
         _propagate_signal_lineage(
-            state.meta, in_key=self.in_key, out_key=self.out_key, carry_forecast_meta=True
+            state.meta,
+            in_key=self.in_key,
+            out_key=self.out_key,
+            carry_forecast_meta=True,
+            data=(state.data if self.out_key != self.in_key else None),
+            contract_out_key=None,
+            incoming_signal=(out if self.out_key != self.in_key else None),
         )
         return state
 
@@ -501,6 +518,7 @@ class IdentityCouplingNode(ProcessNode):
             carry_forecast_meta=True,
             data=state.data,
             contract_out_key=None,
+            incoming_signal=signal,
         )
         return state
 
@@ -2807,6 +2825,12 @@ class HistoryCropNode(ProcessNode):
                 contract_key=self.contract_key,
             )
         _propagate_signal_lineage(
-            state.meta, in_key=self.in_key, out_key=self.out_key, carry_forecast_meta=True
+            state.meta,
+            in_key=self.in_key,
+            out_key=self.out_key,
+            carry_forecast_meta=True,
+            data=(state.data if self.out_key != self.in_key else None),
+            contract_out_key=None,
+            incoming_signal=(state.data[self.out_key] if self.out_key != self.in_key else None),
         )
         return state

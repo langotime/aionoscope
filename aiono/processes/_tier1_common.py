@@ -159,6 +159,9 @@ def emit_root_outputs(
         if is_binary is not None:
             contract = contract.replace(is_binary=is_binary)
         state.data[contract_out_key] = contract
+        from .graph import retire_fq_kf_authority
+
+        retire_fq_kf_authority(state.meta, contract_out_key)
 
 
 def record_tier1_meta(

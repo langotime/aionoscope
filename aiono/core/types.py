@@ -1101,6 +1101,7 @@ _BATCH_LEADING_PROCESS_DICT_KEYS: frozenset[str] = frozenset(
         "_effects_forecast_meta_by_key",
         "_forecast_noised_mask_by_key",
         "_forecast_exact_evicted_rows_by_key",
+        "_fq_kf_authority_by_contract",
         "enabled",
         "tier1_params",
         "variable_channel_count",
