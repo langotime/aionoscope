@@ -185,16 +185,21 @@ def _causal_envelope_scan_f64(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Advance causal envelope ``env_t = u_t + (1 - clamp(|u_t|, 0, 1)) * rho * env_{t-1}``.
 
-    Tracks the causal consecutive exact-zero run length in ``float64`` (exact
-    for integers up to ``2^53``) and zeroes the decaying envelope once
-    ``zero_run > eff_tail`` so future-only interventions match the sparse
-    factual tail truncation identically.
+    Computes the causal consecutive exact-zero run length in ``float64`` FIRST
+    (exact for integers up to ``2^53``) and resets the affine recurrence
+    coefficient wherever ``prev_zero_run > eff_tail`` or ``zero_run > eff_tail``
+    so an expired tail can never reactivate on a subsequent fractional input
+    within the same chunk.
     """
-    decay_coeff = (1.0 - u.abs().clamp(min=0.0, max=1.0)) * rho[:, None]  # [B, chunk]
-    env = blelloch_affine_scan(decay_coeff, u, y0=env_prev, use_float64=True)  # [B, chunk]
     is_zero = (u == 0.0).to(dtype=torch.float64)  # [B, chunk]
     zero_run = blelloch_affine_scan(is_zero, is_zero, y0=zero_run_prev, use_float64=True)  # [B, chunk]
-    env = torch.where(zero_run <= float(eff_tail), env, torch.zeros_like(env))
+    prev_zero_run = torch.cat([zero_run_prev[:, None], zero_run[:, :-1]], dim=-1)  # [B, chunk]
+    expired_prev = prev_zero_run > float(eff_tail)
+    expired_here = zero_run > float(eff_tail)
+    raw_coeff = (1.0 - u.abs().clamp(min=0.0, max=1.0)) * rho[:, None]  # [B, chunk]
+    decay_coeff = torch.where(expired_prev | expired_here, torch.zeros_like(raw_coeff), raw_coeff)
+    env = blelloch_affine_scan(decay_coeff, u, y0=env_prev, use_float64=True)  # [B, chunk]
+    env = torch.where(expired_here, torch.zeros_like(env), env)
     return env, env[:, -1].clone(), zero_run[:, -1].clone()
 
 
@@ -208,7 +213,7 @@ def _write_sparse_binary_chunk(
     t_end: int,
     precomputed_max_ov: int | None = None,
 ) -> None:
-    """Write non-overlapping binary pulse segments into ``out_2d [B, chunk_len]``."""
+    """Write non-overlapping binary pulse segments into ``out_2d [B, chunk_len]`` without syncs."""
     batch_size = int(out_2d.shape[0])
     chunk_len = t_end - t_start
     ev_end = starts + widths  # [B]
@@ -227,13 +232,13 @@ def _write_sparse_binary_chunk(
     offsets = torch.arange(max_ov, device=out_2d.device, dtype=torch.int64)[None, :]  # [1, max_ov]
     local_t = local_start + offsets  # [B, max_ov]
     write_mask = ov_valid[:, None] & (local_t < local_end) & (local_t < chunk_len)  # [B, max_ov]
-    safe_t = torch.where(write_mask, local_t, torch.zeros_like(local_t))
-    row_idx = torch.arange(batch_size, device=out_2d.device, dtype=torch.int64)[:, None].expand(
-        batch_size, max_ov
-    )
-    valid_rows = row_idx[write_mask]
-    valid_cols = safe_t[write_mask]
-    out_2d[valid_rows, valid_cols] = 1.0
+    # Disjoint unique indices: valid -> [0, chunk_len), invalid -> [chunk_len, chunk_len + max_ov).
+    scatter_idx = torch.where(write_mask, local_t, chunk_len + offsets)
+    ones = torch.ones((batch_size, max_ov), device=out_2d.device, dtype=out_2d.dtype)
+    zeros = torch.zeros_like(ones)
+    scratch = torch.zeros((batch_size, chunk_len + max_ov), device=out_2d.device, dtype=out_2d.dtype)
+    scratch.scatter_(dim=1, index=scatter_idx, src=torch.where(write_mask, ones, zeros))
+    torch.maximum(out_2d, scratch[:, :chunk_len], out=out_2d)
 
 
 def _accumulate_sparse_effect_chunk(
@@ -258,8 +263,9 @@ def _accumulate_sparse_effect_chunk(
     seq_len: int,
     precomputed_max_ov: int | None = None,
 ) -> None:
-    """Deterministically accumulate one event slot's effect into ``chunk_add`` / ``chunk_mult``."""
+    """Deterministically accumulate one event slot's effect without dynamic indexing or scatter_add_."""
     device = chunk_add.device
+    batch_size = int(chunk_add.shape[0])
     chunk_len = t_end - t_start
     ev_end = starts + widths  # [B]
 
@@ -289,7 +295,6 @@ def _accumulate_sparse_effect_chunk(
     global_t = ov_start[:, None] + offsets  # [B, max_ov]
     local_t = global_t - t_start  # [B, max_ov]
     in_seg = ov_valid[:, None] & (global_t < ov_end[:, None]) & (local_t >= 0) & (local_t < chunk_len)
-    safe_local = torch.where(in_seg, local_t, torch.zeros_like(local_t))
 
     in_pulse = in_seg & (global_t >= starts[:, None]) & (global_t < ev_end[:, None])
     in_tail = in_seg & (global_t >= ev_end[:, None])
@@ -298,7 +303,9 @@ def _accumulate_sparse_effect_chunk(
     env_tail = torch.pow(rho, tail_dt)  # [B, max_ov]
 
     signed_amp = (signs * amps)[:, None]  # [B, 1]
-    add_delta = torch.zeros((chunk_add.shape[0], max_ov), device=device, dtype=torch.float64)
+    zero_delta = torch.zeros((batch_size, max_ov), device=device, dtype=torch.float64)
+    one_delta = torch.ones_like(zero_delta)
+    add_delta = zero_delta
     is_step = (mode_ids == step_id)[:, None]
     is_decay = (mode_ids == decay_id)[:, None]
     is_rebound = (mode_ids == rebound_id)[:, None]
@@ -315,22 +322,21 @@ def _accumulate_sparse_effect_chunk(
     )
 
     dip_factor = 1.0 + torch.clamp((signs * dip_alphas)[:, None], min=_DIP_CLAMP_LOW, max=_DIP_CLAMP_HIGH)
-    mult_delta = torch.where(is_dip & in_pulse, dip_factor, torch.ones_like(add_delta))
+    mult_delta = torch.where(is_dip & in_pulse, dip_factor, one_delta)
 
-    # Each (b, tgt) write within one event slot has strictly unique local_t indices (zero scatter_add_).
-    row_idx = torch.arange(chunk_add.shape[0], device=device, dtype=torch.int64)[:, None].expand(
-        chunk_add.shape[0], max_ov
-    )
+    # Disjoint unique indices per row: valid -> [0, chunk_len), invalid -> [chunk_len, chunk_len + max_ov).
+    scatter_idx = torch.where(in_seg, local_t, chunk_len + offsets)
+    scratch = torch.empty((batch_size, chunk_len + max_ov), device=device, dtype=torch.float64)
     for tgt_idx in range(num_targets):
         tgt_mask = (target_assign == tgt_idx)[:, None]
-        add_mask = in_seg & tgt_mask & (~is_dip)
-        rb = row_idx[add_mask]
-        lc = safe_local[add_mask]
-        chunk_add[rb, tgt_idx, lc] = chunk_add[rb, tgt_idx, lc] + add_delta[add_mask]
-        mul_mask = in_pulse & tgt_mask & is_dip
-        rb_m = row_idx[mul_mask]
-        lc_m = safe_local[mul_mask]
-        chunk_mult[rb_m, tgt_idx, lc_m] = chunk_mult[rb_m, tgt_idx, lc_m] * mult_delta[mul_mask]
+        add_m = in_seg & tgt_mask & (~is_dip)
+        scratch.zero_()
+        scratch.scatter_(dim=1, index=scatter_idx, src=torch.where(add_m, add_delta, zero_delta))
+        chunk_add[:, tgt_idx, :].add_(scratch[:, :chunk_len])
+        mul_m = in_pulse & tgt_mask & is_dip
+        scratch.fill_(1.0)
+        scratch.scatter_(dim=1, index=scatter_idx, src=torch.where(mul_m, mult_delta, one_delta))
+        chunk_mult[:, tgt_idx, :].mul_(scratch[:, :chunk_len])
 
 
 def _apply_chunk_interventions(
@@ -565,13 +571,15 @@ class LongRangePrecedentNode(ProcessNode):
         )
         k_min, k_max = self.extra_hist_events_range
         min_gap_lo = self.width_range[0] + self._eff_tail
-        max_possible_hist_start = self._origin_hi - self.width_range[0]
+        d_lo_eff = max(self.distance_range[0], self.width_range[0])
+        max_possible_hist_start = min(self._origin_hi, self.seq_len - d_lo_eff) - self.width_range[0]
         if k_max > 0 and max_possible_hist_start < min_gap_lo:
             raise ValueError(
                 f"extra_hist_events_range={self.extra_hist_events_range} is infeasible: "
                 f"at most {max_possible_hist_start} steps exist before primary_hist_start "
-                f"(origin_hi={self._origin_hi}, w_min={self.width_range[0]}), which is less than "
-                f"minimum inter-event gap w_min + eff_tail = {min_gap_lo}."
+                f"(origin_hi={self._origin_hi}, seq_len={self.seq_len}, d_lo_eff={d_lo_eff}, "
+                f"w_min={self.width_range[0]}), which is less than minimum inter-event gap "
+                f"w_min + eff_tail = {min_gap_lo}."
             )
         if k_min > 0 and max_possible_hist_start < k_min * min_gap_lo:
             raise ValueError(
@@ -706,13 +714,51 @@ class LongRangePrecedentNode(ProcessNode):
         rng_params, rng_bg_seed, rng_events, rng_sigs, rng_interv = rng_split(rng, 5, device)
         bg_seed = int(rng_bg_seed.initial_seed())
 
-        # Partition and validate interventions before generating large buffers.
-        tgt_specs, cov_specs, matched_names = _partition_interventions_for_effects(
-            state.interventions,
-            num_targets=num_tgt,
-            num_covariates=num_cov,
-            node_name=self.node_name,
-        )
+        # Partition and validate interventions without reconstructing full-L replace_tensor specs.
+        tgt_specs: list[InterventionSpec] = []
+        cov_specs: list[InterventionSpec] = []
+        matched_names: list[str] = []
+        if state.interventions:
+            for spec in state.interventions:
+                if spec.node_name == "targets":
+                    if spec.target_channel >= num_tgt:
+                        raise ValueError(
+                            f"InterventionSpec(node_name='targets') target_channel {spec.target_channel} "
+                            f"out of range for num_targets={num_tgt}."
+                        )
+                    tgt_specs.append(spec)
+                    if "targets" not in matched_names:
+                        matched_names.append("targets")
+                elif spec.node_name == "covariates":
+                    if spec.target_channel >= num_cov:
+                        raise ValueError(
+                            f"InterventionSpec(node_name='covariates') target_channel {spec.target_channel} "
+                            f"out of range for num_covariates={num_cov}."
+                        )
+                    cov_specs.append(spec)
+                    if "covariates" not in matched_names:
+                        matched_names.append("covariates")
+                elif spec.node_name is None or spec.node_name == self.node_name:
+                    if spec.target_channel >= total_ch:
+                        raise ValueError(
+                            f"InterventionSpec target_channel {spec.target_channel} out of range "
+                            f"for combined [targets, covariates] with C={total_ch}."
+                        )
+                    if spec.node_name is not None and spec.node_name not in matched_names:
+                        matched_names.append(spec.node_name)
+                    if spec.target_channel < num_tgt:
+                        tgt_specs.append(spec)
+                    else:
+                        # Avoid re-running InterventionSpec.__post_init__ (which allocates full-L isfinite temps).
+                        remapped = object.__new__(InterventionSpec)
+                        object.__setattr__(remapped, "target_channel", spec.target_channel - num_tgt)
+                        object.__setattr__(remapped, "mode", spec.mode)
+                        object.__setattr__(remapped, "value", spec.value)
+                        object.__setattr__(remapped, "replacement", spec.replacement)
+                        object.__setattr__(remapped, "t_start", spec.t_start)
+                        object.__setattr__(remapped, "t_end", spec.t_end)
+                        object.__setattr__(remapped, "node_name", spec.node_name)
+                        cov_specs.append(remapped)
         if matched_names:
             tracked = state.meta.setdefault("_matched_intervention_nodes", [])
             for name in matched_names:

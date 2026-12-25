@@ -1320,67 +1320,71 @@ def test_phase7b_long_range_precedent_cuda_smoke() -> None:
             if dtype == torch.float32:
                 assert float((out_a.latent - out_b.latent).abs().max().item()) < 1e-5
             else:
-                # Allow 1-ULP rounding across differing chunk scan trees in float64->bf16 cast.
-                assert torch.allclose(out_a.latent, out_b.latent, rtol=1e-2, atol=1e-2)
+                # Exact <= 1 bf16 ULP tolerance across differing chunk scan trees.
+                u_a = out_a.latent.view(torch.uint16).to(torch.int32)
+                u_b = out_b.latent.view(torch.uint16).to(torch.int32)
+                assert int((u_a - u_b).abs().max().item()) <= 1
 
     # Forced simultaneous overlapping events (horizon == width, fixed distance, post_event_prob=1.0)
-    # and multiple multiplicative dips -> verified overlap + bit-exact CUDA replay vs fp64 ref.
-    ov_node = LongRangePrecedentNode(
-        seq_len=65_536,
-        horizon=32,
-        num_targets=1,
-        num_genuine_precedents=4,
-        num_distractor_precedents=2,
-        chunk_size=16_384,
-        distance_range=(1024, 1024),
-        width_range=(32, 32),
-        extra_hist_events_range=(0, 1),
-        post_event_prob=1.0,
-        effect_modes=("multiplicative_dip",),
-        output_dtype=torch.float32,
-        node_name="ov_cuda",
-    )
-    ov_graph = ProcessGraph(name="LR7BOv", outputs={"latent", "channel_contract"}, graph=ov_node)
-    r1 = ov_graph(batch_size=2, device=device, rng=torch.Generator(device=device).manual_seed(7702))
-    r2 = ov_graph(batch_size=2, device=device, rng=torch.Generator(device=device).manual_seed(7702))
-    assert r1.latent is not None and r2.latent is not None
-    assert torch.equal(r1.latent, r2.latent)
-    ov_meta = r1.meta["long_range_precedent"]
-    # Every genuine channel fires identically at [seq_len - 32, seq_len), forcing 4-way dip overlap.
-    assert bool((ov_meta["post_starts"][:, :4] == 65_536 - 32).all().item())
-    assert bool((ov_meta["primary_hist_starts"][:, :4] == 65_536 - 32 - 1024).all().item())
-    # Independent fp64 composition check against do(all genuine, zero) baseline.
-    zero_all = ov_graph(
-        batch_size=2,
-        device=device,
-        rng=torch.Generator(device=device).manual_seed(7702),
-        interventions=tuple(
-            InterventionSpec(target_channel=1 + g, mode="zero", node_name="ov_cuda") for g in range(4)
-        ),
-    )
-    assert zero_all.latent is not None
-    expected_mult = torch.ones((2,), device=device, dtype=torch.float64)
-    for g in range(4):
-        expected_mult = expected_mult * (1.0 + ov_meta["effect_signs"][:, g] * ov_meta["dip_alphas"][:, g])
-    post_slice = r1.latent[:, 0, -32:].double()
-    base_slice = zero_all.latent[:, 0, -32:].double()
-    assert torch.allclose(post_slice, base_slice * expected_mult[:, None], atol=1e-4, rtol=1e-4)
+    # and multiple multiplicative dips -> verified overlap + bit-exact CUDA replay vs fp64 ref (fp32 & bf16).
+    for ov_dtype in (torch.float32, torch.bfloat16):
+        ov_node = LongRangePrecedentNode(
+            seq_len=65_536,
+            horizon=32,
+            num_targets=1,
+            num_genuine_precedents=4,
+            num_distractor_precedents=2,
+            chunk_size=16_384,
+            distance_range=(1024, 1024),
+            width_range=(32, 32),
+            extra_hist_events_range=(0, 1),
+            post_event_prob=1.0,
+            effect_modes=("multiplicative_dip",),
+            output_dtype=ov_dtype,
+            node_name="ov_cuda",
+        )
+        ov_graph = ProcessGraph(name="LR7BOv", outputs={"latent", "channel_contract"}, graph=ov_node)
+        r1 = ov_graph(batch_size=2, device=device, rng=torch.Generator(device=device).manual_seed(7702))
+        r2 = ov_graph(batch_size=2, device=device, rng=torch.Generator(device=device).manual_seed(7702))
+        assert r1.latent is not None and r2.latent is not None
+        assert torch.equal(r1.latent, r2.latent)
+        ov_meta = r1.meta["long_range_precedent"]
+        # Every genuine channel fires identically at [seq_len - 32, seq_len), forcing 4-way dip overlap.
+        assert bool((ov_meta["post_starts"][:, :4] == 65_536 - 32).all().item())
+        assert bool((ov_meta["primary_hist_starts"][:, :4] == 65_536 - 32 - 1024).all().item())
+        # Independent fp64 composition check against do(all genuine, zero) baseline.
+        zero_all = ov_graph(
+            batch_size=2,
+            device=device,
+            rng=torch.Generator(device=device).manual_seed(7702),
+            interventions=tuple(
+                InterventionSpec(target_channel=1 + g, mode="zero", node_name="ov_cuda") for g in range(4)
+            ),
+        )
+        assert zero_all.latent is not None
+        expected_mult = torch.ones((2,), device=device, dtype=torch.float64)
+        for g in range(4):
+            expected_mult = expected_mult * (1.0 + ov_meta["effect_signs"][:, g] * ov_meta["dip_alphas"][:, g])
+        post_slice = r1.latent[:, 0, -32:].double()
+        base_slice = zero_all.latent[:, 0, -32:].double()
+        tol = 1e-4 if ov_dtype == torch.float32 else 0.1
+        assert torch.allclose(post_slice, base_slice * expected_mult[:, None], atol=tol, rtol=tol)
 
-    # Causal check on CUDA: do(distractor, zero) == 0.0 vs do(genuine, zero) > 0.
-    cf_dist = ov_graph(
-        batch_size=2,
-        device=device,
-        rng=torch.Generator(device=device).manual_seed(7702),
-        interventions=(InterventionSpec(target_channel=5, mode="zero", node_name="ov_cuda"),),
-    )
-    cf_gen = ov_graph(
-        batch_size=2,
-        device=device,
-        rng=torch.Generator(device=device).manual_seed(7702),
-        interventions=(InterventionSpec(target_channel=1, mode="zero", node_name="ov_cuda"),),
-    )
-    assert cf_dist.latent is not None and cf_gen.latent is not None
-    assert float((cf_dist.latent[:, :1, :] - r1.latent[:, :1, :]).abs().max().item()) == 0.0
-    assert float((cf_gen.latent[:, :1, :] - r1.latent[:, :1, :]).abs().max().item()) > 0.1
+        # Causal check on CUDA: do(distractor, zero) == 0.0 vs do(genuine, zero) > 0.
+        cf_dist = ov_graph(
+            batch_size=2,
+            device=device,
+            rng=torch.Generator(device=device).manual_seed(7702),
+            interventions=(InterventionSpec(target_channel=5, mode="zero", node_name="ov_cuda"),),
+        )
+        cf_gen = ov_graph(
+            batch_size=2,
+            device=device,
+            rng=torch.Generator(device=device).manual_seed(7702),
+            interventions=(InterventionSpec(target_channel=1, mode="zero", node_name="ov_cuda"),),
+        )
+        assert cf_dist.latent is not None and cf_gen.latent is not None
+        assert float((cf_dist.latent[:, :1, :] - r1.latent[:, :1, :]).abs().max().item()) == 0.0
+        assert float((cf_gen.latent[:, :1, :] - r1.latent[:, :1, :]).abs().max().item()) > 0.1
 
 

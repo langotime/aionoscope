@@ -149,6 +149,14 @@ def test_construction_validation_fail_fast() -> None:
             width_range=(4, 16),
             extra_hist_events_range=(2, 2),
         )
+    with pytest.raises(ValueError, match="extra_hist_events_range"):
+        LongRangePrecedentNode(
+            seq_len=2048,
+            horizon=256,
+            distance_range=(2040, 2040),
+            width_range=(8, 8),
+            extra_hist_events_range=(2, 2),
+        )
     with pytest.raises(ValueError, match="minimum horizon"):
         LongRangePrecedentNode(
             seq_len=1024, horizon=None, origin_frac_range=(0.90, 0.96), distance_range=(64, 256), width_range=(1, 64)
@@ -227,15 +235,20 @@ def test_zero_4d_allocations_in_forward() -> None:
         graph(batch_size=2, device=torch.device("cpu"), rng=_make_gen(11))
     assert mode.max_ndim <= 3, f"Found 4D+ allocations: {mode.high_rank_ops[:10]}"
     assert not mode.oversized_temps, f"Found full-L temporaries: {mode.oversized_temps[:10]}"
-    # Also audit rank<=3 with an active intervention.
-    with _MaxRankDispatchMode() as mode_int:
+    # Also audit rank<=3 and chunk-bounded working memory with active replace_tensor intervention.
+    rep_full = torch.zeros((2, 2048), dtype=torch.float32)
+    rep_full[:, 100:700] = 0.5
+    with _MaxRankDispatchMode(max_temp_numel=max_temp) as mode_int:
         graph(
             batch_size=2,
             device=torch.device("cpu"),
             rng=_make_gen(11),
-            interventions=(InterventionSpec(target_channel=2, mode="shift", value=0.5, t_start=100, t_end=700),),
+            interventions=(
+                InterventionSpec(target_channel=2, mode="replace_tensor", replacement=rep_full, t_start=100, t_end=700),
+            ),
         )
     assert mode_int.max_ndim <= 3, f"Found 4D+ intervention allocations: {mode_int.high_rank_ops[:10]}"
+    assert not mode_int.oversized_temps, f"Found full-L intervention temps: {mode_int.oversized_temps[:10]}"
 
 
 def test_counter_normal_statistics() -> None:
@@ -460,14 +473,14 @@ def test_causal_interventions_all_modes_and_parity() -> None:
     assert torch.equal(cf_shift.data["latent"][:, :, :100], x_fact[:, :, :100])
     cf_perm = _run_node(
         node,
-        batch_size=4,
+        batch_size=8,
         seed=55,
         interventions=(InterventionSpec(target_channel=2, mode="permute_batch"),),
     )
-    assert not torch.equal(cf_perm.data["latent"][:, 2, :], x_fact[:, 2, :]) or True
-    # Permuted batch rows must match donor covariates row-wise as a multiset.
-    sorted_orig = sorted(tuple(x_fact[b, 2].tolist()) for b in range(4))
-    sorted_perm = sorted(tuple(cf_perm.data["latent"][b, 2].tolist()) for b in range(4))
+    fact_8 = _run_node(node, batch_size=8, seed=55)
+    assert not torch.equal(cf_perm.data["latent"][:, 2, :], fact_8.data["latent"][:, 2, :])
+    sorted_orig = sorted(tuple(fact_8.data["latent"][b, 2].tolist()) for b in range(8))
+    sorted_perm = sorted(tuple(cf_perm.data["latent"][b, 2].tolist()) for b in range(8))
     assert sorted_orig == sorted_perm
 
     # 5d. Chunk-size invariance under active partial-window interventions straddling chunk boundaries.
@@ -624,6 +637,45 @@ def test_future_only_intervention_preserves_history_exactly_high_amp() -> None:
         hist_diff = float((cf.data["latent"][:, 0, :1792] - fact.data["latent"][:, 0, :1792]).abs().max().item())
         assert hist_diff == 0.0, f"Future-only {spec.mode} changed history by {hist_diff}"
 
+    # Codex R2 H1 regression: expired tail must NOT reactivate on a fractional input within the same chunk.
+    react_node_a = LongRangePrecedentNode(
+        seq_len=2048,
+        horizon=256,
+        num_targets=1,
+        num_genuine_precedents=1,
+        num_distractor_precedents=0,
+        chunk_size=866,
+        distance_range=(100, 100),
+        width_range=(4, 4),
+        extra_hist_events_range=(0, 0),
+        post_event_prob=1.0,
+        effect_modes=("exp_decay",),
+        effect_amplitude_range=(4.0, 4.0),
+        decay_tau_range=(48.0, 48.0),
+    )
+    react_node_b = LongRangePrecedentNode(
+        seq_len=2048,
+        horizon=256,
+        num_targets=1,
+        num_genuine_precedents=1,
+        num_distractor_precedents=0,
+        chunk_size=2048,
+        distance_range=(100, 100),
+        width_range=(4, 4),
+        extra_hist_events_range=(0, 0),
+        post_event_prob=1.0,
+        effect_modes=("exp_decay",),
+        effect_amplitude_range=(4.0, 4.0),
+        decay_tau_range=(48.0, 48.0),
+    )
+    u_react = torch.zeros(2048, dtype=torch.float32)
+    u_react[0] = 1e6
+    u_react[866] = 0.5
+    spec_react = (InterventionSpec(target_channel=1, mode="replace_tensor", replacement=u_react),)
+    ra = _run_node(react_node_a, batch_size=2, seed=7, interventions=spec_react)
+    rb = _run_node(react_node_b, batch_size=2, seed=7, interventions=spec_react)
+    assert torch.allclose(ra.data["latent"], rb.data["latent"], atol=1e-6, rtol=1e-6)
+
 
 def test_contract_omitted_guard_and_mode_vocab_and_edge_shapes() -> None:
     # Codex H2: contract_out_key=None must block masked ModelInput.from_observation().
@@ -645,6 +697,53 @@ def test_contract_omitted_guard_and_mode_vocab_and_edge_shapes() -> None:
     obs_nc = no_contract_pipe(batch_size=2, device=torch.device("cpu"), rng=_make_gen(12))["clean"]
     with pytest.raises(ValueError, match="ChannelContract"):
         ModelInput.from_observation(obs_nc)
+
+    # Codex R2 H2 bypasses: custom contract_out_key, packed contract_out_key=None, packed output_keys=("latent",).
+    custom_key_pipe = SynthPipeline(
+        process=ProcessGraph(
+            name="CustomContractKey",
+            outputs={"latent"},
+            graph=LongRangePrecedentNode(
+                seq_len=512,
+                horizon=128,
+                distance_range=(64, 256),
+                width_range=(4, 16),
+                extra_hist_events_range=(0, 0),
+                contract_out_key="custom_contract",
+            ),
+        ),
+        views={"clean": DenseLatentView()},
+    )
+    with pytest.raises(ValueError, match="ChannelContract"):
+        ModelInput.from_observation(
+            custom_key_pipe(batch_size=2, device=torch.device("cpu"), rng=_make_gen(12))["clean"]
+        )
+    for out_keys, c_key in ((("latent",), "channel_contract"), (("latent",), None)):
+        packed_nc_pipe = SynthPipeline(
+            process=ProcessGraph(
+                name="PackedNoContract",
+                outputs={"latent"},
+                graph=PackedMixtureNode(
+                    families={
+                        "f1": LongRangePrecedentNode(
+                            seq_len=512,
+                            horizon=128,
+                            distance_range=(64, 256),
+                            width_range=(4, 16),
+                            extra_hist_events_range=(0, 0),
+                            contract_out_key=c_key,
+                        ),
+                    },
+                    weights=(1.0,),
+                    output_keys=out_keys,
+                ),
+            ),
+            views={"clean": DenseLatentView()},
+        )
+        with pytest.raises(ValueError, match="ChannelContract"):
+            ModelInput.from_observation(
+                packed_nc_pipe(batch_size=2, device=torch.device("cpu"), rng=_make_gen(12))["clean"]
+            )
 
     # Codex M2 / Claude M2 / Seat 1 M1: canonical effect_mode_names matches effect_mode_ids.
     for subset in (("multiplicative_dip",), ("exp_decay", "step_shift")):
