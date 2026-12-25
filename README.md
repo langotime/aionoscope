@@ -51,7 +51,8 @@ The library is built around a unidirectional flow:
 *   **Multivariate v2 contracts (Phase 0)**: `ChannelContract`, `ModelInput`, `DenseLatentView`, `PackedMixtureNode`, and multi-worker deterministic `SynthBatchIterableDataset` (a v2 counter-seeded stream-order change relative to v0.1) enable variable-channel, covariate-aware generators while keeping single-call `aiono_basic_components/v1` generation strictly frozen (protected by golden CPU regression tests).
 *   **Tier-1 Online GPU Core (Phase 1)**: Pure-PyTorch `H + L` root mixture (`build_tier1_root_mixture` — 14 families spanning spectral GP / Davies-Harte fGn/fBm, FFT ARMA/SARIMA, TSI, regime-switching OU, GARCH/GJR-GARCH, SV/EGARCH, ETS, Merton/Kou jumps, heavy tails, changepoints, spikes, non-sinusoidal waves, counter resets, and multiphasic pulses), causal multivariate couplings (`LinearFactorCouplingNode`, `FunctionalCouplingNode`, `CausalLaggedSCMNode`, `CointegrationCouplingNode`, `RegimeCouplingNode`, `HistoryCropNode`), and observation artifact views (`CorrelatedDropoutView`, `PersistentSampleHoldView`, `DiscretizationView`).
 *   **Covariates, Causal Roles & Structural Interventions (Phase 2)**: 9 GPU covariate driver families (`CovariateDriversNode`, incl. recoverable `calendar` with `period <= L / 2` and matched `rare_precedent` sparsity), 5 hidden causal roles (`LinkedDriversNode`: `genuine_driver`, `confounded_proxy`, `consequence`, `indirect_cause`, `independent_decoy` kept strictly out of `ModelInput`), unified causal effects (`CovariateEffectsNode`), post-origin `ForecastSpec` error (`CovariateForecastNode`), `FutureCutoffView` (`p_future_cut`), serializable structural `do(channel)` interventions (`InterventionSpec`), and matched permutation null controls (`shuffle_covariates_matched`).
-*   **Licensing**: Licensed under Apache-2.0 (`LICENSE`) with a root `NOTICE` file recording Phase 1 and Phase 2 clean-room design references.
+*   **Tier-2 Offline Shard Banks & 3-Stage Hybrid Pipeline (Phase 3)**: Immutable SHA-256-sealed shard banks (`aiono.offline`, strict `train`/`val`/`test`, benchmark, and `saw_text=False` allowlists), idempotent local NVMe staging, built-in pure-PyTorch chaotic ODE (disjoint train/val/test equation families) and exact compositional GP builders (`clipped_spectral_mass` + Cholesky fallback), optional lazy adapters under `aiono[offline]` (`synforecast`, `s2generator`, `dysts`, `aionoscope-fsm`), and decoupled `HybridBatchPlanner -> HybridShardPrefetchDataset (spawn, zero CUDA in workers) -> ShardPoolProcessNode` mixed online with Tier-1 GPU roots via `PackedMixtureNode` with automatic `oracle_valid` tracking.
+*   **Licensing**: Licensed under Apache-2.0 (`LICENSE`) with a root `NOTICE` file recording Phase 1–3 clean-room design references and pinned SHAs.
 *   **Modular**: Components are composable `nn.Module`s.
 
 ## Why These Features Exist
@@ -91,12 +92,15 @@ For imbalanced **k-hot mixtures** (`num_enabled > 1`), see `examples/08_imbalanc
 *   `examples/12_multivariate_contract.py`: v2 multivariate `PackedMixtureNode` + `DenseLatentView` + `ChannelContract` + `ModelInput` + multi-worker `SynthBatchIterableDataset`.
 *   `examples/13_tier1_gpu_multivariate.py`: Phase 1 Tier-1 online GPU root mixture + causal couplings + `HistoryCropNode` + artifact views.
 *   `examples/14_covariates_and_interventions.py`: Phase 2 covariates, 5 hidden causal roles, `CovariateForecastNode`, `FutureCutoffView`, structural `do(channel)` interventions, and matched shuffle null controls.
+*   `examples/15_hybrid_online_offline.py`: Phase 3 Tier-2 ODE/GP shard banks, allowlist guards, 3-stage hybrid online+offline prefetch pipeline, and automatic `oracle_valid` invalidation.
 
 ## Installation
 
 ```bash
 uv sync
 ```
+
+Core dependencies remain lightweight (`torch`, `matplotlib`, `pytest`). For optional `.npy` offline shard tooling install `uv sync --extra offline`. Optional external adapters in `aiono/offline/adapters.py` (`SynForecastRustBuilder`, `SymbolicASTBuilder`, `DystsBuilder`, `FSMBankBuilder`) are lazy-imported and require caller-supplied shim modules wrapping each external package (raising actionable `ImportError` hints when absent).
 
 ## Validation
 
@@ -296,4 +300,5 @@ See `ARCHITECTURE.md` for the design model and metadata contracts, and `DOCUMENT
 *   `aiono.views`: Observation transforms (e.g., `ECGLeadsView`, `EventImpulseView`, `MissingnessView`).
 *   `aiono.kernels`: Signal morphology kernels and PTB-XL lead renderers.
 *   `aiono.ptbxl`: SCP taxonomy helpers, phenotype tables, and label samplers.
-*   `aiono.datasets`: Iterable dataset wrappers.
+*   `aiono.datasets`: Iterable dataset wrappers (online `SynthBatchIterableDataset` and 3-stage hybrid `HybridShardPrefetchDataset` / `HybridBatchPlanner`).
+*   `aiono.offline`: Tier-2 shard bank manifests, NVMe staging, built-in PyTorch ODE/GP builders, optional lazy adapters, and `build_shards` CLI.

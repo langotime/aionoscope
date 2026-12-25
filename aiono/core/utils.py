@@ -82,3 +82,15 @@ def utils_extract_process_meta(meta: dict[str, Any]) -> dict[str, Any]:
             f"Got {type(process_meta).__name__}."
         )
     return process_meta
+
+
+def utils_invalidate_oracle_meta(meta: dict[str, Any], *, reason: str) -> bool:
+    """Mark ``meta['oracle_valid'] = False`` if an oracle-bearing bank is present."""
+    if meta.get("has_oracle") is True or "oracle_valid" in meta:
+        meta["oracle_valid"] = False
+        reasons = list(meta.get("oracle_invalidated_by", []))
+        if reason not in reasons:
+            reasons.append(reason)
+        meta["oracle_invalidated_by"] = reasons
+        return True
+    return False

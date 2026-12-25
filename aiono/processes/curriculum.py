@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import nn
@@ -10,6 +11,9 @@ from ..core.curriculum import CurriculumSchedule, curriculum_sample_stage_id
 from ..core.rng import rng_make_generator, rng_split
 from ..core.types import InterventionSet, LatentState, validate_interventions
 from .base import Process
+
+if TYPE_CHECKING:
+    from ..datasets.hybrid import PrefetchedShardBatch, PrefetchedShardTensor
 
 
 @dataclass(frozen=True)
@@ -99,6 +103,7 @@ class CurriculumProcess(Process):
         *,
         rng: torch.Generator | None = None,
         interventions: InterventionSet | None = None,
+        preloaded_shards: Mapping[str, PrefetchedShardTensor] | PrefetchedShardBatch | None = None,
     ) -> LatentState:
         """Generate a batch from one of the stage processes."""
         if batch_size <= 0:
@@ -110,15 +115,12 @@ class CurriculumProcess(Process):
 
         choice = self._choose_stage(rng=stage_rng, device=device)
         stage = self.stages[choice.stage_id]
+        kwargs: dict[str, Any] = {"rng": process_rng}
         if validated_interventions is not None:
-            stage_state = stage(
-                batch_size,
-                device,
-                rng=process_rng,
-                interventions=validated_interventions,
-            )
-        else:
-            stage_state = stage(batch_size, device, rng=process_rng)
+            kwargs["interventions"] = validated_interventions
+        if preloaded_shards is not None:
+            kwargs["preloaded_shards"] = preloaded_shards
+        stage_state = stage(batch_size, device, **kwargs)
         if not isinstance(stage_state, LatentState):
             raise TypeError(
                 "CurriculumProcess stage must return LatentState. "
@@ -163,6 +165,15 @@ class CurriculumProcess(Process):
             meta["interventions"] = [
                 spec.to_dict(include_replacement=False) for spec in validated_interventions
             ]
+        stage_meta = stage_state.meta
+        if stage_meta.get("has_oracle") is True:
+            meta["has_oracle"] = True
+        if "oracle_valid" in stage_meta:
+            meta["oracle_valid"] = stage_meta["oracle_valid"]
+        if "oracle_invalidated_by" in stage_meta:
+            meta["oracle_invalidated_by"] = list(stage_meta["oracle_invalidated_by"])
+        if "shard_provenance" in stage_meta:
+            meta["shard_provenance"] = dict(stage_meta["shard_provenance"])
 
         return LatentState(
             centers=stage_state.centers,

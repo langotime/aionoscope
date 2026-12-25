@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import nn
@@ -19,6 +19,9 @@ from ..core.types import (
 from ..core.utils import SAMPLES_PREFIX
 from .base import Process
 
+if TYPE_CHECKING:
+    from ..datasets.hybrid import PrefetchedShardBatch, PrefetchedShardTensor
+
 
 @dataclass
 class ProcessState:
@@ -30,6 +33,7 @@ class ProcessState:
     y: dict[str, torch.Tensor]
     meta: dict[str, Any]
     interventions: InterventionSet | None = None
+    preloaded_shards: dict[str, PrefetchedShardTensor] | None = None
 
 
 class ProcessOp(nn.Module):
@@ -243,6 +247,7 @@ def _clone_state(
         y=cloned_y,
         meta=_clone_meta_value(state.meta),
         interventions=state.interventions,
+        preloaded_shards=state.preloaded_shards,
     )
     return branch_state, branch_data_before, branch_y_snapshot
 
@@ -283,6 +288,84 @@ def _merge_namespaced_meta_dict(
                 f"{context} metadata key '{meta_key}.{qualified}' collides with existing entry."
             )
         target[qualified] = _clone_meta_value(branch_sub[key])
+
+
+def _normalize_preloaded_shards(
+    preloaded_shards: Mapping[str, PrefetchedShardTensor] | PrefetchedShardBatch | None,
+) -> dict[str, PrefetchedShardTensor] | None:
+    """Validate optional preloaded shard batch/dict and verify CPU plan digests upfront."""
+    if preloaded_shards is None:
+        return None
+    from ..datasets.hybrid import PrefetchedShardBatch, PrefetchedShardTensor
+
+    if isinstance(preloaded_shards, PrefetchedShardBatch):
+        raw_map: Mapping[str, PrefetchedShardTensor] = preloaded_shards.shards
+    elif isinstance(preloaded_shards, Mapping):
+        raw_map = preloaded_shards
+    else:
+        raise TypeError(
+            "preloaded_shards must be a PrefetchedShardBatch, mapping of "
+            f"node_path -> PrefetchedShardTensor, or None; got {type(preloaded_shards).__name__}."
+        )
+    normalized: dict[str, PrefetchedShardTensor] = {}
+    for key, shard in raw_map.items():
+        if not isinstance(key, str) or not key:
+            raise ValueError(f"preloaded_shards keys must be non-empty strings, got {key!r}.")
+        if not isinstance(shard, PrefetchedShardTensor):
+            raise TypeError(
+                f"preloaded_shards[{key!r}] must be PrefetchedShardTensor, "
+                f"got {type(shard).__name__}."
+            )
+        if shard.node_path != key:
+            raise ValueError(
+                f"preloaded_shards key {key!r} does not match shard.node_path {shard.node_path!r}."
+            )
+        shard.verify_plan_digest()
+        normalized[key] = shard
+    return normalized
+
+
+def _merge_oracle_and_shard_meta(
+    *,
+    merged_meta: dict[str, Any],
+    parent_meta: dict[str, Any],
+    branch_metas: Sequence[dict[str, Any]],
+    merge_provenance: bool = False,
+) -> None:
+    """Propagate ``has_oracle``, ``oracle_valid``, and invalidation reasons conservatively."""
+    has_oracle = bool(parent_meta.get("has_oracle", False))
+    oracle_present = has_oracle or ("oracle_valid" in parent_meta)
+    oracle_valid = bool(parent_meta.get("oracle_valid", True))
+    reasons: list[str] = list(parent_meta.get("oracle_invalidated_by", []))
+
+    for b_meta in branch_metas:
+        if b_meta.get("has_oracle") is True:
+            has_oracle = True
+            oracle_present = True
+        if "oracle_valid" in b_meta:
+            oracle_present = True
+            if b_meta["oracle_valid"] is False:
+                oracle_valid = False
+        for reason in b_meta.get("oracle_invalidated_by", []):
+            if reason not in reasons:
+                reasons.append(reason)
+        if merge_provenance:
+            branch_prov = b_meta.get("shard_provenance")
+            if isinstance(branch_prov, dict):
+                parent_prov = parent_meta.get("shard_provenance")
+                parent_keys = set(parent_prov.keys()) if isinstance(parent_prov, dict) else set()
+                for p_key, p_val in branch_prov.items():
+                    if p_key in parent_keys:
+                        continue
+                    target_prov = merged_meta.setdefault("shard_provenance", {})
+                    target_prov[p_key] = _clone_meta_value(p_val)
+
+    if has_oracle:
+        merged_meta["has_oracle"] = True
+    if oracle_present:
+        merged_meta["oracle_valid"] = oracle_valid
+    if reasons:
+        merged_meta["oracle_invalidated_by"] = reasons
 
 
 def _validate_module_key(key: str, *, context: str) -> None:
@@ -353,7 +436,8 @@ def _slice_value(value: Any, indices: torch.Tensor, batch_size: int) -> Any:
     if isinstance(value, EventBatch):
         return _slice_event_batch(value, indices)
     if isinstance(value, torch.Tensor) and value.ndim >= 1 and value.shape[0] == batch_size:
-        return value[indices]
+        idx = indices if value.device == indices.device else indices.to(device=value.device)
+        return value[idx]
     if isinstance(value, dict):
         return {k: _slice_value(v, indices, batch_size) for k, v in value.items()}
     if isinstance(value, list):
@@ -843,10 +927,24 @@ class Switch(ProcessOp):
                 target_mn = merged_meta.setdefault("_matched_intervention_nodes", [])
                 if mn not in target_mn:
                     target_mn.append(mn)
+            for ck in branch.meta.get("_consumed_preloaded_shards", []):
+                target_ck = merged_meta.setdefault("_consumed_preloaded_shards", [])
+                if ck not in target_ck:
+                    target_ck.append(ck)
+        _merge_oracle_and_shard_meta(
+            merged_meta=merged_meta,
+            parent_meta=state.meta,
+            branch_metas=[branch.meta for branch in all_branches],
+            merge_provenance=True,
+        )
 
         merged_data = dict(state.data)
+        sample_marker = f"{SAMPLES_PREFIX}/"
         for key in new_keys:
             merged_val = base_state.data[key]
+            if sample_marker in key and not isinstance(merged_val, (torch.Tensor, EventBatch, ChannelContract)):
+                # Non-tensor shard provenance strings/dicts are merged via shard_provenance.
+                continue
             for case_id, candidate in candidates.items():
                 mask = masks[case_id]
                 candidate_val = candidate.data[key]
@@ -913,6 +1011,7 @@ class Switch(ProcessOp):
             y=merged_y,
             meta=merged_meta,
             interventions=state.interventions,
+            preloaded_shards=state.preloaded_shards,
         )
 
 
@@ -949,6 +1048,7 @@ class Parallel(ProcessOp):
         merged_y = dict(state.y)
         merged_meta = _clone_meta_value(state.meta)
         trace_entries = merged_meta.setdefault("trace_seeds", [])
+        branch_metas: list[dict[str, Any]] = []
 
         for (name, op), child_rng in zip(
             self.branches.items(),
@@ -1007,8 +1107,27 @@ class Parallel(ProcessOp):
                 target_mn = merged_meta.setdefault("_matched_intervention_nodes", [])
                 if mn not in target_mn:
                     target_mn.append(mn)
+            for ck in candidate.meta.get("_consumed_preloaded_shards", []):
+                target_ck = merged_meta.setdefault("_consumed_preloaded_shards", [])
+                if ck not in target_ck:
+                    target_ck.append(ck)
+            _merge_namespaced_meta_dict(
+                merged_meta=merged_meta,
+                parent_meta=state.meta,
+                branch_meta=candidate.meta,
+                meta_key="shard_provenance",
+                prefix=name,
+                context=f"Parallel branch '{name}'",
+            )
+            branch_metas.append(candidate.meta)
             trace_entries.extend(_new_trace_entries(state.meta, candidate.meta))
 
+        _merge_oracle_and_shard_meta(
+            merged_meta=merged_meta,
+            parent_meta=state.meta,
+            branch_metas=branch_metas,
+            merge_provenance=False,
+        )
         return ProcessState(
             batch_size=state.batch_size,
             device=state.device,
@@ -1016,6 +1135,7 @@ class Parallel(ProcessOp):
             y=merged_y,
             meta=merged_meta,
             interventions=state.interventions,
+            preloaded_shards=state.preloaded_shards,
         )
 
 
@@ -1093,6 +1213,24 @@ class Scope(ProcessOp):
             target_mn = merged_meta.setdefault("_matched_intervention_nodes", [])
             if mn not in target_mn:
                 target_mn.append(mn)
+        for ck in candidate.meta.get("_consumed_preloaded_shards", []):
+            target_ck = merged_meta.setdefault("_consumed_preloaded_shards", [])
+            if ck not in target_ck:
+                target_ck.append(ck)
+        _merge_namespaced_meta_dict(
+            merged_meta=merged_meta,
+            parent_meta=state.meta,
+            branch_meta=candidate.meta,
+            meta_key="shard_provenance",
+            prefix=self.prefix,
+            context=f"Scope '{self.prefix}'",
+        )
+        _merge_oracle_and_shard_meta(
+            merged_meta=merged_meta,
+            parent_meta=state.meta,
+            branch_metas=[candidate.meta],
+            merge_provenance=False,
+        )
         return ProcessState(
             batch_size=state.batch_size,
             device=state.device,
@@ -1100,6 +1238,7 @@ class Scope(ProcessOp):
             y=merged_y,
             meta=merged_meta,
             interventions=state.interventions,
+            preloaded_shards=state.preloaded_shards,
         )
 
 
@@ -1253,12 +1392,34 @@ class PackedMixtureNode(ProcessOp):
         family_counts: dict[str, int] = {}
         family_seeds: dict[str, int] = {}
         family_meta: dict[str, dict[str, Any]] = {}
+        active_family_metas: list[dict[str, Any]] = []
         parent_label_names = (
             dict(state.meta["label_names"])
             if isinstance(state.meta.get("label_names"), dict)
             else {}
         )
         new_family_label_names: dict[str, Any] = {}
+
+        consumed_preloaded = set(state.meta.get("_consumed_preloaded_shards", []))
+        newly_consumed: list[str] = []
+        if state.preloaded_shards is not None:
+            for s_key, shard in state.preloaded_shards.items():
+                if s_key in consumed_preloaded:
+                    continue
+                if shard.batch_size != batch_size:
+                    if s_key not in self.families:
+                        raise ValueError(
+                            f"PackedMixtureNode received pre-sliced shard '{s_key}' "
+                            f"(rows={shard.batch_size} != batch_size={batch_size}) that does not "
+                            f"match any family name {self.family_names}."
+                        )
+                    fam_idx_check = self.family_names.index(s_key)
+                    if int(counts_list[fam_idx_check]) != shard.batch_size:
+                        raise ValueError(
+                            f"PackedMixtureNode family '{s_key}' expected "
+                            f"{int(counts_list[fam_idx_check])} pre-sliced shard rows, "
+                            f"got {shard.batch_size}."
+                        )
 
         offset = 0
         for family_idx, family_name in enumerate(self.family_names):
@@ -1273,6 +1434,23 @@ class PackedMixtureNode(ProcessOp):
             family_seeds[family_name] = family_seed
             family_rng = torch.Generator(device=device)
             family_rng.manual_seed(family_seed)
+
+            sub_preloaded: dict[str, PrefetchedShardTensor] | None = None
+            if state.preloaded_shards is not None:
+                sub_preloaded = {}
+                for s_key, shard in state.preloaded_shards.items():
+                    if s_key in consumed_preloaded:
+                        continue
+                    if shard.batch_size == batch_size:
+                        sub_preloaded[s_key] = shard.slice_batch(row_indices)
+                    elif s_key == family_name:
+                        if shard.batch_size != active_count:
+                            raise ValueError(
+                                f"PackedMixtureNode family '{family_name}' expected "
+                                f"{active_count} pre-sliced shard rows, got {shard.batch_size}."
+                            )
+                        sub_preloaded[s_key] = shard
+                        newly_consumed.append(s_key)
 
             sub_data_snapshot = {
                 key: _slice_value(val, row_indices, batch_size)
@@ -1303,6 +1481,7 @@ class PackedMixtureNode(ProcessOp):
                 y=sub_y_cloned,
                 meta=sub_meta,
                 interventions=_slice_interventions(state.interventions, row_indices, batch_size),
+                preloaded_shards=sub_preloaded,
             )
 
             candidate = self.families[family_name](sub_state, rng=family_rng)
@@ -1411,14 +1590,22 @@ class PackedMixtureNode(ProcessOp):
                 "covariate_roles",
                 "covariate_effects",
                 "covariate_forecast",
+                "shard_provenance",
+                "has_oracle",
+                "oracle_valid",
+                "oracle_invalidated_by",
             ):
                 if prov_key in candidate.meta and prov_key not in state.meta:
                     provenance_payload[prov_key] = _clone_meta_value(candidate.meta[prov_key])
-            # Propagate matched node_name tracking for intervention routing checks.
+            active_family_metas.append(candidate.meta)
+            # Propagate matched node_name & consumed preloaded shard tracking.
             for matched_name in candidate.meta.get("_matched_intervention_nodes", []):
                 target_nodes = merged_meta.setdefault("_matched_intervention_nodes", [])
                 if matched_name not in target_nodes:
                     target_nodes.append(matched_name)
+            for ck in candidate.meta.get("_consumed_preloaded_shards", []):
+                if ck not in newly_consumed:
+                    newly_consumed.append(ck)
             if provenance_payload:
                 family_meta[family_name] = {
                     "row_indices": row_indices,
@@ -1461,6 +1648,17 @@ class PackedMixtureNode(ProcessOp):
             packed_entry["family_meta"] = family_meta
         merged_meta.setdefault("packed_mixtures", {})[self.family_key] = packed_entry
 
+        if newly_consumed:
+            target_consumed = merged_meta.setdefault("_consumed_preloaded_shards", [])
+            for s_key in newly_consumed:
+                if s_key not in target_consumed:
+                    target_consumed.append(s_key)
+        _merge_oracle_and_shard_meta(
+            merged_meta=merged_meta,
+            parent_meta=state.meta,
+            branch_metas=active_family_metas,
+            merge_provenance=True,
+        )
         return ProcessState(
             batch_size=batch_size,
             device=device,
@@ -1468,6 +1666,7 @@ class PackedMixtureNode(ProcessOp):
             y=merged_y,
             meta=merged_meta,
             interventions=state.interventions,
+            preloaded_shards=state.preloaded_shards,
         )
 
 
@@ -1504,11 +1703,13 @@ class ProcessGraph(Process):
         *,
         rng: torch.Generator | None = None,
         interventions: InterventionSet | None = None,
+        preloaded_shards: Mapping[str, PrefetchedShardTensor] | PrefetchedShardBatch | None = None,
     ) -> LatentState:
         """Run the graph and return a LatentState."""
         if batch_size <= 0:
             raise ValueError(f"batch_size must be positive, got {batch_size}.")
         validated_interventions = validate_interventions(interventions)
+        validated_shards = _normalize_preloaded_shards(preloaded_shards)
 
         generator, seed, _ = rng_make_generator(rng=rng, device=device)
         meta: dict[str, Any] = {"process": self.name, "seed": seed, "trace_seeds": []}
@@ -1525,11 +1726,13 @@ class ProcessGraph(Process):
             y={},
             meta=meta,
             interventions=validated_interventions,
+            preloaded_shards=validated_shards,
         )
         state = self.graph(state, rng=generator)
 
         matched_nodes = set(state.meta.pop("_matched_intervention_nodes", []))
         state.meta.pop("_in_packed_subbatch", None)
+        state.meta.pop("_consumed_preloaded_shards", None)
         if validated_interventions:
             for spec in validated_interventions:
                 if spec.node_name is not None and spec.node_name not in matched_nodes:

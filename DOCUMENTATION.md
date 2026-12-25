@@ -102,6 +102,7 @@ Recommended reading order:
 *   `examples/12_multivariate_contract.py`: v2 multivariate `PackedMixtureNode` + `DenseLatentView` + `ChannelContract` + `ModelInput` + multi-worker `SynthBatchIterableDataset`.
 *   `examples/13_tier1_gpu_multivariate.py`: Phase 1 Tier-1 online GPU root mixture + causal couplings + `HistoryCropNode` + artifact views.
 *   `examples/14_covariates_and_interventions.py`: Phase 2 covariates, 5 hidden causal roles, `CovariateForecastNode`, `FutureCutoffView`, structural `do(channel)` interventions, and matched shuffle null controls.
+*   `examples/15_hybrid_online_offline.py`: Phase 3 Tier-2 ODE/GP shard banks, allowlist guards, 3-stage hybrid online+offline prefetch pipeline, and automatic `oracle_valid` invalidation.
 
 ### Component selection examples (06–08)
 
@@ -474,6 +475,54 @@ Measured after the 3-seat review vectorization & batched derangement pass via `u
 
 Speedups vs. initial `b42d3b0` H100 run (`aijob-e00edx487r3f7ccrgg`): `CovariateEffectsNode` at `C=12 (4+8)` improved **4.2×** (`13.737 → 3.277 ms` at `L=512`, `14.516 → 3.672 ms` at `L=2048`), `FullPhase2Pipeline+ModelInput` at `C=12` dropped **`54.89 → 44.71 ms`** (`L=512`) and **`57.58 → 47.95 ms`** (`L=2048`), and batched derangements kept `shuffle_covariates_matched(indep)` at **`0.53–1.33 ms`** (vs. `148.65 ms` pre-batching in `aijob-e00bys451f26rsjk7y`).
 
+## Tier-2 Offline Shard Banks & 3-Stage Hybrid Pipeline (v2 Phase 3)
+
+Phase 3 completes the Aionoscope v2 hybrid architecture: fast Tier-1 pure-PyTorch online GPU generation (~85% of dynamical diversity) paired with immutable Tier-2 offline shard banks (`aiono.offline` + optional `aiono[offline]`) mixed online via `PackedMixtureNode`:
+
+*   **Built-in builders (zero extra deps)**:
+    *   `build_chaotic_ode_bank(...)` (`aiono.offline.ode_bank`): vectorized `float64` RK4 across 10 ODE/DDE families with strictly disjoint default equation pools (`train`: `lorenz`, `chen`, `thomas`, `van_der_pol`, `lotka_volterra`, `thermal_rc`; `val`: `rossler`, `sir_epidemic`; `test`: `mackey_glass`, `hydro_reservoir`).
+    *   `build_exact_gp_bank(...)` (`aiono.offline.gp_bank`): `float64` Wood-Chan circulant embedding logging exact per-trajectory `clipped_spectral_mass` in `meta/clipped_spectral_mass.bin` with automatic dense `float64` Cholesky fallback whenever negative spectral mass exceeds `clip_tol` or a non-stationary `linear` term is present.
+    *   CLI: `uv run python -m aiono.offline.build_shards --builder {ode,gp,synforecast,symbolic,dysts,fsm} --output-dir <dir> --split {train,val,test} ...`.
+*   **Optional lazy shim adapters (`aiono[offline]`)**: `SynForecastRustBuilder` (`Nixtla/synforecast@8e13c9b7`, requiring non-empty `VARXTruth` metadata when `family="varx"`), `SymbolicASTBuilder` (`wwhenxuan/S2Generator@e3fc1397`, associative+commutative canonical AST deduplication, strict `saw_text=False`, and `eval_manifest_path` refused on `split="train"`), `DystsBuilder` (`GilpinLab/dysts`, Apache-2.0, unpinned), and `FSMBankBuilder` (`langotime/aionoscope-fsm`). Each expects a caller-supplied shim exposing the documented batch protocol; absent backends raise actionable `ImportError` hints.
+*   **Allowlist & staging (`aiono.offline.manifest`, `aiono.offline.staging`)**: Every bank seals shard and companion SHA-256 digests under `manifest_sha256`. Default `load_and_verify_manifest` / `ShardBankReader` refuse `val`, `test`, benchmark-tagged banks, and `saw_text=True` banks, and verify on-disk manifest digests even when given a cached manifest. `stage_shard_bank_to_local(src, dst, digest_addressed=True)` stages banks idempotently under `flock` to digest-addressed local NVMe directories, rejecting overlapping paths and unmanaged non-empty directories.
+*   **3-stage decoupled execution (`aiono.datasets.hybrid`, `aiono.processes.shard_pool`)**:
+    1. `HybridBatchPlanner` (pure CPU): deterministic global permutation across DDP ranks guaranteeing zero within-batch and zero cross-rank duplicate rows (verified by `plan_global_step`; `cross_rank_collisions=None` on unverified multi-rank `plan_batch` calls), exact unique/reuse accounting even for non-divisible bank sizes, and Blake2b `plan_digest`.
+    2. `HybridShardPrefetchDataset` + `make_hybrid_dataloader(..., num_workers>0)`: spawned host-I/O-only workers (`multiprocessing_context="spawn"`, zero CUDA inside workers), coalesced ascending `os.pread` reads from raw float32 `.bin` shards, and main-thread page-locked pinning (`pin_memory=True`).
+    3. `ShardPoolProcessNode`, `BalancedHybridRouter`, & `build_hybrid_multivariate_pipeline(..., balanced_offline_count=...)`: verifies digests/allowlists/provenance shapes/`min_history_len`/finiteness on GPU, applies causal prefix-`H` normalization (`apply_prefix_h_normalization`; opt-out via `normalize_prefix_h=False`), propagates `preloaded_shards` cleanly through `Switch`, `Parallel`, `Scope`, `CurriculumProcess`, and `PackedMixtureNode`, mirrors provenance in `meta["process"]["shard_provenance"]` (`SAMPLES_PREFIX` applies to top-level `ProcessGraph` nodes), and invalidates `oracle_valid=False` on normalization, linear/nonlinear/cointegration/regime couplings, `CovariateEffectsNode`, `CovariateForecastNode`, and `FutureCutoffView`.
+*   **Verification scripts**:
+    *   Matched online-vs-offline artifact probe: `uv run python -m scripts.probe_online_offline_fingerprint --device cuda --num-samples 1024 --batch-size 128 --channels 4 --seq-len 256 --history-len 64 --num-workers 2`.
+    *   3-regime hybrid benchmark (`online_only` vs `offline_only` vs `hybrid_50_50`): `uv run python -m scripts.bench_phase3_hybrid --device cuda --batch-size 256 --channels 4 12 --lengths 512 2048 --history-len 64 --num-workers 2 --run-fingerprint`.
+
+See `examples/15_hybrid_online_offline.py` and matching notebook `examples/15_hybrid_online_offline.ipynb` for a complete runnable walkthrough.
+
+### H100 80GB Hybrid Benchmark & Fingerprint Probe (`B=256`, `H=64`, PyTorch `2.9.1+cu128`, Nebius `aijob-e00xxk8wzeehphr9p1`)
+
+Measured on non-spot `NVIDIA H100 80GB HBM3` at commit `c8c5d62` (`204/204` CUDA pytest passing) via `uv run python -m scripts.bench_phase3_hybrid --device cuda --batch-size 256 --channels 4 12 --lengths 512 2048 --history-len 64 --warmup 3 --iters 12 --num-workers 2 --bank-size 1024 --run-fingerprint` (post-review GP Wood–Chan fix, digest-addressed staging, `BalancedHybridRouter`, and `_consumed_preloaded_shards` optimization):
+
+| Regime | B | C (+cov) | L | H | workers | mean ms | p50 ms | p95 ms | stall ms | H2D ms | GPU ev ms | Peak MiB | Dups | Cross-rank |
+| --- | ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| `online_only` | 256 | 4 (+2) | 512 | 64 | 0 | 44.263 | 44.499 | 45.833 | 0.000 | 0.000 | 44.209 | 122.5 | 0 | N/A (1r) |
+| `offline_only` | 256 | 4 (+2) | 512 | 64 | 2 | 23.737 | 23.446 | 25.590 | 0.176 | 0.095 | 23.403 | 127.5 | 0 | N/A (1r) |
+| `hybrid_50_50` | 256 | 4 (+2) | 512 | 64 | 2 | 42.896 | 43.151 | 44.783 | 0.199 | 0.073 | 42.560 | 124.5 | 0 | N/A (1r) |
+| `online_only` | 256 | 4 (+2) | 2048 | 64 | 0 | 45.500 | 45.536 | 47.043 | 0.000 | 0.000 | 45.456 | 366.0 | 0 | N/A (1r) |
+| `offline_only` | 256 | 4 (+2) | 2048 | 64 | 2 | 24.044 | 23.900 | 26.894 | 0.169 | 0.193 | 23.624 | 385.1 | 0 | N/A (1r) |
+| `hybrid_50_50` | 256 | 4 (+2) | 2048 | 64 | 2 | 43.673 | 43.720 | 45.376 | 0.162 | 0.121 | 43.333 | 369.8 | 0 | N/A (1r) |
+| `online_only` | 256 | 12 (+4) | 512 | 64 | 0 | 46.347 | 46.394 | 47.460 | 0.000 | 0.000 | 46.300 | 299.3 | 0 | N/A (1r) |
+| `offline_only` | 256 | 12 (+4) | 512 | 64 | 2 | 26.103 | 26.179 | 26.950 | 0.180 | 0.168 | 25.697 | 314.3 | 0 | N/A (1r) |
+| `hybrid_50_50` | 256 | 12 (+4) | 512 | 64 | 2 | 45.680 | 45.694 | 46.715 | 0.173 | 0.125 | 45.320 | 301.5 | 0 | N/A (1r) |
+| `online_only` | 256 | 12 (+4) | 2048 | 64 | 0 | 49.196 | 49.260 | 50.966 | 0.000 | 0.000 | 49.160 | 1002.9 | 0 | N/A (1r) |
+| `offline_only` | 256 | 12 (+4) | 2048 | 64 | 2 | 29.121 | 29.213 | 29.772 | 0.185 | 0.504 | 28.381 | 1058.5 | 0 | N/A (1r) |
+| `hybrid_50_50` | 256 | 12 (+4) | 2048 | 64 | 2 | 50.276 | 49.544 | 53.887 | 0.199 | 0.276 | 49.748 | 1014.8 | 0 | N/A (1r) |
+
+Notes: `offline_only` is **1.69–1.89× faster** than `online_only`, while `hybrid_50_50` tracks `online_only` closely because Tier-1's 14-family `PackedMixtureNode` is kernel-launch-bound even at `B/2`. All 98–110/512 non-PSD Wood–Chan GP rows (`pre_clip=0.311–0.353`) automatically fell back to exact dense `float64` Cholesky (`jitter=0.0`, `applied_clipped_spectral_mass=0.0`). Reuse counters over 15 steps on the 1,024-row bank: `offline_only` `unique=1024, reuse=2816`; `hybrid_50_50` `unique=1024, reuse=896`. The 9–104 MB banks were written and verified just before reading (so OS page cache likely assisted NVMe reads), and the H100 benchmark runs single-GPU (`world_size=1`; multi-rank DDP disjointness is verified in `tests/test_hybrid_shards.py`).
+
+**Matched `RegimeOUNode` fingerprint probe (`N=1024/class`, `num_workers=2` spawn, 5 splits):**
+*   Full-path exact round-trip max abs diff: **`3.81e-6`** (fp32 CPU-vs-CUDA reduction rounding).
+*   Online vs. offline mean/std: **`-0.013 / 1.752`** vs. **`-0.004 / 1.758`**.
+*   Linear AUROC: mean **`0.502`** (range `0.481–0.520`, split 0 95% CI `[0.455, 0.518]`).
+*   MLP AUROC: mean **`0.495`** (range `0.481–0.504`, split 0 95% CI `[0.446, 0.517]`).
+*   Positive control (`+10%` scale shift): linear AUROC **`0.651`**, MLP AUROC **`0.601`**.
+
 ## PTB-XL SCP Labels (ECGProcess)
 
 `ECGProcess` emits ECG-like event streams labeled with the full PTB-XL SCP code set (71 labels). It produces `LatentState.events` and a multi-label `y["scp"]` (bool [B, 71]). The process meta includes `label_groups` to slice rhythm/diagnostic/form codes, so those heads stay slices over one target tensor rather than separate public label APIs.
@@ -548,7 +597,8 @@ For the stable design rules, rendering paths, and metadata contracts, see `ARCHI
 *   `aiono.views`: Observation transforms (e.g., `ECGLeadsView`, `UnitsAbsoluteView`, `SamplingAggregationView`, `MissingnessView`).
 *   `aiono.kernels`: Signal morphology kernels used by some processes.
 *   `aiono.ptbxl`: SCP taxonomy helpers, phenotype tables, and label samplers.
-*   `aiono.datasets`: Iterable datasets for easy integration with `torch.utils.data.DataLoader`.
+*   `aiono.datasets`: Iterable datasets for online (`SynthBatchIterableDataset`) and 3-stage hybrid (`HybridBatchPlanner`, `HybridShardPrefetchDataset`, `make_hybrid_dataloader`) `torch.utils.data.DataLoader` integration.
+*   `aiono.offline`: Tier-2 offline shard bank manifests, NVMe staging, built-in PyTorch ODE/GP builders, optional lazy adapters (`aiono[offline]`), and `build_shards` CLI.
 *   `examples/`: Top-level example scripts and notebooks.
 
 This documentation provides a starting point for using Aionoscope. For more details on specific modules and their parameters, please refer to the in-code docstrings.

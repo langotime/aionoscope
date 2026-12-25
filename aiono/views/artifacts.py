@@ -23,7 +23,7 @@ from ..core.samplers import (
     sampler_sample_scalar,
 )
 from ..core.types import ChannelContract, LatentState, Observation
-from ..core.utils import utils_extract_process_meta
+from ..core.utils import utils_extract_process_meta, utils_invalidate_oracle_meta
 from ..processes._scan import _autocast_device_type
 from .base import View
 
@@ -785,6 +785,10 @@ class FutureCutoffView(View):
             obs_mask=new_obs_mask,
             future_cutoff=new_cutoff,
         )
+        updated_process_meta = dict(process_meta)
+        invalidated = utils_invalidate_oracle_meta(
+            updated_process_meta, reason="FutureCutoffView"
+        )
         meta = {
             "view": "FutureCutoffView",
             "seed": seed,
@@ -796,6 +800,8 @@ class FutureCutoffView(View):
             "spec": {
                 "p_future_cut": self.p_future_cut_sampler.spec(),
             },
-            "process": process_meta,
+            "process": updated_process_meta,
         }
+        if invalidated:
+            meta["oracle_valid"] = False
         return input_state.with_updates(meta=meta, contract=out_contract)

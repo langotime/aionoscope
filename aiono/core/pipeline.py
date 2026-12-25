@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any
+
 import torch
 from torch import nn
 
@@ -12,6 +15,9 @@ from ..core.rng import (
 from ..core.types import InterventionSet, Observation, validate_interventions
 from ..processes.base import Process
 from ..views.base import View, ViewChain
+
+if TYPE_CHECKING:
+    from ..datasets.hybrid import PrefetchedShardBatch, PrefetchedShardTensor
 
 
 def _wrap_view(view: nn.Module) -> View:
@@ -61,6 +67,7 @@ class SynthPipeline(nn.Module):
         *,
         batch_seed: int | None = None,
         interventions: InterventionSet | None = None,
+        preloaded_shards: Mapping[str, PrefetchedShardTensor] | PrefetchedShardBatch | None = None,
     ) -> dict[str, Observation]:
         """Generate a batch of synthetic observations.
 
@@ -130,15 +137,12 @@ class SynthPipeline(nn.Module):
         process_rng = child_generators[0]
         view_rngs = child_generators[1:]
 
+        process_kwargs: dict[str, Any] = {"rng": process_rng}
         if validated_interventions is not None:
-            latent = self.process(
-                batch_size,
-                device,
-                rng=process_rng,
-                interventions=validated_interventions,
-            )
-        else:
-            latent = self.process(batch_size, device, rng=process_rng)
+            process_kwargs["interventions"] = validated_interventions
+        if preloaded_shards is not None:
+            process_kwargs["preloaded_shards"] = preloaded_shards
+        latent = self.process(batch_size, device, **process_kwargs)
 
         batch: dict[str, Observation] = {}
         for (name, view), view_rng in zip(self.views.items(), view_rngs, strict=True):
