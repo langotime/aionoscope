@@ -419,7 +419,9 @@ class VariableChannelCountNode(ProcessNode):
             (active_counts < avail_count).any().item()
         ):
             utils_invalidate_oracle_meta(state.meta, reason=self.node_name)
-        _propagate_signal_lineage(state.meta, in_key=self.in_key, out_key=self.out_key)
+        _propagate_signal_lineage(
+            state.meta, in_key=self.in_key, out_key=self.out_key, carry_forecast_meta=True
+        )
         return state
 
 

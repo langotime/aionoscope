@@ -126,21 +126,57 @@ _INTERNAL_MASK_OWNER_KEYS: dict[str, str] = {
 _INTERNAL_MASK_DATA_KEYS: tuple[str, ...] = tuple(_INTERNAL_MASK_OWNER_KEYS.keys())
 
 
-def _evict_forecast_meta(meta: dict[str, Any], out_key: str) -> None:
+def _evict_forecast_meta(
+    meta: dict[str, Any],
+    out_key: str,
+    *,
+    tombstone_covariate_meta: bool = False,
+) -> None:
     """Evict per-key forecast/calendar metadata and mark matching legacy mask owners stale."""
     raw_fx = meta.get("_effects_forecast_meta_by_key")
     if isinstance(raw_fx, dict) and out_key in raw_fx:
         fx_map = dict(raw_fx)
         fx_map.pop(out_key, None)
         meta["_effects_forecast_meta_by_key"] = fx_map
+    raw_fn = meta.get("_forecast_noised_mask_by_key")
+    if isinstance(raw_fn, dict) and out_key in raw_fn:
+        fn_map = dict(raw_fn)
+        fn_map.pop(out_key, None)
+        meta["_forecast_noised_mask_by_key"] = fn_map
     raw_cal = meta.get("_calendar_exempt_cov_mask_by_key")
     if isinstance(raw_cal, dict) and out_key in raw_cal:
         cal_map = dict(raw_cal)
-        cal_map.pop(out_key, None)
+        if tombstone_covariate_meta:
+            cal_map[out_key] = None
+        else:
+            cal_map.pop(out_key, None)
         meta["_calendar_exempt_cov_mask_by_key"] = cal_map
+    if tombstone_covariate_meta:
+        for map_key, tombstone in (
+            ("_calendar_exempt_cov_mask_by_key", None),
+            ("_covariate_driver_meta_by_key", {}),
+            ("_covariate_link_state_by_key", None),
+            ("_covariate_roles_by_key", {}),
+        ):
+            raw_m = meta.get(map_key)
+            m_copy = dict(raw_m) if isinstance(raw_m, dict) else {}
+            m_copy[out_key] = tombstone
+            meta[map_key] = m_copy
     for owner_key in _INTERNAL_MASK_OWNER_KEYS.values():
         if meta.get(owner_key) == out_key:
             meta[owner_key] = "__stale__"
+
+
+def _preserve_parent_fx_map_refs(merged_meta: dict[str, Any], parent_meta: dict[str, Any]) -> None:
+    """Keep object identity of untouched per-key forecast/calendar/noised entries across nested wrappers (L1)."""
+    for map_key in (
+        "_effects_forecast_meta_by_key",
+        "_calendar_exempt_cov_mask_by_key",
+        "_forecast_noised_mask_by_key",
+    ):
+        raw_p = parent_meta.get(map_key)
+        if isinstance(raw_p, dict):
+            merged_meta[map_key] = dict(raw_p)
 
 
 def _build_family_vocab_union(entries: list[dict[str, Any]]) -> tuple[list[str], dict[tuple[str, ...], list[int]]]:
@@ -182,7 +218,7 @@ def _propagate_signal_lineage(
     """Propagate source-identity token sets and record cross-key edges across ``in_key -> out_key``."""
     if out_key == in_key:
         if not carry_forecast_meta:
-            _evict_forecast_meta(meta, out_key)
+            _evict_forecast_meta(meta, out_key, tombstone_covariate_meta=True)
         return
     raw_src = meta.get("_signal_source_id")
     src_map: dict[str, int] = dict(raw_src) if isinstance(raw_src, dict) else {}
@@ -218,8 +254,8 @@ def _propagate_signal_lineage(
         edges.append(edge)
     meta["_cross_key_edges"] = edges
     meta["_has_cross_key_coupling"] = True
-    # Carry forward forecast/calendar metadata strictly on value-preserving renames, and evict stale
-    # metadata at out_key whenever the source key lacks metadata or the transform modifies values (M38, M47).
+    # Carry forward forecast/calendar/covariate-role metadata strictly on value-preserving renames,
+    # and evict/tombstone stale metadata at out_key whenever the transform modifies values (M38, M47, H1, M3).
     raw_fx = meta.get("_effects_forecast_meta_by_key")
     if isinstance(raw_fx, dict):
         fx_map = dict(raw_fx)
@@ -234,20 +270,51 @@ def _propagate_signal_lineage(
             fx_map[out_key] = fx_copy
             meta["_effects_forecast_meta_by_key"] = fx_map
         else:
-            _evict_forecast_meta(meta, out_key)
+            _evict_forecast_meta(meta, out_key, tombstone_covariate_meta=not carry_forecast_meta)
     elif not carry_forecast_meta:
-        _evict_forecast_meta(meta, out_key)
+        _evict_forecast_meta(meta, out_key, tombstone_covariate_meta=True)
+    raw_fn = meta.get("_forecast_noised_mask_by_key")
+    if isinstance(raw_fn, dict):
+        fn_map = dict(raw_fn)
+        if carry_forecast_meta and in_key in fn_map and isinstance(fn_map[in_key], dict):
+            fn_copy = dict(fn_map[in_key])
+            fn_copy["source_tokens"] = list(merged_out)
+            fn_map[out_key] = fn_copy
+        else:
+            fn_map.pop(out_key, None)
+        meta["_forecast_noised_mask_by_key"] = fn_map
     raw_cal = meta.get("_calendar_exempt_cov_mask_by_key")
     if isinstance(raw_cal, dict):
         cal_map = dict(raw_cal)
         if carry_forecast_meta and in_key in cal_map and cal_map[in_key] is not None:
             cal_map[out_key] = cal_map[in_key]
             meta["_calendar_exempt_cov_mask_by_key"] = cal_map
-        else:
+        elif carry_forecast_meta:
             cal_map.pop(out_key, None)
             meta["_calendar_exempt_cov_mask_by_key"] = cal_map
             if meta.get("_calendar_exempt_cov_mask_out_key") == out_key:
                 meta["_calendar_exempt_cov_mask_out_key"] = "__stale__"
+    if carry_forecast_meta:
+        for cov_map_key in (
+            "_covariate_link_state_by_key",
+            "_covariate_driver_meta_by_key",
+            "_covariate_roles_by_key",
+        ):
+            raw_cm = meta.get(cov_map_key)
+            if isinstance(raw_cm, dict) and in_key in raw_cm:
+                cm_copy = dict(raw_cm)
+                entry_cm = raw_cm[in_key]
+                if isinstance(entry_cm, dict) and entry_cm:
+                    e_copy = dict(entry_cm)
+                    e_copy["out_key"] = out_key
+                    if len(merged_out) == 1 and merged_out[0][0] == "id":
+                        e_copy["source_id"] = int(merged_out[0][1])
+                    else:
+                        e_copy.pop("source_id", None)
+                    cm_copy[out_key] = e_copy
+                else:
+                    cm_copy[out_key] = entry_cm
+                meta[cov_map_key] = cm_copy
 
 
 def _propagate_role_firewall_meta(
@@ -258,6 +325,9 @@ def _propagate_role_firewall_meta(
     key_prefix: str = "",
     parent_data_keys: set[str] | None = None,
     propagate_fx_meta: bool = True,
+    fx_before: dict[str, Any] | None = None,
+    cal_before: dict[str, Any] | None = None,
+    fn_before: dict[str, Any] | None = None,
 ) -> None:
     """Propagate scalar crop, history, lineage, disqualifying role, and anticipation flags."""
     if src_meta.get("_history_cropped") is True and (
@@ -307,7 +377,15 @@ def _propagate_role_firewall_meta(
         dst_meta["_signal_source_id"] = dst_ids
     if propagate_fx_meta:
         src_fx = src_meta.get("_effects_forecast_meta_by_key")
-        par_fx = parent_meta.get("_effects_forecast_meta_by_key") if (parent_meta is not None and isinstance(parent_meta.get("_effects_forecast_meta_by_key"), dict)) else {}
+        par_fx = (
+            fx_before
+            if fx_before is not None
+            else (
+                parent_meta.get("_effects_forecast_meta_by_key")
+                if (parent_meta is not None and isinstance(parent_meta.get("_effects_forecast_meta_by_key"), dict))
+                else {}
+            )
+        )
         if isinstance(src_fx, dict) and src_fx:
             dst_fx = dict(dst_meta.get("_effects_forecast_meta_by_key", {})) if isinstance(dst_meta.get("_effects_forecast_meta_by_key"), dict) else {}
             for k, v in src_fx.items():
@@ -318,13 +396,37 @@ def _propagate_role_firewall_meta(
                     dst_fx[out_k] = v_copy
             dst_meta["_effects_forecast_meta_by_key"] = dst_fx
         src_cal = src_meta.get("_calendar_exempt_cov_mask_by_key")
-        par_cal = parent_meta.get("_calendar_exempt_cov_mask_by_key") if (parent_meta is not None and isinstance(parent_meta.get("_calendar_exempt_cov_mask_by_key"), dict)) else {}
+        par_cal = (
+            cal_before
+            if cal_before is not None
+            else (
+                parent_meta.get("_calendar_exempt_cov_mask_by_key")
+                if (parent_meta is not None and isinstance(parent_meta.get("_calendar_exempt_cov_mask_by_key"), dict))
+                else {}
+            )
+        )
         if isinstance(src_cal, dict) and src_cal:
             dst_cal = dict(dst_meta.get("_calendar_exempt_cov_mask_by_key", {})) if isinstance(dst_meta.get("_calendar_exempt_cov_mask_by_key"), dict) else {}
             for k, v in src_cal.items():
                 if par_cal.get(k) is not v:
                     dst_cal[_map_key(k)] = v
             dst_meta["_calendar_exempt_cov_mask_by_key"] = dst_cal
+        src_fn = src_meta.get("_forecast_noised_mask_by_key")
+        par_fn = (
+            fn_before
+            if fn_before is not None
+            else (
+                parent_meta.get("_forecast_noised_mask_by_key")
+                if (parent_meta is not None and isinstance(parent_meta.get("_forecast_noised_mask_by_key"), dict))
+                else {}
+            )
+        )
+        if isinstance(src_fn, dict) and src_fn:
+            dst_fn = dict(dst_meta.get("_forecast_noised_mask_by_key", {})) if isinstance(dst_meta.get("_forecast_noised_mask_by_key"), dict) else {}
+            for k, v in src_fn.items():
+                if par_fn.get(k) is not v:
+                    dst_fn[_map_key(k)] = v
+            dst_meta["_forecast_noised_mask_by_key"] = dst_fn
     if src_meta.get("_has_cross_key_coupling") is True:
         dst_meta["_has_cross_key_coupling"] = True
     src_edges = src_meta.get("_cross_key_edges")
@@ -1714,6 +1816,7 @@ class Switch(ProcessOp):
         )
 
         merged_meta = _clone_meta_value(state.meta)
+        _preserve_parent_fx_map_refs(merged_meta, state.meta)
         trace_entries = merged_meta.setdefault("trace_seeds", [])
         parent_label_names = (
             dict(state.meta["label_names"])
@@ -2069,6 +2172,8 @@ class Switch(ProcessOp):
                 asm_ex = _br_tensor(base_fx_e, "full_exact_mask", ref_w).clone()
                 any_al = any(isinstance(e.get("always_exempt"), torch.Tensor) for e in present_br_fx)
                 asm_al = _br_tensor(base_fx_e, "always_exempt", ref_w).clone() if any_al else None
+                any_fn = any(isinstance(e.get("forecast_noised_mask"), torch.Tensor) for e in present_br_fx)
+                asm_fn = _br_tensor(base_fx_e, "forecast_noised_mask", ref_w).clone() if any_fn else None
                 cov_ws = {
                     int(e["non_raw_role_mask"].shape[1])
                     for e in present_br_fx
@@ -2104,6 +2209,8 @@ class Switch(ProcessOp):
                     asm_ex[m_sw] = _br_tensor(cfx_e, "full_exact_mask", ref_w)[m_sw]
                     if asm_al is not None:
                         asm_al[m_sw] = _br_tensor(cfx_e, "always_exempt", ref_w)[m_sw]
+                    if asm_fn is not None:
+                        asm_fn[m_sw] = _br_tensor(cfx_e, "forecast_noised_mask", ref_w)[m_sw]
                     if asm_nr is not None:
                         asm_nr[m_sw] = _br_tensor(cfx_e, "non_raw_role_mask", nr_w)[m_sw]
                     if asm_fids is not None and isinstance(cfx_e, dict) and isinstance(cfx_e.get("driver_family_ids"), torch.Tensor):
@@ -2117,6 +2224,7 @@ class Switch(ProcessOp):
                     "out_key": fk,
                     "full_exact_mask": asm_ex,
                     "always_exempt": asm_al,
+                    "forecast_noised_mask": asm_fn,
                     "non_raw_role_mask": asm_nr,
                     "link_state": present_br_fx[0].get("link_state") if len(present_br_fx) == 1 else None,
                 }
@@ -2239,6 +2347,7 @@ class Parallel(ProcessOp):
         merged_data = dict(state.data)
         merged_y = dict(state.y)
         merged_meta = _clone_meta_value(state.meta)
+        _preserve_parent_fx_map_refs(merged_meta, state.meta)
         trace_entries = merged_meta.setdefault("trace_seeds", [])
         branch_metas: list[dict[str, Any]] = []
 
@@ -2253,6 +2362,21 @@ class Parallel(ProcessOp):
             branch_state.meta["_parent_owned_y_keys"] = frozenset(state.y.keys())
             if "_next_signal_source_id" in merged_meta:
                 branch_state.meta["_next_signal_source_id"] = merged_meta["_next_signal_source_id"]
+            p_fx_bef = (
+                dict(branch_state.meta["_effects_forecast_meta_by_key"])
+                if isinstance(branch_state.meta.get("_effects_forecast_meta_by_key"), dict)
+                else {}
+            )
+            p_cal_bef = (
+                dict(branch_state.meta["_calendar_exempt_cov_mask_by_key"])
+                if isinstance(branch_state.meta.get("_calendar_exempt_cov_mask_by_key"), dict)
+                else {}
+            )
+            p_fn_bef = (
+                dict(branch_state.meta["_forecast_noised_mask_by_key"])
+                if isinstance(branch_state.meta.get("_forecast_noised_mask_by_key"), dict)
+                else {}
+            )
             candidate = op(branch_state, rng=child_rng)
             _check_parent_data_preserved(
                 state.data, branch_data_before, candidate.data, context=f"Parallel branch '{name}'"
@@ -2264,6 +2388,8 @@ class Parallel(ProcessOp):
                 state.y, candidate.y, context=f"Parallel branch '{name}'"
             )
             for key in set(candidate.data.keys()) - base_keys:
+                if key in _INTERNAL_MASK_DATA_KEYS:
+                    continue
                 qualified = f"{name}.{key}"
                 if qualified in merged_data:
                     raise ValueError(
@@ -2339,6 +2465,9 @@ class Parallel(ProcessOp):
                 parent_meta=state.meta,
                 key_prefix=name,
                 parent_data_keys=base_keys,
+                fx_before=p_fx_bef,
+                cal_before=p_cal_bef,
+                fn_before=p_fn_bef,
             )
             branch_metas.append(candidate.meta)
             trace_entries.extend(_new_trace_entries(state.meta, candidate.meta))
@@ -2377,6 +2506,21 @@ class Scope(ProcessOp):
         branch_state, branch_data_before, branch_y_snapshot = _clone_state(state)
         branch_state.meta["_in_graph_wrapper_depth"] = int(branch_state.meta.get("_in_graph_wrapper_depth", 0)) + 1
         branch_state.meta["_parent_owned_y_keys"] = frozenset(state.y.keys())
+        s_fx_bef = (
+            dict(branch_state.meta["_effects_forecast_meta_by_key"])
+            if isinstance(branch_state.meta.get("_effects_forecast_meta_by_key"), dict)
+            else {}
+        )
+        s_cal_bef = (
+            dict(branch_state.meta["_calendar_exempt_cov_mask_by_key"])
+            if isinstance(branch_state.meta.get("_calendar_exempt_cov_mask_by_key"), dict)
+            else {}
+        )
+        s_fn_bef = (
+            dict(branch_state.meta["_forecast_noised_mask_by_key"])
+            if isinstance(branch_state.meta.get("_forecast_noised_mask_by_key"), dict)
+            else {}
+        )
         candidate = self.op(branch_state, rng=rng)
         _check_parent_data_preserved(
             state.data, branch_data_before, candidate.data, context=f"Scope '{self.prefix}'"
@@ -2392,10 +2536,13 @@ class Scope(ProcessOp):
         merged_data = dict(state.data)
         merged_y = dict(state.y)
         merged_meta = _clone_meta_value(state.meta)
+        _preserve_parent_fx_map_refs(merged_meta, state.meta)
         merged_meta.setdefault("trace_seeds", []).extend(
             _new_trace_entries(state.meta, candidate.meta)
         )
         for key in set(candidate.data.keys()) - base_keys:
+            if key in _INTERNAL_MASK_DATA_KEYS:
+                continue
             qualified = f"{self.prefix}.{key}"
             if qualified in merged_data:
                 raise ValueError(
@@ -2471,6 +2618,9 @@ class Scope(ProcessOp):
             parent_meta=state.meta,
             key_prefix=self.prefix,
             parent_data_keys=set(state.data.keys()),
+            fx_before=s_fx_bef,
+            cal_before=s_cal_bef,
+            fn_before=s_fn_bef,
         )
         _merge_oracle_and_shard_meta(
             merged_meta=merged_meta,
@@ -2760,6 +2910,15 @@ class PackedMixtureNode(ProcessOp):
         collected_cal: dict[str, list[tuple[torch.Tensor, torch.Tensor | None]]] = {
             key: [] for key in self.output_keys
         }
+        collected_cal_tombstoned: set[str] = set()
+        collected_fn: dict[str, list[tuple[torch.Tensor, torch.Tensor | None]]] = {
+            key: [] for key in self.output_keys
+        }
+        collected_cov_tombstoned: dict[str, set[str]] = {
+            "_covariate_driver_meta_by_key": set(),
+            "_covariate_link_state_by_key": set(),
+            "_covariate_roles_by_key": set(),
+        }
         all_families_ran_effects = True
         collected_y: dict[str, list[tuple[torch.Tensor, Any]]] = {}
         expected_new_y_keys: set[str] | None = None
@@ -2961,9 +3120,21 @@ class PackedMixtureNode(ProcessOp):
                 )
                 cand_cal_map = candidate.meta.get("_calendar_exempt_cov_mask_by_key")
                 cand_cal = cand_cal_map.get(out_key) if isinstance(cand_cal_map, dict) else None
+                if isinstance(cand_cal_map, dict) and out_key in cand_cal_map and cand_cal is None:
+                    collected_cal_tombstoned.add(out_key)
                 collected_cal[out_key].append(
                     (row_indices, cand_cal if isinstance(cand_cal, torch.Tensor) else None)
                 )
+                cand_fn_map = candidate.meta.get("_forecast_noised_mask_by_key")
+                cand_fn = cand_fn_map.get(out_key) if isinstance(cand_fn_map, dict) else None
+                cand_fn_mask = cand_fn.get("mask") if isinstance(cand_fn, dict) else None
+                collected_fn[out_key].append(
+                    (row_indices, cand_fn_mask if isinstance(cand_fn_mask, torch.Tensor) else None)
+                )
+                for cov_mk in ("_covariate_driver_meta_by_key", "_covariate_link_state_by_key", "_covariate_roles_by_key"):
+                    cand_cm = candidate.meta.get(cov_mk)
+                    if isinstance(cand_cm, dict) and out_key in cand_cm and not cand_cm[out_key]:
+                        collected_cov_tombstoned[cov_mk].add(out_key)
             for ex_key in ("_covariate_exempt_always_mask", "_calendar_exempt_cov_mask"):
                 owner_meta_key = _INTERNAL_MASK_OWNER_KEYS[ex_key]
                 cand_owner = candidate.meta.get(owner_meta_key)
@@ -3188,7 +3359,9 @@ class PackedMixtureNode(ProcessOp):
             ref_w = int(ref_sig.shape[1]) if (isinstance(ref_sig, torch.Tensor) and ref_sig.ndim == 3) else None
             ex_list: list[tuple[torch.Tensor, torch.Tensor]] = []
             al_list: list[tuple[torch.Tensor, torch.Tensor]] = []
+            fn_list: list[tuple[torch.Tensor, torch.Tensor]] = []
             any_always = any(isinstance(e.get("always_exempt"), torch.Tensor) for e in present_fx)
+            any_fn_pk = any(isinstance(e.get("forecast_noised_mask"), torch.Tensor) for e in present_fx)
             ok_exact = ref_w is not None
             for r_idx, entry in fx_entries:
                 if entry is not None and isinstance(entry.get("full_exact_mask"), torch.Tensor):
@@ -3212,6 +3385,17 @@ class PackedMixtureNode(ProcessOp):
                         al_list.append(
                             (r_idx, torch.zeros((int(r_idx.shape[0]), ref_w), dtype=torch.bool, device=device))
                         )
+                if any_fn_pk and ref_w is not None:
+                    if entry is not None and isinstance(entry.get("forecast_noised_mask"), torch.Tensor):
+                        fnt = entry["forecast_noised_mask"]
+                        if fnt.ndim == 2 and int(fnt.shape[1]) == ref_w:
+                            fn_list.append((r_idx, fnt))
+                        else:
+                            any_fn_pk = False
+                    else:
+                        fn_list.append(
+                            (r_idx, torch.zeros((int(r_idx.shape[0]), ref_w), dtype=torch.bool, device=device))
+                        )
             if ok_exact and ex_list:
                 asm_exact = _assemble_packed_values(
                     f"_fx_exact:{out_key}",
@@ -3233,10 +3417,23 @@ class PackedMixtureNode(ProcessOp):
                     if (any_always and al_list)
                     else None
                 )
+                asm_fn_pk = (
+                    _assemble_packed_values(
+                        f"_fx_noised:{out_key}",
+                        fn_list,
+                        batch_size=batch_size,
+                        device=device,
+                        tensor_only=True,
+                        inv_perm=active_inv_perm,
+                    )
+                    if (any_fn_pk and fn_list)
+                    else None
+                )
                 fx_merged: dict[str, Any] = {
                     "out_key": out_key,
                     "full_exact_mask": asm_exact,
                     "always_exempt": asm_always,
+                    "forecast_noised_mask": asm_fn_pk,
                     "num_targets": present_fx[0].get("num_targets")
                     if len({e.get("num_targets") for e in present_fx}) == 1
                     else None,
@@ -3316,10 +3513,20 @@ class PackedMixtureNode(ProcessOp):
                         merged_data["_covariate_exempt_always_mask"] = asm_always
                         merged_meta["_covariate_exempt_always_mask_out_key"] = out_key
 
-        # Assemble per-output calendar exemption masks across packed families (Claude M2).
+        # Assemble per-output calendar exemption masks and propagate overwrite tombstones (Claude M2, Codex M1).
         for out_key, cal_entries in collected_cal.items():
             present_cal = [t for _, t in cal_entries if t is not None]
             if not present_cal:
+                if out_key in collected_cal_tombstoned or any(e is not None for _, e in collected_fx[out_key]):
+                    dst_cal_t = (
+                        dict(merged_meta["_calendar_exempt_cov_mask_by_key"])
+                        if isinstance(merged_meta.get("_calendar_exempt_cov_mask_by_key"), dict)
+                        else {}
+                    )
+                    dst_cal_t[out_key] = None
+                    merged_meta["_calendar_exempt_cov_mask_by_key"] = dst_cal_t
+                    if merged_meta.get("_calendar_exempt_cov_mask_out_key") == out_key:
+                        merged_meta["_calendar_exempt_cov_mask_out_key"] = "__stale__"
                 continue
             cal_ws = {int(t.shape[1]) for t in present_cal if t.ndim == 2}
             if len(cal_ws) != 1 or any(t.ndim != 2 for t in present_cal):
@@ -3351,6 +3558,49 @@ class PackedMixtureNode(ProcessOp):
                 inv_perm=active_inv_perm,
             )
             merged_meta["_calendar_exempt_cov_mask_by_key"] = dst_cal_pk
+        for cov_mk, tombstone in (
+            ("_covariate_driver_meta_by_key", {}),
+            ("_covariate_link_state_by_key", None),
+            ("_covariate_roles_by_key", {}),
+        ):
+            t_keys = collected_cov_tombstoned[cov_mk]
+            if t_keys:
+                dst_cm_pk = dict(merged_meta[cov_mk]) if isinstance(merged_meta.get(cov_mk), dict) else {}
+                for tk in t_keys:
+                    dst_cm_pk[tk] = tombstone
+                merged_meta[cov_mk] = dst_cm_pk
+        for out_key, fn_entries in collected_fn.items():
+            present_fn = [t for _, t in fn_entries if t is not None]
+            if not present_fn:
+                continue
+            fn_ws = {int(t.shape[1]) for t in present_fn if t.ndim == 2}
+            if len(fn_ws) == 1 and all(t.ndim == 2 for t in present_fn):
+                fw_pk = next(iter(fn_ws))
+                filled_fn = [
+                    (
+                        r_idx,
+                        t
+                        if t is not None
+                        else torch.zeros((int(r_idx.shape[0]), fw_pk), dtype=torch.bool, device=device),
+                    )
+                    for r_idx, t in fn_entries
+                ]
+                dst_fn_pk = (
+                    dict(merged_meta["_forecast_noised_mask_by_key"])
+                    if isinstance(merged_meta.get("_forecast_noised_mask_by_key"), dict)
+                    else {}
+                )
+                dst_fn_pk[out_key] = {
+                    "mask": _assemble_packed_values(
+                        f"_fn_mask:{out_key}",
+                        filled_fn,
+                        batch_size=batch_size,
+                        device=device,
+                        tensor_only=True,
+                        inv_perm=active_inv_perm,
+                    )
+                }
+                merged_meta["_forecast_noised_mask_by_key"] = dst_fn_pk
 
         merged_y = dict(state.y)
         for key, entries in collected_y.items():

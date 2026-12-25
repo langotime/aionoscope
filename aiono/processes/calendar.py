@@ -971,12 +971,22 @@ class CalendarCovariateMergeNode(ProcessNode):
         state.meta["_calendar_exempt_cov_mask_by_key"] = cal_ex_map
         state.meta["_calendar_exempt_cov_mask_out_key"] = self.covariate_key
 
-        src_map_cal = state.meta.get("_signal_source_id", {})
-        cur_cal_src = src_map_cal.get(self.covariate_key) if isinstance(src_map_cal, dict) else None
-        tok_map_cal = state.meta.get("_signal_source_tokens", {})
+        src_map_cal = dict(state.meta.get("_signal_source_id", {})) if isinstance(state.meta.get("_signal_source_id"), dict) else {}
+        cur_cal_src = src_map_cal.get(self.covariate_key)
+        tok_map_cal = dict(state.meta.get("_signal_source_tokens", {})) if isinstance(state.meta.get("_signal_source_tokens"), dict) else {}
+        if cur_cal_src is None:
+            raw_next_c = state.meta.get("_next_signal_source_id")
+            cur_cal_src = (
+                int(raw_next_c) if isinstance(raw_next_c, int) and not isinstance(raw_next_c, bool) else 0
+            ) + 1
+            state.meta["_next_signal_source_id"] = cur_cal_src
+            src_map_cal[self.covariate_key] = cur_cal_src
+            state.meta["_signal_source_id"] = src_map_cal
+            tok_map_cal[self.covariate_key] = [("id", cur_cal_src)]
+            state.meta["_signal_source_tokens"] = tok_map_cal
         cur_cal_toks = (
             sorted(set(tok_map_cal[self.covariate_key]))
-            if (isinstance(tok_map_cal, dict) and self.covariate_key in tok_map_cal)
+            if self.covariate_key in tok_map_cal
             else None
         )
 
@@ -1065,6 +1075,7 @@ class CalendarCovariateMergeNode(ProcessNode):
                 *cal_indices,
             ]
             link_copy["_calendar_covariate_key"] = self.covariate_key
+            link_copy["source_id"] = int(cur_cal_src)
             state.data[self.link_state_key] = link_copy
         else:
             dm_by_key = state.meta.get("_covariate_driver_meta_by_key")
@@ -1074,7 +1085,11 @@ class CalendarCovariateMergeNode(ProcessNode):
             else:
                 cand_dm = state.data.get("_covariate_driver_meta")
                 drv_meta = cand_dm if _cal_meta_valid(cand_dm) else {}
-            prev_fam_names = list(drv_meta.get("driver_family_names", []))
+            raw_prev_names = list(drv_meta.get("driver_family_names", []))
+            if not raw_prev_names and "driver_family_ids" not in drv_meta:
+                prev_fam_names = ["unknown"]
+            else:
+                prev_fam_names = raw_prev_names
             prev_fam_ids = drv_meta.get(
                 "driver_family_ids",
                 torch.zeros((batch_size, num_cov), dtype=torch.int64, device=device),
@@ -1141,8 +1156,7 @@ class CalendarCovariateMergeNode(ProcessNode):
             }
             if "cat_max_classes" in drv_meta:
                 synth_link["cat_max_classes"] = int(drv_meta["cat_max_classes"])
-            if "source_id" in drv_meta:
-                synth_link["source_id"] = drv_meta["source_id"]
+            synth_link["source_id"] = int(cur_cal_src)
             synth_link["out_key"] = self.covariate_key
             state.data[self.link_state_key] = synth_link
 
@@ -1163,8 +1177,7 @@ class CalendarCovariateMergeNode(ProcessNode):
             }
             if "cat_max_classes" in resolved_link:
                 dm_merged["cat_max_classes"] = int(resolved_link["cat_max_classes"])
-            if "source_id" in resolved_link:
-                dm_merged["source_id"] = resolved_link["source_id"]
+            dm_merged["source_id"] = int(resolved_link.get("source_id", cur_cal_src))
             dm_by_key_out[self.covariate_key] = dm_merged
             state.meta["_covariate_driver_meta_by_key"] = dm_by_key_out
         rm_by_key = state.meta.get("_covariate_roles_by_key")

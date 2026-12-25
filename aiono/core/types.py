@@ -1099,6 +1099,7 @@ _BATCH_LEADING_PROCESS_DICT_KEYS: frozenset[str] = frozenset(
         "_covariate_roles_by_key",
         "_calendar_exempt_cov_mask_by_key",
         "_effects_forecast_meta_by_key",
+        "_forecast_noised_mask_by_key",
         "enabled",
         "tier1_params",
         "variable_channel_count",
@@ -1423,9 +1424,14 @@ def _rebase_packed_mixtures(
                     "shard_provenance",
                 ):
                     continue
-                rebased_payload[p_key] = _slice_nested_batch_tensors(
+                sliced_p = _slice_nested_batch_tensors(
                     p_val, _fam_idx, orig_b_k, clone_tensors=clone_tensors
                 )
+                if p_key == "covariate_roles" and isinstance(sliced_p, dict) and "uncoupled_calendar_channels" in sliced_p:
+                    nested_pool.setdefault("covariate_roles", {})["uncoupled_calendar_channels"] = sliced_p.pop(
+                        "uncoupled_calendar_channels"
+                    )
+                rebased_payload[p_key] = sliced_p
             if nested_pool:
                 rebased_payload["pool"] = nested_pool
             new_fam_meta[fam_name] = rebased_payload
