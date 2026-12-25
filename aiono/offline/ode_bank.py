@@ -1145,7 +1145,6 @@ def _simulate_nonpoly_extended_batch(
     keyed by ``slot_seeds[i]`` so retries never perturb unrelated rows, while
     integrating the entire batch together on ``device`` in ``float64``.
     """
-    batch_size = len(slot_seeds)
     steps = burn_in + total_len
 
     def _draw_row(fn: Callable[[torch.Generator], tuple[list[float], torch.Tensor]]) -> tuple[torch.Tensor, torch.Tensor]:

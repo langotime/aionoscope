@@ -1506,6 +1506,29 @@ def test_review_round2_regressions(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="first dimension 4 must equal num_trajectories=6"):
         ShardManifest.from_payload(payload)
 
+    # 8. R2 Codex polish: staging recovers from stale destination with float companion_shapes (TypeError),
+    #    and sub-1e-15 frequency differences never collapse into DC.
+    stale_dst = tmp_path / "stale_typeerr_dst"
+    stage_shard_bank_to_local(bank_2d, stale_dst, verify_sha256=True)
+    stale_manifest = json.loads((stale_dst / MANIFEST_FILENAME).read_text(encoding="utf-8"))
+    stale_manifest["companion_shapes"] = {"ids": [6, 4.0]}
+    stale_manifest["manifest_sha256"] = compute_manifest_sha256(stale_manifest)
+    (stale_dst / MANIFEST_FILENAME).write_text(json.dumps(stale_manifest), encoding="utf-8")
+    stage_shard_bank_to_local(bank_2d, stale_dst, verify_sha256=True)
+    load_and_verify_manifest(stale_dst, verify_files=True)
+
+    tiny_cos = _periodic_product_cosine_terms(
+        [("periodic", 0.5, 16.0, 1.0, 1.0), ("periodic", 1.5, 16.00000000000002, 1.0, 1.0)],
+        max_modes=1024,
+    )
+    assert tiny_cos is not None
+    p_tiny = _build_cosine_basis(tiny_cos, t_idx)
+    r0_tiny = p_tiny[:, 0] @ p_tiny
+    r0_ref = torch.exp(-2.0 * (torch.sin(math.pi * t_idx / 16.0) / 0.5).square()) * torch.exp(
+        -2.0 * (torch.sin(math.pi * t_idx / 16.00000000000002) / 1.5).square()
+    )
+    assert float((r0_tiny - r0_ref).abs().max().item()) < 1e-12
+
 
 def test_real_synforecast_optional_integration(tmp_path: Path) -> None:
     """Opt-in integration test exercising the real pinned Nixtla/synforecast package."""

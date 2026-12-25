@@ -214,10 +214,8 @@ def _periodic_product_cosine_terms(
         if alpha < 1e-16:
             dropped_mass += alpha
             return
-        # Fold only exact zero (or sub-1e-15 DC cancellation) to 0.0; never round or
-        # bucket distinct positive angular frequencies so long-L phase stays exact.
-        freq = 0.0 if omega == 0.0 or abs(omega) < 1e-15 else omega
-        target[freq] = target.get(freq, 0.0) + alpha
+        # Preserve exact float64 angular frequency keys (zero DC/phase folding).
+        target[omega] = target.get(omega, 0.0) + alpha
 
     for _, ls, period, _, _ in periodic_terms:
         if period <= 0.0:

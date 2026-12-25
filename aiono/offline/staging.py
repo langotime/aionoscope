@@ -128,7 +128,7 @@ def stage_shard_bank_to_local(
                         )
                         if dst_manifest.manifest_sha256 == src_manifest.manifest_sha256:
                             return dst_root
-                    except (ValueError, FileNotFoundError, OSError):
+                    except (ValueError, TypeError, FileNotFoundError, OSError):
                         # Corrupted or stale managed bank; re-stage cleanly under lock.
                         pass
                 elif any(dst_root.iterdir()):
