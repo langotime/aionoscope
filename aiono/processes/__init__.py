@@ -52,6 +52,7 @@ from .covariates import (
     LinkedDriversNode,
     SUPPORTED_EFFECT_MODES,
     build_tier1_covariate_pipeline,
+    build_v21_covariate_pipeline,
 )
 from .ecg import ECGProcess, ECGRhythmParams, ECGMorphologyParams
 from .gp import SpectralGPNode
@@ -153,4 +154,5 @@ __all__ = [
     "build_hybrid_multivariate_pipeline",
     "build_tier1_covariate_pipeline",
     "build_tier1_root_mixture",
+    "build_v21_covariate_pipeline",
 ]

@@ -147,9 +147,9 @@ class SpectralGPNode(ProcessNode):
         self.register_buffer("kernel_probs", probs)
         omega = 2.0 * math.pi * torch.fft.rfftfreq(self.fft_len, d=1.0)  # [fft_len // 2 + 1]
         self.register_buffer("omega", omega.to(dtype=torch.float32))
-        t_idx = torch.arange(total_len, dtype=torch.float32)  # [H + L]
+        t_idx = torch.arange(total_len, dtype=torch.int64)  # [H + L]
         self.register_buffer("time_idx", t_idx)
-        t_rel = (t_idx - float(history_len)) / float(max(seq_len, 1))  # [H + L]
+        t_rel = (t_idx.to(dtype=torch.float32) - float(history_len)) / float(max(seq_len, 1))  # [H + L]
         self.register_buffer("time_rel", t_rel)
         dh_lags = torch.arange(self.dh_pad_len + 1, dtype=torch.int64)  # [pad + 1]
         self.register_buffer("dh_lags", dh_lags)
@@ -230,12 +230,13 @@ class SpectralGPNode(ProcessNode):
             dtype=torch.float32,
         ) * stds  # [B, C, Nh]
 
-        base_phase = (
-            (2.0 * math.pi)
-            * self.time_idx.to(device=device, dtype=torch.float32)[None, None, :]
-            / periods[:, :, None]
-        )  # [B, C, H + L]
-        angles = base_phase[:, :, None, :] * harmonics[None, None, :, None]  # [B, C, Nh, H + L]
+        t_f64 = self.time_idx.to(device=device, dtype=torch.float64)[None, None, None, :]  # [1, 1, 1, H + L]
+        p_f64 = periods.to(dtype=torch.float64)[:, :, None, None]  # [B, C, 1, 1]
+        h_f64 = torch.arange(
+            1, self.num_harmonics + 1, device=device, dtype=torch.float64
+        )[None, None, :, None]  # [1, 1, Nh, 1]
+        frac = torch.remainder((t_f64 * h_f64) / p_f64, 1.0)  # [B, C, Nh, H + L]
+        angles = (2.0 * math.pi * frac).to(dtype=torch.float32)  # [B, C, Nh, H + L]
         signal = (
             cos_coeffs[:, :, :, None] * torch.cos(angles)
             + sin_coeffs[:, :, :, None] * torch.sin(angles)

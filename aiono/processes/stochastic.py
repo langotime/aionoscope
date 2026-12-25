@@ -311,8 +311,8 @@ class TSINode(ProcessNode):
         self.contract_out_key = contract_out_key
         self.node_name = node_name
 
-        t_idx = torch.arange(total_len, dtype=torch.float32)  # [H + L]
-        t_rel = (t_idx - float(history_len)) / float(max(seq_len, 1))  # [H + L]
+        t_idx = torch.arange(total_len, dtype=torch.int64)  # [H + L]
+        t_rel = (t_idx.to(dtype=torch.float32) - float(history_len)) / float(max(seq_len, 1))  # [H + L]
         self.register_buffer("time_idx", t_idx)
         self.register_buffer("time_rel", t_rel)
 
@@ -324,7 +324,7 @@ class TSINode(ProcessNode):
         device = state.device
         shape_bc = (batch_size, self.channels)
         t_rel = self.time_rel.to(device=device, dtype=torch.float32)[None, None, :]  # [1, 1, H + L]
-        t_idx = self.time_idx.to(device=device, dtype=torch.float32)[None, None, :]  # [1, 1, H + L]
+        t_f64 = self.time_idx.to(device=device, dtype=torch.float64)[None, None, :]  # [1, 1, H + L]
 
         slope = torch.randn(shape_bc, generator=rng, device=device) * 0.8  # [B, C]
         quad = torch.randn(shape_bc, generator=rng, device=device) * 0.3  # [B, C]
@@ -346,9 +346,9 @@ class TSINode(ProcessNode):
                 (0.0, 2.0 * math.pi), shape_bc, rng=rng, device=device
             )[:, :, None]  # [B, C, 1]
             amp = sample_uniform_range((0.2, 0.9), shape_bc, rng=rng, device=device)[:, :, None]  # [B, C, 1]
-            seasonal = seasonal + (amp * amp_scale) * torch.sin(
-                (2.0 * math.pi) * t_idx / period + phase
-            )
+            frac = torch.remainder(t_f64 / period.to(dtype=torch.float64), 1.0)  # [B, C, H + L]
+            angle = (2.0 * math.pi * frac).to(dtype=torch.float32) + phase  # [B, C, H + L]
+            seasonal = seasonal + (amp * amp_scale) * torch.sin(angle)
 
         phi = sample_uniform_range(self.ar_phi_range, shape_bc, rng=rng, device=device)  # [B, C]
         innov_std = torch.sqrt((1.0 - phi * phi).clamp(min=1e-4)) * 0.35  # [B, C]
@@ -1391,7 +1391,7 @@ class NonSinusoidalWaveNode(ProcessNode):
         self.out_key = out_key
         self.contract_out_key = contract_out_key
         self.node_name = node_name
-        self.register_buffer("time_idx", torch.arange(total_len, dtype=torch.float32))
+        self.register_buffer("time_idx", torch.arange(total_len, dtype=torch.int64))
 
     @_fp32_no_autocast
     def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
@@ -1400,7 +1400,7 @@ class NonSinusoidalWaveNode(ProcessNode):
         batch_size = state.batch_size
         device = state.device
         shape_bc = (batch_size, self.channels)
-        t_idx = self.time_idx.to(device=device, dtype=torch.float32)[None, None, :]  # [1, 1, H + L]
+        t_f64 = self.time_idx.to(device=device, dtype=torch.float64)[None, None, :]  # [1, 1, H + L]
 
         mode_ids = torch.randint(
             0, len(self.modes), shape_bc, generator=rng, device=device, dtype=torch.int64
@@ -1410,7 +1410,12 @@ class NonSinusoidalWaveNode(ProcessNode):
         duty = sample_uniform_range(self.duty_range, shape_bc, rng=rng, device=device)[:, :, None]  # [B, C, 1]
         amp = sample_uniform_range(self.amplitude_range, shape_bc, rng=rng, device=device)[:, :, None]  # [B, C, 1]
 
-        frac = torch.remainder(t_idx / period + phase0, 1.0)  # [B, C, H + L]
+        p_f64 = period.to(dtype=torch.float64)  # [B, C, 1]
+        ph0_f64 = phase0.to(dtype=torch.float64)  # [B, C, 1]
+        frac_f64 = torch.remainder(t_f64 / p_f64 + ph0_f64, 1.0)  # [B, C, H + L]
+        frac = frac_f64.to(dtype=torch.float32).clamp(
+            min=0.0, max=math.nextafter(1.0, 0.0)
+        )  # [B, C, H + L]
         signal = torch.zeros_like(frac)
 
         if "sawtooth" in self.modes:
@@ -1437,11 +1442,21 @@ class NonSinusoidalWaveNode(ProcessNode):
                 (0.0, 2.0 * math.pi), shape_bc, rng=rng, device=device
             )[:, :, None]  # [B, C, 1]
             fm_index = sample_uniform_range((0.4, 2.0), shape_bc, rng=rng, device=device)[:, :, None]  # [B, C, 1]
-            carrier_phase = 2.0 * math.pi * (t_idx / period + phase0) + fm_index * torch.sin(
-                2.0 * math.pi * t_idx / mod_period + mod_phase
+            mod_frac = torch.remainder(
+                t_f64 / mod_period.to(dtype=torch.float64)
+                + mod_phase.to(dtype=torch.float64) / (2.0 * math.pi),
+                1.0,
+            )  # [B, C, H + L]
+            mod_angle = (2.0 * math.pi * mod_frac).to(dtype=torch.float32)  # [B, C, H + L]
+            mod_sin = torch.sin(mod_angle)
+            carrier_phase = (2.0 * math.pi * frac_f64).to(dtype=torch.float32) + fm_index * mod_sin
+            carrier2_frac = torch.remainder((2.0 * t_f64) / p_f64 + 2.0 * ph0_f64, 1.0)
+            carrier2_phase = (
+                (2.0 * math.pi * carrier2_frac).to(dtype=torch.float32)
+                + 2.0 * fm_index * mod_sin
             )
-            env = 0.55 + 0.45 * torch.sin(2.0 * math.pi * t_idx / mod_period + mod_phase)
-            draw = env * (0.7 * torch.sin(carrier_phase) + 0.3 * torch.sin(2.0 * carrier_phase))
+            env = 0.55 + 0.45 * mod_sin
+            draw = env * (0.7 * torch.sin(carrier_phase) + 0.3 * torch.sin(carrier2_phase))
             signal = torch.where((mode_ids == idx)[:, :, None], draw, signal)
 
         signal = signal * amp  # [B, C, H + L]

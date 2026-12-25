@@ -14,7 +14,7 @@ from typing import Any
 
 import torch
 
-from ..core.rng import rng_make_generator
+from ..core.rng import rng_derive_seed, rng_make_generator
 from ..core.samplers import (
     ConstantSampler,
     SamplerLike,
@@ -805,3 +805,187 @@ class FutureCutoffView(View):
         if invalidated:
             meta["oracle_valid"] = False
         return input_state.with_updates(meta=meta, contract=out_contract)
+
+
+def _validate_perm_tensor(perm: torch.Tensor, *, name: str) -> None:
+    if not isinstance(perm, torch.Tensor):
+        raise TypeError(f"{name} must be a torch.Tensor, got {type(perm).__name__}.")
+    if perm.dtype != torch.int64:
+        raise ValueError(f"{name} must have dtype torch.int64, got {perm.dtype}.")
+    if perm.ndim not in (1, 2):
+        raise ValueError(f"{name} must have shape [C] or [B, C], got {tuple(perm.shape)}.")
+    if perm.shape[-1] > 0:
+        check = perm[None, :] if perm.ndim == 1 else perm
+        sorted_p, _ = torch.sort(check, dim=1)
+        expected = torch.arange(check.shape[1], device=check.device, dtype=torch.int64)[None, :].expand_as(check)
+        if bool(torch.any(sorted_p != expected).item()):
+            raise ValueError(
+                f"{name} rows must each be a permutation of 0..{check.shape[1] - 1}."
+            )
+
+
+class VariatePermutationView(View):
+    """Permute variate channels per row via ``x_out[b, i] = x[b, perm[b, i]]``.
+
+    Preserves canonical process metadata untouched (tagged with
+    ``"channel_coordinates": "canonical"`` on the shallow copy), stores ``perm``
+    and ``inv_perm`` in its own view metadata, permutes ``ChannelContract`` via
+    ``contract.permute_channels(perm)``, and replaces ``y["covariate_roles"]``
+    with a full-width permuted ``y["channel_roles"]: int64[B, C]`` (using
+    sentinel ``-1`` for target and inactive slots).
+    """
+
+    def __init__(
+        self,
+        *,
+        fixed_perm: torch.Tensor | None = None,
+        share_across_views: bool = False,
+    ) -> None:
+        super().__init__()
+        if fixed_perm is not None:
+            _validate_perm_tensor(fixed_perm, name="VariatePermutationView.fixed_perm")
+            self.register_buffer("fixed_perm", fixed_perm.detach().clone())
+        else:
+            self.fixed_perm: torch.Tensor | None = None
+        if not isinstance(share_across_views, bool):
+            raise TypeError(
+                f"share_across_views must be a bool, got {type(share_across_views).__name__}."
+            )
+        self.share_across_views = share_across_views
+
+    def forward(
+        self,
+        input_state: LatentState | Observation,
+        *,
+        rng: torch.Generator | None = None,
+    ) -> Observation:
+        """Apply per-row channel permutation to ``x``, ``contract``, and role labels."""
+        if isinstance(input_state, LatentState):
+            raise TypeError("VariatePermutationView expects an Observation, got LatentState.")
+        process_meta = utils_extract_process_meta(input_state.meta)
+        contract_dropped = _check_input_firewall(input_state.meta, name="VariatePermutationView")
+        signal = input_state.x  # [B, C, L]
+        if signal.ndim != 3:
+            raise ValueError(
+                f"VariatePermutationView expects x with shape [B, C, L], got {tuple(signal.shape)}."
+            )
+        contract = input_state.contract
+        if contract is not None:
+            contract.validate_for_signal(signal, name="VariatePermutationView")
+
+        batch_size, channels, seq_len = signal.shape
+        device = signal.device
+
+        if self.fixed_perm is not None:
+            fp = self.fixed_perm.to(device=device, dtype=torch.int64)
+            if fp.ndim == 1:
+                if fp.shape[0] != channels:
+                    raise ValueError(
+                        f"fixed_perm length {fp.shape[0]} does not match C={channels}."
+                    )
+                perm = fp[None, :].expand(batch_size, channels).contiguous()  # [B, C]
+            else:
+                if fp.shape != (batch_size, channels):
+                    raise ValueError(
+                        f"fixed_perm shape {tuple(fp.shape)} does not match {(batch_size, channels)}."
+                    )
+                perm = fp.contiguous()  # [B, C]
+            seed = None
+        else:
+            if self.share_across_views:
+                proc_seed = process_meta.get("seed")
+                if isinstance(proc_seed, bool) or not isinstance(proc_seed, int):
+                    raise ValueError(
+                        "VariatePermutationView(share_across_views=True) requires "
+                        "integer process_meta['seed'] from ProcessGraph."
+                    )
+                seed = rng_derive_seed(proc_seed, 902101)
+                generator = torch.Generator(device=device).manual_seed(seed)
+            else:
+                generator, seed, _ = rng_make_generator(rng=rng, device=device)
+            perm = torch.argsort(
+                torch.rand((batch_size, channels), generator=generator, device=device),
+                dim=1,
+            )  # [B, C]
+
+        ch_arange = torch.arange(channels, device=device, dtype=torch.int64)[None, :].expand(
+            batch_size, channels
+        )  # [B, C]
+        inv_perm = torch.empty_like(perm)  # [B, C]
+        inv_perm.scatter_(dim=1, index=perm, src=ch_arange)
+
+        perm_3d = perm[:, :, None].expand(batch_size, channels, seq_len)  # [B, C, L]
+        out_x = torch.gather(signal, dim=1, index=perm_3d)  # [B, C, L]
+        out_contract = contract.permute_channels(perm) if contract is not None else None
+
+        # Never mutate input_state.y or shared process_meta in place.
+        y_out = dict(input_state.y)
+        if "covariate_roles" in y_out:
+            cov_roles = y_out["covariate_roles"]
+            if not isinstance(cov_roles, torch.Tensor) or cov_roles.ndim != 2:
+                raise ValueError(
+                    "y['covariate_roles'] must be a 2-D Tensor [B, C_cov], "
+                    f"got {type(cov_roles).__name__} with shape {getattr(cov_roles, 'shape', None)}."
+                )
+            num_cov = int(cov_roles.shape[1])
+            roles_meta = process_meta.get("covariate_roles")
+            num_tgt_raw = roles_meta.get("num_targets") if isinstance(roles_meta, dict) else None
+            if isinstance(num_tgt_raw, int) and not isinstance(num_tgt_raw, bool):
+                cov_start = num_tgt_raw
+                if cov_start + num_cov != channels:
+                    raise ValueError(
+                        f"covariate_roles width {num_cov} + num_targets {cov_start} "
+                        f"does not match C={channels}."
+                    )
+            elif num_cov <= channels:
+                cov_start = channels - num_cov
+            else:
+                raise ValueError(
+                    f"covariate_roles width {num_cov} exceeds C={channels}."
+                )
+            full_roles = torch.full(
+                (batch_size, channels), -1, dtype=cov_roles.dtype, device=cov_roles.device
+            )  # [B, C]
+            full_roles[:, cov_start : cov_start + num_cov] = cov_roles
+            if contract is not None:
+                full_roles = torch.where(
+                    contract.channel_mask.to(device=full_roles.device),
+                    full_roles,
+                    torch.full_like(full_roles, -1),
+                )
+            y_out["channel_roles"] = torch.gather(
+                full_roles, dim=1, index=perm.to(device=full_roles.device)
+            )  # [B, C]
+            y_out.pop("covariate_roles", None)
+        elif "channel_roles" in y_out:
+            prev_roles = y_out["channel_roles"]
+            if isinstance(prev_roles, torch.Tensor) and prev_roles.shape == (batch_size, channels):
+                y_out["channel_roles"] = torch.gather(
+                    prev_roles, dim=1, index=perm.to(device=prev_roles.device)
+                )  # [B, C]
+
+        prev_views = input_state.meta.get("views")
+        prior_perm_count = 0
+        if isinstance(prev_views, list):
+            prior_perm_count = sum(
+                1
+                for entry in prev_views
+                if isinstance(entry, dict) and entry.get("view") == "VariatePermutationView"
+            )
+        elif input_state.meta.get("view") == "VariatePermutationView":
+            prior_perm_count = 1
+
+        out_process_meta = {**process_meta, "channel_coordinates": "canonical"}
+        meta: dict[str, Any] = {
+            "view": "VariatePermutationView",
+            "seed": seed,
+            "perm": perm,
+            "inv_perm": inv_perm,
+            "channel_coordinates": "permuted",
+            "process": out_process_meta,
+        }
+        if prior_perm_count > 0:
+            meta["stacked_permutation"] = True
+        if contract_dropped:
+            meta["contract_dropped"] = True
+        return input_state.with_updates(x=out_x, y=y_out, meta=meta, contract=out_contract)

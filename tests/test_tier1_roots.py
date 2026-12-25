@@ -318,3 +318,52 @@ def test_root_validation_rejects_duplicates_and_unstable_ranges() -> None:
         AdditiveETSNode(seq_len=64, damping_range=(0.9, 1.05))
     with pytest.raises(ValueError, match="finite"):
         SpectralGPNode(seq_len=64, lengthscale_range=(1.0, float("inf")))
+
+
+def test_oscillator_int64_time_idx_and_fp64_phase_accuracy_at_large_t() -> None:
+    import math
+    from aiono.processes.covariates import _gen_calendar_driver
+
+    device = torch.device("cpu")
+    # 1. time_idx buffers stay int64 even after .bfloat16().
+    for cls, kwargs in (
+        (SpectralGPNode, {"seq_len": 32, "history_len": 8, "channels": 1}),
+        (TSINode, {"seq_len": 32, "history_len": 8, "channels": 1}),
+        (NonSinusoidalWaveNode, {"seq_len": 32, "history_len": 8, "channels": 1}),
+    ):
+        node = cls(**kwargs).bfloat16()
+        assert node.time_idx.dtype == torch.int64
+
+    # 2. Isolated phase accuracy at t = 1_048_576 against fp64 reference (< 1e-5 rad error).
+    t_big = 1_048_576
+    period_val = 29.371234567
+    wave = NonSinusoidalWaveNode(
+        seq_len=32,
+        channels=1,
+        modes=("sawtooth",),
+        period_range=(period_val, period_val),
+        amplitude_range=(1.0, 1.0),
+    )
+    wave.time_idx = torch.tensor([t_big, t_big + 1, t_big + 2], dtype=torch.int64)
+    st_wave = ProcessState(batch_size=1, device=device, data={}, y={}, meta={})
+    gen = torch.Generator().manual_seed(7)
+    out = wave(st_wave, rng=gen).data["latent"][0, 0]  # [3]
+    # Recompute exact phase0 and sampled fp32 period to compare phase error in radians.
+    gen_ref = torch.Generator().manual_seed(7)
+    _ = torch.randint(0, 1, (1, 1), generator=gen_ref, device=device, dtype=torch.int64)
+    phase0 = float(torch.rand((1, 1), generator=gen_ref, device=device).item())
+    sampled_period = float(
+        st_wave.meta["tier1_params"]["NonSinusoidalWaveNode"]["period"].to(torch.float64).item()
+    )
+    t_ref = torch.tensor([t_big, t_big + 1, t_big + 2], dtype=torch.float64)
+    frac_ref = torch.remainder(t_ref / sampled_period + phase0, 1.0).to(torch.float32)
+    out_ref = 2.0 * frac_ref - 1.0
+    max_phase_err_rad = float((out - out_ref).abs().max().item()) * math.pi
+    assert max_phase_err_rad < 1e-5, f"Phase error {max_phase_err_rad:.2e} rad at t={t_big}"
+
+    # Verify calendar integer modulo produces exact periodic values on a long check index.
+    cal_sig, cal_p = _gen_calendar_driver(
+        1, 1, 200, periods=(7,), rng=torch.Generator().manual_seed(3), device=device
+    )
+    assert int(cal_p.item()) == 7
+    torch.testing.assert_close(cal_sig[:, :, :7], cal_sig[:, :, 140:147], rtol=1e-5, atol=1e-5)

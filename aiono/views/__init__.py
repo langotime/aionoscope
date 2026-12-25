@@ -3,6 +3,7 @@ from .artifacts import (
     DiscretizationView,
     FutureCutoffView,
     PersistentSampleHoldView,
+    VariatePermutationView,
 )
 from .base import View, ViewChain
 from .dense import DenseLatentView
@@ -72,6 +73,7 @@ __all__ = [
     "UniformNoiseView",
     "UnitsAbsoluteView",
     "UnitsPercentOfCapacityView",
+    "VariatePermutationView",
     "View",
     "ViewChain",
 ]

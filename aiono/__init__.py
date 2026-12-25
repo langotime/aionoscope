@@ -75,6 +75,7 @@ from .processes.covariates import (
     LinkedDriversNode,
     SUPPORTED_EFFECT_MODES,
     build_tier1_covariate_pipeline,
+    build_v21_covariate_pipeline,
 )
 from .processes.curriculum import CurriculumProcess
 from .processes.constant import ConstantLatentNode, ConstantProcess
@@ -136,6 +137,7 @@ from .views.artifacts import (
     DiscretizationView,
     FutureCutoffView,
     PersistentSampleHoldView,
+    VariatePermutationView,
 )
 from .views.dense import DenseLatentView
 from .views.ecg_leads import ECGLeadsView
@@ -310,6 +312,7 @@ __all__ = [
     "UnitsPercentOfCapacityView",
     "UniformSampler",
     "VariableChannelCountNode",
+    "VariatePermutationView",
     "WeightedPermutationSampler",
     "View",
     "ViewChain",
@@ -318,6 +321,7 @@ __all__ = [
     "build_hybrid_multivariate_pipeline",
     "build_tier1_covariate_pipeline",
     "build_tier1_root_mixture",
+    "build_v21_covariate_pipeline",
     "compute_plan_digest",
     "make_hybrid_dataloader",
     "make_ptbxl_kernel_bank",
