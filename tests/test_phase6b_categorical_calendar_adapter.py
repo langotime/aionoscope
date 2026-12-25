@@ -922,3 +922,219 @@ def test_calendar_profile_node_coupling_merge_crop_pool_and_guards() -> None:
     unperm_full = torch.gather(obs.x, dim=1, index=inv_full[:, :, None].expand_as(obs.x))
     torch.testing.assert_close(unperm_full[:, 4:8, :], rebuilt_full, rtol=0.0, atol=0.0)
 
+
+def test_grouped_adapter_alignment_masking_inverse_patches_and_streaming() -> None:
+    from aiono import (
+        build_v21_ciproto_compatible_pipeline,
+        extract_grouped_supervision,
+        to_grouped_forecast_batch,
+    )
+
+    # 1. Heterogeneous V_b, 3-way disjoint masks, origins 0, L-1, L, origin+horizon > L, ragged leading NaN.
+    seq_len = 20
+    ch_mask = torch.tensor(
+        [
+            [True, True, True, False],  # V_0 = 3: tgt, kf, past
+            [True, False, True, True],  # V_1 = 3: tgt, past, cat_kf
+            [True, True, False, False],  # V_2 = 2: tgt, kf
+            [True, False, False, False],  # V_3 = 1: tgt only
+        ],
+        dtype=torch.bool,
+    )
+    tgt_mask = torch.zeros_like(ch_mask)
+    tgt_mask[:, 0] = True
+    kf_mask = torch.zeros_like(ch_mask)
+    kf_mask[0, 1] = True
+    kf_mask[1, 3] = True
+    kf_mask[2, 1] = True
+    bin_mask = torch.zeros_like(ch_mask)
+    bin_mask[0, 1] = True
+    cat_mask = torch.zeros_like(ch_mask)
+    cat_mask[1, 3] = True
+    origins = torch.tensor([0, 3, seq_len - 1, seq_len], dtype=torch.int64)
+    fc = torch.where(kf_mask, torch.full_like(ch_mask, seq_len, dtype=torch.int64), origins[:, None].expand(4, 4))
+    obs_mask = torch.ones((4, 4, seq_len), dtype=torch.bool)
+    obs_mask[0, 0, 2] = False  # missing target future step
+    c = ChannelContract(
+        channel_mask=ch_mask,
+        target_mask=tgt_mask,
+        known_future_mask=kf_mask,
+        is_binary=bin_mask,
+        obs_mask=obs_mask,
+        origin=origins,
+        future_cutoff=fc,
+        is_categorical=cat_mask,
+    )
+    x = torch.arange(4 * 4 * seq_len, dtype=torch.float32).reshape(4, 4, seq_len) * 0.1 + 1.0
+    x[0, 1, :] = (torch.arange(seq_len) % 2).float()
+    x[1, 3, :] = (torch.arange(seq_len) % 5).float()
+    obs = Observation(x=x, y={}, meta={"process": {}}, contract=c)
+    mi = ModelInput.from_observation(obs, unavailable_fill="nan")
+
+    batch = to_grouped_forecast_batch(
+        mi,
+        context_len=8,
+        horizon=6,
+        binary_mode="declared",
+        norm_scope="history",
+        use_arcsinh=True,
+        unavailable_fill="nan",
+    )
+    assert batch.x.shape == (9, 14)
+    assert batch.present_mask.shape == (9, 14)
+    # 3-way disjoint covering every active row.
+    assert bool((batch.target_mask | batch.future_covariate_mask | batch.past_covariate_mask).all().item())
+    assert not bool((batch.target_mask & batch.future_covariate_mask).any().item())
+    assert not bool((batch.target_mask & batch.past_covariate_mask).any().item())
+    assert not bool((batch.future_covariate_mask & batch.past_covariate_mask).any().item())
+    # Row 0 (origin=0): empty context -> all context NaN, loc=0, scale=1.
+    assert not bool(batch.present_mask[0, :8].any().item())
+    assert torch.isnan(batch.x[0, :8]).all()
+    assert float(batch.loc[0].item()) == 0.0
+    assert float(batch.scale[0].item()) == 1.0
+    # Group 1 (origin=3 < context_len=8): 5 leading NaN entries.
+    g1_rows = batch.group_vector == 1
+    assert not bool(batch.present_mask[g1_rows, :5].any().item())
+    assert bool(batch.present_mask[g1_rows, 5:8].all().item())
+    # Group 2 (origin=19, horizon=6): only k=0 in bounds; tail [1..5] absent.
+    g2_tgt = (batch.group_vector == 2) & batch.target_mask
+    assert not bool(batch.present_mask[g2_tgt, 8:].any().item())
+
+    # Binary and categorical rows remain untouched by normalization/asinh.
+    assert bool(batch.is_binary[1].item()) and not bool(batch.transformed_mask[1].item())
+    assert bool(batch.is_categorical[5].item()) and not bool(batch.transformed_mask[5].item())
+    assert bool(torch.all((batch.x[5, batch.present_mask[5]] >= 0.0) & (batch.x[5, batch.present_mask[5]] <= 4.0)).item())
+
+    # reject_raw_categorical=True fails fast on unencoded categorical rows.
+    with pytest.raises(ValueError, match="unencoded categorical"):
+        to_grouped_forecast_batch(mi, context_len=8, horizon=6, reject_raw_categorical=True)
+
+    # Security: ModelInput(mask_unavailable=False) MUST still be re-masked by adapter!
+    mi_unmasked = ModelInput.from_observation(obs, mask_unavailable=False)
+    batch_remasked = to_grouped_forecast_batch(mi_unmasked, context_len=8, horizon=6, use_arcsinh=True)
+    torch.testing.assert_close(batch_remasked.x, batch.x, equal_nan=True, rtol=0.0, atol=0.0)
+
+    # Future target value AND missingness perturbation leaves ModelInput + GroupedForecastBatch bit-exact.
+    x_pert = x.clone()
+    x_pert[0, 0, 0:] = -9999.0  # origin=0 -> all future
+    x_pert[1, 0, 3:] = 8888.0  # origin=3
+    om_pert = obs_mask.clone()
+    om_pert[1, 0, 5] = False
+    mi_pert = ModelInput.from_observation(
+        Observation(x=x_pert, y={}, meta={"process": {}}, contract=c.replace(obs_mask=om_pert)),
+        unavailable_fill="nan",
+    )
+    batch_pert = to_grouped_forecast_batch(mi_pert, context_len=8, horizon=6, use_arcsinh=True)
+    torch.testing.assert_close(batch_pert.x, batch.x, equal_nan=True, rtol=0.0, atol=0.0)
+    assert torch.equal(batch_pert.present_mask, batch.present_mask)
+
+    # binary_mode="value_based" excludes all-missing rows and declared categoricals (even with {0,1} codes).
+    x_01_cat = x.clone()
+    x_01_cat[1, 3, :] = (torch.arange(seq_len) % 2).float()
+    c_vb = c.replace(is_binary=torch.zeros_like(bin_mask))
+    mi_vb = ModelInput.from_observation(Observation(x=x_01_cat, y={}, meta={"process": {}}, contract=c_vb), unavailable_fill="nan")
+    batch_vb = to_grouped_forecast_batch(mi_vb, context_len=8, horizon=6, binary_mode="value_based")
+    assert not bool(batch_vb.is_binary[0].item())  # origin=0 all-missing row NOT binary!
+    assert bool(batch_vb.is_binary[1].item())  # {0, 1} non-categorical detected binary!
+    assert not bool(batch_vb.is_binary[5].item())  # declared categorical NOT binary!
+
+    # inverse_transform round-trip ([N_tgt, H] and [N_tgt, Q, H]) + extreme-value finiteness.
+    raw_targets = torch.randn((4, 6), dtype=torch.float32) * 5.0
+    norm_targets = torch.asinh(
+        (raw_targets.double() - batch.loc[batch.target_mask, None])
+        / batch.scale[batch.target_mask, None]
+    ).float()
+    restored = batch.inverse_transform(norm_targets, targets_only=True)
+    torch.testing.assert_close(restored, raw_targets, rtol=1e-4, atol=1e-4)
+    restored_q = batch.inverse_transform(norm_targets[:, None, :].expand(4, 3, 6), targets_only=True)
+    assert restored_q.shape == (4, 3, 6)
+    torch.testing.assert_close(restored_q[:, 1, :], raw_targets, rtol=1e-4, atol=1e-4)
+    # Binary/categorical rows untouched when targets_only=False.
+    pred_all = torch.full((9, 6), 1.0, dtype=torch.float32)
+    inv_all = batch.inverse_transform(pred_all, targets_only=False)
+    assert torch.all(inv_all[1] == 1.0)
+    assert torch.all(inv_all[5] == 1.0)
+    # Extreme values clamp cleanly to finite outputs (including fp16!).
+    extreme = torch.full((4, 6), 1000.0, dtype=torch.float32)
+    assert torch.isfinite(batch.inverse_transform(extreme, targets_only=True)).all()
+    assert torch.isfinite(batch.inverse_transform(extreme.half(), targets_only=True)).all()
+
+    # to_patches produces 100% finite [N_rows, N_patches, 2 * patch_size].
+    patches = batch.to_patches(patch_size=8)
+    assert patches.shape == (9, 2, 16)
+    assert torch.isfinite(patches).all()
+
+    # Supervision extraction: exact coordinates, raw obs_mask, num_valid_targets, mismatch rejection.
+    sup = extract_grouped_supervision(obs, batch)
+    assert sup.target_future.shape == (4, 6)
+    assert sup.loss_mask.shape == (4, 6)
+    assert bool(sup.loss_mask[0, 2].item()) is False  # masked missing target in group 0
+    assert float(sup.target_future[0, 2].item()) == 0.0
+    assert bool(sup.loss_mask[2, 0].item()) is True and not bool(sup.loss_mask[2, 1:].any().item())
+    assert not bool(sup.loss_mask[3].any().item())  # origin == L -> zero valid supervision
+    assert int(sup.num_valid_targets.item()) == 5 + 6 + 1 + 0
+    torch.testing.assert_close(sup.target_future[1, :], x[1, 0, 3:9], rtol=0.0, atol=0.0)
+    # Reject mismatched/permuted observation.
+    perm_obs = VariatePermutationView(fixed_perm=torch.tensor([1, 2, 3, 0], dtype=torch.int64))(obs)
+    with pytest.raises(ValueError, match="does not match"):
+        extract_grouped_supervision(perm_obs, batch)
+
+    # streaming=True fails fast on every disallowed condition and passes on strict causal chain.
+    with pytest.raises(ValueError, match="norm_scope='none'"):
+        to_grouped_forecast_batch(mi, context_len=8, horizon=6, streaming=True, norm_scope="history")
+    with pytest.raises(ValueError, match="binary_mode='declared'"):
+        to_grouped_forecast_batch(mi, context_len=8, horizon=6, streaming=True, norm_scope="none", binary_mode="value_based")
+    with pytest.raises(ValueError, match="known_future_mask"):
+        to_grouped_forecast_batch(mi, context_len=8, horizon=6, streaming=True, norm_scope="none")
+    c_stream = c.replace(known_future_mask=torch.zeros_like(kf_mask), future_cutoff=origins[:, None].expand(4, 4))
+    obs_stream = Observation(x=x, y={}, meta={"process": {}}, contract=c_stream)
+    mi_hist_enc = ModelInput.from_observation(TargetEncodeCategoricalView(mode="history_only")(obs_stream))
+    with pytest.raises(ValueError, match="origin-fitted"):
+        to_grouped_forecast_batch(mi_hist_enc, context_len=8, horizon=6, streaming=True, norm_scope="none")
+    mi_norm = ModelInput.from_observation(NormalizeView()(obs_stream))
+    with pytest.raises(ValueError, match="origin-fitted"):
+        to_grouped_forecast_batch(mi_norm, context_len=8, horizon=6, streaming=True, norm_scope="none")
+    mi_causal_enc = ModelInput.from_observation(
+        TargetEncodeCategoricalView(mode="causal_expanding")(obs_stream),
+        require_streaming=True,
+    )
+    b_stream = to_grouped_forecast_batch(mi_causal_enc, context_len=8, horizon=6, streaming=True, norm_scope="none")
+    assert b_stream.streaming is True
+    assert torch.isfinite(b_stream.to_patches(patch_size=8)).all()
+
+    # Empty active rows edge case (no crash).
+    empty_c = ChannelContract(
+        channel_mask=torch.zeros((2, 3), dtype=torch.bool),
+        target_mask=torch.zeros((2, 3), dtype=torch.bool),
+        known_future_mask=torch.zeros((2, 3), dtype=torch.bool),
+        is_binary=torch.zeros((2, 3), dtype=torch.bool),
+        obs_mask=torch.zeros((2, 3, 10), dtype=torch.bool),
+        origin=torch.tensor([5, 5], dtype=torch.int64),
+        future_cutoff=torch.zeros((2, 3), dtype=torch.int64),
+    )
+    empty_obs = Observation(x=torch.zeros((2, 3, 10)), y={}, meta={"process": {}}, contract=empty_c)
+    empty_batch = to_grouped_forecast_batch(ModelInput.from_observation(empty_obs), context_len=4, horizon=3)
+    assert empty_batch.x.shape == (0, 7)
+    assert empty_batch.to_patches(4).shape == (0, 2, 8)
+    empty_sup = extract_grouped_supervision(empty_obs, empty_batch)
+    assert empty_sup.target_future.shape == (0, 3)
+    assert int(empty_sup.num_valid_targets.item()) == 0
+
+    # End-to-end build_v21_ciproto_compatible_pipeline (omits NormalizeView) + adapter + supervision.
+    pipe = build_v21_ciproto_compatible_pipeline(
+        seq_len=64,
+        history_len=32,
+        num_targets=3,
+        freq="h",
+        p_future_cut=0.5,
+        target_encode_mode="causal_expanding",
+    )
+    out = pipe(batch_size=8, device=torch.device("cpu"), batch_seed=123)["cutoff"]
+    assert not any(v.get("view") == "NormalizeView" for v in out.meta.get("views", []))
+    mi_p = ModelInput.from_observation(out, unavailable_fill="nan")
+    gb_p = to_grouped_forecast_batch(mi_p, context_len=32, horizon=16, use_arcsinh=True)
+    sup_p = extract_grouped_supervision(out, gb_p)
+    assert torch.isfinite(gb_p.to_patches(patch_size=8)).all()
+    assert int(sup_p.num_valid_targets.item()) > 0
+
+

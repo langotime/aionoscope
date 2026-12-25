@@ -4,6 +4,15 @@ from .core.controls import (
     shuffle_covariates_matched,
 )
 from .core.curriculum import CurriculumSchedule, curriculum_sample_stage_id, curriculum_stage_histogram
+from .core.grouped_adapter import (
+    BinaryDetectionMode,
+    GroupedForecastBatch,
+    GroupedForecastSupervision,
+    GroupedNormScope,
+    build_v21_ciproto_compatible_pipeline,
+    extract_grouped_supervision,
+    to_grouped_forecast_batch,
+)
 from .core.events import EventBatch, EventSchema
 from .core.pipeline import SynthPipeline
 from .core.samplers import (
@@ -204,6 +213,7 @@ __all__ = [
     "BalancedHybridRouter",
     "BaselineWanderView",
     "BernoulliSampler",
+    "BinaryDetectionMode",
     "CALENDAR_FREQS",
     "CALENDAR_FREQ_TO_ID",
     "CALENDAR_ID_TO_FREQ",
@@ -258,6 +268,9 @@ __all__ = [
     "GaussianNoiseView",
     "GateEventsByEnabledNode",
     "GateEventsNode",
+    "GroupedForecastBatch",
+    "GroupedForecastSupervision",
+    "GroupedNormScope",
     "HeavyTailNode",
     "HistoryCropNode",
     "HybridBatchPlan",
@@ -358,6 +371,7 @@ __all__ = [
     "build_hybrid_multivariate_pipeline",
     "build_tier1_covariate_pipeline",
     "build_tier1_root_mixture",
+    "build_v21_ciproto_compatible_pipeline",
     "build_v21_covariate_pipeline",
     "build_v21_fast_pipeline",
     "calendar_channel_names",
@@ -365,7 +379,9 @@ __all__ = [
     "days_from_civil",
     "days_seconds_to_timestamps_ns",
     "easter_sunday_days",
+    "extract_grouped_supervision",
     "sample_calendar_timeline",
+    "to_grouped_forecast_batch",
     "us_thanksgiving_days",
     "compute_plan_digest",
     "make_hybrid_dataloader",
