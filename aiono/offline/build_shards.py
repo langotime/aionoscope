@@ -37,6 +37,18 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--shard-size", type=int, default=256)
     parser.add_argument("--device", type=str, default="cpu")
     parser.add_argument(
+        "--catalog",
+        choices=("default", "extended"),
+        default="default",
+        help="ODE family catalog for --builder ode (default: 10 families; extended: 30 families).",
+    )
+    parser.add_argument(
+        "--skew-prob",
+        type=float,
+        default=0.0,
+        help="Probability of same-split autonomous polynomial skew-product coupling for --builder ode.",
+    )
+    parser.add_argument(
         "--max-fft-pad-factor",
         type=int,
         default=16,
@@ -83,6 +95,8 @@ def main() -> None:
             channels=args.channels,
             total_len=args.total_len,
             min_history_len=args.history_len,
+            catalog=args.catalog,
+            skew_prob=args.skew_prob,
             families=args.families,
             forbidden_families=args.forbidden_families,
             master_seed=args.seed,
