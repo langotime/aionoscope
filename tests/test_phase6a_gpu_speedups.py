@@ -416,7 +416,9 @@ def test_observation_slice_batch_v2_events_scalars_and_provenance() -> None:
     ev_sliced = ev_obs.slice_batch(torch.tensor([1, 3], dtype=torch.int64))
     assert ev_sliced.x.shape == (2, 6, 3)
     assert ev_sliced.meta["mask"].sum(dim=1).tolist() == [2, 4]
-    ev_mi = ModelInput.from_observation(ev_sliced)
+    with pytest.raises(ValueError, match="requires an explicit ChannelContract"):
+        ModelInput.from_observation(ev_sliced)
+    ev_mi = ModelInput.from_observation(ev_sliced, mask_unavailable=False)
     assert ev_mi.event_mask is not None and ev_mi.event_mask.sum(dim=1).tolist() == [2, 4]
 
     # 3. Reject non-batch-leading y tensors

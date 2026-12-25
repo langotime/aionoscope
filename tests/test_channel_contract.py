@@ -624,7 +624,8 @@ def test_event_views_invalidate_dense_contract_and_mask_events_in_model_input() 
         schema=schema,
         meta={},
     )
-    # Contract-free EventStreamView: standalone, ViewChain, and chained ClippingView all mask ~event_mask
+    # Contract-free EventStreamView: masked ModelInput unconditionally fails closed without a
+    # ChannelContract; explicit mask_unavailable=False preserves event_mask and raw packed x.
     plain_state = LatentState(
         centers=torch.empty((1, 0), device=device),
         latent=torch.zeros((1, 1, 12), device=device),
@@ -638,11 +639,14 @@ def test_event_views_invalidate_dense_contract_and_mask_events_in_model_input() 
         ViewChain(EventStreamView())(plain_state),
         ViewChain(EventStreamView(), ClippingView(min_value=-10.0, max_value=10.0))(plain_state),
     ):
-        mi = ModelInput.from_observation(obs)
+        with pytest.raises(ValueError, match="requires an explicit ChannelContract"):
+            ModelInput.from_observation(obs)
+        mi = ModelInput.from_observation(obs, mask_unavailable=False)
         assert mi.event_mask is not None
         assert mi.available_mask is None
+        assert mi.contract is None
         assert mi.event_mask.tolist() == [[True, False]]
-        assert torch.all(mi.x[0, 1] == 0.0)
+        assert mi.x[0, 1, 2].item() == 9.5
         assert mi.x[0, 0, 2].item() == 1.0
 
     # Contracted LatentState -> EventStreamView marks contract_dropped=True; masked ModelInput fails fast
@@ -704,3 +708,35 @@ def test_event_views_invalidate_dense_contract_and_mask_events_in_model_input() 
     )
     with pytest.raises(ValueError, match="dropped ChannelContract"):
         ModelInput.from_observation(clipped_dropped)
+
+
+def test_model_input_fail_closed_without_contract_and_no_markers() -> None:
+    dense_x = torch.arange(12, dtype=torch.float32).reshape(1, 2, 6)
+    contractless = Observation(x=dense_x, y={}, meta={}, contract=None)
+    with pytest.raises(ValueError, match="requires an explicit ChannelContract"):
+        ModelInput.from_observation(contractless)
+    with pytest.raises(ValueError, match="mask_unavailable=False"):
+        ModelInput.from_observation(contractless, mask_unavailable=True)
+    with pytest.raises(ValueError, match="require_streaming=True.*ChannelContract"):
+        ModelInput.from_observation(contractless, require_streaming=True)
+    unmasked = ModelInput.from_observation(contractless, mask_unavailable=False)
+    assert unmasked.contract is None
+    assert unmasked.available_mask is None
+    assert unmasked.event_mask is None
+    assert unmasked.x is dense_x
+
+    # Standalone top-level contract_dropped marker and contract_omitted / require_streaming precedence.
+    for dropped_meta in ({"contract_dropped": True}, {"contract_dropped": True, "views": []}):
+        dropped_obs = Observation(x=dense_x, y={}, meta=dropped_meta, contract=None)
+        with pytest.raises(ValueError, match="dropped ChannelContract"):
+            ModelInput.from_observation(dropped_obs)
+        with pytest.raises(ValueError, match="require_streaming=True.*dropped ChannelContract"):
+            ModelInput.from_observation(dropped_obs, require_streaming=True)
+
+    omitted_obs = Observation(
+        x=dense_x, y={}, meta={"process": {"contract_omitted": True}}, contract=None
+    )
+    with pytest.raises(ValueError, match="omitted ChannelContract"):
+        ModelInput.from_observation(omitted_obs)
+    with pytest.raises(ValueError, match="require_streaming=True.*omitted ChannelContract"):
+        ModelInput.from_observation(omitted_obs, require_streaming=True)

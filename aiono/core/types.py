@@ -853,16 +853,20 @@ class ChannelContract:
 class ModelInput:
     """Strict allowlisted model-facing view of an Observation.
 
-    Only ``x``, ``contract``, ``event_mask``, ``available_mask``, and
-    ``has_origin_fitted_transform`` cross this boundary so hidden labels (``y``)
-    and process/causal provenance (``meta``) cannot leak into model inputs.
-    Unavailable positions (padded channels, ``~obs_mask``, non-finite float
-    values, post-``origin`` targets/past-only covariates, post-``future_cutoff``
-    known-future covariates, and masked event rows) are filled with ``0.0`` or
-    ``NaN`` (``unavailable_fill``) in ``x``; when ``mask_unavailable=True``,
-    ``contract.obs_mask`` is sanitized to ``available_mask`` while
-    ``Observation.x`` and ``Observation.contract`` remain untouched for
-    supervision.
+    Only ``x``, ``contract``, ``event_mask``, ``available_mask``,
+    ``has_origin_fitted_transform``, and ``alignment_token`` cross this boundary
+    so hidden labels (``y``) and process/causal provenance (``meta``) cannot
+    leak into model inputs. When ``mask_unavailable=True`` (the default),
+    ``observation.contract`` is unconditionally required — any contractless
+    observation (including empty-metadata v1 tensors or contractless
+    ``EventStreamView`` outputs) raises ``ValueError`` unless the caller opts
+    out explicitly via ``mask_unavailable=False``. Unavailable positions (padded
+    channels, ``~obs_mask``, non-finite float values, post-``origin``
+    targets/past-only covariates, and post-``future_cutoff`` known-future
+    covariates) are filled with ``0.0`` or ``NaN`` (``unavailable_fill``) in
+    ``x``; when ``mask_unavailable=True``, ``contract.obs_mask`` is sanitized to
+    ``available_mask`` while ``Observation.x`` and ``Observation.contract``
+    remain untouched for supervision.
     """
 
     x: torch.Tensor  # [B, C, L] or packed event tensor [B, E, 2+P]
@@ -922,14 +926,15 @@ class ModelInput:
             )
 
         event_mask: torch.Tensor | None = None
-        contract_dropped = False
         meta = observation.meta if isinstance(observation.meta, dict) else {}
+        contract_dropped = meta.get("contract_dropped") is True
+        contract_omitted = False
         proc_meta = meta.get("process")
         if isinstance(proc_meta, dict):
             if proc_meta.get("contract_omitted") is True or "long_range_precedent" in proc_meta:
-                contract_dropped = True
+                contract_omitted = True
             pm_dict = proc_meta.get("packed_mixtures")
-            if not contract_dropped and isinstance(pm_dict, dict):
+            if not contract_omitted and isinstance(pm_dict, dict):
                 for pm_entry in pm_dict.values():
                     fm = pm_entry.get("family_meta") if isinstance(pm_entry, dict) else None
                     if isinstance(fm, dict) and any(
@@ -937,7 +942,7 @@ class ModelInput:
                         and (fp.get("contract_omitted") is True or "long_range_precedent" in fp)
                         for fp in fm.values()
                     ):
-                        contract_dropped = True
+                        contract_omitted = True
                         break
         has_origin_fitted_transform = meta.get("firewall_has_origin_fitted_transform") is True
         views = meta.get("views")
@@ -983,11 +988,56 @@ class ModelInput:
                     )
                 event_mask = candidate_mask
 
-        if mask_unavailable and raw_contract is None and contract_dropped:
+        if require_streaming:
+            if not mask_unavailable:
+                raise ValueError(
+                    "ModelInput.from_observation(require_streaming=True) requires "
+                    "mask_unavailable=True so future targets cannot remain exposed in x."
+                )
+            if has_origin_fitted_transform:
+                raise ValueError(
+                    "ModelInput.from_observation(require_streaming=True) rejects observations "
+                    "with origin-fitted or non-causal upstream transforms "
+                    "(e.g. TargetEncodeCategoricalView(mode='history_only'), NormalizeView, "
+                    "or ECGLeadsView(causal_only=False))."
+                )
+            if raw_contract is None:
+                if contract_dropped:
+                    raise ValueError(
+                        "ModelInput.from_observation(require_streaming=True) requires a "
+                        "ChannelContract; an upstream view dropped ChannelContract."
+                    )
+                if contract_omitted:
+                    raise ValueError(
+                        "ModelInput.from_observation(require_streaming=True) requires a "
+                        "ChannelContract; an upstream process omitted ChannelContract."
+                    )
+                raise ValueError(
+                    "ModelInput.from_observation(require_streaming=True) requires a ChannelContract."
+                )
+            if bool((raw_contract.channel_mask & raw_contract.known_future_mask).any().item()):
+                raise ValueError(
+                    "ModelInput.from_observation(require_streaming=True) rejects active "
+                    "known_future_mask channels."
+                )
+
+        if mask_unavailable and raw_contract is None:
+            if contract_dropped:
+                raise ValueError(
+                    "Cannot construct masked ModelInput: an upstream view dropped ChannelContract, "
+                    "so temporal availability/origin metadata was lost. Pass mask_unavailable=False "
+                    "explicitly if unmasked output is intended."
+                )
+            if contract_omitted:
+                raise ValueError(
+                    "Cannot construct masked ModelInput: an upstream process omitted "
+                    "ChannelContract, so temporal availability/origin metadata is unavailable. "
+                    "Pass mask_unavailable=False explicitly if unmasked output is intended."
+                )
             raise ValueError(
-                "Cannot construct masked ModelInput: an upstream view dropped ChannelContract, "
-                "so temporal availability/origin metadata was lost. Pass mask_unavailable=False "
-                "explicitly if unmasked output is intended."
+                "ModelInput.from_observation(..., mask_unavailable=True) requires an explicit "
+                "ChannelContract so temporal availability and origin cutoffs can be enforced. "
+                "Pass mask_unavailable=False explicitly for contractless v1 observations."
             )
 
         model_x = observation.x
@@ -1023,40 +1073,6 @@ class ModelInput:
                 )
                 model_x = torch.where(available, model_x, fill_tensor)  # [B, C, L]
                 model_contract = raw_contract.replace(obs_mask=available)
-        elif mask_unavailable and event_mask is not None:
-            fill_tensor = (
-                torch.full_like(model_x, fill_value)
-                if unavailable_fill == "nan"
-                else torch.zeros_like(model_x)
-            )
-            model_x = torch.where(
-                event_mask[:, :, None],
-                model_x,
-                fill_tensor,
-            )  # [B, E, 2+P]
-
-        if require_streaming:
-            if not mask_unavailable:
-                raise ValueError(
-                    "ModelInput.from_observation(require_streaming=True) requires "
-                    "mask_unavailable=True so future targets cannot remain exposed in x."
-                )
-            if has_origin_fitted_transform:
-                raise ValueError(
-                    "ModelInput.from_observation(require_streaming=True) rejects observations "
-                    "with origin-fitted or non-causal upstream transforms "
-                    "(e.g. TargetEncodeCategoricalView(mode='history_only'), NormalizeView, "
-                    "or ECGLeadsView(causal_only=False))."
-                )
-            if raw_contract is None:
-                raise ValueError(
-                    "ModelInput.from_observation(require_streaming=True) requires a ChannelContract."
-                )
-            if bool((raw_contract.channel_mask & raw_contract.known_future_mask).any().item()):
-                raise ValueError(
-                    "ModelInput.from_observation(require_streaming=True) rejects active "
-                    "known_future_mask channels."
-                )
 
         return cls(
             x=model_x,
