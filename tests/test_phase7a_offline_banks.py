@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import importlib
 import json
+import types
 from pathlib import Path
 
 import pytest
@@ -17,11 +19,19 @@ from aiono.offline import (
     EXTENDED_TRAIN_ODE_FAMILIES,
     EXTENDED_VAL_ODE_FAMILIES,
     ODE_SYSTEM_SPECS,
+    ORACLE_CAPABILITY_OPAQUE_SHIM,
+    ORACLE_CAPABILITY_VERIFIED_VARX,
     SPLIT_EXTENDED_ODE_FAMILIES,
+    DystsBuilder,
+    FSMBankBuilder,
     ShardBankReader,
+    SymbolicASTBuilder,
+    SynForecastRustBuilder,
     build_chaotic_ode_bank,
     build_exact_gp_bank,
+    evaluate_varx_oracle_forecast,
     load_and_verify_manifest,
+    select_varx_oracle_entry,
     stage_shard_bank_to_local,
     write_shard_bank,
 )
@@ -624,4 +634,470 @@ def test_ode_skew_product_channels_and_deterministic_retry(tmp_path: Path) -> No
         torch.testing.assert_close(p1, p2)
     finally:
         ode_mod._simulate_sparse_monomial_batch = old
+
+
+def _make_varx_fixture(
+    *,
+    total_len: int = 24,
+    n_past: int = 1,
+    n_future: int = 1,
+    n_shared: int = 1,
+    exog_persistence: float = 0.5,
+    shuffled_perm: list[int] | None = None,
+) -> tuple[torch.Tensor, dict]:
+    """Build an exact zero-noise multi-lag (p=2) VARX trajectory and matching recipe."""
+    n_targets = 2
+    lag_matrices = [
+        [[0.4, -0.1], [0.2, 0.3]],
+        [[0.15, 0.05], [-0.1, 0.2]],
+    ]
+    intercept = [0.5, -0.25]
+    shared_effects = [[0.6] for _ in range(n_targets)] if n_shared == 1 else []
+    future_effects = [[[0.8, 0.1], [-0.2, 0.7]]] if n_future == 1 else []
+    past_effects = [[[0.5, -0.1], [0.3, 0.4]]] if n_past == 1 else []
+
+    gen = torch.Generator(device="cpu").manual_seed(2026)
+    shared = torch.randn((total_len, n_shared), generator=gen, dtype=torch.float64)
+    future = torch.randn((total_len, n_targets, n_future), generator=gen, dtype=torch.float64)
+    past = torch.randn((total_len, n_targets, n_past), generator=gen, dtype=torch.float64)
+    # Force decaying past path for exact zero-noise multi-step recovery after origin=6.
+    if n_past == 1:
+        for t in range(7, total_len):
+            past[t] = past[t - 1] * exog_persistence
+
+    y = torch.zeros((total_len, n_targets), dtype=torch.float64)
+    y[0] = torch.tensor([0.3, -0.4], dtype=torch.float64)
+    y[1] = torch.tensor([0.1, 0.2], dtype=torch.float64)
+    lm = torch.tensor(lag_matrices, dtype=torch.float64)
+    ic = torch.tensor(intercept, dtype=torch.float64)
+    se = torch.tensor(shared_effects, dtype=torch.float64) if n_shared else torch.zeros((n_targets, 0), dtype=torch.float64)
+    fe = torch.tensor(future_effects, dtype=torch.float64) if n_future else torch.zeros((0, n_targets, n_targets), dtype=torch.float64)
+    pe = torch.tensor(past_effects, dtype=torch.float64) if n_past else torch.zeros((0, n_targets, n_targets), dtype=torch.float64)
+
+    for t in range(2, total_len):
+        val = ic.clone()
+        if n_shared:
+            val = val + se @ shared[t]
+        val = val + lm[0] @ y[t - 1] + lm[1] @ y[t - 2]
+        if n_future:
+            val = val + fe[0] @ future[t, :, 0]
+        if n_past:
+            val = val + pe[0] @ past[t - 1, :, 0]
+        y[t] = val
+
+    latent_rows: list[torch.Tensor] = [y[:, 0], y[:, 1]]
+    layout: list[dict] = [
+        {"kind": "target", "series": 0, "index": 0, "role": "target"},
+        {"kind": "target", "series": 1, "index": 0, "role": "target"},
+    ]
+    for k in range(n_shared):
+        latent_rows.append(shared[:, k])
+        layout.append({"kind": "shared", "series": None, "index": k, "role": "future"})
+    for i in range(n_targets):
+        for k in range(n_future):
+            latent_rows.append(future[:, i, k])
+            layout.append({"kind": "future", "series": i, "index": k, "role": "future"})
+    for i in range(n_targets):
+        for k in range(n_past):
+            latent_rows.append(past[:, i, k])
+            layout.append({"kind": "past", "series": i, "index": k, "role": "past"})
+
+    num_ch = len(latent_rows)
+    perm = shuffled_perm if shuffled_perm is not None else list(range(num_ch))
+    series = torch.stack([latent_rows[idx] for idx in perm], dim=0)  # [C, T] float64
+    inv = {orig: new_pos for new_pos, orig in enumerate(perm)}
+    for orig_idx, entry in enumerate(layout):
+        entry["channel"] = inv[orig_idx]
+
+    recipe = {
+        "mechanism": "varx",
+        "version": 6,
+        "length": total_len,
+        "burn_in": 32,
+        "channels": layout,
+        "process": {
+            "lag_matrices": lag_matrices,
+            "intercept": intercept,
+            "shared_effects": shared_effects if n_shared else [[] for _ in range(n_targets)],
+            "future_effects": future_effects,
+            "past_effects": past_effects,
+            "innovation_covariance": [[1.0, 0.0], [0.0, 1.0]],
+            "exog_persistence": exog_persistence,
+            "clusters": None,
+        },
+    }
+    return series, recipe
+
+
+def test_synforecast_missing_dep_simulated_and_native_protocol_mocks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import numpy as np
+
+    # 1. Missing-dependency error works even if real synforecast is installed.
+    real_import = importlib.import_module
+
+    def _block_sf(name: str, *args, **kwargs):
+        if name == "synforecast":
+            raise ImportError("simulated missing synforecast")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib, "import_module", _block_sf)
+    with pytest.raises(ImportError, match="Install with:"):
+        SynForecastRustBuilder().build_bank(
+            tmp_path / "blocked", family="varx", num_trajectories=2, channels=2, total_len=16
+        )
+    monkeypatch.undo()
+
+    # 2. Native upstream protocol mock matching Nixtla/synforecast@8e13c9b7 signatures.
+    calls: dict[str, list] = {"multi_batch": [], "copula_n": [], "varx_validated": []}
+
+    class _FakeOverlayPlan:
+        def __init__(self, spec: dict) -> None:
+            self.spec = spec
+
+    class _FakeBatch:
+        @staticmethod
+        def generate_multi_batch(specs: list[dict], n_workers: int = 0):
+            calls["multi_batch"].append((specs, n_workers))
+            out = []
+            for spec in specs:
+                assert set(spec.keys()) == {
+                    "gen_type",
+                    "scalar_params",
+                    "array_params",
+                    "lengths",
+                    "gen_seeds",
+                    "pi_seeds",
+                    "plan",
+                }
+                assert spec["lengths"].dtype == np.int32
+                assert spec["gen_seeds"].dtype == np.uint64
+                assert spec["pi_seeds"].dtype == np.uint64
+                assert len(spec["pi_seeds"]) == 3 * len(spec["lengths"])
+                out.append(
+                    [
+                        {"values": np.arange(int(length), dtype=np.float64) * 0.01}
+                        for length in spec["lengths"]
+                    ]
+                )
+            return out
+
+    class _FakeGen:
+        _batch_gen_type = 11
+
+        def __init__(self, **kw) -> None:
+            if kw.get("kernel") == "power_law":
+                br = kw["excitation_amplitude"] / (
+                    kw["decay_rate"] * (kw["power_law_exponent"] - 1.0)
+                )
+                assert br < 1.0, "power-law Hawkes must be subcritical!"
+            self._kw = kw
+
+        def _get_batch_params(self):
+            return np.array([1.0], dtype=np.float64), []
+
+        def _overlay_plan(self, length: int):
+            return None
+
+    class _FakeCopula:
+        def __init__(self, **kw) -> None:
+            self._len = kw["min_length"]
+
+        def generate(self, n_series: int):
+            calls["copula_n"].append(n_series)
+            ids = []
+            ds = []
+            ys = []
+            for sid in range(n_series):
+                ids.extend([sid] * self._len)
+                ds.extend(list(range(self._len)))
+                ys.extend([float(sid) + 0.1 * t for t in range(self._len)])
+            return {"unique_id": ids, "ds": ds, "y": ys}
+
+    class _FakeVARXSpec:
+        def __init__(self, **kw) -> None:
+            self.kw = kw
+
+    class _FakeVARXTruth:
+        @staticmethod
+        def from_recipe(recipe: dict):
+            calls["varx_validated"].append(recipe["mechanism"])
+            assert recipe["mechanism"] == "varx"
+            return object()
+
+    class _FakeGroupPrior:
+        def __init__(self, *, mechanism, length, freq, burn_in, overlays) -> None:
+            assert overlays is None
+            assert burn_in > mechanism.kw["lag_order"]
+            self.length = length[0]
+            self.mechanism = mechanism
+
+        def sample(self, *, n_groups: int, seed: int, n_jobs: int, recipes: bool):
+            assert recipes is True
+            groups = []
+            for gid in range(n_groups):
+                ser, rec = _make_varx_fixture(
+                    total_len=self.length, n_past=0, n_future=1, n_shared=0
+                )
+                groups.append(types.SimpleNamespace(values=ser.numpy(), recipe=rec))
+            return types.SimpleNamespace(groups=groups)
+
+    fake_sf = types.SimpleNamespace(
+        __version__="0.9.9-mock",
+        RECIPE_VERSION=6,
+        _lib=types.SimpleNamespace(
+            batch=_FakeBatch,
+            overlays=types.SimpleNamespace(OverlayPlan=_FakeOverlayPlan),
+        ),
+        HawkesProcessGenerator=_FakeGen,
+        INARGenerator=_FakeGen,
+        ETSGenerator=_FakeGen,
+        CopulaGenerator=_FakeCopula,
+        GroupPrior=_FakeGroupPrior,
+        VARXSpec=_FakeVARXSpec,
+        VARXTruth=_FakeVARXTruth,
+    )
+
+    builder = SynForecastRustBuilder(module=fake_sf)
+    for fam in ("hawkes_exp", "hawkes_power_law", "inar", "multiplicative_ets"):
+        m = builder.build_bank(
+            tmp_path / f"nat_{fam}",
+            family=fam,
+            num_trajectories=3,
+            channels=2,
+            total_len=16,
+            min_history_len=4,
+            backend_mode="native",
+            n_workers=2,
+        )
+        assert m.generator_version == "0.9.9-mock"
+        assert m.extra_dict()["backend_mode"] == "native"
+    assert len(calls["multi_batch"]) == 4
+
+    m_cop = builder.build_bank(
+        tmp_path / "nat_copula",
+        family="copula",
+        num_trajectories=3,
+        channels=4,
+        total_len=16,
+        min_history_len=4,
+        backend_mode="native",
+    )
+    assert calls["copula_n"] == [4, 4, 4]
+    assert m_cop.extra_dict()["backend_mode"] == "native"
+
+    m_varx = builder.build_bank(
+        tmp_path / "nat_varx",
+        family="varx",
+        num_trajectories=3,
+        channels=4,
+        total_len=24,
+        min_history_len=4,
+        backend_mode="native",
+        varx_kwargs={"lag_order": 2},
+    )
+    assert len(calls["varx_validated"]) == 3
+    assert m_varx.has_oracle is True
+    assert m_varx.extra_dict()["oracle_capability"] == ORACLE_CAPABILITY_VERIFIED_VARX
+    assert m_varx.extra_dict()["oracle_verified"] is True
+    assert m_varx.extra_dict()["recipe_version"] == 6
+
+    # Native channel-count mismatch fails fast.
+    with pytest.raises(ValueError, match="implies"):
+        builder.build_bank(
+            tmp_path / "nat_varx_bad",
+            family="varx",
+            num_trajectories=2,
+            channels=5,
+            total_len=24,
+            min_history_len=4,
+            backend_mode="native",
+            varx_kwargs={"n_targets": (2, 2), "n_shared": 0, "n_future": 1, "n_past": 0},
+        )
+
+    # 3. Opaque legacy shim stays backward-compatible and explicitly marked unverified.
+    opaque_sf = types.SimpleNamespace(
+        generate_family=lambda **kw: (
+            torch.randn((kw["num_trajectories"], kw["channels"], kw["total_len"])),
+            {"lags": [1, 2], "coef_shape": [kw["channels"], kw["channels"]]},
+        )
+    )
+    m_op = SynForecastRustBuilder(module=opaque_sf).build_bank(
+        tmp_path / "shim_opaque",
+        family="varx",
+        num_trajectories=3,
+        channels=3,
+        total_len=16,
+        min_history_len=4,
+        backend_mode="shim",
+    )
+    assert m_op.has_oracle is True
+    assert m_op.extra_dict()["oracle_capability"] == ORACLE_CAPABILITY_OPAQUE_SHIM
+    assert m_op.extra_dict()["oracle_verified"] is False
+    assert m_op.extra_dict()["backend_mode"] == "protocol_shim"
+    with ShardBankReader(tmp_path / "shim_opaque") as reader:
+        ometa = reader.read_oracle_meta()
+        assert ometa is not None
+        with pytest.raises(ValueError, match="not a verified VARXTruth oracle"):
+            select_varx_oracle_entry(ometa, 0)
+        with pytest.raises(ValueError, match="opaque shim"):
+            evaluate_varx_oracle_forecast(
+                ometa, torch.zeros((3, 16)), origin=4, horizon=2
+            )
+
+
+def test_varx_oracle_exact_parity_crops_and_invariance(tmp_path: Path) -> None:
+    # 1. Exact float64 recovery on multi-lag p=2 + shared + future + decaying past + shuffled layout.
+    perm = [5, 2, 0, 6, 3, 1, 4]
+    series64, recipe = _make_varx_fixture(
+        total_len=24, n_past=1, n_future=1, n_shared=1, exog_persistence=0.5, shuffled_perm=perm
+    )
+    origin, horizon = 7, 6
+    fc = evaluate_varx_oracle_forecast(recipe, series64, origin=origin, horizon=horizon)
+    target_ch = {c["series"]: c["channel"] for c in recipe["channels"] if c["kind"] == "target"}
+    actual = torch.stack(
+        [series64[target_ch[0], origin : origin + horizon], series64[target_ch[1], origin : origin + horizon]],
+        dim=-1,
+    )
+    torch.testing.assert_close(fc, actual, atol=1e-12, rtol=1e-12)
+
+    # 2. Invariance to future targets and future past-only regressors.
+    perturbed = series64.clone()
+    perturbed[target_ch[0], origin:] += 100.0
+    perturbed[target_ch[1], origin:] -= 50.0
+    past_ch = [c["channel"] for c in recipe["channels"] if c["kind"] == "past"]
+    for ch in past_ch:
+        perturbed[ch, origin:] += 999.0
+    fc_pert = evaluate_varx_oracle_forecast(recipe, perturbed, origin=origin, horizon=horizon)
+    torch.testing.assert_close(fc_pert, fc, atol=0.0, rtol=0.0)
+
+    # 3. Absent effects [] normalize cleanly to (0, N, N), and boundary origins work.
+    s_empty, r_empty = _make_varx_fixture(total_len=12, n_past=0, n_future=0, n_shared=0)
+    fc_lo = evaluate_varx_oracle_forecast(r_empty, s_empty, origin=2, horizon=3)
+    fc_hi = evaluate_varx_oracle_forecast(r_empty, s_empty, origin=9, horizon=3)
+    assert fc_lo.shape == (3, 2) and fc_hi.shape == (3, 2)
+    with pytest.raises(ValueError, match="origin"):
+        evaluate_varx_oracle_forecast(r_empty, s_empty, origin=1, horizon=3)
+    with pytest.raises(ValueError, match="origin"):
+        evaluate_varx_oracle_forecast(r_empty, s_empty, origin=10, horizon=3)
+
+    # 4. float32 shard round-trip + crop_offset > 0 equivalence via ShardBankReader.
+    entries = [{"row_id": i, "recipe": recipe} for i in range(4)]
+    batch_f32 = torch.stack([series64.float()] * 4, dim=0)
+    bank_dir = tmp_path / "varx_bank_f32"
+    write_shard_bank(
+        bank_dir,
+        data=batch_f32,
+        generator_name="synforecast.varx",
+        master_seed=1,
+        split="train",
+        min_history_len=4,
+        equation_families=("varx",),
+        equation_family_ids=torch.zeros((4,), dtype=torch.int64),
+        oracle_payload={
+            "oracle_type": "VARXTruth",
+            "oracle_capability": ORACLE_CAPABILITY_VERIFIED_VARX,
+            "oracle_verified": True,
+            "payload": {"entries": entries},
+        },
+        has_oracle=True,
+        shard_size=2,
+    )
+    with ShardBankReader(bank_dir) as reader:
+        ometa = reader.read_oracle_meta()
+        assert ometa is not None
+        entry = select_varx_oracle_entry(ometa, 3)
+        s_id, r_id = reader.locate_row(3)
+        crop_offset = 4
+        cropped = reader.read_batch(
+            shard_ids=[s_id], local_row_ids=[r_id], crop_offsets=[crop_offset], crop_len=16
+        )[0]  # [C, 16]
+        fc_crop = evaluate_varx_oracle_forecast(entry, cropped, origin=origin - crop_offset, horizon=horizon)
+        fc_full = evaluate_varx_oracle_forecast(entry, batch_f32[3], origin=origin, horizon=horizon)
+        torch.testing.assert_close(fc_crop, fc_full, atol=1e-12, rtol=1e-12)
+        torch.testing.assert_close(fc_crop, actual, atol=1e-5, rtol=1e-5)
+
+
+def test_hardened_protocol_shims_validation(tmp_path: Path) -> None:
+    # DystsBuilder rejects fractional float IDs BEFORE int64 casting, OOB IDs, and NaN.
+    bad_dysts_float = types.SimpleNamespace(
+        flows=object(),
+        __version__="1.0",
+        make_trajectory_batch=lambda **kw: (
+            torch.zeros((kw["num_trajectories"], kw["channels"], kw["total_len"])),
+            [0.4, 1.0, 0.0],
+        ),
+    )
+    with pytest.raises(TypeError, match="integral"):
+        DystsBuilder(module=bad_dysts_float).build_bank(
+            tmp_path / "dysts_float", families=("Lorenz", "Rossler"), num_trajectories=3, channels=3, total_len=16
+        )
+
+    bad_dysts_oob = types.SimpleNamespace(
+        flows=object(),
+        __version__="1.0",
+        make_trajectory_batch=lambda **kw: (
+            torch.zeros((kw["num_trajectories"], kw["channels"], kw["total_len"])),
+            [0, 2, 0],
+        ),
+    )
+    with pytest.raises(ValueError, match="must lie in"):
+        DystsBuilder(module=bad_dysts_oob).build_bank(
+            tmp_path / "dysts_oob", families=("Lorenz", "Rossler"), num_trajectories=3, channels=3, total_len=16
+        )
+
+    good_dysts = types.SimpleNamespace(
+        flows=object(),
+        __version__="1.0",
+        make_trajectory_batch=lambda **kw: (
+            torch.randn((kw["num_trajectories"], kw["channels"], kw["total_len"])),
+            [0, 1, 0],
+        ),
+    )
+    m_d = DystsBuilder(module=good_dysts).build_bank(
+        tmp_path / "dysts_ok",
+        families=("Lorenz", "Rossler"),
+        forbidden_families=("Chen",),
+        num_trajectories=3,
+        channels=3,
+        total_len=16,
+        min_history_len=4,
+    )
+    assert m_d.extra_dict()["backend_mode"] == "protocol_shim"
+    assert m_d.extra_dict()["checked_forbidden_families"] == ["Chen"]
+
+    # FSMBankBuilder rejects NaN and records backend_mode='protocol_shim'.
+    bad_fsm = types.SimpleNamespace(
+        __version__="0.1",
+        generate_metric_bank=lambda **kw: torch.full(
+            (kw["num_trajectories"], kw["channels"], kw["total_len"]), float("nan")
+        ),
+    )
+    with pytest.raises(ValueError, match="non-finite"):
+        FSMBankBuilder(module=bad_fsm).build_bank(
+            tmp_path / "fsm_nan", num_trajectories=2, channels=2, total_len=16
+        )
+    good_fsm = types.SimpleNamespace(
+        __version__="0.1",
+        generate_metric_bank=lambda **kw: torch.randn(
+            (kw["num_trajectories"], kw["channels"], kw["total_len"])
+        ),
+    )
+    m_f = FSMBankBuilder(module=good_fsm).build_bank(
+        tmp_path / "fsm_ok", num_trajectories=2, channels=2, total_len=16, min_history_len=4
+    )
+    assert m_f.extra_dict()["backend_mode"] == "protocol_shim"
+
+    # SymbolicASTBuilder records backend_mode='protocol_shim'.
+    mock_sym = types.SimpleNamespace(
+        generate_symbolic_series=lambda num_samples, channels, total_len, seed: [
+            (torch.randn((channels, total_len)), f"x + {i}") for i in range(num_samples)
+        ]
+    )
+    m_s = SymbolicASTBuilder(module=mock_sym).build_bank(
+        tmp_path / "sym_ok", num_trajectories=3, channels=1, total_len=16, min_history_len=4
+    )
+    assert m_s.extra_dict()["backend_mode"] == "protocol_shim"
+
 

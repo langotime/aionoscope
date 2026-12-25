@@ -60,7 +60,27 @@ def _parse_args() -> argparse.Namespace:
         default=65536,
         help="Maximum adaptive circulant FFT length for --builder gp.",
     )
-    parser.add_argument("--family", type=str, default="varx", help="Family for synforecast.")
+    parser.add_argument(
+        "--family",
+        type=str,
+        default="varx",
+        help=(
+            "Family for --builder synforecast: hawkes_exp, hawkes_power_law, "
+            "inar, multiplicative_ets, copula, or varx."
+        ),
+    )
+    parser.add_argument(
+        "--backend-mode",
+        choices=("auto", "native", "shim"),
+        default="auto",
+        help="Backend dispatch mode for --builder synforecast.",
+    )
+    parser.add_argument(
+        "--n-workers",
+        type=int,
+        default=1,
+        help="Worker threads for native --builder synforecast generation.",
+    )
     parser.add_argument(
         "--families",
         type=str,
@@ -131,6 +151,8 @@ def main() -> None:
             min_history_len=args.history_len,
             master_seed=args.seed,
             shard_size=args.shard_size,
+            backend_mode=args.backend_mode,
+            n_workers=args.n_workers,
             overwrite=args.overwrite,
         )
     elif args.builder == "symbolic":
