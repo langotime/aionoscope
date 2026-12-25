@@ -856,6 +856,9 @@ class CalendarCovariateMergeNode(ProcessNode):
             tok_map_e = dict(state.meta.get("_signal_source_tokens", {}))
             tok_map_e[self.covariate_key] = [("id", next_src_e)]
             state.meta["_signal_source_tokens"] = tok_map_e
+            prev_fq = state.meta.get("fluid_queue_coupled")
+            if isinstance(prev_fq, dict) and (prev_fq.get("out_key") or "latent") == self.covariate_key:
+                state.meta["fluid_queue_coupled"] = {"__stale__": True, "out_key": self.covariate_key}
             early_fam_ids = torch.zeros((batch_size, num_cal), dtype=torch.int64, device=device)
             early_exact = torch.ones((batch_size, num_cal), dtype=torch.bool, device=device)
             early_scales = torch.ones((batch_size, num_cal), dtype=torch.float32, device=device)
@@ -1016,6 +1019,9 @@ class CalendarCovariateMergeNode(ProcessNode):
             if self.covariate_key not in tok_map_cal:
                 tok_map_cal[self.covariate_key] = [("id", cur_cal_src)]
                 state.meta["_signal_source_tokens"] = tok_map_cal
+        prev_fq_cal = state.meta.get("fluid_queue_coupled")
+        if isinstance(prev_fq_cal, dict) and (prev_fq_cal.get("out_key") or "latent") == self.covariate_key:
+            state.meta["fluid_queue_coupled"] = {"__stale__": True, "out_key": self.covariate_key}
         cur_cal_toks = (
             sorted(set(tok_map_cal[self.covariate_key]))
             if self.covariate_key in tok_map_cal

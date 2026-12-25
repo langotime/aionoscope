@@ -343,11 +343,14 @@ class FluidQueueNode(ProcessNode):
             tok_map_fq[self.out_key] = [("id", next_fq_src)]
             state.meta["_signal_source_id"] = src_map_fq
             state.meta["_signal_source_tokens"] = tok_map_fq
+            from .graph import compute_fq_row_sha256
+
             state.meta["fluid_queue_coupled"] = {
                 "out_key": self.out_key,
                 "source_id": next_fq_src,
                 "observable_names": list(QUEUE_OBSERVABLES),
                 "observable_ids": obs_ids,
+                "_fq_row_sha256": compute_fq_row_sha256(signal),
             }
         elif isinstance(state.meta.get("fluid_queue_coupled"), dict):
             prev_fq = state.meta["fluid_queue_coupled"]

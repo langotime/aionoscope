@@ -1455,6 +1455,9 @@ class CovariateDriversNode(ProcessNode):
         tok_map = dict(state.meta.get("_signal_source_tokens", {}))
         tok_map[self.out_key] = [("id", next_src_id)]
         state.meta["_signal_source_tokens"] = tok_map
+        prev_fq = state.meta.get("fluid_queue_coupled")
+        if isinstance(prev_fq, dict) and (prev_fq.get("out_key") or "latent") == self.out_key:
+            state.meta["fluid_queue_coupled"] = {"__stale__": True, "out_key": self.out_key}
         drv_meta_dict: dict[str, Any] = {
             "out_key": self.out_key,
             "source_id": next_src_id,
@@ -2265,12 +2268,23 @@ class LinkedDriversNode(ProcessNode):
                     device=device,
                     dtype=torch.int64,
                 )  # [B, n_c, C_tgt]
-                conseq_mag = sample_uniform_range(
-                    self.consequence_weight_range,
-                    (batch_size, n_conseq, num_tgt),
-                    rng=rng,
-                    device=device,
-                )
+                cw_lo_e, cw_hi_e = self.consequence_weight_range
+                if cw_lo_e == cw_hi_e:
+                    conseq_mag = torch.full(
+                        (batch_size, n_conseq, num_tgt), cw_lo_e, dtype=torch.float32, device=device
+                    )
+                elif cw_lo_e == 0.5 and cw_hi_e == 1.0:
+                    conseq_mag = sample_uniform_range(
+                        (0.5, 1.0), (batch_size, n_conseq, num_tgt), rng=rng, device=device
+                    )
+                else:
+                    u_cm = torch.rand(
+                        (batch_size, n_conseq, num_tgt),
+                        generator=rng,
+                        device=device,
+                        dtype=torch.float64,
+                    )
+                    conseq_mag = (cw_lo_e + u_cm * (cw_hi_e - cw_lo_e)).to(dtype=torch.float32)
                 conseq_sign = torch.where(
                     torch.rand((batch_size, n_conseq, num_tgt), generator=rng, device=device) < 0.5,
                     -torch.ones((1,), device=device),
@@ -2338,6 +2352,9 @@ class LinkedDriversNode(ProcessNode):
         tok_map = dict(state.meta.get("_signal_source_tokens", {}))
         tok_map[self.out_key] = [("id", next_src_id)]
         state.meta["_signal_source_tokens"] = tok_map
+        prev_fq = state.meta.get("fluid_queue_coupled")
+        if isinstance(prev_fq, dict) and (prev_fq.get("out_key") or "latent") == self.out_key:
+            state.meta["fluid_queue_coupled"] = {"__stale__": True, "out_key": self.out_key}
         cal_ex_by_key = dict(state.meta.get("_calendar_exempt_cov_mask_by_key", {}))
         cal_ex_by_key[self.out_key] = None
         state.meta["_calendar_exempt_cov_mask_by_key"] = cal_ex_by_key
@@ -4889,11 +4906,14 @@ class PostCouplingRolePlanner(ProcessNode):
             and coupling_keys == {"fluid_queue_coupled"}
             and isinstance(state.meta.get("fluid_queue_coupled"), dict)
         ):
+            from .graph import compute_fq_row_sha256
+
             fq = state.meta["fluid_queue_coupled"]
             fq_src_map = state.meta.get("_signal_source_id")
             cur_fq_src = fq_src_map.get(self.in_key) if isinstance(fq_src_map, dict) else None
             obs_names = fq.get("observable_names", [])
             obs_ids = fq.get("observable_ids")
+            fq_dig = fq.get("_fq_row_sha256")
             if (
                 not fq.get("__stale__")
                 and fq.get("out_key") in (None, self.in_key)
@@ -4902,6 +4922,9 @@ class PostCouplingRolePlanner(ProcessNode):
                     and cur_fq_src is not None
                     and int(fq["source_id"]) == int(cur_fq_src)
                 )
+                and isinstance(fq_dig, torch.Tensor)
+                and fq_dig.shape == (batch_size, 32)
+                and torch.equal(fq_dig.to(device=device), compute_fq_row_sha256(signal))
                 and isinstance(obs_ids, torch.Tensor)
                 and obs_ids.shape == (batch_size, channels)
                 and "speed" in obs_names
