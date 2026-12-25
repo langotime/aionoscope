@@ -449,7 +449,9 @@ class IdentityCouplingNode(ProcessNode):
         state.data[self.out_key] = signal
         if contract is not None and self.contract_key is not None:
             state.data[self.contract_key] = contract
-        _propagate_signal_lineage(state.meta, in_key=self.in_key, out_key=self.out_key)
+        _propagate_signal_lineage(
+            state.meta, in_key=self.in_key, out_key=self.out_key, carry_forecast_meta=True
+        )
         return state
 
 
@@ -2743,5 +2745,7 @@ class HistoryCropNode(ProcessNode):
                 future_cutoff=new_cutoff,
                 is_categorical=contract.is_categorical,
             )
-        _propagate_signal_lineage(state.meta, in_key=self.in_key, out_key=self.out_key)
+        _propagate_signal_lineage(
+            state.meta, in_key=self.in_key, out_key=self.out_key, carry_forecast_meta=True
+        )
         return state

@@ -918,6 +918,14 @@ class CalendarCovariateMergeNode(ProcessNode):
             state.meta["_covariate_roles_by_key"] = rm_by_key_e
             state.y["covariate_roles"] = cal_role_ids
             state.meta["_covariate_roles_y_source_id"] = next_src_e
+            if isinstance(state.meta.get("_effects_forecast_meta_by_key"), dict):
+                fx_ev_e = dict(state.meta["_effects_forecast_meta_by_key"])
+                fx_ev_e.pop(self.covariate_key, None)
+                state.meta["_effects_forecast_meta_by_key"] = fx_ev_e
+            if state.meta.get("_covariate_exact_mask_out_key") == self.covariate_key:
+                state.meta["_covariate_exact_mask_out_key"] = "__stale__"
+            if state.meta.get("_covariate_exempt_always_mask_out_key") == self.covariate_key:
+                state.meta["_covariate_exempt_always_mask_out_key"] = "__stale__"
             return state
 
         cov_x = state.data[self.covariate_key]  # [B, C_cov, T]
@@ -962,6 +970,8 @@ class CalendarCovariateMergeNode(ProcessNode):
         state.meta["_calendar_exempt_cov_mask_by_key"] = cal_ex_map
         state.meta["_calendar_exempt_cov_mask_out_key"] = self.covariate_key
 
+        src_map_cal = state.meta.get("_signal_source_id", {})
+        cur_cal_src = src_map_cal.get(self.covariate_key) if isinstance(src_map_cal, dict) else None
         ls_by_key_raw = state.meta.get("_covariate_link_state_by_key")
         if (
             self.link_state_key == "_covariate_link_state"
@@ -970,7 +980,21 @@ class CalendarCovariateMergeNode(ProcessNode):
         ):
             raw_link = ls_by_key_raw[self.covariate_key]
         else:
-            raw_link = state.data.get(self.link_state_key)
+            cand_rl = state.data.get(self.link_state_key)
+            if (
+                isinstance(cand_rl, dict)
+                and (
+                    cand_rl.get("out_key") not in (None, self.covariate_key)
+                    or (
+                        "source_id" in cand_rl
+                        and cur_cal_src is not None
+                        and int(cand_rl["source_id"]) != int(cur_cal_src)
+                    )
+                )
+            ):
+                raw_link = None
+            else:
+                raw_link = cand_rl
         if isinstance(raw_link, dict):
             link_copy = dict(raw_link)
             prev_roles = list(raw_link["roles"])
@@ -1017,7 +1041,19 @@ class CalendarCovariateMergeNode(ProcessNode):
             if isinstance(dm_by_key, dict) and self.covariate_key in dm_by_key:
                 drv_meta = dm_by_key[self.covariate_key]
             else:
-                drv_meta = state.data.get("_covariate_driver_meta", {})
+                cand_dm = state.data.get("_covariate_driver_meta")
+                if (
+                    isinstance(cand_dm, dict)
+                    and cand_dm.get("out_key") in (None, self.covariate_key)
+                    and (
+                        "source_id" not in cand_dm
+                        or cur_cal_src is None
+                        or int(cand_dm["source_id"]) == int(cur_cal_src)
+                    )
+                ):
+                    drv_meta = cand_dm
+                else:
+                    drv_meta = {}
             prev_fam_names = list(drv_meta.get("driver_family_names", []))
             prev_fam_ids = drv_meta.get(
                 "driver_family_ids",
@@ -1115,7 +1151,19 @@ class CalendarCovariateMergeNode(ProcessNode):
         if isinstance(rm_by_key, dict) and self.covariate_key in rm_by_key:
             roles_meta = dict(rm_by_key[self.covariate_key])
         else:
-            roles_meta = dict(state.meta.get("covariate_roles", {}))
+            cand_rm = state.meta.get("covariate_roles")
+            if (
+                isinstance(cand_rm, dict)
+                and cand_rm.get("out_key") in (None, self.covariate_key)
+                and (
+                    "source_id" not in cand_rm
+                    or cur_cal_src is None
+                    or int(cand_rm["source_id"]) == int(cur_cal_src)
+                )
+            ):
+                roles_meta = dict(cand_rm)
+            else:
+                roles_meta = {}
         if roles_meta:
             roles_meta["role_vocab"] = list(ALL_COVARIATE_ROLES)
             roles_meta["role_names"] = [
@@ -1174,6 +1222,14 @@ class CalendarCovariateMergeNode(ProcessNode):
         rm_by_key_out = dict(state.meta.get("_covariate_roles_by_key", {}))
         rm_by_key_out[self.covariate_key] = dict(roles_meta)
         state.meta["_covariate_roles_by_key"] = rm_by_key_out
+        if isinstance(state.meta.get("_effects_forecast_meta_by_key"), dict):
+            fx_ev_m = dict(state.meta["_effects_forecast_meta_by_key"])
+            fx_ev_m.pop(self.covariate_key, None)
+            state.meta["_effects_forecast_meta_by_key"] = fx_ev_m
+        if state.meta.get("_covariate_exact_mask_out_key") == self.covariate_key:
+            state.meta["_covariate_exact_mask_out_key"] = "__stale__"
+        if state.meta.get("_covariate_exempt_always_mask_out_key") == self.covariate_key:
+            state.meta["_covariate_exempt_always_mask_out_key"] = "__stale__"
 
         emit_role_label = bool(
             roles_meta.get("emit_role_label", resolved_link.get("emit_role_label", True))
