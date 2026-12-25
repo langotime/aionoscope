@@ -2,13 +2,16 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+import hashlib
+import math
+from typing import TYPE_CHECKING, Any, Literal
+import weakref
 
 import torch
 from torch import nn
 
 from ..core.events import EventBatch, events_select
-from ..core.rng import rng_derive_seed, rng_make_generator, rng_split
+from ..core.rng import rng_derive_seed, rng_is_initial_state, rng_make_generator, rng_split
 from ..core.types import (
     ChannelContract,
     InterventionSet,
@@ -445,6 +448,100 @@ def _slice_value(value: Any, indices: torch.Tensor, batch_size: int) -> Any:
     return value
 
 
+def _stable_name_salt(name: str) -> int:
+    """Return a deterministic positive 63-bit integer salt for a node/key name."""
+    digest = hashlib.blake2b(name.encode("utf-8"), digest_size=8).digest()
+    return int.from_bytes(digest, "little") & ((1 << 63) - 1)
+
+
+def _derive_host_seed_from_rng(
+    rng: torch.Generator,
+    state: ProcessState,
+    *,
+    salt: int,
+    device: torch.device,
+) -> int:
+    """Derive a host seed without GPU sync when ``rng`` is a graph-owned fresh generator."""
+    if state.meta.get("_rng_owned_by_graph") is True and rng_is_initial_state(rng):
+        return rng_derive_seed(int(rng.initial_seed()), salt, int(state.batch_size))
+    return int(
+        torch.randint(
+            low=0,
+            high=2**63 - 1,
+            size=(1,),
+            generator=rng,
+            device=device,
+            dtype=torch.int64,
+        ).item()
+    )
+
+
+def _normalize_host_probs(raw: Sequence[float] | torch.Tensor, *, name: str) -> tuple[float, ...]:
+    """Normalize finite non-negative weights in float64 on host."""
+    if isinstance(raw, torch.Tensor):
+        if raw.ndim != 1 or raw.numel() == 0:
+            raise ValueError(f"{name} weights must be a non-empty 1-D vector.")
+        values = raw.detach().cpu().to(dtype=torch.float64).tolist()
+    else:
+        if len(raw) == 0:
+            raise ValueError(f"{name} weights must be non-empty.")
+        values = [float(item) for item in raw]
+    if any((not math.isfinite(val)) or val < 0.0 for val in values):
+        raise ValueError(f"{name} weights must be finite and non-negative.")
+    total = sum(values)
+    if total <= 0.0:
+        raise ValueError(f"{name} weights must have positive sum.")
+    return tuple(val / total for val in values)
+
+
+def _check_parent_keys_and_identity(
+    before: dict[str, Any],
+    after: dict[str, Any],
+    *,
+    context: str,
+    kind: str,
+    ignore_keys: set[str] | None = None,
+) -> None:
+    """Zero-sync guard catching deleted or overwritten parent keys."""
+    ignored = ignore_keys or set()
+    for key, orig_val in before.items():
+        if key in ignored:
+            continue
+        if key not in after:
+            raise ValueError(
+                f"{context} deleted existing {kind} '{key}'. "
+                "Write new keys instead of modifying parent state."
+            )
+        if after[key] is not orig_val:
+            raise ValueError(
+                f"{context} overwrote existing {kind} '{key}'. "
+                "Write new keys or move the node outside."
+            )
+
+
+def _isolate_sliced_value(value: Any, indices: torch.Tensor, batch_size: int) -> Any:
+    """Return an isolated sub-batch copy without double-cloning advanced-indexed tensors.
+
+    Batch-leading tensors indexed by a 1-D ``int64`` tensor are freshly allocated
+    by PyTorch; non-batch-leading tensors are explicitly cloned so in-place
+    branch mutations cannot corrupt parent or sibling tensors.
+    """
+    if isinstance(value, ChannelContract):
+        return value.slice_batch(indices)
+    if isinstance(value, EventBatch):
+        return _slice_event_batch(value, indices)
+    if isinstance(value, torch.Tensor):
+        if value.ndim >= 1 and value.shape[0] == batch_size:
+            idx = indices if value.device == indices.device else indices.to(device=value.device)
+            return value[idx]
+        return value.detach().clone() if value.requires_grad else value.clone()
+    if isinstance(value, dict):
+        return {k: _isolate_sliced_value(v, indices, batch_size) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_isolate_sliced_value(v, indices, batch_size) for v in value]
+    return value
+
+
 def _slice_meta_enabled(
     meta: dict[str, Any],
     indices: torch.Tensor,
@@ -507,6 +604,180 @@ def _contract_select(
         obs_mask=torch.where(mask_3d, other.obs_mask, base.obs_mask),
         origin=torch.where(mask, other.origin, base.origin),
         future_cutoff=torch.where(mask_2d, other.future_cutoff, base.future_cutoff),
+    )
+
+
+def _systematic_quota_counts(
+    host_probs: tuple[float, ...],
+    batch_size: int,
+    *,
+    cpu_gen: torch.Generator,
+) -> list[int]:
+    """Compute unbiased seeded systematic apportionment counts summing to ``batch_size``.
+
+    Shuffles active (``prob > 0.0``) families, draws ``u ~ U[0, 1)`` on CPU, and
+    sets ``count_k = floor(c_k + u) - floor(c_{k-1} + u)`` with ``c_K = B`` so
+    ``E[count_k] == B * prob_k`` for all ``B >= 1`` and zero-weight families
+    always receive ``0``.
+    """
+    num_families = len(host_probs)
+    counts = [0] * num_families
+    active_ids = [idx for idx, prob in enumerate(host_probs) if prob > 0.0]
+    if not active_ids:
+        raise ValueError("PackedMixtureNode requires at least one family with positive weight.")
+    order_active = torch.randperm(len(active_ids), generator=cpu_gen).tolist()
+    shuffled_active = [active_ids[pos] for pos in order_active]
+    offset_u = float(torch.rand((), generator=cpu_gen, dtype=torch.float64).item())
+    cum = 0.0
+    prev_floor = 0
+    last_pos = len(shuffled_active) - 1
+    for pos, fam_idx in enumerate(shuffled_active):
+        cum += host_probs[fam_idx] * float(batch_size)
+        c_k = float(batch_size) if pos == last_pos else min(float(batch_size), cum)
+        cur_floor = math.floor(c_k + offset_u)
+        counts[fam_idx] = cur_floor - prev_floor
+        prev_floor = cur_floor
+    return counts
+
+
+def _assemble_packed_values(
+    key: str,
+    entries: list[tuple[torch.Tensor, Any]],
+    *,
+    batch_size: int,
+    device: torch.device,
+    tensor_only: bool = False,
+    inv_perm: torch.Tensor | None = None,
+) -> Any:
+    """Assemble per-family output slices into a full batch container.
+
+    When ``inv_perm`` is supplied (from ``deterministic_quota`` pre-dispatch
+    permutation), concatenates active ``Tensor`` and ``ChannelContract`` slices
+    and applies a single ``index_select(0, inv_perm)`` instead of per-family
+    indexed scatter writes.
+    """
+    resolved_device = _resolve_device(device)
+    first_val = entries[0][1]
+    if tensor_only and not isinstance(first_val, torch.Tensor):
+        raise TypeError(
+            f"PackedMixtureNode label '{key}' must be a torch.Tensor, "
+            f"got {type(first_val).__name__}."
+        )
+
+    if isinstance(first_val, torch.Tensor):
+        if first_val.ndim < 1:
+            raise ValueError(
+                f"PackedMixtureNode output '{key}' must have batch dimension (ndim >= 1), "
+                f"got scalar tensor."
+            )
+        tail_shape = first_val.shape[1:]
+        dtype = first_val.dtype
+        vals: list[torch.Tensor] = []
+        for row_indices, val in entries:
+            expected_rows = int(row_indices.shape[0])
+            if not isinstance(val, torch.Tensor):
+                raise TypeError(
+                    f"PackedMixtureNode output '{key}' type mismatch: "
+                    f"expected Tensor, got {type(val).__name__}."
+                )
+            if val.ndim < 1 or val.shape[0] != expected_rows:
+                raise ValueError(
+                    f"PackedMixtureNode output '{key}' batch size mismatch: "
+                    f"expected leading dim {expected_rows}, got {tuple(val.shape)}."
+                )
+            if val.shape[1:] != tail_shape:
+                raise ValueError(
+                    f"PackedMixtureNode output '{key}' trailing shape mismatch: "
+                    f"{tuple(val.shape[1:])} vs {tuple(tail_shape)}."
+                )
+            if val.dtype != dtype:
+                raise ValueError(
+                    f"PackedMixtureNode output '{key}' dtype mismatch: "
+                    f"{val.dtype} vs {dtype}."
+                )
+            if _resolve_device(val.device) != resolved_device:
+                raise ValueError(
+                    f"PackedMixtureNode output '{key}' device mismatch: "
+                    f"{val.device} vs {resolved_device}."
+                )
+            vals.append(val)
+        if inv_perm is not None:
+            if len(vals) == 1:
+                return vals[0].index_select(0, inv_perm)
+            return torch.cat(vals, dim=0).index_select(0, inv_perm)  # [B, ...]
+        out = torch.empty((batch_size, *tail_shape), dtype=dtype, device=resolved_device)  # [B, ...]
+        for (row_indices, _), val in zip(entries, vals, strict=True):
+            out[row_indices] = val
+        return out
+
+    if isinstance(first_val, ChannelContract):
+        channels = first_val.channel_mask.shape[1]
+        seq_len = first_val.obs_mask.shape[2]
+        contracts: list[ChannelContract] = []
+        for row_indices, val in entries:
+            expected_rows = int(row_indices.shape[0])
+            if not isinstance(val, ChannelContract):
+                raise TypeError(
+                    f"PackedMixtureNode output '{key}' type mismatch: "
+                    f"expected ChannelContract, got {type(val).__name__}."
+                )
+            if val.channel_mask.shape[0] != expected_rows:
+                raise ValueError(
+                    f"PackedMixtureNode ChannelContract '{key}' batch size mismatch: "
+                    f"expected {expected_rows}, got {val.channel_mask.shape[0]}."
+                )
+            if val.obs_mask.shape[1:] != (channels, seq_len):
+                raise ValueError(
+                    f"PackedMixtureNode ChannelContract '{key}' (C, L) mismatch: "
+                    f"{tuple(val.obs_mask.shape[1:])} vs {(channels, seq_len)}."
+                )
+            if _resolve_device(val.channel_mask.device) != resolved_device:
+                raise ValueError(
+                    f"PackedMixtureNode ChannelContract '{key}' device mismatch: "
+                    f"{val.channel_mask.device} vs {resolved_device}."
+                )
+            contracts.append(val)
+        if inv_perm is not None:
+            return ChannelContract._construct_unchecked(
+                channel_mask=torch.cat([c.channel_mask for c in contracts], dim=0).index_select(0, inv_perm),
+                target_mask=torch.cat([c.target_mask for c in contracts], dim=0).index_select(0, inv_perm),
+                known_future_mask=torch.cat([c.known_future_mask for c in contracts], dim=0).index_select(0, inv_perm),
+                is_binary=torch.cat([c.is_binary for c in contracts], dim=0).index_select(0, inv_perm),
+                obs_mask=torch.cat([c.obs_mask for c in contracts], dim=0).index_select(0, inv_perm),
+                origin=torch.cat([c.origin for c in contracts], dim=0).index_select(0, inv_perm),
+                future_cutoff=torch.cat([c.future_cutoff for c in contracts], dim=0).index_select(0, inv_perm),
+            )
+        channel_mask = torch.empty((batch_size, channels), dtype=torch.bool, device=resolved_device)  # [B, C]
+        target_mask = torch.empty((batch_size, channels), dtype=torch.bool, device=resolved_device)  # [B, C]
+        known_future_mask = torch.empty((batch_size, channels), dtype=torch.bool, device=resolved_device)  # [B, C]
+        is_binary = torch.empty((batch_size, channels), dtype=torch.bool, device=resolved_device)  # [B, C]
+        obs_mask = torch.empty((batch_size, channels, seq_len), dtype=torch.bool, device=resolved_device)  # [B, C, L]
+        origin = torch.empty((batch_size,), dtype=torch.int64, device=resolved_device)  # [B]
+        future_cutoff = torch.empty((batch_size, channels), dtype=torch.int64, device=resolved_device)  # [B, C]
+        for (row_indices, _), val in zip(entries, contracts, strict=True):
+            channel_mask[row_indices] = val.channel_mask
+            target_mask[row_indices] = val.target_mask
+            known_future_mask[row_indices] = val.known_future_mask
+            is_binary[row_indices] = val.is_binary
+            obs_mask[row_indices] = val.obs_mask
+            origin[row_indices] = val.origin
+            future_cutoff[row_indices] = val.future_cutoff
+        return ChannelContract._construct_unchecked(
+            channel_mask=channel_mask,
+            target_mask=target_mask,
+            known_future_mask=known_future_mask,
+            is_binary=is_binary,
+            obs_mask=obs_mask,
+            origin=origin,
+            future_cutoff=future_cutoff,
+        )
+
+    return _scatter_values(
+        key,
+        entries,
+        batch_size=batch_size,
+        device=resolved_device,
+        tensor_only=tensor_only,
     )
 
 
@@ -704,8 +975,17 @@ class Seq(ProcessOp):
             device=state.device,
         )
         out = state
-        for op, child_rng in zip(self.ops, child_generators, strict=True):
-            out = op(out, rng=child_rng)
+        had_owned = "_rng_owned_by_graph" in out.meta
+        prev_owned = out.meta.get("_rng_owned_by_graph")
+        out.meta["_rng_owned_by_graph"] = True
+        try:
+            for op, child_rng in zip(self.ops, child_generators, strict=True):
+                out = op(out, rng=child_rng)
+        finally:
+            if had_owned:
+                out.meta["_rng_owned_by_graph"] = prev_owned
+            else:
+                out.meta.pop("_rng_owned_by_graph", None)
         return out
 
 
@@ -788,6 +1068,7 @@ class Switch(ProcessOp):
             strict=True,
         ):
             branch_state, branch_data_before, branch_y_snapshot = _clone_state(state)
+            branch_state.meta["_rng_owned_by_graph"] = True
             candidate = op(branch_state, rng=child_rng)
             _check_parent_data_preserved(
                 state.data, branch_data_before, candidate.data, context="Switch branch"
@@ -803,6 +1084,7 @@ class Switch(ProcessOp):
 
         if self.default is not None:
             branch_state, branch_data_before, branch_y_snapshot = _clone_state(state)
+            branch_state.meta["_rng_owned_by_graph"] = True
             base_state = self.default(
                 branch_state,
                 rng=child_generators[-1],
@@ -1056,6 +1338,7 @@ class Parallel(ProcessOp):
             strict=True,
         ):
             branch_state, branch_data_before, branch_y_snapshot = _clone_state(state)
+            branch_state.meta["_rng_owned_by_graph"] = True
             candidate = op(branch_state, rng=child_rng)
             _check_parent_data_preserved(
                 state.data, branch_data_before, candidate.data, context=f"Parallel branch '{name}'"
@@ -1263,6 +1546,8 @@ class PackedMixtureNode(ProcessOp):
         output_keys: set[str],
         family_key: str = "family_id",
         history_len: int = 0,
+        schedule_mode: Literal["multinomial", "deterministic_quota"] = "multinomial",
+        validate_branch_isolation: bool = True,
     ) -> None:
         """Initialize the packed mixture node."""
         super().__init__()
@@ -1282,6 +1567,16 @@ class PackedMixtureNode(ProcessOp):
             )
         if history_len < 0:
             raise ValueError(f"PackedMixtureNode history_len must be >= 0, got {history_len}.")
+        if schedule_mode not in ("multinomial", "deterministic_quota"):
+            raise ValueError(
+                f"PackedMixtureNode schedule_mode must be 'multinomial' or "
+                f"'deterministic_quota', got {schedule_mode!r}."
+            )
+        if not isinstance(validate_branch_isolation, bool):
+            raise TypeError(
+                f"PackedMixtureNode validate_branch_isolation must be a bool, "
+                f"got {type(validate_branch_isolation).__name__}."
+            )
 
         family_modules: dict[str, nn.Module] = {}
         self.families: dict[str, ProcessOp] = {}
@@ -1296,6 +1591,7 @@ class PackedMixtureNode(ProcessOp):
 
         num_families = len(self.family_names)
         if weights is None:
+            host_probs = tuple(1.0 / num_families for _ in range(num_families))
             probs = torch.full((num_families,), 1.0 / num_families, dtype=torch.float32)  # [K]
         else:
             if len(weights) != num_families:
@@ -1303,18 +1599,56 @@ class PackedMixtureNode(ProcessOp):
                     "PackedMixtureNode weights length must match number of families. "
                     f"Got {len(weights)} vs {num_families}."
                 )
-            weight_tensor = torch.tensor(list(weights), dtype=torch.float32)  # [K]
-            if not torch.all(torch.isfinite(weight_tensor)) or torch.any(weight_tensor < 0):
-                raise ValueError("PackedMixtureNode weights must be finite and non-negative.")
-            total = float(weight_tensor.sum().item())
-            if total <= 0.0:
-                raise ValueError("PackedMixtureNode weights must have positive sum.")
-            probs = weight_tensor / total  # [K]
+            host_probs = _normalize_host_probs(weights, name="PackedMixtureNode")
+            probs = torch.tensor(host_probs, dtype=torch.float32)  # [K]
         self.register_buffer("probs", probs)
+        self._host_probs: tuple[float, ...] = host_probs
+        self._probs_ref = weakref.ref(self.probs)
+        self._probs_version = self.probs._version
 
         self.output_keys = set(output_keys)
         self.family_key = family_key
         self.history_len = history_len
+        self.schedule_mode: Literal["multinomial", "deterministic_quota"] = schedule_mode
+        self.validate_branch_isolation = validate_branch_isolation
+        self._family_key_salt = _stable_name_salt(f"packed_mixture:{family_key}")
+
+    def _get_host_probs(self) -> tuple[float, ...]:
+        """Return cached float64 probabilities, refreshing only on direct in-place mutation."""
+        ref = self._probs_ref()
+        if (
+            ref is self.probs
+            and self.probs._version != self._probs_version
+            and self.probs.dtype in (torch.float32, torch.float64)
+        ):
+            self._host_probs = _normalize_host_probs(self.probs, name="PackedMixtureNode")
+            self._probs_version = self.probs._version
+        return self._host_probs
+
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        local_metadata: dict[str, Any],
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        raw_probs = state_dict.get(prefix + "probs")
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
+        if isinstance(raw_probs, torch.Tensor):
+            self._host_probs = _normalize_host_probs(raw_probs, name="PackedMixtureNode")
+            self._probs_ref = weakref.ref(self.probs)
+            self._probs_version = self.probs._version
 
     def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
         """Partition rows by family ID, run only active families, and scatter outputs."""
@@ -1329,6 +1663,11 @@ class PackedMixtureNode(ProcessOp):
                 f"PackedMixtureNode family_key '{self.family_key}' was already written by an "
                 "earlier PackedMixtureNode. Use a distinct family_key per node."
             )
+
+        use_quota_order = False
+        perm_cpu: torch.Tensor | None = None
+        perm_dev: torch.Tensor | None = None
+        inv_perm_dev: torch.Tensor | None = None
 
         if self.family_key in state.data:
             raw_ids = state.data[self.family_key]
@@ -1357,6 +1696,52 @@ class PackedMixtureNode(ProcessOp):
                 raise ValueError(
                     f"Pre-planned '{self.family_key}' values must lie in [0, {num_families - 1}]."
                 )
+            base_seed = (
+                _derive_host_seed_from_rng(
+                    rng, state, salt=self._family_key_salt, device=device
+                )
+                if self.schedule_mode == "deterministic_quota"
+                else int(
+                    torch.randint(
+                        low=0,
+                        high=2**63 - 1,
+                        size=(1,),
+                        generator=rng,
+                        device=device,
+                        dtype=torch.int64,
+                    ).item()
+                )
+            )
+            counts = torch.bincount(family_ids, minlength=num_families)  # [K]
+            order = torch.argsort(family_ids, stable=True)  # [B]
+            counts_list = counts.tolist()
+        elif self.schedule_mode == "deterministic_quota":
+            use_quota_order = True
+            base_seed = _derive_host_seed_from_rng(
+                rng, state, salt=self._family_key_salt, device=device
+            )
+            quota_seed = rng_derive_seed(base_seed, 1315423911)
+            cpu_gen = torch.Generator(device="cpu").manual_seed(quota_seed)
+            host_probs = self._get_host_probs()
+            counts_list = _systematic_quota_counts(host_probs, batch_size, cpu_gen=cpu_gen)
+            perm_cpu = torch.randperm(batch_size, generator=cpu_gen, dtype=torch.int64)  # [B]
+            family_ids_cpu = torch.empty((batch_size,), dtype=torch.int64)  # [B]
+            fill_offset = 0
+            for fam_idx, active_count in enumerate(counts_list):
+                if active_count > 0:
+                    family_ids_cpu[perm_cpu[fill_offset : fill_offset + active_count]] = fam_idx
+                    fill_offset += active_count
+            inv_perm_cpu = torch.empty((batch_size,), dtype=torch.int64)  # [B]
+            inv_perm_cpu[perm_cpu] = torch.arange(batch_size, dtype=torch.int64)
+            if device.type == "cpu":
+                perm_dev = perm_cpu
+                inv_perm_dev = inv_perm_cpu
+                family_ids = family_ids_cpu
+            else:
+                perm_dev = perm_cpu.to(device=device)
+                inv_perm_dev = inv_perm_cpu.to(device=device)
+                family_ids = family_ids_cpu.to(device=device)
+            order = perm_dev
         else:
             family_ids = torch.multinomial(
                 self.probs.to(device=device),
@@ -1364,21 +1749,19 @@ class PackedMixtureNode(ProcessOp):
                 replacement=True,
                 generator=rng,
             ).to(torch.int64)  # [B]
-
-        base_seed = int(
-            torch.randint(
-                low=0,
-                high=2**63 - 1,
-                size=(1,),
-                generator=rng,
-                device=device,
-                dtype=torch.int64,
-            ).item()
-        )
-
-        counts = torch.bincount(family_ids, minlength=num_families)  # [K]
-        order = torch.argsort(family_ids, stable=True)  # [B]
-        counts_list = counts.tolist()
+            base_seed = int(
+                torch.randint(
+                    low=0,
+                    high=2**63 - 1,
+                    size=(1,),
+                    generator=rng,
+                    device=device,
+                    dtype=torch.int64,
+                ).item()
+            )
+            counts = torch.bincount(family_ids, minlength=num_families)  # [K]
+            order = torch.argsort(family_ids, stable=True)  # [B]
+            counts_list = counts.tolist()
 
         base_y_keys = set(state.y.keys())
         collected_outputs: dict[str, list[tuple[torch.Tensor, Any]]] = {
@@ -1428,6 +1811,9 @@ class PackedMixtureNode(ProcessOp):
             if active_count == 0:
                 continue
             row_indices = order[offset : offset + active_count]  # [b_k]
+            row_indices_cpu = (
+                perm_cpu[offset : offset + active_count] if perm_cpu is not None else None
+            )
             offset += active_count
 
             family_seed = rng_derive_seed(base_seed, family_idx)
@@ -1438,11 +1824,12 @@ class PackedMixtureNode(ProcessOp):
             sub_preloaded: dict[str, PrefetchedShardTensor] | None = None
             if state.preloaded_shards is not None:
                 sub_preloaded = {}
+                shard_idx = row_indices_cpu if row_indices_cpu is not None else row_indices
                 for s_key, shard in state.preloaded_shards.items():
                     if s_key in consumed_preloaded:
                         continue
                     if shard.batch_size == batch_size:
-                        sub_preloaded[s_key] = shard.slice_batch(row_indices)
+                        sub_preloaded[s_key] = shard.slice_batch(shard_idx)
                     elif s_key == family_name:
                         if shard.batch_size != active_count:
                             raise ValueError(
@@ -1452,21 +1839,36 @@ class PackedMixtureNode(ProcessOp):
                         sub_preloaded[s_key] = shard
                         newly_consumed.append(s_key)
 
-            sub_data_snapshot = {
-                key: _slice_value(val, row_indices, batch_size)
-                for key, val in state.data.items()
-                if key != self.family_key
-            }
-            sub_data_cloned = {
-                key: _clone_data_value(val) for key, val in sub_data_snapshot.items()
-            }
-            sub_data_before = dict(sub_data_cloned)
-            sub_y_snapshot = {
-                key: _slice_value(val, row_indices, batch_size)
-                for key, val in state.y.items()
-            }
-            sub_y_cloned = _clone_labels(sub_y_snapshot)
-            sub_y_before = dict(sub_y_cloned)
+            if self.validate_branch_isolation:
+                sub_data_snapshot: dict[str, Any] | None = {
+                    key: _slice_value(val, row_indices, batch_size)
+                    for key, val in state.data.items()
+                    if key != self.family_key
+                }
+                sub_data_cloned = {
+                    key: _clone_data_value(val) for key, val in sub_data_snapshot.items()
+                }
+                sub_data_before = dict(sub_data_cloned)
+                sub_y_snapshot: dict[str, Any] | None = {
+                    key: _slice_value(val, row_indices, batch_size)
+                    for key, val in state.y.items()
+                }
+                sub_y_cloned = _clone_labels(sub_y_snapshot)
+                sub_y_before = dict(sub_y_cloned)
+            else:
+                sub_data_snapshot = None
+                sub_data_cloned = {
+                    key: _isolate_sliced_value(val, row_indices, batch_size)
+                    for key, val in state.data.items()
+                    if key != self.family_key
+                }
+                sub_data_before = dict(sub_data_cloned)
+                sub_y_snapshot = None
+                sub_y_cloned = {
+                    key: _isolate_sliced_value(val, row_indices, batch_size)
+                    for key, val in state.y.items()
+                }
+                sub_y_before = dict(sub_y_cloned)
             sub_meta = _slice_meta_enabled(
                 _clone_meta_value(state.meta),
                 row_indices,
@@ -1474,6 +1876,7 @@ class PackedMixtureNode(ProcessOp):
             )
             sub_meta.setdefault("packed_mixture_keys", []).append(self.family_key)
             sub_meta["_in_packed_subbatch"] = True
+            sub_meta["_rng_owned_by_graph"] = True
             sub_state = ProcessState(
                 batch_size=active_count,
                 device=device,
@@ -1486,13 +1889,23 @@ class PackedMixtureNode(ProcessOp):
 
             candidate = self.families[family_name](sub_state, rng=family_rng)
 
-            _check_parent_data_preserved(
-                sub_data_snapshot,
-                sub_data_before,
-                candidate.data,
-                context=f"PackedMixtureNode family '{family_name}'",
-                ignore_keys=self.output_keys | {self.family_key},
-            )
+            if self.validate_branch_isolation:
+                assert sub_data_snapshot is not None and sub_y_snapshot is not None
+                _check_parent_data_preserved(
+                    sub_data_snapshot,
+                    sub_data_before,
+                    candidate.data,
+                    context=f"PackedMixtureNode family '{family_name}'",
+                    ignore_keys=self.output_keys | {self.family_key},
+                )
+            else:
+                _check_parent_keys_and_identity(
+                    sub_data_before,
+                    candidate.data,
+                    context=f"PackedMixtureNode family '{family_name}'",
+                    kind="key",
+                    ignore_keys=self.output_keys | {self.family_key},
+                )
 
             missing_outputs = self.output_keys - set(candidate.data.keys())
             if missing_outputs:
@@ -1545,11 +1958,13 @@ class PackedMixtureNode(ProcessOp):
                 candidate.y,
                 context=f"PackedMixtureNode family '{family_name}'",
             )
-            _check_label_snapshots_unmutated(
-                sub_y_snapshot,
-                candidate.y,
-                context=f"PackedMixtureNode family '{family_name}'",
-            )
+            if self.validate_branch_isolation:
+                assert sub_y_snapshot is not None
+                _check_label_snapshots_unmutated(
+                    sub_y_snapshot,
+                    candidate.y,
+                    context=f"PackedMixtureNode family '{family_name}'",
+                )
             new_y_keys = set(candidate.y.keys()) - base_y_keys
             if expected_new_y_keys is None:
                 expected_new_y_keys = new_y_keys
@@ -1621,22 +2036,25 @@ class PackedMixtureNode(ProcessOp):
 
         merged_data = dict(state.data)
         merged_data[self.family_key] = family_ids
+        active_inv_perm = inv_perm_dev if use_quota_order else None
         for out_key in self.output_keys:
-            merged_data[out_key] = _scatter_values(
+            merged_data[out_key] = _assemble_packed_values(
                 out_key,
                 collected_outputs[out_key],
                 batch_size=batch_size,
                 device=device,
+                inv_perm=active_inv_perm,
             )
 
         merged_y = dict(state.y)
         for key, entries in collected_y.items():
-            merged_y[key] = _scatter_values(
+            merged_y[key] = _assemble_packed_values(
                 key,
                 entries,
                 batch_size=batch_size,
                 device=device,
                 tensor_only=True,
+                inv_perm=active_inv_perm,
             )
 
         merged_meta["family_names"] = list(self.family_names)
@@ -1737,6 +2155,7 @@ class ProcessGraph(Process):
         matched_nodes = set(state.meta.pop("_matched_intervention_nodes", []))
         state.meta.pop("_in_packed_subbatch", None)
         state.meta.pop("_consumed_preloaded_shards", None)
+        state.meta.pop("_rng_owned_by_graph", None)
         if validated_interventions:
             for spec in validated_interventions:
                 if spec.node_name is not None and spec.node_name not in matched_nodes:
