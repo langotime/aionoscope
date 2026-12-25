@@ -2381,6 +2381,7 @@ class LinkedDriversNode(ProcessNode):
         state.meta["_covariate_driver_meta_by_key"] = dm_by_key
         roles_dict: dict[str, Any] = {
             "out_key": self.out_key,
+            "source_id": next_src_id,
             "role_names": list(self.roles),
             "role_vocab": list(SUPPORTED_COVARIATE_ROLES),
             "role_ids": role_ids,
@@ -2517,8 +2518,9 @@ def _compute_prefix_driver_stats(
             raw_std = torch.where(use_cent.squeeze(-1), raw_std_cent, raw_std_sc).to(dtype=prefix.dtype)
             legacy_safe = all_valid & (abs_sc.squeeze(-1) < 1e3)
             legacy_std = prefix.std(dim=-1, unbiased=False)
-            eff_std = torch.where(legacy_safe, legacy_std, raw_std)
-            cont_scale = torch.where((p_cnt >= 2) & (eff_std > 0.1), eff_std, torch.ones_like(eff_std))
+            boundary_mismatch = (raw_std > 0.1) != (legacy_std > 0.1)
+            eff_std = torch.where(legacy_safe & ~boundary_mismatch, legacy_std, raw_std)
+            cont_scale = torch.where((p_cnt >= 2) & (raw_std > 0.1), eff_std, torch.ones_like(eff_std))
     else:
         cont_thresh = torch.median(prefix, dim=-1).values  # [B, C_cov]
         if analytical_scales is not None:
@@ -2538,8 +2540,9 @@ def _compute_prefix_driver_stats(
             raw_std_cent = (c_diff / c_sc).square().mean(dim=-1).sqrt() * c_sc.squeeze(-1)
             raw_std_stable = torch.where(use_cent.squeeze(-1), raw_std_cent, raw_std_sc).to(dtype=prefix.dtype)
             raw_std_fast = prefix.std(dim=-1, unbiased=False)  # [B, C_cov]
-            raw_std = torch.where(abs_sc.squeeze(-1) < 1e3, raw_std_fast, raw_std_stable)
-            cont_scale = torch.where(raw_std > 0.1, raw_std, torch.ones_like(raw_std))  # [B, C_cov]
+            boundary_mismatch = (raw_std_stable > 0.1) != (raw_std_fast > 0.1)
+            raw_std = torch.where((abs_sc.squeeze(-1) < 1e3) & ~boundary_mismatch, raw_std_fast, raw_std_stable)
+            cont_scale = torch.where(raw_std_stable > 0.1, raw_std, torch.ones_like(raw_std))  # [B, C_cov]
     thresh = torch.where(is_binary, torch.full_like(cont_thresh, 0.5), cont_thresh)
     std = torch.where(is_binary, torch.ones_like(cont_scale), cont_scale)
     if is_categorical is not None:
@@ -3576,18 +3579,40 @@ class CovariateEffectsNode(ProcessNode):
             if (isinstance(fx_cov_map, dict) and isinstance(fx_cov_map.get(self.covariate_key), dict))
             else None
         )
-        cal_ex_from_key_map = (
-            isinstance(cal_ex_by_key_eff, dict) and self.covariate_key in cal_ex_by_key_eff
+        tok_map_eff = state.meta.get("_signal_source_tokens", {})
+        cur_cov_toks = (
+            sorted(set(tok_map_eff[self.covariate_key]))
+            if (isinstance(tok_map_eff, dict) and self.covariate_key in tok_map_eff)
+            else None
         )
+        if fx_cov_entry is not None and (
+            (
+                "source_tokens" in fx_cov_entry
+                and cur_cov_toks is not None
+                and sorted(set(fx_cov_entry["source_tokens"])) != cur_cov_toks
+            )
+            or (
+                "source_id" in fx_cov_entry
+                and cur_ls_src is not None
+                and int(fx_cov_entry["source_id"]) != int(cur_ls_src)
+            )
+        ):
+            fx_cov_entry = None
+        cal_ex_val = (
+            cal_ex_by_key_eff.get(self.covariate_key)
+            if isinstance(cal_ex_by_key_eff, dict)
+            else None
+        )
+        cal_ex_from_key_map = isinstance(cal_ex_val, torch.Tensor)
         if cal_ex_from_key_map:
-            cal_exempt_cov_raw = cal_ex_by_key_eff[self.covariate_key]
+            cal_exempt_cov_raw = cal_ex_val
         elif (
             fx_cov_entry is not None
             and isinstance(fx_cov_entry.get("always_exempt"), torch.Tensor)
             and fx_cov_entry["always_exempt"].shape == (batch_size, num_cov)
         ):
             cal_exempt_cov_raw = fx_cov_entry["always_exempt"]
-        elif state.meta.get("_calendar_exempt_cov_mask_out_key") in (None, self.covariate_key):
+        elif state.meta.get("_calendar_exempt_cov_mask_out_key") == self.covariate_key:
             cal_exempt_cov_raw = state.data.get("_calendar_exempt_cov_mask")
         else:
             cal_exempt_cov_raw = None
@@ -4051,6 +4076,8 @@ class CovariateEffectsNode(ProcessNode):
                 "driver_family_ids": drv_fam_ids,
             }
         roles_meta["out_key"] = self.covariate_key
+        if cur_ls_src is not None:
+            roles_meta["source_id"] = int(cur_ls_src)
         roles_meta["uncoupled_calendar_mask"] = uncoupled_cal_mask
         roles_meta["uncoupled_calendar_channels"] = uncoupled_calendar
         roles_meta["num_targets"] = num_targets
@@ -4060,7 +4087,8 @@ class CovariateEffectsNode(ProcessNode):
         rm_by_key_out = dict(state.meta.get("_covariate_roles_by_key", {}))
         rm_by_key_out[self.covariate_key] = dict(roles_meta)
         state.meta["_covariate_roles_by_key"] = rm_by_key_out
-        if "covariate_roles" in state.y and int(state.meta.get("_in_graph_wrapper_depth", 0)) == 0:
+        parent_owned_y = state.meta.get("_parent_owned_y_keys", ())
+        if "covariate_roles" in state.y:
             y_src = state.meta.get("_covariate_roles_y_source_id")
             cur_y = state.y["covariate_roles"]
             y_matches_active = (
@@ -4073,10 +4101,18 @@ class CovariateEffectsNode(ProcessNode):
                 and roles_meta.get("emit_role_label", True)
             ):
                 if not y_matches_active:
+                    if "covariate_roles" in parent_owned_y:
+                        raise ValueError(
+                            f"{self.node_name} cannot overwrite parent-owned y['covariate_roles'] "
+                            f"for covariate_key='{self.covariate_key}' inside a graph wrapper."
+                        )
                     state.y["covariate_roles"] = roles_meta["role_ids"]
                     if cur_ls_src is not None:
                         state.meta["_covariate_roles_y_source_id"] = int(cur_ls_src)
-            elif not roles_meta.get("emit_role_label", False):
+            elif (
+                not roles_meta.get("emit_role_label", False)
+                and "covariate_roles" not in parent_owned_y
+            ):
                 state.y.pop("covariate_roles", None)
                 state.meta.pop("_covariate_roles_y_source_id", None)
 
@@ -4357,6 +4393,19 @@ class CovariateEffectsNode(ProcessNode):
             fx_entry["source_id"] = int(out_toks[0][1])
         fx_meta_map[self.out_key] = fx_entry
         state.meta["_effects_forecast_meta_by_key"] = fx_meta_map
+        for stale_map_key, tombstone in (
+            ("_calendar_exempt_cov_mask_by_key", None),
+            ("_covariate_driver_meta_by_key", {}),
+            ("_covariate_link_state_by_key", None),
+            ("_covariate_roles_by_key", {}),
+        ):
+            raw_sm = state.meta.get(stale_map_key)
+            if isinstance(raw_sm, dict) and self.out_key in raw_sm:
+                sm_copy = dict(raw_sm)
+                sm_copy[self.out_key] = tombstone
+                state.meta[stale_map_key] = sm_copy
+        if state.meta.get("_calendar_exempt_cov_mask_out_key") == self.out_key:
+            state.meta["_calendar_exempt_cov_mask_out_key"] = "__stale__"
         in_graph_wrapper = int(state.meta.get("_in_graph_wrapper_depth", 0)) > 0
         if not in_graph_wrapper or "_covariate_exact_mask" not in state.data:
             state.data["_covariate_exact_mask"] = full_exact_mask
@@ -4862,7 +4911,7 @@ class CovariateForecastNode(ProcessNode):
             raw_exact_owner = state.meta.get("_covariate_exact_mask_out_key")
             raw_exact = (
                 state.data.get("_covariate_exact_mask")
-                if raw_exact_owner in (None, self.in_key)
+                if raw_exact_owner == self.in_key
                 else None
             )
             fam_names = []
@@ -4903,11 +4952,18 @@ class CovariateForecastNode(ProcessNode):
         if isinstance(fam_ids, torch.Tensor) and fam_ids.shape[1] > channels:
             fam_ids = None
         if isinstance(raw_exact, torch.Tensor) and raw_exact.shape == (batch_size, channels):
+            noised_prev = (
+                fx_meta.get("forecast_noised_mask")
+                if (fx_meta is not None and isinstance(fx_meta.get("forecast_noised_mask"), torch.Tensor))
+                else None
+            )
             # When using default EXACT_FORECAST_FAMILIES, raw_exact already excludes non-raw roles.
             if self.keep_exact_families == EXACT_FORECAST_FAMILIES:
                 out_mask = raw_exact.clone()
                 if fam_ids is not None:
                     _clear_non_raw_roles(out_mask, int(fam_ids.shape[1]))
+                if noised_prev is not None and noised_prev.shape == (batch_size, channels):
+                    out_mask = out_mask & ~noised_prev.to(device=device, dtype=torch.bool)
                 return out_mask
             if fam_ids is None:
                 raise ValueError(
@@ -4921,6 +4977,8 @@ class CovariateForecastNode(ProcessNode):
                     custom = custom | (fam_ids == fam_names.index(name))
             exempt[:, channels - num_cov :] = custom
             _clear_non_raw_roles(exempt, num_cov)
+            if noised_prev is not None and noised_prev.shape == (batch_size, channels):
+                exempt = exempt & ~noised_prev.to(device=device, dtype=torch.bool)
             return exempt
 
         if fam_ids is not None and fam_ids.shape[1] <= channels:
@@ -5003,7 +5061,7 @@ class CovariateForecastNode(ProcessNode):
             always_exempt = state.data.get("_covariate_exempt_always_mask")
             always_key = state.meta.get("_covariate_exempt_always_mask_out_key")
             if (
-                always_key in (None, self.in_key)
+                always_key == self.in_key
                 and isinstance(always_exempt, torch.Tensor)
                 and always_exempt.shape == (batch_size, channels)
             ):
@@ -5021,7 +5079,7 @@ class CovariateForecastNode(ProcessNode):
                     cal_only_key = state.meta.get("_calendar_exempt_cov_mask_out_key")
                     cal_only_exempt = state.data.get("_calendar_exempt_cov_mask")
                     if (
-                        cal_only_key in (None, self.in_key)
+                        cal_only_key == self.in_key
                         and isinstance(cal_only_exempt, torch.Tensor)
                         and cal_only_exempt.shape == (batch_size, channels)
                     ):
@@ -5069,6 +5127,24 @@ class CovariateForecastNode(ProcessNode):
         _propagate_signal_lineage(
             state.meta, in_key=self.in_key, out_key=self.out_key, carry_forecast_meta=True
         )
+        fx_after_map = state.meta.get("_effects_forecast_meta_by_key")
+        if isinstance(fx_after_map, dict) and isinstance(fx_after_map.get(self.out_key), dict):
+            fx_after_map = dict(fx_after_map)
+            fx_after = dict(fx_after_map[self.out_key])
+            if (
+                isinstance(fx_after.get("full_exact_mask"), torch.Tensor)
+                and fx_after["full_exact_mask"].shape == (batch_size, channels)
+            ):
+                fx_after["full_exact_mask"] = fx_after["full_exact_mask"].to(
+                    device=device, dtype=torch.bool
+                ) & ~eligible
+            prev_noised = fx_after.get("forecast_noised_mask")
+            if isinstance(prev_noised, torch.Tensor) and prev_noised.shape == (batch_size, channels):
+                fx_after["forecast_noised_mask"] = prev_noised.to(device=device, dtype=torch.bool) | eligible
+            else:
+                fx_after["forecast_noised_mask"] = eligible.clone()
+            fx_after_map[self.out_key] = fx_after
+            state.meta["_effects_forecast_meta_by_key"] = fx_after_map
         state.meta["covariate_forecast"] = {
             "eligible_mask": eligible,
             "ar_phi": ar_phi.squeeze(-1),

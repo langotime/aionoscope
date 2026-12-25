@@ -1511,9 +1511,26 @@ def _slice_process_meta(
                 ] = stale_summary
             out[key] = sliced_roles
         elif key in _BATCH_LEADING_PROCESS_DICT_KEYS and isinstance(val, dict):
-            out[key] = _slice_nested_batch_tensors(
-                val, idx_for_device, batch_size, clone_tensors=clone_tensors
-            )
+            if key == "_covariate_roles_by_key":
+                sliced_by_key: dict[str, Any] = {}
+                for rk, rv in val.items():
+                    if isinstance(rv, dict):
+                        sliced_rv = _slice_nested_batch_tensors(
+                            rv, idx_for_device, batch_size, clone_tensors=clone_tensors
+                        )
+                        if "uncoupled_calendar_channels" in sliced_rv:
+                            stale_summary = sliced_rv.pop("uncoupled_calendar_channels")
+                            pool_scoped.setdefault("_covariate_roles_by_key", {}).setdefault(
+                                rk, {}
+                            )["uncoupled_calendar_channels"] = stale_summary
+                        sliced_by_key[rk] = sliced_rv
+                    else:
+                        sliced_by_key[rk] = _clone_tensors_only(rv) if clone_tensors else rv
+                out[key] = sliced_by_key
+            else:
+                out[key] = _slice_nested_batch_tensors(
+                    val, idx_for_device, batch_size, clone_tensors=clone_tensors
+                )
         else:
             out[key] = _clone_tensors_only(val) if clone_tensors else val
 
