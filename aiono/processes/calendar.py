@@ -919,7 +919,15 @@ class CalendarCovariateMergeNode(ProcessNode):
             dim=1,
         )
 
-        raw_link = state.data.get(self.link_state_key)
+        ls_by_key_raw = state.data.get("_covariate_link_state_by_key")
+        if (
+            self.link_state_key == "_covariate_link_state"
+            and isinstance(ls_by_key_raw, dict)
+            and self.covariate_key in ls_by_key_raw
+        ):
+            raw_link = ls_by_key_raw[self.covariate_key]
+        else:
+            raw_link = state.data.get(self.link_state_key)
         if isinstance(raw_link, dict):
             link_copy = dict(raw_link)
             prev_roles = list(raw_link["roles"])
@@ -962,7 +970,11 @@ class CalendarCovariateMergeNode(ProcessNode):
             link_copy["_calendar_covariate_key"] = self.covariate_key
             state.data[self.link_state_key] = link_copy
         else:
-            drv_meta = state.data.get("_covariate_driver_meta", {})
+            dm_by_key = state.data.get("_covariate_driver_meta_by_key")
+            if isinstance(dm_by_key, dict) and self.covariate_key in dm_by_key:
+                drv_meta = dm_by_key[self.covariate_key]
+            else:
+                drv_meta = state.data.get("_covariate_driver_meta", {})
             prev_fam_names = list(drv_meta.get("driver_family_names", []))
             prev_fam_ids = drv_meta.get(
                 "driver_family_ids",
@@ -1033,7 +1045,16 @@ class CalendarCovariateMergeNode(ProcessNode):
             state.data[self.link_state_key] = synth_link
 
         resolved_link = state.data[self.link_state_key]
-        roles_meta = dict(state.meta.get("covariate_roles", {}))
+        if isinstance(resolved_link, dict):
+            resolved_link.setdefault("out_key", self.covariate_key)
+            ls_by_key_out = dict(state.data.get("_covariate_link_state_by_key", {}))
+            ls_by_key_out[self.covariate_key] = resolved_link
+            state.data["_covariate_link_state_by_key"] = ls_by_key_out
+        rm_by_key = state.meta.get("_covariate_roles_by_key")
+        if isinstance(rm_by_key, dict) and self.covariate_key in rm_by_key:
+            roles_meta = dict(rm_by_key[self.covariate_key])
+        else:
+            roles_meta = dict(state.meta.get("covariate_roles", {}))
         if roles_meta:
             roles_meta["role_vocab"] = list(ALL_COVARIATE_ROLES)
             roles_meta["role_names"] = [

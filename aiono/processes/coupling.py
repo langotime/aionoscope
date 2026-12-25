@@ -34,6 +34,36 @@ from ._tier1_common import (
 )
 from .graph import ProcessNode, ProcessState, _record_required_history_len
 
+
+def _propagate_signal_lineage(
+    meta: dict[str, object],
+    *,
+    in_key: str,
+    out_key: str,
+) -> None:
+    """Propagate source identity and record cross-key coupling edges across ``in_key -> out_key``."""
+    if out_key == in_key:
+        return
+    raw_src = meta.get("_signal_source_id")
+    src_map: dict[str, int] = dict(raw_src) if isinstance(raw_src, dict) else {}
+    if in_key in src_map:
+        src_id = int(src_map[in_key])
+    else:
+        raw_next = meta.get("_next_signal_source_id")
+        next_id = (int(raw_next) if isinstance(raw_next, int) and not isinstance(raw_next, bool) else 0) + 1
+        meta["_next_signal_source_id"] = next_id
+        src_id = next_id
+        src_map[in_key] = src_id
+    src_map[out_key] = src_id
+    meta["_signal_source_id"] = src_map
+    raw_edges = meta.get("_cross_key_edges")
+    edges: list[tuple[str, str]] = list(raw_edges) if isinstance(raw_edges, list) else []
+    edge = (in_key, out_key)
+    if edge not in edges:
+        edges.append(edge)
+    meta["_cross_key_edges"] = edges
+    meta["_has_cross_key_coupling"] = True
+
 SUPPORTED_SPECTRUM_MODES: tuple[str, ...] = ("dominant", "uniform", "power_law", "dipole")
 SUPPORTED_FUNCTIONAL_MODES: tuple[str, ...] = (
     "tanh",
@@ -414,6 +444,7 @@ class VariableChannelCountNode(ProcessNode):
             (active_counts < avail_count).any().item()
         ):
             utils_invalidate_oracle_meta(state.meta, reason=self.node_name)
+        _propagate_signal_lineage(state.meta, in_key=self.in_key, out_key=self.out_key)
         return state
 
 
@@ -443,6 +474,7 @@ class IdentityCouplingNode(ProcessNode):
         state.data[self.out_key] = signal
         if contract is not None and self.contract_key is not None:
             state.data[self.contract_key] = contract
+        _propagate_signal_lineage(state.meta, in_key=self.in_key, out_key=self.out_key)
         return state
 
 
@@ -506,6 +538,7 @@ class LinearFactorCouplingNode(ProcessNode):
             )
             if contract is not None and self.contract_key is not None:
                 state.data[self.contract_key] = contract
+            _propagate_signal_lineage(state.meta, in_key=self.in_key, out_key=self.out_key)
             return state
 
         valid_src = (
@@ -673,6 +706,7 @@ class LinearFactorCouplingNode(ProcessNode):
         record_tier1_meta(state, node_key=self.node_name, payload=meta_payload)
         state.meta["linear_coupling"] = dict(meta_payload)
         utils_invalidate_oracle_meta(state.meta, reason=self.node_name)
+        _propagate_signal_lineage(state.meta, in_key=self.in_key, out_key=self.out_key)
         return state
 
 
@@ -759,6 +793,7 @@ class FunctionalCouplingNode(ProcessNode):
             )
             if contract is not None and self.contract_key is not None:
                 state.data[self.contract_key] = contract
+            _propagate_signal_lineage(state.meta, in_key=self.in_key, out_key=self.out_key)
             return state
 
         valid_src = (
@@ -1048,6 +1083,7 @@ class FunctionalCouplingNode(ProcessNode):
         if use_prefix_scale:
             _record_required_history_len(state.meta, self.history_len)
         utils_invalidate_oracle_meta(state.meta, reason=self.node_name)
+        _propagate_signal_lineage(state.meta, in_key=self.in_key, out_key=self.out_key)
         return state
 
 
@@ -1151,6 +1187,7 @@ class CausalKernelCouplingNode(ProcessNode):
             )
             if contract is not None and self.contract_key is not None:
                 state.data[self.contract_key] = contract
+            _propagate_signal_lineage(state.meta, in_key=self.in_key, out_key=self.out_key)
             return state
         if total_len == 0:
             state.data[self.out_key] = signal
@@ -1165,6 +1202,7 @@ class CausalKernelCouplingNode(ProcessNode):
                 "effectively_coupled": torch.zeros((batch_size,), dtype=torch.bool, device=device),
                 "max_lag": self.max_lag,
             }
+            _propagate_signal_lineage(state.meta, in_key=self.in_key, out_key=self.out_key)
             return state
 
         valid_ch = (
@@ -1397,6 +1435,7 @@ class CausalKernelCouplingNode(ProcessNode):
             "max_lag": self.max_lag,
         }
         utils_invalidate_oracle_meta(state.meta, reason=self.node_name)
+        _propagate_signal_lineage(state.meta, in_key=self.in_key, out_key=self.out_key)
         return state
 
 
@@ -1505,6 +1544,7 @@ class CausalLaggedSCMNode(ProcessNode):
             )
             if contract is not None and self.contract_key is not None:
                 state.data[self.contract_key] = contract
+            _propagate_signal_lineage(state.meta, in_key=self.in_key, out_key=self.out_key)
             return state
         if total_len <= self.history_len:
             raise ValueError(
@@ -1700,11 +1740,12 @@ class CausalLaggedSCMNode(ProcessNode):
         in_std_fast = (p_in_diff.square().sum(dim=-1, keepdim=True) / safe_in_cnt).sqrt()  # [B, C, 1]
         p_in_f64 = p_in.to(dtype=torch.float64)
         safe_in_cnt_f64 = p_in_cnt.clamp(min=1).to(dtype=torch.float64)
-        p_in_mean_f64 = torch.where(p_in_mask, p_in_f64, torch.zeros_like(p_in_f64)).sum(dim=-1, keepdim=True) / safe_in_cnt_f64
-        p_in_diff_f64 = torch.where(p_in_mask, p_in_f64 - p_in_mean_f64, torch.zeros_like(p_in_f64))
-        p_in_sc = p_in_diff_f64.abs().amax(dim=-1, keepdim=True).clamp(min=1.0)
+        p_in_abs_sc = torch.where(p_in_mask, p_in_f64.abs(), torch.zeros_like(p_in_f64)).amax(dim=-1, keepdim=True).clamp(min=1.0)
+        p_in_sc_vals = p_in_f64 / p_in_abs_sc
+        p_in_mean_sc = torch.where(p_in_mask, p_in_sc_vals, torch.zeros_like(p_in_sc_vals)).sum(dim=-1, keepdim=True) / safe_in_cnt_f64
+        p_in_diff_sc = torch.where(p_in_mask, p_in_sc_vals - p_in_mean_sc, torch.zeros_like(p_in_sc_vals))
         in_std_stable = (
-            ((p_in_diff_f64 / p_in_sc).square().sum(dim=-1, keepdim=True) / safe_in_cnt_f64).sqrt() * p_in_sc
+            (p_in_diff_sc.square().sum(dim=-1, keepdim=True) / safe_in_cnt_f64).sqrt() * p_in_abs_sc
         ).to(dtype=work_dtype)
         in_std = torch.where(p_in_diff.abs().amax(dim=-1, keepdim=True) < 1e15, in_std_fast, in_std_stable)  # [B, C, 1]
 
@@ -1794,15 +1835,17 @@ class CausalLaggedSCMNode(ProcessNode):
                     q_abs_sc = torch.where(q_mask, p_sl_f64.abs(), torch.zeros_like(p_sl_f64)).amax(dim=-1, keepdim=True).clamp(min=1.0)
                     p_sl_sc = p_sl_f64 / q_abs_sc
                     q_mu_sc = torch.where(q_mask, p_sl_sc, torch.zeros_like(p_sl_sc)).sum(dim=-1, keepdim=True) / q_cnt_f64
-                    q_mu_f64 = q_mu_sc * q_abs_sc
                     q_diff_sc = torch.where(q_mask, p_sl_sc - q_mu_sc, torch.zeros_like(p_sl_sc))
-                    p_sd_stable = (
+                    q_sd_f64 = (
                         (q_diff_sc.square().sum(dim=-1, keepdim=True) / q_cnt_f64).sqrt() * q_abs_sc
-                    ).clamp(min=1e-3).to(dtype=work_dtype)
+                    ).clamp(min=1e-3)
                     use_fast_q = torch.where(q_mask, p_sl.abs(), torch.zeros_like(p_sl)).amax(dim=-1, keepdim=True) < 1e15
-                    p_mu_use = torch.where(use_fast_q, p_mu, q_mu_f64.to(dtype=work_dtype))
-                    p_sd = torch.where(use_fast_q, p_sd_fast, p_sd_stable)
-                    quad_src = ((out_slice - p_mu_use) / p_sd).clamp(-3.0, 3.0)
+                    quad_src_fast = ((out_slice - p_mu) / p_sd_fast).clamp(-3.0, 3.0)
+                    q_sd_sc = (q_sd_f64 / q_abs_sc).clamp(min=1e-3 / 1e308)
+                    quad_src_stable = (
+                        ((out_slice.to(dtype=torch.float64) / q_abs_sc) - q_mu_sc) / q_sd_sc
+                    ).clamp(-3.0, 3.0).to(dtype=work_dtype)
+                    quad_src = torch.where(use_fast_q, quad_src_fast, quad_src_stable)
                     act_slices = (
                         out_slice,
                         torch.tanh(out_slice),
@@ -1905,11 +1948,12 @@ class CausalLaggedSCMNode(ProcessNode):
             c_std_fast = (c_diff.square().sum(dim=-1, keepdim=True) / safe_c_cnt).sqrt()  # [B, C, 1]
             c_f64 = c_prefix.to(dtype=torch.float64)
             safe_c_cnt_f64 = c_cnt.clamp(min=1).to(dtype=torch.float64)
-            c_mean_f64 = torch.where(c_pmask, c_f64, torch.zeros_like(c_f64)).sum(dim=-1, keepdim=True) / safe_c_cnt_f64
-            c_diff_f64 = torch.where(c_pmask, c_f64 - c_mean_f64, torch.zeros_like(c_f64))
-            c_sc = c_diff_f64.abs().amax(dim=-1, keepdim=True).clamp(min=1.0)
+            c_abs_sc = torch.where(c_pmask, c_f64.abs(), torch.zeros_like(c_f64)).amax(dim=-1, keepdim=True).clamp(min=1.0)
+            c_sc_vals = c_f64 / c_abs_sc
+            c_mean_sc = torch.where(c_pmask, c_sc_vals, torch.zeros_like(c_sc_vals)).sum(dim=-1, keepdim=True) / safe_c_cnt_f64
+            c_diff_sc = torch.where(c_pmask, c_sc_vals - c_mean_sc, torch.zeros_like(c_sc_vals))
             c_std_stable = (
-                ((c_diff_f64 / c_sc).square().sum(dim=-1, keepdim=True) / safe_c_cnt_f64).sqrt() * c_sc
+                (c_diff_sc.square().sum(dim=-1, keepdim=True) / safe_c_cnt_f64).sqrt() * c_abs_sc
             ).to(dtype=work_dtype)
             child_p_std = torch.where(c_diff.abs().amax(dim=-1, keepdim=True) < 1e15, c_std_fast, c_std_stable)  # [B, C, 1]
             safe_target_std = torch.where(in_std > 1e-4, in_std, torch.ones_like(in_std))
@@ -2059,6 +2103,7 @@ class CausalLaggedSCMNode(ProcessNode):
         state.meta["causal_dag"] = dag_meta
         _record_required_history_len(state.meta, self.history_len)
         utils_invalidate_oracle_meta(state.meta, reason=self.node_name)
+        _propagate_signal_lineage(state.meta, in_key=self.in_key, out_key=self.out_key)
         return state
 
 
@@ -2260,6 +2305,7 @@ class CointegrationCouplingNode(ProcessNode):
             )
             if contract is not None and self.contract_key is not None:
                 state.data[self.contract_key] = contract
+            _propagate_signal_lineage(state.meta, in_key=self.in_key, out_key=self.out_key)
             return state
 
         rank = self.rank if self.rank is not None else max(1, min(2, channels - 1))
@@ -2458,6 +2504,7 @@ class CointegrationCouplingNode(ProcessNode):
         if self.preserve_residuals and self.history_len > 0:
             _record_required_history_len(state.meta, self.history_len)
         utils_invalidate_oracle_meta(state.meta, reason=self.node_name)
+        _propagate_signal_lineage(state.meta, in_key=self.in_key, out_key=self.out_key)
         return state
 
 
@@ -2511,6 +2558,7 @@ class RegimeCouplingNode(ProcessNode):
             )
             if contract is not None and self.contract_key is not None:
                 state.data[self.contract_key] = contract
+            _propagate_signal_lineage(state.meta, in_key=self.in_key, out_key=self.out_key)
             return state
 
         valid_src = (
@@ -2613,6 +2661,7 @@ class RegimeCouplingNode(ProcessNode):
             "effectively_coupled": coupled_row,
         }
         utils_invalidate_oracle_meta(state.meta, reason=self.node_name)
+        _propagate_signal_lineage(state.meta, in_key=self.in_key, out_key=self.out_key)
         return state
 
 
@@ -2719,4 +2768,5 @@ class HistoryCropNode(ProcessNode):
                 future_cutoff=new_cutoff,
                 is_categorical=contract.is_categorical,
             )
+        _propagate_signal_lineage(state.meta, in_key=self.in_key, out_key=self.out_key)
         return state

@@ -1445,7 +1445,14 @@ class CovariateDriversNode(ProcessNode):
 
         state.data[self.out_key] = drivers
         state.data[self.contract_out_key] = cov_contract
-        state.data["_covariate_driver_meta"] = {
+        next_src_id = int(state.meta.get("_next_signal_source_id", 0)) + 1
+        state.meta["_next_signal_source_id"] = next_src_id
+        src_map = dict(state.meta.get("_signal_source_id", {}))
+        src_map[self.out_key] = next_src_id
+        state.meta["_signal_source_id"] = src_map
+        drv_meta_dict: dict[str, Any] = {
+            "out_key": self.out_key,
+            "source_id": next_src_id,
             "exact_mask": exact_mask,
             "driver_family_ids": ids,
             "driver_family_names": list(self.families),
@@ -1453,6 +1460,16 @@ class CovariateDriversNode(ProcessNode):
             "driver_scales": driver_scales,
             "cat_max_classes": self.cat_num_classes_range[1],
         }
+        state.data["_covariate_driver_meta"] = drv_meta_dict
+        dm_by_key = dict(state.data.get("_covariate_driver_meta_by_key", {}))
+        dm_by_key[self.out_key] = drv_meta_dict
+        state.data["_covariate_driver_meta_by_key"] = dm_by_key
+        ls_by_key = dict(state.data.get("_covariate_link_state_by_key", {}))
+        ls_by_key[self.out_key] = None
+        state.data["_covariate_link_state_by_key"] = ls_by_key
+        rm_by_key = dict(state.meta.get("_covariate_roles_by_key", {}))
+        rm_by_key[self.out_key] = {}
+        state.meta["_covariate_roles_by_key"] = rm_by_key
         state.meta.setdefault("covariate_drivers", {})[self.node_name] = {
             "driver_family_names": list(self.families),
             "driver_family_ids": ids,
@@ -1466,9 +1483,15 @@ class CovariateDriversNode(ProcessNode):
         gen_map = dict(state.meta.get("_covariate_key_gen", {}))
         gen_map[self.out_key] = int(gen_map.get(self.out_key, 0)) + 1
         state.meta["_covariate_key_gen"] = gen_map
-        # Drop stale LinkedDriversNode link_state when replacing the default covariate key (M32).
-        if self.out_key == "covariates" and "_covariate_link_state" in state.data:
+        # Drop stale LinkedDriversNode link_state and roles when replacing the same covariate key (M32).
+        cur_ls = state.data.get("_covariate_link_state")
+        if isinstance(cur_ls, dict) and (
+            cur_ls.get("out_key") == self.out_key
+            or ("out_key" not in cur_ls and self.out_key == "covariates")
+        ):
             state.data.pop("_covariate_link_state", None)
+        if self.out_key == "covariates":
+            state.meta.pop("covariate_roles", None)
         return state
 
 
@@ -2264,7 +2287,14 @@ class LinkedDriversNode(ProcessNode):
 
         state.data[self.out_key] = drivers
         state.data[self.contract_out_key] = cov_contract
-        state.data[self.link_state_key] = {
+        next_src_id = int(state.meta.get("_next_signal_source_id", 0)) + 1
+        state.meta["_next_signal_source_id"] = next_src_id
+        src_map = dict(state.meta.get("_signal_source_id", {}))
+        src_map[self.out_key] = next_src_id
+        state.meta["_signal_source_id"] = src_map
+        link_dict: dict[str, Any] = {
+            "out_key": self.out_key,
+            "source_id": next_src_id,
             "roles": list(self.roles),
             "role_ids": role_ids,
             "driver_family_ids": ids,
@@ -2291,7 +2321,24 @@ class LinkedDriversNode(ProcessNode):
             "consequence_max_lag": self.consequence_lag_range[1],
             "emit_role_label": self.emit_role_label,
         }
-        state.meta["covariate_roles"] = {
+        state.data[self.link_state_key] = link_dict
+        ls_by_key = dict(state.data.get("_covariate_link_state_by_key", {}))
+        ls_by_key[self.out_key] = link_dict
+        state.data["_covariate_link_state_by_key"] = ls_by_key
+        dm_by_key = dict(state.data.get("_covariate_driver_meta_by_key", {}))
+        dm_by_key[self.out_key] = {
+            "out_key": self.out_key,
+            "source_id": next_src_id,
+            "exact_mask": exact_mask,
+            "driver_family_ids": ids,
+            "driver_family_names": list(self.families),
+            "calendar_periods": cal_periods,
+            "driver_scales": driver_scales,
+            "cat_max_classes": self.cat_num_classes_range[1],
+        }
+        state.data["_covariate_driver_meta_by_key"] = dm_by_key
+        roles_dict: dict[str, Any] = {
+            "out_key": self.out_key,
             "role_names": list(self.roles),
             "role_vocab": list(SUPPORTED_COVARIATE_ROLES),
             "role_ids": role_ids,
@@ -2314,6 +2361,10 @@ class LinkedDriversNode(ProcessNode):
             "cat_unseen_prob": self.cat_unseen_prob,
             "emit_role_label": self.emit_role_label,
         }
+        state.meta["covariate_roles"] = roles_dict
+        rm_by_key = dict(state.meta.get("_covariate_roles_by_key", {}))
+        rm_by_key[self.out_key] = dict(roles_dict)
+        state.meta["_covariate_roles_by_key"] = rm_by_key
         if self.emit_role_label:
             state.y["covariate_roles"] = role_ids
         gen_map = dict(state.meta.get("_covariate_key_gen", {}))
@@ -2422,7 +2473,15 @@ def _compute_prefix_driver_stats(
         if analytical_scales is not None:
             cont_scale = analytical_scales.clamp(min=0.1)  # [B, C_cov]
         else:
-            raw_std = prefix.std(dim=-1, unbiased=False)  # [B, C_cov]
+            p_f64 = prefix.to(dtype=torch.float64)
+            abs_sc = p_f64.abs().amax(dim=-1, keepdim=True).clamp(min=1.0)
+            p_scaled = p_f64 / abs_sc
+            p_mean_sc = p_scaled.mean(dim=-1, keepdim=True)
+            raw_std_stable = (
+                (p_scaled - p_mean_sc).square().mean(dim=-1).sqrt() * abs_sc.squeeze(-1)
+            ).to(dtype=prefix.dtype)
+            raw_std_fast = prefix.std(dim=-1, unbiased=False)  # [B, C_cov]
+            raw_std = torch.where(abs_sc.squeeze(-1) < 1e15, raw_std_fast, raw_std_stable)
             cont_scale = torch.where(raw_std > 0.1, raw_std, torch.ones_like(raw_std))  # [B, C_cov]
     thresh = torch.where(is_binary, torch.full_like(cont_thresh, 0.5), cont_thresh)
     std = torch.where(is_binary, torch.ones_like(cont_scale), cont_scale)
@@ -2644,11 +2703,14 @@ def _evaluate_covariate_targets_vectorized(
         eff_d_finite = torch.isfinite(eff_d)
         eff_valid = eff_valid & torch.where(is_cat_4d, torch.ones_like(eff_d_finite), eff_d_finite)
         eff_d_safe = torch.where(eff_valid | is_cat_4d, eff_d, torch.zeros_like(eff_d))
-        raw_norm = torch.where(
-            bin_c[:, None, :, None],
-            eff_d_safe,
-            (eff_d_safe - thresh_c[:, None, :, None]) / std_c[:, None, :, None],
-        )  # [B, C_tgt, g_c, T]
+        std_4d = std_c[:, None, :, None]
+        thresh_4d = thresh_c[:, None, :, None]
+        cont_norm_d = torch.where(
+            std_4d >= 1e15,
+            (eff_d_safe / std_4d) - (thresh_4d / std_4d),
+            (eff_d_safe - thresh_4d) / std_4d,
+        )
+        raw_norm = torch.where(bin_c[:, None, :, None], eff_d_safe, cont_norm_d)  # [B, C_tgt, g_c, T]
         if use_cat_lookup:
             assert cat_embed is not None
             safe_codes_c, _ = sanitize_category_codes(
@@ -2768,11 +2830,14 @@ def _evaluate_covariate_targets_vectorized(
             eff_p_fin = torch.isfinite(eff_p)
             p_valid = lag_valid & torch.where(p_cat_4d, torch.ones_like(eff_p_fin), eff_p_fin)
             eff_p_safe = torch.where(p_valid | p_cat_4d, eff_p, torch.zeros_like(eff_p))
-            norm_p = torch.where(
-                p_bin[:, None, :, None],
-                eff_p_safe,
-                (eff_p_safe - p_thresh[:, None, :, None]) / p_std[:, None, :, None],
+            p_std_4d = p_std[:, None, :, None]
+            p_thresh_4d = p_thresh[:, None, :, None]
+            cont_norm_p = torch.where(
+                p_std_4d >= 1e15,
+                (eff_p_safe / p_std_4d) - (p_thresh_4d / p_std_4d),
+                (eff_p_safe - p_thresh_4d) / p_std_4d,
             )
+            norm_p = torch.where(p_bin[:, None, :, None], eff_p_safe, cont_norm_p)
             if use_cat_lookup:
                 assert cat_embed is not None
                 safe_p_codes, _ = sanitize_category_codes(
@@ -3043,7 +3108,25 @@ class CovariateEffectsNode(ProcessNode):
                 f"{self.node_name} target origin does not match covariate origin."
             )
 
-        link_state: dict[str, Any] | None = state.data.get(self.link_state_key)
+        ls_by_key = state.data.get("_covariate_link_state_by_key")
+        src_map_eff = state.meta.get("_signal_source_id", {})
+        if (
+            self.link_state_key == "_covariate_link_state"
+            and isinstance(ls_by_key, dict)
+            and self.covariate_key in ls_by_key
+        ):
+            link_state: dict[str, Any] | None = ls_by_key[self.covariate_key]
+        else:
+            cand_ls = state.data.get(self.link_state_key)
+            if (
+                self.link_state_key == "_covariate_link_state"
+                and isinstance(cand_ls, dict)
+                and cand_ls.get("out_key") is not None
+                and cand_ls.get("out_key") != self.covariate_key
+            ):
+                link_state = None
+            else:
+                link_state = cand_ls
         if link_state is not None:
             genuine_indices = list(link_state["genuine_indices"])
             conseq_indices = list(link_state["consequence_indices"])
@@ -3059,11 +3142,21 @@ class CovariateEffectsNode(ProcessNode):
             drv_fam_names = list(link_state["driver_family_names"])
             drv_fam_ids = link_state["driver_family_ids"]
             exact_mask = link_state["exact_mask"]
+            cur_ls_src = src_map_eff.get(self.covariate_key) if isinstance(src_map_eff, dict) else None
             if (
-                not isinstance(exact_mask, torch.Tensor)
+                (
+                    "source_id" in link_state
+                    and cur_ls_src is not None
+                    and int(link_state["source_id"]) != int(cur_ls_src)
+                )
+                or not isinstance(exact_mask, torch.Tensor)
                 or exact_mask.shape != (batch_size, num_cov)
                 or (isinstance(drv_fam_ids, torch.Tensor) and drv_fam_ids.shape != (batch_size, num_cov))
                 or (isinstance(conseq_weights, torch.Tensor) and conseq_weights.shape[2] != num_targets)
+                or (
+                    isinstance(proxy_target_weights, torch.Tensor)
+                    and proxy_target_weights.shape != (batch_size, num_targets)
+                )
             ):
                 raise ValueError(
                     f"{self.node_name} stale or incompatible '{self.link_state_key}' metadata "
@@ -3089,7 +3182,18 @@ class CovariateEffectsNode(ProcessNode):
             conseq_lags = None
             conseq_weights = None
             conseq_max_lag = 0
-            drv_meta = state.data.get("_covariate_driver_meta", {})
+            dm_by_key = state.data.get("_covariate_driver_meta_by_key")
+            if isinstance(dm_by_key, dict) and self.covariate_key in dm_by_key:
+                drv_meta = dm_by_key[self.covariate_key]
+            else:
+                cand_dm = state.data.get("_covariate_driver_meta", {})
+                if (
+                    isinstance(cand_dm, dict)
+                    and cand_dm.get("out_key") not in (None, self.covariate_key)
+                ):
+                    drv_meta = {}
+                else:
+                    drv_meta = cand_dm if isinstance(cand_dm, dict) else {}
             drv_fam_names = list(drv_meta.get("driver_family_names", []))
             drv_fam_ids = drv_meta.get("driver_family_ids")
             exact_mask = drv_meta.get(
@@ -3097,6 +3201,19 @@ class CovariateEffectsNode(ProcessNode):
                 torch.zeros((batch_size, num_cov), dtype=torch.bool, device=device),
             )
             analytical_scales = drv_meta.get("driver_scales")
+            if (
+                not isinstance(exact_mask, torch.Tensor)
+                or exact_mask.shape != (batch_size, num_cov)
+                or (isinstance(drv_fam_ids, torch.Tensor) and drv_fam_ids.shape != (batch_size, num_cov))
+                or (
+                    isinstance(analytical_scales, torch.Tensor)
+                    and analytical_scales.shape != (batch_size, num_cov)
+                )
+            ):
+                raise ValueError(
+                    f"{self.node_name} stale or incompatible '_covariate_driver_meta' metadata "
+                    f"for covariate_key='{self.covariate_key}', covariates={num_cov}."
+                )
             has_explicit_cat_max = "cat_max_classes" in drv_meta
             cat_max_classes = int(
                 drv_meta.get("cat_max_classes", _DEFAULT_CAT_NUM_CLASSES_RANGE[1])
@@ -3785,7 +3902,15 @@ class CovariateEffectsNode(ProcessNode):
             if flag
         ]
 
-        roles_meta = dict(state.meta.get("covariate_roles", {}))
+        rm_by_key = state.meta.get("_covariate_roles_by_key")
+        if isinstance(rm_by_key, dict) and self.covariate_key in rm_by_key:
+            roles_meta = dict(rm_by_key[self.covariate_key])
+        else:
+            cand_rm = state.meta.get("covariate_roles", {})
+            if isinstance(cand_rm, dict) and cand_rm.get("out_key") not in (None, self.covariate_key):
+                roles_meta = {}
+            else:
+                roles_meta = dict(cand_rm) if isinstance(cand_rm, dict) else {}
         if not roles_meta:
             role_names = [
                 "calendar_known_future"
@@ -3794,6 +3919,7 @@ class CovariateEffectsNode(ProcessNode):
                 for c in range(num_cov)
             ]
             roles_meta = {
+                "out_key": self.covariate_key,
                 "role_names": role_names,
                 "role_vocab": (
                     [*SUPPORTED_COVARIATE_ROLES, "calendar_known_future"]
@@ -3803,12 +3929,16 @@ class CovariateEffectsNode(ProcessNode):
                 "driver_family_names": drv_fam_names,
                 "driver_family_ids": drv_fam_ids,
             }
+        roles_meta["out_key"] = self.covariate_key
         roles_meta["uncoupled_calendar_mask"] = uncoupled_cal_mask
         roles_meta["uncoupled_calendar_channels"] = uncoupled_calendar
         roles_meta["num_targets"] = num_targets
         roles_meta["num_covariates"] = num_cov
         roles_meta["history_len"] = self.history_len
         state.meta["covariate_roles"] = roles_meta
+        rm_by_key_out = dict(state.meta.get("_covariate_roles_by_key", {}))
+        rm_by_key_out[self.covariate_key] = dict(roles_meta)
+        state.meta["_covariate_roles_by_key"] = rm_by_key_out
 
         effects_meta: dict[str, Any] = {
             "modes": list(self.modes),
@@ -3857,13 +3987,35 @@ class CovariateEffectsNode(ProcessNode):
                         ant_mask[:, num_targets + src_i] | ant_mask[:, num_targets + dst_i]
                     )
 
+        # Merge any earlier anticipatory_target_mask FIRST so cross-key / alias / DAG guards fire
+        # even when this node has lead_prob=0 (H18).
+        for prev_src in (state.meta.get("covariate_effects"), state.meta.get("causal_dag")):
+            if isinstance(prev_src, dict) and isinstance(prev_src.get("anticipatory_target_mask"), torch.Tensor):
+                pm = prev_src["anticipatory_target_mask"]
+                if pm.ndim != 2 or pm.shape[0] != batch_size or pm.shape[1] != num_targets:
+                    raise ValueError(
+                        f"{self.node_name} incompatible prior anticipatory_target_mask shape "
+                        f"{tuple(pm.shape)} for incoming target shape {(batch_size, num_targets)}."
+                    )
+                ant_mask[:, :num_targets] = ant_mask[:, :num_targets] | pm.to(
+                    device=device, dtype=torch.bool
+                )
+                has_ant_source = True
+
         # Propagate backward across any pre-effects causal_dag (aligning covariate vs target coordinates,
-        # including shared unobserved latent roots and failing closed on wrapped/stacked/mixed/ambiguous DAGs).
+        # including shared unobserved latent roots and failing closed on wrapped/stacked/mixed/ambiguous/
+        # cross-key/aliased/self-target graphs: H14, H16, H17, H18, H19, Claude D).
         prior_dag_eff = state.meta.get("causal_dag")
         if has_ant_source and bool(ant_mask.any().item()):
-            if state.meta.get("_has_disqualifying_role_meta") is True or (
-                not isinstance(prior_dag_eff, dict)
-                and "causal_dag" in state.meta.get("_upstream_coupling_keys", [])
+            if (
+                self.target_key == self.covariate_key
+                or state.meta.get("_has_disqualifying_role_meta") is True
+                or state.meta.get("_has_cross_key_coupling") is True
+                or bool(state.meta.get("_cross_key_edges"))
+                or (
+                    not isinstance(prior_dag_eff, dict)
+                    and "causal_dag" in state.meta.get("_upstream_coupling_keys", [])
+                )
             ):
                 state.meta["_has_anticipatory_effects"] = True
             elif isinstance(prior_dag_eff, dict):
@@ -3882,10 +4034,16 @@ class CovariateEffectsNode(ProcessNode):
                     else -1
                 )
                 start_col, map_w = -1, -1
-                # Reject cross-key covariate -> target SCM dependencies (H16) and non-target stacked DAGs (H14).
+                # Reject ANY cross-key SCM dependency (forward, reverse, or multi-hop: H16, H18)
+                # and non-target stacked DAGs (H14).
                 if (
-                    self.covariate_key in all_in_keys
-                    and any(k != self.covariate_key for k in all_out_keys)
+                    len(all_in_keys) != len(all_out_keys)
+                    or any(ik != ok for ik, ok in zip(all_in_keys, all_out_keys))
+                    or (dag_in_key is not None and dag_out_key is not None and dag_in_key != dag_out_key)
+                    or (
+                        self.covariate_key in all_in_keys
+                        and any(k != self.covariate_key for k in all_out_keys)
+                    )
                 ):
                     state.meta["_has_anticipatory_effects"] = True
                 elif prior_dag_eff.get("composed_over_prior_dag") is True and any(
@@ -3940,30 +4098,22 @@ class CovariateEffectsNode(ProcessNode):
                                     ant_mask[:, num_targets + src_i] | ant_mask[:, num_targets + dst_i]
                                 )
 
-        # Merge any earlier anticipatory_target_mask from repeated CovariateEffectsNode / intervening SCM.
-        for prev_src in (state.meta.get("covariate_effects"), state.meta.get("causal_dag")):
-            if isinstance(prev_src, dict) and isinstance(prev_src.get("anticipatory_target_mask"), torch.Tensor):
-                pm = prev_src["anticipatory_target_mask"]
-                if pm.ndim != 2 or pm.shape[0] != batch_size or pm.shape[1] != num_targets:
-                    raise ValueError(
-                        f"{self.node_name} incompatible prior anticipatory_target_mask shape "
-                        f"{tuple(pm.shape)} for incoming target shape {(batch_size, num_targets)}."
-                    )
-                ant_mask[:, :num_targets] = ant_mask[:, :num_targets] | pm.to(
-                    device=device, dtype=torch.bool
-                )
-                has_ant_source = True
-        # Fail closed if the same covariate key generation is reused under active anticipation (H15).
+        # Fail closed if the same covariate source identity (including aliased copies: H19) is reused
+        # under active anticipation (H15).
         gen_map = state.meta.get("_covariate_key_gen", {})
         cur_cov_gen = int(gen_map.get(self.covariate_key, 0)) if isinstance(gen_map, dict) else 0
-        used_gens = dict(state.meta.get("_used_effects_cov_gens", {}))
-        prev_used_set = set(used_gens.get(self.covariate_key, ()))
+        src_map_use = state.meta.get("_signal_source_id", {})
+        if isinstance(src_map_use, dict) and self.covariate_key in src_map_use:
+            cur_src_token: tuple[Any, ...] = ("id", int(src_map_use[self.covariate_key]))
+        else:
+            cur_src_token = ("key_gen", self.covariate_key, cur_cov_gen)
+        used_src_tokens = list(state.meta.get("_used_effects_source_ids", []))
         if has_ant_source and bool(ant_mask.any().item()):
-            if cur_cov_gen in prev_used_set:
+            if cur_src_token in used_src_tokens:
                 state.meta["_has_anticipatory_effects"] = True
-        prev_used_set.add(cur_cov_gen)
-        used_gens[self.covariate_key] = sorted(prev_used_set)
-        state.meta["_used_effects_cov_gens"] = used_gens
+        if cur_src_token not in used_src_tokens:
+            used_src_tokens.append(cur_src_token)
+        state.meta["_used_effects_source_ids"] = used_src_tokens
         if has_ant_source:
             effects_meta["anticipatory_target_mask"] = ant_mask
             # Retire superseded narrower mask from any prior causal_dag so covariate_effects owns the latest width.

@@ -134,6 +134,21 @@ def _propagate_role_firewall_meta(
     if src_req > parent_req:
         _record_required_history_len(dst_meta, src_req)
 
+    if src_meta.get("_has_cross_key_coupling") is True:
+        dst_meta["_has_cross_key_coupling"] = True
+    src_edges = src_meta.get("_cross_key_edges")
+    if isinstance(src_edges, list) and src_edges:
+        par_edges = parent_meta.get("_cross_key_edges") if parent_meta is not None else None
+        par_edge_set = set(par_edges) if isinstance(par_edges, list) else set()
+        merged_edges = list(dst_meta.get("_cross_key_edges", [])) if isinstance(dst_meta.get("_cross_key_edges"), list) else []
+        for edge in src_edges:
+            if edge not in merged_edges:
+                merged_edges.append(edge)
+        dst_meta["_cross_key_edges"] = merged_edges
+        has_new_edge = any(e not in par_edge_set for e in src_edges)
+    else:
+        has_new_edge = False
+
     if parent_meta is None:
         if _has_disqualifying_role_meta(src_meta):
             dst_meta["_has_disqualifying_role_meta"] = True
@@ -152,6 +167,11 @@ def _propagate_role_firewall_meta(
             src_meta.get("_has_disqualifying_role_meta") is True
             and parent_meta.get("_has_disqualifying_role_meta") is not True
         )
+        or (
+            src_meta.get("_has_cross_key_coupling") is True
+            and parent_meta.get("_has_cross_key_coupling") is not True
+        )
+        or has_new_edge
         or any(k in src_meta and k not in parent_meta for k in disq_keys)
         or any(
             k not in set(parent_meta.get("_upstream_coupling_keys", []))

@@ -3738,3 +3738,371 @@ def test_r8_round9_two_tgt_wrapped_cov_per_key_gen_cross_key_pairwise_and_promot
         rng=torch.Generator().manual_seed(1134),
     ).data["latent"].to(torch.float32)
     torch.testing.assert_close(o_q32, o_q64, rtol=1e-3, atol=1e-3)
+
+
+def test_r9_round10_cross_key_alias_single_ch_per_key_meta_and_extreme_num() -> None:
+    from aiono.core.types import ChannelContract
+    from aiono.processes.calendar import CalendarCovariateMergeNode, CalendarProfileNode
+    from aiono.processes.coupling import (
+        CausalKernelCouplingNode,
+        CausalLaggedSCMNode,
+        CointegrationCouplingNode,
+        FunctionalCouplingNode,
+        HistoryCropNode,
+        IdentityCouplingNode,
+        LinearFactorCouplingNode,
+        RegimeCouplingNode,
+    )
+    from aiono.processes.covariates import (
+        CovariateDriversNode,
+        CovariateEffectsNode,
+        CovariateForecastNode,
+        LinkedDriversNode,
+        PostCouplingRolePlanner,
+        _compute_prefix_driver_stats,
+    )
+    from aiono.processes.graph import PackedMixtureNode, ProcessNode, Scope
+
+    # H17 / Claude A: 1-channel cross-key couplers fail closed under active anticipation
+    # (direct, Scope, PackedMixtureNode) and pass safely at lead_prob=0.
+    class _Wrap1ChScm(ProcessNode):
+        def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+            return CausalLaggedSCMNode(
+                history_len=32, num_hops=1, max_lag=2,
+                in_key="covariates", out_key="response", contract_key="covariate_contract",
+            )(state, rng=rng)
+
+    one_ch_couplers = (
+        ("scm", lambda: CausalLaggedSCMNode(history_len=32, num_hops=1, max_lag=2, in_key="covariates", out_key="response", contract_key="covariate_contract")),
+        ("linear", lambda: LinearFactorCouplingNode(in_key="covariates", out_key="response", contract_key="covariate_contract")),
+        ("func", lambda: FunctionalCouplingNode(in_key="covariates", out_key="response", contract_key="covariate_contract")),
+        ("kernel", lambda: CausalKernelCouplingNode(history_len=32, max_lag=4, in_key="covariates", out_key="response", contract_key="covariate_contract")),
+        ("coint", lambda: CointegrationCouplingNode(history_len=32, in_key="covariates", out_key="response", contract_key="covariate_contract")),
+        ("regime", lambda: RegimeCouplingNode(in_key="covariates", out_key="response", contract_key="covariate_contract")),
+    )
+    for cname, make_node in one_ch_couplers:
+        with pytest.raises(ValueError, match="anticipatory"):
+            st = CovariateDriversNode(
+                seq_len=64, history_len=32, num_covariates=1, known_future_prob=1.0,
+                out_key="covariates", contract_out_key="covariate_contract",
+            )(_empty_state(8), rng=torch.Generator().manual_seed(1201))
+            st = make_node()(st, rng=torch.Generator().manual_seed(1202))
+            st = CovariateEffectsNode(
+                history_len=32, max_lag=4, target_key="response", target_contract_key=None,
+                covariate_key="covariates", covariate_contract_key="covariate_contract",
+                enable_lead=True, lead_prob=1.0,
+            )(st, rng=torch.Generator().manual_seed(1203))
+            PostCouplingRolePlanner(seq_len=64, history_len=32)(st, rng=torch.Generator().manual_seed(1204))
+        assert cname
+    # Lead disabled passes cleanly.
+    st_ok = CovariateDriversNode(
+        seq_len=64, history_len=32, num_covariates=1, known_future_prob=1.0,
+    )(_empty_state(8), rng=torch.Generator().manual_seed(1201))
+    st_ok = CausalLaggedSCMNode(
+        history_len=32, num_hops=1, max_lag=2,
+        in_key="covariates", out_key="response", contract_key="covariate_contract",
+    )(st_ok, rng=torch.Generator().manual_seed(1202))
+    st_ok = CovariateEffectsNode(
+        history_len=32, max_lag=4, target_key="response", target_contract_key=None,
+        covariate_key="covariates", covariate_contract_key="covariate_contract",
+        enable_lead=False,
+    )(st_ok, rng=torch.Generator().manual_seed(1203))
+    PostCouplingRolePlanner(seq_len=64, history_len=32)(st_ok, rng=torch.Generator().manual_seed(1204))
+    # Scope and PackedMixtureNode 1-channel cross-key SCM also fail closed.
+    for wkind in ("scope", "packed"):
+        with pytest.raises(ValueError, match="anticipatory"):
+            st = CovariateDriversNode(
+                seq_len=64, history_len=32, num_covariates=1, known_future_prob=1.0,
+            )(_empty_state(8), rng=torch.Generator().manual_seed(1205))
+            if wkind == "scope":
+                st = Scope(prefix="s1", op=_Wrap1ChScm())(st, rng=torch.Generator().manual_seed(1206))
+                tkey = "s1.response"
+            else:
+                st = PackedMixtureNode(
+                    families={"c": _Wrap1ChScm()},
+                    output_keys={"response", "covariate_contract"},
+                    family_key="f1ch",
+                )(st, rng=torch.Generator().manual_seed(1206))
+                tkey = "response"
+            st = CovariateEffectsNode(
+                history_len=32, max_lag=4, target_key=tkey, target_contract_key=None,
+                covariate_key="covariates", covariate_contract_key="covariate_contract",
+                enable_lead=True, lead_prob=1.0,
+            )(st, rng=torch.Generator().manual_seed(1207))
+            PostCouplingRolePlanner(seq_len=64, history_len=32)(st, rng=torch.Generator().manual_seed(1208))
+
+    # Seat 1 H1 / Codex H18 / Claude B, B', D: reverse cross-key SCM, effects(B,1)->effects(A,0), self-target
+    for lp in (0.35, 1.0):
+        with pytest.raises(ValueError, match="anticipatory"):
+            st = SpectralGPNode(seq_len=64, history_len=32, channels=3)(
+                _empty_state(8), rng=torch.Generator().manual_seed(1210)
+            )
+            st = CausalLaggedSCMNode(
+                history_len=32, num_hops=1, max_lag=4,
+                in_key="latent", out_key="covariates", contract_key=None,
+            )(st, rng=torch.Generator().manual_seed(1211))
+            st.data["cov_c"] = st.data["channel_contract"].replace(
+                target_mask=torch.zeros((8, 3), dtype=torch.bool),
+                known_future_mask=torch.ones((8, 3), dtype=torch.bool),
+            )
+            st = CovariateEffectsNode(
+                history_len=32, max_lag=8, target_key="latent", covariate_key="covariates",
+                covariate_contract_key="cov_c",
+                enable_lead=True, lead_prob=lp,
+            )(st, rng=torch.Generator().manual_seed(1212))
+            PostCouplingRolePlanner(seq_len=64, history_len=32)(st, rng=torch.Generator().manual_seed(1213))
+    with pytest.raises(ValueError, match="anticipatory"):
+        st = SpectralGPNode(seq_len=64, history_len=32, channels=2)(
+            _empty_state(8), rng=torch.Generator().manual_seed(1214)
+        )
+        st = CovariateDriversNode(
+            seq_len=64, history_len=32, num_covariates=2, out_key="drv_a", contract_out_key="drv_a_c"
+        )(st, rng=torch.Generator().manual_seed(1215))
+        st = CausalLaggedSCMNode(
+            history_len=32, num_hops=1, max_lag=4,
+            in_key="drv_a", out_key="drv_b", contract_key="drv_a_c",
+        )(st, rng=torch.Generator().manual_seed(1216))
+        st = CovariateEffectsNode(
+            history_len=32, max_lag=4, covariate_key="drv_b", covariate_contract_key="drv_a_c",
+            enable_lead=True, lead_prob=1.0,
+        )(st, rng=torch.Generator().manual_seed(1217))
+        st = CovariateEffectsNode(
+            history_len=32, max_lag=4, covariate_key="drv_a", covariate_contract_key="drv_a_c",
+            enable_lead=False,
+        )(st, rng=torch.Generator().manual_seed(1218))
+        PostCouplingRolePlanner(seq_len=64, history_len=32)(st, rng=torch.Generator().manual_seed(1219))
+    with pytest.raises(ValueError, match="anticipatory"):
+        st_d = CovariateDriversNode(
+            seq_len=64, history_len=32, num_covariates=2, out_key="covariates", contract_out_key="covariate_contract"
+        )(_empty_state(8), rng=torch.Generator().manual_seed(1220))
+        st_d = CovariateEffectsNode(
+            history_len=32, max_lag=4, target_key="covariates", target_contract_key="covariate_contract",
+            covariate_key="covariates", covariate_contract_key="covariate_contract",
+            enable_lead=True, lead_prob=1.0,
+        )(st_d, rng=torch.Generator().manual_seed(1221))
+        PostCouplingRolePlanner(seq_len=64, history_len=32)(st_d, rng=torch.Generator().manual_seed(1222))
+
+    # H19 / Claude C: aliased driver reuse via IdentityCouplingNode (direct, Scope, Packed) & SCM
+    class _WrapIdCopy(ProcessNode):
+        def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+            return IdentityCouplingNode(
+                in_key="drv_a", out_key="drv_copy", contract_key="drv_a_c"
+            )(state, rng=rng)
+
+    for wkind in ("direct", "scope", "packed", "scm"):
+        with pytest.raises(ValueError, match="anticipatory"):
+            st = SpectralGPNode(seq_len=64, history_len=32, channels=2)(
+                _empty_state(8), rng=torch.Generator().manual_seed(1225)
+            )
+            st = CovariateDriversNode(
+                seq_len=64, history_len=32, num_covariates=2, out_key="drv_a", contract_out_key="drv_a_c"
+            )(st, rng=torch.Generator().manual_seed(1226))
+            st = CovariateEffectsNode(
+                history_len=32, max_lag=4, covariate_key="drv_a", covariate_contract_key="drv_a_c",
+                enable_lead=False,
+            )(st, rng=torch.Generator().manual_seed(1227))
+            if wkind == "direct":
+                st = _WrapIdCopy()(st, rng=torch.Generator().manual_seed(1228))
+                ck = "drv_copy"
+            elif wkind == "scope":
+                st = Scope(prefix="ic", op=_WrapIdCopy())(st, rng=torch.Generator().manual_seed(1228))
+                ck = "ic.drv_copy"
+            elif wkind == "packed":
+                st = PackedMixtureNode(
+                    families={"c": _WrapIdCopy()},
+                    output_keys={"drv_copy", "drv_a_c"},
+                    family_key="fic",
+                )(st, rng=torch.Generator().manual_seed(1228))
+                ck = "drv_copy"
+            else:
+                st = CausalLaggedSCMNode(
+                    history_len=32, num_hops=1, max_lag=2,
+                    in_key="drv_a", out_key="drv_copy", contract_key="drv_a_c",
+                )(st, rng=torch.Generator().manual_seed(1228))
+                ck = "drv_copy"
+            st = CovariateEffectsNode(
+                history_len=32, max_lag=4, covariate_key=ck, covariate_contract_key="drv_a_c",
+                enable_lead=True, lead_prob=1.0,
+            )(st, rng=torch.Generator().manual_seed(1229))
+            PostCouplingRolePlanner(seq_len=64, history_len=32)(st, rng=torch.Generator().manual_seed(1230))
+
+    # M32 / Claude Medium 1a & 1b: per-key link/driver/role metadata isolation + proxy shape check
+    # 1) Same-width plain replacement on custom out_key clears stale genuine indices.
+    st_sw = SpectralGPNode(seq_len=64, history_len=32, channels=2)(
+        _empty_state(4), rng=torch.Generator().manual_seed(1231)
+    )
+    st_sw = LinkedDriversNode(
+        seq_len=64, history_len=32, roles=("genuine_driver", "independent_decoy"),
+        out_key="custom_drv", contract_out_key="custom_drv_c",
+    )(st_sw, rng=torch.Generator().manual_seed(1232))
+    st_sw = CovariateDriversNode(
+        seq_len=64, history_len=32, num_covariates=2,
+        out_key="custom_drv", contract_out_key="custom_drv_c",
+    )(st_sw, rng=torch.Generator().manual_seed(1233))
+    st_sw = CovariateEffectsNode(
+        history_len=32, max_lag=4, covariate_key="custom_drv", covariate_contract_key="custom_drv_c",
+        enable_lead=False,
+    )(st_sw, rng=torch.Generator().manual_seed(1234))
+    assert st_sw.meta["covariate_effects"]["genuine_indices"] == [0, 1]
+    # 2) Default linked -> plain 1ch replacement leaves 1-wide roles_meta.
+    st_1r = SpectralGPNode(seq_len=64, history_len=32, channels=2)(
+        _empty_state(4), rng=torch.Generator().manual_seed(1235)
+    )
+    st_1r = LinkedDriversNode(seq_len=64, history_len=32)(st_1r, rng=torch.Generator().manual_seed(1236))
+    st_1r = CovariateDriversNode(seq_len=64, history_len=32, num_covariates=1)(st_1r, rng=torch.Generator().manual_seed(1237))
+    st_1r = CovariateEffectsNode(history_len=32, max_lag=4, enable_lead=False)(st_1r, rng=torch.Generator().manual_seed(1238))
+    assert len(st_1r.meta["covariate_roles"]["role_names"]) == 1
+    assert st_1r.meta["covariate_roles"]["num_covariates"] == 1
+    # 3) Confounded proxy repeated effects raises ValueError (not RuntimeError).
+    with pytest.raises(ValueError, match="incompatible"):
+        st_px = SpectralGPNode(seq_len=64, history_len=32, channels=2)(
+            _empty_state(4), rng=torch.Generator().manual_seed(1239)
+        )
+        st_px = LinkedDriversNode(
+            seq_len=64, history_len=32, roles=("genuine_driver", "confounded_proxy"),
+        )(st_px, rng=torch.Generator().manual_seed(1240))
+        st_px = CovariateEffectsNode(history_len=32, max_lag=4, enable_lead=False)(st_px, rng=torch.Generator().manual_seed(1241))
+        CovariateEffectsNode(history_len=32, max_lag=4, enable_lead=False)(st_px, rng=torch.Generator().manual_seed(1242))
+    # 4) Plain gauss A -> unrelated calendar B -> effects(A) preserves A exact_mask and forecast noise.
+    st_iso_ref = SpectralGPNode(seq_len=64, history_len=32, channels=2)(
+        _empty_state(8), rng=torch.Generator().manual_seed(1243)
+    )
+    st_iso_ref = CovariateDriversNode(
+        seq_len=64, history_len=32, num_covariates=2, families=("gauss",), known_future_prob=1.0,
+        out_key="drv_a", contract_out_key="drv_a_c",
+    )(st_iso_ref, rng=torch.Generator().manual_seed(1244))
+    st_iso_ref = CovariateEffectsNode(
+        history_len=32, max_lag=4, covariate_key="drv_a", covariate_contract_key="drv_a_c",
+        enable_lead=False,
+    )(st_iso_ref, rng=torch.Generator().manual_seed(1245))
+    st_iso = SpectralGPNode(seq_len=64, history_len=32, channels=2)(
+        _empty_state(8), rng=torch.Generator().manual_seed(1243)
+    )
+    st_iso = CovariateDriversNode(
+        seq_len=64, history_len=32, num_covariates=2, families=("gauss",), known_future_prob=1.0,
+        out_key="drv_a", contract_out_key="drv_a_c",
+    )(st_iso, rng=torch.Generator().manual_seed(1244))
+    st_iso = CovariateDriversNode(
+        seq_len=64, history_len=32, num_covariates=3, families=("calendar",), known_future_prob=1.0,
+        out_key="drv_b", contract_out_key="drv_b_c",
+    )(st_iso, rng=torch.Generator().manual_seed(1246))
+    st_iso = CovariateEffectsNode(
+        history_len=32, max_lag=4, covariate_key="drv_a", covariate_contract_key="drv_a_c",
+        enable_lead=False,
+    )(st_iso, rng=torch.Generator().manual_seed(1245))
+    assert torch.equal(st_iso.data["latent"], st_iso_ref.data["latent"])
+    assert torch.equal(st_iso.data["_covariate_exact_mask"], st_iso_ref.data["_covariate_exact_mask"])
+    st_iso_pre_fc = st_iso.data["latent"].clone()
+    st_fc = CovariateForecastNode()(st_iso, rng=torch.Generator().manual_seed(1247))
+    assert not bool(st_fc.data["_covariate_exact_mask"][:, 2:].any().item())
+    orig_fc = st_fc.data["channel_contract"].origin
+    fut_mask = torch.arange(st_fc.data["latent"].shape[2])[None, None, :] >= orig_fc[:, None, None]
+    assert bool(((st_fc.data["latent"][:, 2:, :] != st_iso_pre_fc[:, 2:, :]) | ~fut_mask).all().item())
+    # 5) CalendarCovariateMergeNode remains compatible with per-key maps.
+    st_cal = CalendarProfileNode(seq_len=64, history_len=32, channels=2, freq="h")(
+        _empty_state(4), rng=torch.Generator().manual_seed(1248)
+    )
+    st_cal = LinkedDriversNode(seq_len=64, history_len=32, roles=("genuine_driver",))(st_cal, rng=torch.Generator().manual_seed(1250))
+    st_cal = CalendarCovariateMergeNode()(st_cal, rng=torch.Generator().manual_seed(1251))
+    st_cal = CovariateEffectsNode(history_len=32, max_lag=4, enable_lead=False)(st_cal, rng=torch.Generator().manual_seed(1252))
+    assert st_cal.data["_covariate_exact_mask"].shape[1] == st_cal.data["latent"].shape[1]
+    # 6) Disjoint A -> B -> effects(A) -> effects(B) has zero post-origin leakage under perturbation.
+    def _run_disjoint(perturb: float) -> tuple[torch.Tensor, torch.Tensor]:
+        st_j = SpectralGPNode(seq_len=64, history_len=32, channels=2)(
+            _empty_state(16), rng=torch.Generator().manual_seed(1253)
+        )
+        st_j = CovariateDriversNode(seq_len=64, history_len=32, num_covariates=2, out_key="da", contract_out_key="da_c")(
+            st_j, rng=torch.Generator().manual_seed(1254)
+        )
+        st_j = CovariateDriversNode(seq_len=64, history_len=32, num_covariates=2, out_key="db", contract_out_key="db_c")(
+            st_j, rng=torch.Generator().manual_seed(1255)
+        )
+        st_j = CovariateEffectsNode(history_len=32, max_lag=8, covariate_key="da", covariate_contract_key="da_c", enable_lead=True, lead_prob=0.5)(
+            st_j, rng=torch.Generator().manual_seed(1256)
+        )
+        st_j = CovariateEffectsNode(history_len=32, max_lag=8, covariate_key="db", covariate_contract_key="db_c", enable_lead=True, lead_prob=0.5)(
+            st_j, rng=torch.Generator().manual_seed(1257)
+        )
+        if perturb != 0.0:
+            c0 = st_j.data["channel_contract"]
+            x_p = st_j.data["latent"].clone()
+            post_m = torch.arange(x_p.shape[2])[None, None, :] >= c0.origin[:, None, None]
+            x_p = x_p + perturb * (post_m & c0.target_mask[:, :, None]).to(x_p.dtype)
+            st_j.data["latent"] = x_p
+        st_j = PostCouplingRolePlanner(seq_len=64, history_len=32)(st_j, rng=torch.Generator().manual_seed(1258))
+        st_j = HistoryCropNode(history_len=32)(st_j, rng=torch.Generator().manual_seed(1259))
+        c_out = st_j.data["channel_contract"]
+        vis_m = torch.arange(64)[None, None, :] < c_out.future_cutoff[:, :, None]
+        return st_j.data["latent"] * (c_out.obs_mask & vis_m), c_out.target_mask
+
+    v0, tm0 = _run_disjoint(0.0)
+    v1, tm1 = _run_disjoint(20.0)
+    assert torch.equal(tm0, tm1)
+    assert torch.equal(v0, v1)
+
+    # L26: alternating finite fp64 ±1e308 additive effects & avail_mask=None stats
+    alt64 = torch.where(torch.arange(64) % 2 == 0, 1.0, -1.0).to(torch.float64)
+    _, s_none_200 = _compute_prefix_driver_stats(
+        (alt64[:32] * 1e200)[None, None, :].clone(),
+        is_binary=torch.zeros((1, 1), dtype=torch.bool),
+        history_len=32,
+        avail_mask=None,
+    )
+    _, s_none_308 = _compute_prefix_driver_stats(
+        (alt64[:32] * 1e308)[None, None, :].clone(),
+        is_binary=torch.zeros((1, 1), dtype=torch.bool),
+        history_len=32,
+        avail_mask=None,
+    )
+    assert torch.isfinite(s_none_200).all() and abs(float(s_none_200[0, 0].item()) - 1e200) / 1e200 < 1e-6
+    assert torch.isfinite(s_none_308).all() and abs(float(s_none_308[0, 0].item()) - 1e308) / 1e308 < 1e-6
+    t_e308 = torch.zeros((4, 1, 64), dtype=torch.float64)
+    tc_e308 = ChannelContract.default_univariate(batch_size=4, channels=1, seq_len=64, device=torch.device("cpu"))
+    d_e308 = (alt64 * 1e308)[None, None, :].expand(4, 1, 64).clone()
+    dc_e308 = ChannelContract.default_univariate(batch_size=4, channels=1, seq_len=64, device=torch.device("cpu"))
+    st_e308 = CovariateEffectsNode(
+        history_len=32, min_lag=1, max_lag=1, modes=("additive_shift",), edge_prob=1.0, enable_lead=False
+    )(
+        ProcessState(batch_size=4, device=torch.device("cpu"), data={"latent": t_e308, "channel_contract": tc_e308, "covariates": d_e308, "covariate_contract": dc_e308}, y={}, meta={}),
+        rng=torch.Generator().manual_seed(1260),
+    )
+    assert torch.isfinite(st_e308.data["latent"][:, :1, :]).all()
+    assert st_e308.data["channel_contract"].obs_mask[:, :1, :].all()
+
+    # L27: quadratic SCM subtraction in fp64 matches fp64 at [-3e38, 3e38, 3e38]
+    rep_p = torch.tensor([-3e38, 3e38, 3e38], dtype=torch.float32).repeat(22)[:64]
+    x_l27 = rep_p[None, None, :].expand(8, 2, 64).clone()
+    c_l27 = ChannelContract.default_univariate(batch_size=8, channels=2, seq_len=64, device=torch.device("cpu"))
+    scm_l27 = CausalLaggedSCMNode(
+        history_len=32, num_hops=1, max_lag=1, self_weight=0.0, per_edge_activations=True, edge_prob=1.0, mechanisms=("linear",)
+    )
+    o_32 = scm_l27(
+        ProcessState(batch_size=8, device=torch.device("cpu"), data={"latent": x_l27, "channel_contract": c_l27}, y={}, meta={}),
+        rng=torch.Generator().manual_seed(1134),
+    )
+    o_64 = scm_l27(
+        ProcessState(batch_size=8, device=torch.device("cpu"), data={"latent": x_l27.to(torch.float64), "channel_contract": c_l27}, y={}, meta={}),
+        rng=torch.Generator().manual_seed(1134),
+    )
+    obs_32 = o_32.data["channel_contract"].obs_mask
+    assert torch.isfinite(o_32.data["latent"][obs_32]).all()
+    small_m = obs_32 & (o_64.data["latent"].abs() < 1e35)
+    assert int(small_m.sum().item()) > 0
+    torch.testing.assert_close(
+        o_32.data["latent"][small_m],
+        o_64.data["latent"][small_m].to(torch.float32),
+        rtol=1e-4,
+        atol=1e-5,
+    )
+
+    # Seat 1 Low: masked extreme fp64 [5e307, 1e308] SCM in_std / child_p_std remain finite
+    ext_row = torch.tensor([5e307, 1e308], dtype=torch.float64).repeat(32)
+    x_s1 = ext_row[None, None, :].expand(4, 2, 64).clone()
+    om_s1 = torch.ones((4, 2, 64), dtype=torch.bool)
+    om_s1[:, :, 0] = False
+    c_s1 = ChannelContract.default_univariate(batch_size=4, channels=2, seq_len=64, device=torch.device("cpu")).replace(obs_mask=om_s1)
+    o_s1 = CausalLaggedSCMNode(history_len=32, num_hops=1, max_lag=2, edge_prob=1.0)(
+        ProcessState(batch_size=4, device=torch.device("cpu"), data={"latent": x_s1, "channel_contract": c_s1}, y={}, meta={}),
+        rng=torch.Generator().manual_seed(1261),
+    )
+    assert torch.isfinite(o_s1.data["latent"][o_s1.data["channel_contract"].obs_mask]).all()
