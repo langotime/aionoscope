@@ -11,6 +11,8 @@ Clean-room PyTorch implementations with zero code copied from
 - ``PerChannelRootMixtureNode``: zero-sync packed per-``(b, c)`` root mixture.
 - ``RootDirichletMixupNode``: design reference ``automl/TempoPFN`` (``5969ec6``,
   Apache-2.0), ``src/data/augmentations.py::MixUpAugmenter``.
+
+Lean: ``lean/Aiono/Scan/Tropical.lean``, ``lean/Aiono/Stochastic/Variance.lean``.
 """
 
 from __future__ import annotations
@@ -545,9 +547,10 @@ class ForecastPFNNode(ProcessNode):
     Design reference: ``automl/TempoPFN`` (``5969ec6``, Apache-2.0), clean-room
     GPU implementation using analytically bounded exponential trends (no retry
     loops), ``int64`` time indices with ``float64`` modular phase reduction,
-    exact unit-mean Weibull (``shape >= 0.8``), and LogNormal noise factors
-    (approximately unit-mean for default ``sigma <= 0.45``; exponent clamping
-    at ``[-4, 4]`` reduces the mean for larger ``sigma > 1``).
+    clipped unit-mean Weibull (``shape >= 0.8``, uniform draws clamped to
+    ``[1e-6, 1 - 1e-6]``), and LogNormal noise factors (approximately unit-mean
+    for default ``sigma <= 0.45``; exponent clamping at ``[-4, 4]`` reduces the
+    mean for larger ``sigma > 1``).
     """
 
     def __init__(
@@ -652,7 +655,7 @@ class ForecastPFNNode(ProcessNode):
         weibull_mean = torch.exp(torch.lgamma(1.0 + 1.0 / k_shape.to(dtype=torch.float64))).to(
             dtype=torch.float32
         )
-        weibull_noise = weibull_raw / weibull_mean.clamp(min=1e-4)  # exact unit mean
+        weibull_noise = weibull_raw / weibull_mean.clamp(min=1e-4)  # approx unit mean (clipped tails)
 
         ln_sigma = sample_uniform_range(
             self.lognormal_sigma_range, shape_bc, rng=rng, device=device
@@ -1040,7 +1043,9 @@ class RootDirichletMixupNode(ProcessNode):
     components per row (zero cross-row mixing), draws per-row ``k_b`` and
     Dirichlet(``alpha``) weights, optionally applies a smooth causal cross-fade,
     and normalizes by ``1 / sqrt(sum_j w_{t,j}^2)`` at every step so marginal
-    variance does not collapse.
+    variance is preserved conditionally on fixed weights under a common-variance
+    assumption across independent zero-mean components (nonzero common mean or
+    random weights add variance ``mu^2 Var(sum_j w_hat_j)``).
     """
 
     def __init__(

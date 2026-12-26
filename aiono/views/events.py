@@ -221,9 +221,12 @@ class KernelConvView(View):
                 f"x.shape={signal.shape}, kernels.shape={self.kernels.shape}."
             )
 
+        # Flip along the time axis so F.conv1d (cross-correlation) performs true
+        # temporal convolution h[t - t_0], matching forward-time kernel banks
+        # (make_pqrst_kernel_bank, make_ptbxl_kernel_bank) and stochastic.py.
         observed = F.conv1d(
             signal,
-            self.kernels,
+            torch.flip(self.kernels, dims=(-1,)),
             bias=self.bias,
             stride=1,
             padding=self.padding,

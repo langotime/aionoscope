@@ -9,6 +9,8 @@ All views follow the Phase 0 ``ChannelContract`` & streaming firewall contracts:
 - set ``preserve_alignment=True`` strictly for order-preserving masking views,
   and mint fresh ``alignment_token`` UUIDs whenever values are transformed,
   channels are dropped, or timestamps are resampled/filtered.
+
+Lean: ``lean/Aiono/Causal/Interventions.lean``.
 """
 
 from __future__ import annotations
@@ -80,7 +82,12 @@ class LeadingHistoryPadView(View):
     Bounds ``pad_len[b]`` so at least ``min_history_len`` steps remain before
     ``origin[b]`` (and when ``require_observed=True``, at least
     ``min_history_len`` valid observed steps remain on every active channel
-    whenever available). ``preserve_alignment=True``.
+    whenever available). Because ``require_observed=True`` (with
+    ``min_history_len > 0``) computes suffix observation counts across the full
+    history ``[0, origin)``, it sets ``firewall_has_origin_fitted_transform = True``
+    so strict streaming rejects future-dependent padding; ``require_observed=False``
+    uses only RNG draws independent of observations and remains streaming-compatible.
+    ``preserve_alignment=True``.
     """
 
     def __init__(
@@ -187,6 +194,8 @@ class LeadingHistoryPadView(View):
             "samples": {"pad_len": pad_len},
             "process": process_meta,
         }
+        if self.require_observed and self.min_history_len > 0:
+            meta["firewall_has_origin_fitted_transform"] = True
         if contract_dropped:
             meta["contract_dropped"] = True
         views_propagate_firewall_meta(input_state, meta)
@@ -440,9 +449,11 @@ class ObservationLinkView(View):
     ``boxcox -> mult_noise -> unit_scale -> count_obs``
     (keeping count outputs exact integers when ``count_obs`` fires).
 
-    Count sampling uses **fixed-coordinate** ``Uniform(0, 1)`` draws plus
-    vectorized exact Poisson inverse-CDF (and signal-independent Gamma
-    overdispersion for Negative Binomial), guaranteeing 100% bit-exact
+    Count sampling uses **fixed-coordinate** ``Uniform(0, 1)`` draws (clamped to
+    ``[0, 1 - 1e-12]``) plus vectorized truncated Poisson inverse-CDF
+    (``eff_rate`` clamped to ``[1e-4, max_rate]``, truncated at
+    ``k_max = int(max_rate + 12 * sqrt(max_rate)) + 16``) and signal-independent
+    Gamma overdispersion for Negative Binomial, guaranteeing 100% bit-exact
     causality across multiple rows and channels on both CPU and CUDA.
     Skips ``is_binary | is_categorical`` channels and preserves ``~obs_mask``.
     """

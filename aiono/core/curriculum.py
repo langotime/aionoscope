@@ -108,15 +108,24 @@ def curriculum_sample_stage_id(*, probs: torch.Tensor, rng: torch.Generator) -> 
         raise ValueError(f"probs must have shape [S], got {tuple(probs.shape)}.")
     if probs.numel() <= 0:
         raise ValueError("probs must be non-empty.")
+    if not bool(torch.isfinite(probs).all().item()):
+        raise ValueError("probs must be finite.")
     if torch.any(probs < 0):
         raise ValueError("probs must be non-negative.")
-    if probs.sum().item() <= 0:
-        raise ValueError("probs must have positive sum.")
+    probs_f64 = probs.to(dtype=torch.float64)  # [S]
+    total_f64 = probs_f64.sum()
+    if not bool(torch.isfinite(total_f64).item()) or total_f64.item() <= 0.0:
+        raise ValueError("probs must have a finite positive sum.")
 
-    normalized = probs / probs.sum()  # [S]
+    normalized = (probs_f64 / total_f64).to(dtype=torch.float32)  # [S]
     cdf = normalized.cumsum(dim=0)  # [S]
+    cdf[-1] = 1.0  # Force final CDF endpoint to absorb float32 rounding.
     u = torch.rand((), generator=rng, device=probs.device, dtype=torch.float32)  # []
-    index = torch.searchsorted(cdf, u)  # []
+    # Right-sided search (first index with cdf > u, equivalent to count of cdf <= u)
+    # matches Markov.lean so u == 0.0 never selects a zero-probability leading stage.
+    pos_idx = torch.nonzero(probs_f64 > 0.0, as_tuple=False)
+    last_pos = int(pos_idx[-1].item())
+    index = torch.searchsorted(cdf, u, right=True).clamp(max=last_pos)  # []
     stage_id = int(index.item())
     if stage_id < 0 or stage_id >= int(probs.numel()):
         raise ValueError(

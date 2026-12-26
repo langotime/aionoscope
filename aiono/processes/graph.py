@@ -2402,8 +2402,19 @@ def _systematic_quota_counts(
     last_pos = len(shuffled_active) - 1
     for pos, fam_idx in enumerate(shuffled_active):
         cum += host_probs[fam_idx] * float(batch_size)
-        c_k = float(batch_size) if pos == last_pos else min(float(batch_size), cum)
-        cur_floor = math.floor(c_k + offset_u)
+        if pos == last_pos:
+            # Force exact endpoint so offset_u near 1 - 2^-53 never rounds B + u up to B + 1.
+            cur_floor = batch_size
+        else:
+            c_k = min(float(batch_size), cum)
+            whole = math.floor(c_k)
+            frac = c_k - whole
+            # Split whole + frac and compare frac >= 1.0 - offset_u so e.g. 1/3 + 2/3
+            # cannot round up prematurely to 1.0 when the exact sum is < 1.
+            cur_floor = min(
+                batch_size,
+                max(prev_floor, whole + (1 if frac >= 1.0 - offset_u else 0)),
+            )
         counts[fam_idx] = cur_floor - prev_floor
         prev_floor = cur_floor
     return counts

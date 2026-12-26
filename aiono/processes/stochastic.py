@@ -14,6 +14,8 @@ Design notes:
     - ``CounterResetNode`` targets monotonic observability counters with resets,
       and ``AnalyticMorphPulseNode`` targets general multiphasic pulse
       morphology with zero real-ECG leakage.
+
+Lean: ``lean/Aiono/Stochastic/Variance.lean``, ``lean/Aiono/GP/Circulant.lean``.
 """
 
 from __future__ import annotations
@@ -821,10 +823,10 @@ class StochasticVolNode(ProcessNode):
 
         z = torch.randn(shape_bcl, generator=rng, device=device, dtype=torch.float32)  # [B, C, H + L]
         eta = torch.randn(shape_bcl, generator=rng, device=device, dtype=torch.float32)  # [B, C, H + L]
-        prev_z = torch.cat(
-            [torch.zeros((*shape_bc, 1), device=device, dtype=torch.float32), z[:, :, :-1]],
-            dim=-1,
-        )  # [B, C, H + L]
+        # Draw a stationary pre-sample innovation so t=0 has exact zero-mean EGARCH forcing
+        # and matching stationary variance even when history_len == 0.
+        z_prev0 = torch.randn((*shape_bc, 1), generator=rng, device=device, dtype=torch.float32)  # [B, C, 1]
+        prev_z = torch.cat([z_prev0, z[:, :, :-1]], dim=-1)  # [B, C, H + L]
         # E[|N(0,1)|] = sqrt(2 / pi)
         egarch_shock = (
             0.25 * (prev_z.abs() - math.sqrt(2.0 / math.pi)) + leverage[:, :, None] * prev_z
@@ -1089,7 +1091,11 @@ class AdditiveETSNode(ProcessNode):
 
 
 class JumpDiffusionNode(ProcessNode):
-    """Merton / Kou compound-Poisson jump-diffusion root on GPU."""
+    """Merton / clipped Kou compound-Poisson jump-diffusion root on GPU.
+
+    Kou double-exponential draws clamp ``u_exp`` to ``[1e-6, 1 - 1e-6]`` and cap
+    jumps at ``max_kou_jumps_per_step``.
+    """
 
     def __init__(
         self,

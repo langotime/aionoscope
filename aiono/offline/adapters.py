@@ -24,6 +24,13 @@ CauKerV2, and un-licensed repositories):
     - ``wwhenxuan/S2Generator`` (``e3fc1397``, MIT)
     - ``GilpinLab/dysts`` (Apache-2.0; unpinned)
     - ``langotime/aionoscope-fsm`` (Langotime internal)
+
+Note: ``select_varx_oracle_entry`` and ``evaluate_varx_oracle_forecast``
+validate recipe schema integrity (``version=6``, dimensions, finiteness, and
+layout completeness), but cannot verify that a caller-supplied shim generated
+the shard tensor from that DGP.
+
+Lean: ``lean/Aiono/Causal/VARXOracle.lean``.
 """
 
 from __future__ import annotations
@@ -32,6 +39,7 @@ import ast
 import hashlib
 import importlib
 import json
+import math
 import re
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -71,8 +79,88 @@ def _rebuild_assoc(terms: list[ast.AST], op_type: type[ast.operator]) -> ast.AST
     return acc
 
 
+_MAX_FOLDED_EXPONENT = 1 << 53
+
+
+def _as_positive_int_exponent(node: ast.AST) -> int | None:
+    if (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, (int, float))
+        and not isinstance(node.value, bool)
+    ):
+        val = float(node.value)
+        if math.isfinite(val) and 1.0 <= val <= float(_MAX_FOLDED_EXPONENT) and val.is_integer():
+            return int(val)
+    return None
+
+
+def _is_neg_one_constant(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, (int, float))
+        and not isinstance(node.value, bool)
+        and float(node.value) == -1.0
+    )
+
+
+def _build_power(base: ast.AST, exponent: int) -> ast.AST:
+    if exponent == 1:
+        return base
+    return ast.BinOp(
+        left=base,
+        op=ast.Pow(),
+        right=ast.Constant(value=float(exponent)),
+    )
+
+
+def _is_one_constant(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, (int, float))
+        and not isinstance(node.value, bool)
+        and float(node.value) == 1.0
+    )
+
+
+def _fold_mult_factors(factors: list[ast.AST]) -> list[ast.AST]:
+    """Collapse repeated multiplicative bases, drop ``1.0``, and reduce ``-1.0`` sign parity."""
+    grouped: dict[str, tuple[ast.AST, int]] = {}
+    passthrough: list[ast.AST] = []
+    neg_one_count = 0
+    for factor in factors:
+        if _is_one_constant(factor):
+            continue
+        if _is_neg_one_constant(factor):
+            neg_one_count += 1
+            continue
+        exp_val: int | None = None
+        base = factor
+        if isinstance(factor, ast.BinOp) and isinstance(factor.op, ast.Pow):
+            parsed_exp = _as_positive_int_exponent(factor.right)
+            if parsed_exp is not None:
+                base = factor.left
+                exp_val = parsed_exp
+        key = ast.dump(base, include_attributes=False)
+        add_exp = 1 if exp_val is None else exp_val
+        if key in grouped:
+            prev_base, prev_exp = grouped[key]
+            if prev_exp + add_exp <= _MAX_FOLDED_EXPONENT:
+                grouped[key] = (prev_base, prev_exp + add_exp)
+            else:
+                passthrough.append(factor)
+        else:
+            grouped[key] = (base, add_exp)
+    folded = [_build_power(base, exp_total) for base, exp_total in grouped.values()]
+    folded.extend(passthrough)
+    if not folded:
+        folded.append(ast.Constant(value=-1.0 if neg_one_count % 2 == 1 else 1.0))
+    elif neg_one_count % 2 == 1:
+        folded.append(ast.Constant(value=-1.0))
+    return folded
+
+
 def _normalize_ast_node(node: ast.AST) -> ast.AST:
-    """Canonicalize algebraic ASTs (assoc+comm ``+``/``*``, ``a-b``, ``x*x``, numeric literals)."""
+    """Canonicalize algebraic ASTs (assoc+comm ``+``/``*``, ``a-b``, unary ``-``, power folding)."""
     if isinstance(node, ast.Expression):
         return ast.Expression(body=_normalize_ast_node(node.body))
     if (
@@ -91,7 +179,9 @@ def _normalize_ast_node(node: ast.AST) -> ast.AST:
             and not isinstance(inner.value, bool)
         ):
             return ast.Constant(value=-float(inner.value))
-        return ast.UnaryOp(op=ast.USub(), operand=inner)
+        return _normalize_ast_node(
+            ast.BinOp(left=ast.Constant(value=-1.0), op=ast.Mult(), right=inner)
+        )
     if isinstance(node, ast.BinOp):
         left = _normalize_ast_node(node.left)
         right = _normalize_ast_node(node.right)
@@ -99,21 +189,36 @@ def _normalize_ast_node(node: ast.AST) -> ast.AST:
             neg_right = ast.BinOp(left=ast.Constant(value=-1.0), op=ast.Mult(), right=right)
             return _normalize_ast_node(ast.BinOp(left=left, op=ast.Add(), right=neg_right))
         if isinstance(node.op, ast.Add):
-            flat: list[ast.AST] = []
-            for part in _flatten_assoc(left, ast.Add) + _flatten_assoc(right, ast.Add):
-                flat.append(_normalize_ast_node(part))
+            flat = _flatten_assoc(left, ast.Add) + _flatten_assoc(right, ast.Add)
             return _rebuild_assoc(flat, ast.Add)
         if isinstance(node.op, ast.Mult):
-            flat_m: list[ast.AST] = []
-            for part in _flatten_assoc(left, ast.Mult) + _flatten_assoc(right, ast.Mult):
-                flat_m.append(_normalize_ast_node(part))
-            if len(flat_m) == 2 and ast.dump(flat_m[0]) == ast.dump(flat_m[1]):
-                return ast.BinOp(
-                    left=flat_m[0],
-                    op=ast.Pow(),
-                    right=ast.Constant(value=2.0),
-                )
-            return _rebuild_assoc(flat_m, ast.Mult)
+            flat_m = _flatten_assoc(left, ast.Mult) + _flatten_assoc(right, ast.Mult)
+            folded_m = _fold_mult_factors(flat_m)
+            return _rebuild_assoc(folded_m, ast.Mult)
+        if isinstance(node.op, ast.Pow):
+            outer_exp = _as_positive_int_exponent(right)
+            if outer_exp is not None:
+                if outer_exp == 1:
+                    return left
+                if _is_neg_one_constant(left):
+                    return ast.Constant(value=1.0 if outer_exp % 2 == 0 else -1.0)
+                if isinstance(left, ast.BinOp) and isinstance(left.op, ast.Pow):
+                    inner_exp = _as_positive_int_exponent(left.right)
+                    if inner_exp is not None and inner_exp * outer_exp <= _MAX_FOLDED_EXPONENT:
+                        return _build_power(left.left, inner_exp * outer_exp)
+                if isinstance(left, ast.BinOp) and isinstance(left.op, ast.Mult):
+                    distributed = [
+                        _normalize_ast_node(
+                            ast.BinOp(
+                                left=factor,
+                                op=ast.Pow(),
+                                right=ast.Constant(value=float(outer_exp)),
+                            )
+                        )
+                        for factor in _flatten_assoc(left, ast.Mult)
+                    ]
+                    return _rebuild_assoc(_fold_mult_factors(distributed), ast.Mult)
+            return ast.BinOp(left=left, op=ast.Pow(), right=right)
         return ast.BinOp(left=left, op=node.op, right=right)
     if isinstance(node, ast.UnaryOp):
         return ast.UnaryOp(op=node.op, operand=_normalize_ast_node(node.operand))

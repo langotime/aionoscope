@@ -11,6 +11,8 @@ Design notes:
       strictly causal integer ``gather`` lags.
     - ``HistoryCropNode`` performs the single post-coupling ``H + L -> L`` crop
       and shifts ``ChannelContract`` masks/cutoffs consistently.
+
+Lean: ``lean/Aiono/Causal/Interventions.lean``, ``lean/Aiono/Stochastic/Variance.lean``.
 """
 
 from __future__ import annotations
@@ -1444,7 +1446,9 @@ class CausalKernelCouplingNode(ProcessNode):
             b_force = (1.0 - lam[:, :, None]).to(dtype=work_dtype) * delayed_x
             # Bit-exact causal delayed exponential carryover via parallel affine scan.
             adstock_resp = blelloch_affine_scan(a_coeff.to(dtype=work_dtype), b_force)  # [B, C, T]
-            # Scale analytically for stationary unit-var input: std = sqrt((1 - lam) / (1 + lam)).
+            # Scale analytically for stationary unit-var white input: std = sqrt((1 - lam) / (1 + lam))
+            # (capped at 4.0, which limits exact normalization at very large lam; positively
+            # autocorrelated inputs yield larger variance while negatively autocorrelated ones can be smaller).
             ad_gain = torch.sqrt((1.0 + lam) / (1.0 - lam).clamp(min=1e-4))[:, :, None].clamp(max=4.0).to(dtype=work_dtype)
             cand_out = self.self_weight * safe_signal + parent_beta * (adstock_resp * ad_gain)
             upd_ch = in_mode[:, None] & has_parent_cand
@@ -2393,11 +2397,15 @@ class CointegrationCouplingNode(ProcessNode):
         """Apply cointegration coupling with per-row ``effective_rank = min(rank, V_b - 1)``.
 
         When ``preserve_residuals=False`` (default), synthesizes fresh i.i.d.
-        common I(1) trends and orthogonal stationary Blelloch-OU spreads.
+        common I(1) trends and orthogonal stationary Blelloch-OU spreads while
+        still mixing contract flags (``target_mask``, ``known_future_mask``,
+        ``future_cutoff``, ``is_binary``, ``is_categorical``) across active
+        channels via ``_propagate_contract_linear_mix``.
         When ``preserve_residuals=True``, projects the upstream root onto the
         trend subspace, takes strictly causal first differences ``dx_t = x_t - x_{t-1}``
         scaled by prefix-``H`` std, projects them orthogonal to ``loadings``,
-        and drives the stationary OU scan while propagating upstream ``obs_mask``.
+        and drives the stationary OU scan while propagating missingness
+        cumulatively across all later steps via ``cummax``.
         """
         self._record_seed(state, rng)
         signal, contract = _extract_coupling_input(
@@ -2560,48 +2568,40 @@ class CointegrationCouplingNode(ProcessNode):
 
         state.data[self.out_key] = out
         if contract is not None and self.contract_key is not None:
+            active_weights = valid_src[:, :, None] & valid_src[:, None, :]  # [B, C, C]
             if self.preserve_residuals and dx_obs is not None:
-                active_weights = valid_src[:, :, None] & valid_src[:, None, :]  # [B, C, C]
                 mixed_contract = _propagate_contract_linear_mix(
                     contract, active_weights, obs_mask_source=dx_obs
                 )
-                assert contract.is_categorical is not None and mixed_contract.is_categorical is not None
-                state.data[self.contract_key] = ChannelContract._construct_unchecked(
-                    channel_mask=torch.where(coupled_row[:, None], mixed_contract.channel_mask, contract.channel_mask),
-                    target_mask=torch.where(coupled_row[:, None], mixed_contract.target_mask, contract.target_mask),
-                    known_future_mask=torch.where(
-                        coupled_row[:, None], mixed_contract.known_future_mask, contract.known_future_mask
-                    ),
-                    is_binary=torch.where(coupled_row[:, None], mixed_contract.is_binary, contract.is_binary),
-                    obs_mask=torch.where(coupled_row[:, None, None], mixed_contract.obs_mask, contract.obs_mask),
-                    origin=contract.origin,
-                    future_cutoff=torch.where(
-                        coupled_row[:, None], mixed_contract.future_cutoff, contract.future_cutoff
-                    ),
-                    is_categorical=torch.where(
-                        coupled_row[:, None], mixed_contract.is_categorical, contract.is_categorical
-                    ),
-                )
+                # Propagate missingness through the infinite-support OU spread scan
+                # (matching CausalKernelCouplingNode adstock semantics).
+                src_miss = (~mixed_contract.obs_mask & valid_src[:, :, None]).to(dtype=torch.int8)
+                miss_any_past = torch.cummax(src_miss, dim=-1).values > 0
+                out_obs_mixed = mixed_contract.obs_mask & ~miss_any_past
             else:
-                assert contract.is_categorical is not None
-                out_contract = contract.replace(
-                    is_binary=torch.where(
-                        coupled_row[:, None],
-                        torch.zeros_like(contract.is_binary),
-                        contract.is_binary,
-                    ),
-                    obs_mask=torch.where(
-                        coupled_row[:, None, None],
-                        torch.ones_like(contract.obs_mask) & valid_src[:, :, None],
-                        contract.obs_mask,
-                    ),
-                    is_categorical=torch.where(
-                        coupled_row[:, None],
-                        torch.zeros_like(contract.is_categorical),
-                        contract.is_categorical,
-                    ),
+                mixed_contract = _propagate_contract_linear_mix(
+                    contract,
+                    active_weights,
+                    obs_mask_source=torch.ones_like(contract.obs_mask),
                 )
-                state.data[self.contract_key] = out_contract
+                out_obs_mixed = mixed_contract.obs_mask
+            assert contract.is_categorical is not None and mixed_contract.is_categorical is not None
+            state.data[self.contract_key] = ChannelContract._construct_unchecked(
+                channel_mask=torch.where(coupled_row[:, None], mixed_contract.channel_mask, contract.channel_mask),
+                target_mask=torch.where(coupled_row[:, None], mixed_contract.target_mask, contract.target_mask),
+                known_future_mask=torch.where(
+                    coupled_row[:, None], mixed_contract.known_future_mask, contract.known_future_mask
+                ),
+                is_binary=torch.where(coupled_row[:, None], mixed_contract.is_binary, contract.is_binary),
+                obs_mask=torch.where(coupled_row[:, None, None], out_obs_mixed, contract.obs_mask),
+                origin=contract.origin,
+                future_cutoff=torch.where(
+                    coupled_row[:, None], mixed_contract.future_cutoff, contract.future_cutoff
+                ),
+                is_categorical=torch.where(
+                    coupled_row[:, None], mixed_contract.is_categorical, contract.is_categorical
+                ),
+            )
         state.meta["cointegration"] = {
             "loadings": loadings,
             "rank": rank,

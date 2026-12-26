@@ -1,3 +1,8 @@
+"""Core data contracts (``LatentState``, ``Observation``, ``ChannelContract``, ``ModelInput``, ``InterventionSpec``).
+
+Lean: ``lean/Aiono/Causal/{Contract,Interventions}.lean``.
+"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -999,7 +1004,7 @@ class ModelInput:
                     "ModelInput.from_observation(require_streaming=True) rejects observations "
                     "with origin-fitted or non-causal upstream transforms "
                     "(e.g. TargetEncodeCategoricalView(mode='history_only'), NormalizeView, "
-                    "or ECGLeadsView(causal_only=False))."
+                    "LeadingHistoryPadView(require_observed=True), or ECGLeadsView(causal_only=False))."
                 )
             if raw_contract is None:
                 if contract_dropped:

@@ -14,7 +14,10 @@ Catalogs & split isolation:
       ``shimizu``/``rucklidge``, and ``van_der_pol``/``vanderpol_forced`` in
       ``train``; ``genesio`` in ``val`` with ``sprott_s`` excluded) and
       deterministic CUDA-reproducible padded sparse-monomial ``fp64`` RK4
-      evaluation (fixed-order gather+sum, zero ``scatter_add_``).
+      evaluation (fixed-order gather+sum, zero ``scatter_add_``); retry
+      coupling halving freezes at ``0.5**6`` after attempt 6.
+
+Lean: ``lean/Aiono/ODE/Equivalence.lean``.
 """
 
 from __future__ import annotations

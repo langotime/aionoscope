@@ -34,7 +34,12 @@ def _derangement_perm_cpu(
     key_row: list[float],
     shift_u: float,
 ) -> list[tuple[int, int]]:
-    """Build a fixed-point-free single-cycle derangement mapping ``(dst, src)`` on host."""
+    """Build a fixed-point-free cyclic-shift derangement mapping ``(dst, src)`` on host.
+
+    Uses ``1 <= shift <= size - 1`` over a sorted random-key order, decomposing
+    into ``gcd(shift, size)`` cycles of equal length ``size / gcd(shift, size)``
+    (a single 2-cycle when ``size == 2``).
+    """
     size = len(row_list)
     order_local = sorted(range(size), key=key_row.__getitem__)
     shift = 1 + min(size - 2, int(shift_u * float(size - 1)))

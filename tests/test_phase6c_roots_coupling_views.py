@@ -1251,9 +1251,10 @@ def test_commit4_pad_dropout_patch_and_firewall_propagation() -> None:
         ModelInput.from_observation(out_cd, mask_unavailable=True, require_streaming=True)
 
     # Grouped forecast batch + supervision round-trip with streaming=True on causal views
+    # (LeadingHistoryPadView requires require_observed=False to remain streaming-compatible).
     obs_clean = _make_dense_obs(batch_size=4, channels=3, seq_len=128, origin=64)
     out_stream = PatchMaskingView(mask_prob=0.5, patch_size=32, scope="history")(
-        LeadingHistoryPadView(pad_prob=0.5, min_history_len=8)(
+        LeadingHistoryPadView(pad_prob=0.5, min_history_len=8, require_observed=False)(
             obs_clean, rng=torch.Generator().manual_seed(234)
         ),
         rng=torch.Generator().manual_seed(235),

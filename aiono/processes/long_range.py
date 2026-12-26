@@ -14,7 +14,10 @@ Visible-coordinate contract:
     directly at exact stationary ``y0 ~ N(0, 1)`` (zero burn-in) and emits
     visible ``[B, C_total, seq_len]`` directly. Consequently,
     ``InterventionSpec.t_start`` / ``t_end`` operate in visible ``[0, seq_len)``
-    coordinates.
+    coordinates. Note: AR(1) ``innovation_scales`` clamps ``1 - phi^2`` below at
+    ``1e-12`` (reachable within validated inputs, e.g. ``phi = 1 - 2^-42``).
+
+Lean: ``lean/Aiono/Causal/Interventions.lean``, ``lean/Aiono/Stochastic/Variance.lean``.
 """
 
 from __future__ import annotations

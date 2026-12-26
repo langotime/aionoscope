@@ -222,7 +222,7 @@ theorem basisDiagNormSq_nonneg {R n : ℕ} (F : Matrix (Fin R) (Fin n) ℝ) (i :
   Finset.sum_nonneg fun r _ => sq_nonneg (F r i)
 
 /-- Exact homoscedastic diagonal-nugget split identity (mirrors `gp_bank.py::_sample_basis_modulated`,
-`q_diag`/`q_max`/`delta` at lines `473–475` and `resid_var` at `534–536`):
+`q_diag`/`q_max`/`delta` and `resid_var`):
 `∑_r D_r (K + δ I) D_r + diag(σ² - δ q) = (Fᵀ F) ⊙ K + σ² I` where `D_r = diag(F_{r, ·})`. -/
 theorem diagonal_nugget_identity {R n : ℕ}
     (F : Matrix (Fin R) (Fin n) ℝ) (K : Matrix (Fin n) (Fin n) ℝ) (δ σsq : ℝ) :
@@ -271,7 +271,7 @@ theorem residual_diag_of_zero_basis {R n : ℕ}
     σsq - δ * basisDiagNormSq F i = σsq := by
   simp [hq]
 
-/-- Exact `δ` selection formula from `gp_bank.py::_sample_basis_modulated` (line `475`):
+/-- Exact `δ` selection formula from `gp_bank.py::_sample_basis_modulated`:
 `delta = 0.5 * σ² / q_max` if `σ² > 0` and `q_max > 0`, else `0`. -/
 noncomputable def gpBankDelta (σsq qmax : ℝ) : ℝ :=
   if 0 < σsq ∧ 0 < qmax then σsq / (2 * qmax) else 0

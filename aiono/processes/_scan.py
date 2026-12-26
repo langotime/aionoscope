@@ -7,6 +7,8 @@ Design note:
     implementation executes a Hillis-Steele inclusive parallel prefix scan in
     ``ceil(log2(T))`` vectorized steps (11 steps for ``T = 2048``) with
     ``torch.amp.autocast`` disabled and optional ``float64`` internal precision.
+
+Lean: ``lean/Aiono/Scan/{HillisSteele,Affine,Tropical,Markov}.lean``.
 """
 
 from __future__ import annotations
@@ -480,6 +482,10 @@ def blelloch_clamped_affine_scan(
 
     seq_len = int(a.shape[-1])
     if seq_len == 0:
+        if y0 is not None and not bool(torch.isfinite(y0).all().item()):
+            raise ValueError(
+                "blelloch_clamped_affine_scan requires finite inputs for a, b, lo, hi, and y0."
+            )
         return torch.empty(a.shape, dtype=out_dtype, device=a.device)
 
     with torch.amp.autocast(device_type=_autocast_device_type(a.device), enabled=False):

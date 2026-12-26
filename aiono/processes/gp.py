@@ -7,6 +7,8 @@ Design note:
     analytical Parseval variance normalization (zero whole-window
     standardization, zero Cholesky decompositions, and zero PD retry syncs),
     plus exact Davies-Harte circulant embedding for fGn/fBm.
+
+Lean: ``lean/Aiono/GP/{Kernels,Circulant}.lean``.
 """
 
 from __future__ import annotations

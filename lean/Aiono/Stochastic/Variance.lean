@@ -23,12 +23,12 @@ import Mathlib.Tactic.Ring
 
 /-! Stochastic second-moment, variance-preservation, mean-inflation, stability, and
 subspace-projection theorems mirroring:
-- `aiono/processes/roots_v2.py::RootDirichletMixupNode` (lines 1110–1176)
-- `aiono/processes/long_range.py::LongRangePrecedentNode` (line 807)
-- `aiono/processes/stochastic.py::GarchNode` (lines 617, 679–729)
-- `aiono/processes/stochastic.py::FFTArmaNode` (lines 225–228, 342–376)
+- `aiono/processes/roots_v2.py::RootDirichletMixupNode.forward`
+- `aiono/processes/long_range.py::LongRangePrecedentNode.forward`
+- `aiono/processes/stochastic.py::GarchNode`
+- `aiono/processes/stochastic.py::FFTArmaNode.forward`
 - `aiono/processes/coupling.py::LinearFactorCouplingNode` & `CointegrationRootNode`
-  (lines 230–280, 545–783, 2219–2343).
+  (`LinearFactorCouplingNode.forward`, `CointegrationRootNode.forward`).
 
 Using an algebraic expectation functional `ExpectationModel` over a commutative `ℝ`-algebra
 keeps all moment proofs elementary and free of `MeasureTheory` boilerplate. -/
@@ -149,7 +149,7 @@ theorem simplex_sum_sq_bounds {K : ℕ} (hK : 1 ≤ K) {w : Fin K → ℝ}
     rwa [hsum, one_pow] at h
   exact ⟨hlo, hhi⟩
 
-/-- Unit-L2 normalized mixup weights matching `w_norm = w_t / √(∑ w_t²)` (`roots_v2.py:1150`). -/
+/-- Unit-L2 normalized mixup weights matching `w_norm = w_t / √(∑ w_t²)` (`roots_v2.py::RootDirichletMixupNode.forward`). -/
 noncomputable def mixupNormWeights {K : ℕ} (w : Fin K → ℝ) (i : Fin K) : ℝ :=
   w i / Real.sqrt (∑ j, w j ^ 2)
 
@@ -171,9 +171,9 @@ theorem mixupNormWeights_sum_sq_eq_one {K : ℕ} {w : Fin K → ℝ} (hsum : ∑
 
 /-- **Conditional** on fixed weights `w`, for pairwise uncorrelated components with common
 variance `σ²`, unit-L2 normalized mixup preserves exact marginal variance `σ²`.
-Note: for random sampled weights (`roots_v2.py:1118-1150`) and nonzero common mean `μ`,
+Note: for random sampled weights (`roots_v2.py::RootDirichletMixupNode.forward`) and nonzero common mean `μ`,
 the unconditional variance adds `μ² · Var(∑ ŵ_i) ≥ 0` (missing-value zero substitution and
-out-of-range masking at lines `1168–1179` also fall outside this identity). -/
+out-of-range masking in `RootDirichletMixupNode.forward` also fall outside this identity). -/
 theorem mixup_variance_preserved {A : Type*} [CommRing A] [Algebra ℝ A]
     (M : ExpectationModel A) {K : ℕ} {w : Fin K → ℝ} (hsum : ∑ i, w i = 1)
     (X : Fin K → A) (σ2 : ℝ)
@@ -246,13 +246,13 @@ theorem mixup_equal_mean_drift {A : Type*} [CommRing A] [Algebra ℝ A]
   obtain ⟨hlo, hhi⟩ := mixup_mean_inflation_bounds hK hw hsum
   exact ⟨heq, by nlinarith, by nlinarith⟩
 
-/-! ## 2. Stationary AR(1) Constant-Variance Initialization (`long_range.py:807`) -/
+/-! ## 2. Stationary AR(1) Constant-Variance Initialization (`long_range.py::LongRangePrecedentNode.forward`) -/
 
 /-- Exact marginal variance invariance for AR(1): for `|φ| < 1` and unit-variance innovations
 uncorrelated with the prior state, `Var(y_0) = 1 ⇒ Var(y_t) = 1` for all `t : ℕ`
 (marginal variance only; does not separately assert constant mean or autocovariance).
-Note: `aiono/processes/long_range.py:807` clamps `1 - φ²` below at `1e-12` (reachable within
-validated inputs, e.g. `φ = 1 - 2⁻⁴²`); `aiono/processes/coupling.py:2306` clamps at `1e-4`
+Note: `aiono/processes/long_range.py::LongRangePrecedentNode.forward` clamps `1 - φ²` below at `1e-12` (reachable within
+validated inputs, e.g. `φ = 1 - 2⁻⁴²`); `aiono/processes/coupling.py::CointegrationRootNode.forward` clamps at `1e-4`
 (unreachable because `phi_high < 0.99` implies `1 - φ² > 0.0199`, and its projected spread
 has covariance `P_⊥ = I - Λ Λᵀ`, matching unit variance along unit vectors in `ker Λᵀ`). -/
 theorem ar1_stationary_var {A : Type*} [CommRing A] [Algebra ℝ A]
@@ -279,16 +279,16 @@ theorem ar1_stationary_var {A : Type*} [CommRing A] [Algebra ℝ A]
       rw [hcov]
       ring
 
-/-- Witness explaining the numerical innovation-scale floor in `long_range.py:807`:
+/-- Witness explaining the numerical innovation-scale floor in `long_range.py::LongRangePrecedentNode.forward`:
 when `max (1 - φ²) eps = eps > 1 - φ²`, one AR(1) step strictly inflates variance above `1`.
-(Note: unreachable in `coupling.py:2306` where `phi_high < 0.99` keeps `1 - φ² > 0.0199 > 1e-4`.) -/
+(Note: unreachable in `coupling.py::CointegrationRootNode.forward` where `phi_high < 0.99` keeps `1 - φ² > 0.0199 > 1e-4`.) -/
 theorem ar1_clamped_floor_inflates {φ eps : ℝ} (hfloor : 1 - φ ^ 2 < eps) :
     1 < φ ^ 2 + max (1 - φ ^ 2) eps := by
   have hmax : max (1 - φ ^ 2) eps = eps := max_eq_right (le_of_lt hfloor)
   rw [hmax]
   linarith
 
-/-! ## 3. GJR-GARCH(1,1) Admissible Fixed-Point Variance (`stochastic.py:679-729`) -/
+/-! ## 3. GJR-GARCH(1,1) Admissible Fixed-Point Variance (`stochastic.py::GarchNode.forward`) -/
 
 /-- Algebraic fixed-point equivalence for GJR-GARCH(1,1): for `ω > 0` and persistence
 `ρ = α + β + γ / 2`, a strictly positive fixed-point variance `v = ω + ρ v` exists **iff**
@@ -327,8 +327,8 @@ theorem gjr_fixed_point_inadmissible_counterexample :
 /-- Unconditional expectation recursion for GJR-GARCH(1,1) conditional variance under
 ideal symmetric unit-second-moment innovations (`E[z_t²] = 1`, `E[z_t² 1_{z_t < 0}] = 1/2`)
 independent of `h_t`: `E[h_{t+1}] = ω + (α + β + γ / 2) E[h_t]`.
-Note: in `stochastic.py:699`, Student-t draws are clipped to `±30`, lowering `E[z²] = q < 1`
-(effective persistence `ρ_eff = β + q(α + γ/2)`), and `stochastic.py:729` clamps `cond_var`
+Note: in `stochastic.py::GarchNode.forward`, Student-t draws are clipped to `±30`, lowering `E[z²] = q < 1`
+(effective persistence `ρ_eff = β + q(α + γ/2)`), and `cond_var` is clamped
 post-scan to `[1e-8, 1e8]`. -/
 theorem gjr_condVar_mean_rec {A : Type*} [CommRing A] [Algebra ℝ A]
     (M : ExpectationModel A) (ω α β γ : ℝ)
@@ -353,7 +353,7 @@ theorem gjr_condVar_mean_rec {A : Type*} [CommRing A] [Algebra ℝ A]
   ring
 
 /-- Stationarity of unconditional GJR-GARCH(1,1) variance: `m_0 = ω / (1 - ρ) ⇒ m_t = ω / (1 - ρ)`
-for all `t : ℕ` (matching `stochastic.py:693, 717-725` for ideal unit-second-moment innovations). -/
+for all `t : ℕ` (matching `stochastic.py::GarchNode.forward` for ideal unit-second-moment innovations). -/
 theorem gjr_stationary_mean {ω ρ : ℝ} (hρ : ρ < 1) (m : ℕ → ℝ)
     (hrec : ∀ t, m (t + 1) = ω + ρ * m t) (hm0 : m 0 = ω / (1 - ρ)) :
     ∀ t, m t = ω / (1 - ρ) := by
@@ -366,7 +366,7 @@ theorem gjr_stationary_mean {ω ρ : ℝ} (hρ : ρ < 1) (m : ℕ → ℝ)
       field_simp [hden]
       ring
 
-/-- Exact verification of the reparameterization in `stochastic.py:687-693`:
+/-- Exact verification of the reparameterization in `stochastic.py::GarchNode.forward`:
 `alpha = ρ * alphaFrac`, `gamma = 2 * ρ * gammaHalfFrac`,
 `beta = ρ - alpha - 0.5 * gamma`, `omega = targetVar * (1 - ρ)`. -/
 theorem gjr_reparam_exact {ρ alphaFrac gammaHalfFrac targetVar : ℝ} (hρ : ρ < 1) :
@@ -380,7 +380,7 @@ theorem gjr_reparam_exact {ρ alphaFrac gammaHalfFrac targetVar : ℝ} (hρ : ρ
   · ring
   · field_simp [hden]
 
-/-- Nonnegativity of Python's `GarchNode` reparameterization (`stochastic.py:679-693`) under
+/-- Nonnegativity of Python's `GarchNode` reparameterization (`stochastic.py::GarchNode.forward`) under
 its sampled ranges (`0 < ρ < 1`, `0 ≤ alphaFrac ≤ 0.25`, `0 ≤ gammaHalfFrac ≤ 0.15`, `targetVar > 0`). -/
 theorem gjr_reparam_nonneg {ρ alphaFrac gammaHalfFrac targetVar : ℝ}
     (hρ0 : 0 < ρ) (hρ1 : ρ < 1)
@@ -399,13 +399,13 @@ theorem gjr_reparam_nonneg {ρ alphaFrac gammaHalfFrac targetVar : ℝ}
 
 /-- Recursive ARFIMA fractional-differencing MA(∞) weights:
 `ψ 0 = 1`, `ψ (n + 1) = ψ n * (n + d) / (n + 1)` (matching `Γ(n + d) / (Γ(d) Γ(n + 1))`
-in `stochastic.py:342-345`, proved in `arfimaWeight_eq_gamma`). -/
+in `stochastic.py::FFTArmaNode.forward`, proved in `arfimaWeight_eq_gamma`). -/
 noncomputable def arfimaWeight (d : ℝ) : ℕ → ℝ
   | 0 => 1
   | n + 1 => arfimaWeight d n * (n + d) / (n + 1)
 
 /-- Exact correspondence between recursive `arfimaWeight` and Python's Gamma-ratio formula
-`exp(lgamma(n + d) - lgamma(d) - lgamma(n + 1))` (`stochastic.py:342-345`) for `d > 0`. -/
+`exp(lgamma(n + d) - lgamma(d) - lgamma(n + 1))` (`stochastic.py::FFTArmaNode.forward`) for `d > 0`. -/
 theorem arfimaWeight_eq_gamma {d : ℝ} (hd : 0 < d) :
     ∀ n : ℕ, arfimaWeight d n = Real.Gamma (n + d) / (Real.Gamma d * Real.Gamma (n + 1))
   | 0 => by
@@ -548,8 +548,8 @@ theorem arfimaWeight_sq_not_summable {d : ℝ} (hd : 1 / 2 ≤ d) :
     (summable_nat_add_iff 1).mp hinv_shift
   exact Real.not_summable_natCast_inv hinv
 
-/-- Finite-horizon causal IR variance normalization matching `stochastic.py:366-367` (before
-optional integration at lines `369–376`): for uncorrelated unit-variance innovations,
+/-- Finite-horizon causal IR variance normalization matching `stochastic.py::FFTArmaNode.forward` (before
+optional integration via `diff_prob`): for uncorrelated unit-variance innovations,
 normalizing by `√(∑_{k < L} h_k²)` gives exact marginal variance `(∑_{k ≤ t} h_k²) / (∑_{k < L} h_k²)`,
 reaching `1` at `t = L - 1` (here `L` corresponds to Python `history_len + seq_len`). -/
 theorem finiteHorizon_causal_var {A : Type*} [CommRing A] [Algebra ℝ A]
@@ -581,7 +581,7 @@ theorem finiteHorizon_causal_var {A : Type*} [CommRing A] [Algebra ℝ A]
   have hadd : L - 1 + 1 = L := by omega
   rw [hadd, div_self (ne_of_gt hE_pos)]
 
-/-- Complex-conjugate AR(2) causal impulse response matching `stochastic.py:225-228`:
+/-- Complex-conjugate AR(2) causal impulse response matching `stochastic.py::FFTArmaNode.forward`:
 `h k = r^k * sin((k + 1) * θ) / sin θ`. -/
 noncomputable def ar2IR (r θ : ℝ) (k : ℕ) : ℝ :=
   r ^ k * (Real.sin ((k + 1 : ℕ) * θ) / Real.sin θ)
@@ -665,10 +665,10 @@ theorem sqNorm_eq_zero_iff {n : ℕ} (x : Fin n → ℝ) : sqNorm x = 0 ↔ x = 
 /-- Active-subspace orthogonal mixing preserves exact projected energy `‖Q x‖² = ‖P x‖²`
 whenever `Qᵀ * Q = P` for a symmetric idempotent projector `P` (`P² = P`, `Pᵀ = P`),
 and annihilates the entire inactive subspace `(1 - P) x` (zero inactive-channel leakage).
-Applies to `LinearFactorCouplingNode(mode="uniform")` (`coupling.py:230-280, 728-732`);
-the default `mode="power_law"`, `dominant`, and `dipole` branches (`coupling.py:641-718, 733-770`)
+Applies to `LinearFactorCouplingNode(mode="uniform")` (`coupling.py::_random_active_orthogonal_square`, `LinearFactorCouplingNode.forward`);
+the default `mode="power_law"`, `dominant`, and `dipole` branches (`coupling.py::LinearFactorCouplingNode.forward`)
 are Frobenius-normalized rather than orthogonal and enforce zero leakage via explicit masks
-(`coupling.py:718, 772-773`). -/
+(`coupling.py::LinearFactorCouplingNode.forward`). -/
 theorem active_orth_energy_and_no_leak {C : ℕ}
     (Q P : Matrix (Fin C) (Fin C) ℝ)
     (hQtQ : Qᵀ * Q = P) (hPidem : P * P = P) (hPsym : Pᵀ = P) (x : Fin C → ℝ) :
@@ -770,7 +770,7 @@ theorem active_orth_block_zero_leak {C : ℕ} (active : Fin C → Bool)
 
 /-- For orthonormal factor loadings `Λ` (`Λᵀ * Λ = 1`), the complementary projector
 `P_⊥ = 1 - Λ * Λᵀ` is symmetric and idempotent (matching `CointegrationRootNode` in
-`coupling.py:2274-2325`). -/
+`coupling.py::CointegrationRootNode.forward`). -/
 theorem cointegration_orth_proj_spec {C r : ℕ} (Λ : Matrix (Fin C) (Fin r) ℝ)
     (hΛ : Λᵀ * Λ = 1) :
     let Pperp := (1 : Matrix (Fin C) (Fin C) ℝ) - Λ * Λᵀ
