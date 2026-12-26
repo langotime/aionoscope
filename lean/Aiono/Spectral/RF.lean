@@ -520,20 +520,75 @@ theorem signalDAG_multiParent_strict_prefix_invariance {k : ℕ}
     exact hag i (s - lags i) (by omega)
   · simp [hle]
 
-/-- **Depth-`d` Strict Prefix Invariance:** composing `d` multi-parent causal layers
-with `lags ≥ 1` ensures agreement strictly before `t_bound` propagates to `t < t_bound + d`
-(in particular to `t ≤ t_bound` for every `d ≥ 1`). -/
-theorem signalDAG_chain_strict_advance
-    (op : (Fin 1 → ℕ → ℝ) → ℕ → ℝ) (hop : IsCausalMultiOp op)
-    (lag : ℕ) (hlag : 1 ≤ lag)
-    (x y : ℕ → ℝ) (t_bound : ℕ)
-    (hag : ∀ s : ℕ, s < t_bound → x s = y s) :
-    ∀ t : ℕ, t < t_bound + 1 →
-      evalMultiParentNode op (fun _ => lag) (fun _ => x) t =
-        evalMultiParentNode op (fun _ => lag) (fun _ => y) t := by
-  intro t ht
-  exact signalDAG_multiParent_strict_prefix_invariance op hop (fun _ => lag) (fun _ => hlag)
-    (fun _ => x) (fun _ => y) t_bound t (fun _ => hag) (by omega)
+/-- One multi-parent causal layer updating `k` channels simultaneously from the
+previous layer's `k` channels via strictly causal per-edge lags and causal ops. -/
+structure MultiParentLayer (k : ℕ) where
+  ops : Fin k → (Fin k → ℕ → ℝ) → ℕ → ℝ
+  hops : ∀ j : Fin k, IsCausalMultiOp (ops j)
+  lags : Fin k → Fin k → ℕ
+  hlags : ∀ j i : Fin k, 1 ≤ lags j i
+
+/-- Evaluate a finite list of multi-parent causal DAG layers sequentially. -/
+def evalCausalDAG {k : ℕ} (layers : List (MultiParentLayer k))
+    (roots : Fin k → ℕ → ℝ) : Fin k → ℕ → ℝ :=
+  match layers with
+  | [] => roots
+  | layer :: rest =>
+      evalCausalDAG rest (fun j => evalMultiParentNode (layer.ops j) (layer.lags j) roots)
+
+/-- **Depth-`d` Multi-Parent Strict Prefix Invariance (`SignalSCMNode`):**
+composing any finite list `layers` of multi-parent causal operators where every
+edge satisfies `1 ≤ lag`, agreement of all root signals strictly before `t_bound`
+(`s < t_bound`) implies agreement of every output channel for all
+`t < t_bound + layers.length` (strictly advancing causality by 1 step per layer). -/
+theorem signalDAG_depth_strict_prefix_invariance {k : ℕ}
+    (layers : List (MultiParentLayer k))
+    (xs ys : Fin k → ℕ → ℝ) (t_bound : ℕ)
+    (hag : ∀ i : Fin k, ∀ s : ℕ, s < t_bound → xs i s = ys i s) :
+    ∀ j : Fin k, ∀ t : ℕ, t < t_bound + layers.length →
+      evalCausalDAG layers xs j t = evalCausalDAG layers ys j t := by
+  induction layers generalizing xs ys t_bound with
+  | nil =>
+    intro j t ht
+    simp only [List.length_nil, Nat.add_zero] at ht
+    exact hag j t ht
+  | cons layer rest ih =>
+    simp only [evalCausalDAG, List.length_cons]
+    have hnext : ∀ j : Fin k, ∀ s : ℕ, s < t_bound + 1 →
+        evalMultiParentNode (layer.ops j) (layer.lags j) xs s =
+          evalMultiParentNode (layer.ops j) (layer.lags j) ys s := by
+      intro j s hs
+      exact signalDAG_multiParent_strict_prefix_invariance
+        (layer.ops j) (layer.hops j) (layer.lags j) (layer.hlags j) xs ys t_bound s hag (by omega)
+    intro j t ht
+    exact ih
+      (fun j' => evalMultiParentNode (layer.ops j') (layer.lags j') xs)
+      (fun j' => evalMultiParentNode (layer.ops j') (layer.lags j') ys)
+      (t_bound + 1)
+      hnext
+      j
+      t
+      (by omega)
+
+/-- **ARMA(1,1) Normalization Positivity & Unit Variance (`SignalSCMNode` `arma_sde`):**
+for any MA coefficient `θ ∈ ℝ` and strictly stationary AR coefficient `|φ| < 1`,
+the denominator `1 + θ² + 2 θ φ` is strictly positive, and dividing `y_t + θ y_{t-1}`
+(where `Var(y_t) = Var(y_{t-1}) = 1` and `Cov(y_t, y_{t-1}) = φ`) by
+`√(1 + θ² + 2 θ φ)` yields exact unit variance `1`. -/
+theorem arma11_norm_pos {θ φ : ℝ} (hφ : |φ| < 1) :
+    0 < 1 + θ ^ 2 + 2 * θ * φ := by
+  have hsq : 0 ≤ (θ + φ) ^ 2 := sq_nonneg _
+  have hphi_sq : φ ^ 2 < 1 := by
+    have h1 := (abs_lt.mp hφ).1
+    have h2 := (abs_lt.mp hφ).2
+    nlinarith
+  nlinarith
+
+theorem arma11_unit_var_exact {θ φ : ℝ} (hφ : |φ| < 1) :
+    (1 + θ ^ 2 + 2 * θ * φ) / (Real.sqrt (1 + θ ^ 2 + 2 * θ * φ)) ^ 2 = 1 := by
+  have hpos : 0 < 1 + θ ^ 2 + 2 * θ * φ := arma11_norm_pos hφ
+  rw [Real.sq_sqrt (le_of_lt hpos)]
+  exact div_self (ne_of_gt hpos)
 
 /-- Counterexample showing `lag = 0` breaks strict 1-step-ahead invariance at `t = t_bound`:
 with `op = fun xs τ => xs 0 τ`, `x = [0, 0]`, `y = [0, 1]`, agreement on `s < 1` does not

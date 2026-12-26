@@ -140,41 +140,25 @@ def _single_resonator_inv_rms(
     freq_val: float,
     output_mode: Literal["real", "imag_allpole"],
 ) -> float:
-    """Analytic unit-white-noise RMS inverse gain for a static 1-stage resonator.
+    """Exact closed-form unit-white-noise RMS inverse gain for a static 1-stage resonator.
 
-    Computed purely from static recipe parameters ``(r, f, output_mode)`` over an
-    adaptive uniform angle grid ``theta in [0, pi]`` scaled by ``1 / (1 - r)``
-    so narrow poles ``r -> 1`` remain accurately resolved — zero dependence on
-    any input signal.
+    Evaluates the infinite-horizon Parseval impulse-response energy in ``O(1)``
+    with zero trigonometric division and zero signal dependence:
+      - ``"imag_allpole"``: ``(1 - r)(1 + r^2) / ((1 + r)(1 - 2 r^2 cos(2w) + r^4))``
+      - ``"real"``: ``(1 - r) / (2(1 + r)) + (1 - r)^2 (1 - r^2 cos(2w)) / (2(1 - 2 r^2 cos(2w) + r^4))``
     """
-    num_grid = max(256, min(32768, int(math.ceil(64.0 / max(1.0 - r_val, 1e-4)))))
-    omega = _TWO_PI * freq_val
-    step = math.pi / float(num_grid - 1)
-    cos_om = math.cos(omega)
-    acc = 0.0
-    for idx in range(num_grid):
-        theta = float(idx) * step
-        cos_th = math.cos(theta)
-        sin_th = math.sin(theta)
-        if output_mode == "real":
-            # H(z) = (1 - r) * (1 - r cos(w) z^-1) / (1 - 2r cos(w) z^-1 + r^2 z^-2)
-            num_re = (1.0 - r_val) * (1.0 - r_val * cos_om * cos_th)
-            num_im = (1.0 - r_val) * (r_val * cos_om * sin_th)
-            num_sq = num_re * num_re + num_im * num_im
-        else:
-            # All-pole Klatt response: |H(z)| = (1 - r) / |1 - 2r cos(w) z^-1 + r^2 z^-2|
-            num_sq = (1.0 - r_val) * (1.0 - r_val)
-        d1_re = 1.0 - r_val * math.cos(theta - omega)
-        d1_im = r_val * math.sin(theta - omega)
-        d2_re = 1.0 - r_val * math.cos(theta + omega)
-        d2_im = r_val * math.sin(theta + omega)
-        den_sq = (d1_re * d1_re + d1_im * d1_im) * (d2_re * d2_re + d2_im * d2_im)
-        mag_sq = num_sq / max(den_sq, 1e-24)
-        # Trapezoidal weight over [0, pi] (symmetric for real impulse response).
-        weight = 0.5 if idx in (0, num_grid - 1) else 1.0
-        acc += weight * mag_sq
-    mean_sq = acc / float(num_grid - 1)
-    return 1.0 / math.sqrt(max(mean_sq, 1e-12))
+    r2 = r_val * r_val
+    r4 = r2 * r2
+    cos_2w = math.cos(2.0 * _TWO_PI * freq_val)
+    denom = max(1.0 - 2.0 * r2 * cos_2w + r4, 1e-30)
+    if output_mode == "imag_allpole":
+        mean_sq = (1.0 - r_val) * (1.0 + r2) / ((1.0 + r_val) * denom)
+    else:
+        mean_sq = (
+            (1.0 - r_val) / (2.0 * (1.0 + r_val))
+            + ((1.0 - r_val) * (1.0 - r_val) * (1.0 - r2 * cos_2w)) / (2.0 * denom)
+        )
+    return 1.0 / math.sqrt(max(mean_sq, 1e-30))
 
 
 def signal_scm_required_history(
@@ -280,47 +264,106 @@ def _get_param(params: tuple[tuple[str, Any], ...], key: str) -> Any:
     raise KeyError(f"Missing recipe param {key!r}.")
 
 
+def _canonicalize_params(params: Any, *, context: str) -> tuple[tuple[str, Any], ...]:
+    """Validate immutable sorted unique-key ``tuple[(str, val), ...]`` params."""
+    if not isinstance(params, tuple):
+        raise TypeError(
+            f"{context} params must be an immutable tuple of (key, value) pairs, "
+            f"got {type(params).__name__}."
+        )
+    seen: set[str] = set()
+    items: list[tuple[str, Any]] = []
+    for idx, entry in enumerate(params):
+        if not isinstance(entry, tuple) or len(entry) != 2:
+            raise TypeError(f"{context} params[{idx}] must be a 2-tuple (key, value).")
+        key, val = entry
+        if not isinstance(key, str):
+            raise TypeError(f"{context} param key must be str, got {type(key).__name__}.")
+        if key in seen:
+            raise ValueError(f"{context} contains duplicate parameter key {key!r}.")
+        seen.add(key)
+        items.append((key, _freeze_value(val, field_name=f"{context}.{key}")))
+    items.sort(key=lambda pair: pair[0])
+    return tuple(items)
+
+
+def _check_exact_param_keys(
+    params: tuple[tuple[str, Any], ...],
+    expected: frozenset[str],
+    *,
+    context: str,
+) -> None:
+    keys = {k for k, _ in params}
+    if keys != expected:
+        missing = sorted(expected - keys)
+        unknown = sorted(keys - expected)
+        raise ValueError(
+            f"{context} parameter key mismatch: missing={missing}, unknown={unknown}."
+        )
+
+
 def _validate_root_spec(kind: SignalRootKind, params: tuple[tuple[str, Any], ...]) -> None:
     if kind == "smooth_gp":
+        _check_exact_param_keys(
+            params,
+            frozenset({"kernel", "lengthscale_frac", "period_frac", "num_harmonics"}),
+            context="smooth_gp",
+        )
         kernel = _get_param(params, "kernel")
         if kernel not in _GP_KERNELS:
             raise ValueError(f"Unsupported smooth_gp kernel {kernel!r}; allowed={_GP_KERNELS}.")
         ls = _require_finite_float(_get_param(params, "lengthscale_frac"), name="lengthscale_frac")
         pf = _require_finite_float(_get_param(params, "period_frac"), name="period_frac")
-        nh = _require_int(_get_param(params, "num_harmonics"), name="num_harmonics", minimum=1)
+        _require_int(_get_param(params, "num_harmonics"), name="num_harmonics", minimum=1)
         if ls <= 0.0 or pf <= 0.0:
             raise ValueError(f"smooth_gp lengthscale_frac and period_frac must be > 0, got {ls}, {pf}.")
-        del nh
     elif kind == "arma_sde":
+        _check_exact_param_keys(
+            params,
+            frozenset({"ar_phi", "ar_phi_alt", "ma_theta", "regime_switch_prob"}),
+            context="arma_sde",
+        )
         ar_phi = _require_finite_float(_get_param(params, "ar_phi"), name="ar_phi")
         ar_alt = _require_finite_float(_get_param(params, "ar_phi_alt"), name="ar_phi_alt")
-        ma_theta = _require_finite_float(_get_param(params, "ma_theta"), name="ma_theta")
+        _require_finite_float(_get_param(params, "ma_theta"), name="ma_theta")
         sw = _require_finite_float(_get_param(params, "regime_switch_prob"), name="regime_switch_prob")
         if abs(ar_phi) >= 1.0 or abs(ar_alt) >= 1.0:
             raise ValueError(f"arma_sde AR coefficients must lie strictly in (-1, 1), got {ar_phi}, {ar_alt}.")
         if not (0.0 <= sw <= 1.0):
             raise ValueError(f"arma_sde regime_switch_prob must lie in [0, 1], got {sw}.")
-        del ma_theta
     elif kind == "jumps":
+        _check_exact_param_keys(
+            params, frozenset({"ar_phi", "jump_prob", "jump_std"}), context="jumps"
+        )
         ar_phi = _require_finite_float(_get_param(params, "ar_phi"), name="ar_phi")
         jp = _require_finite_float(_get_param(params, "jump_prob"), name="jump_prob")
         js = _require_finite_float(_get_param(params, "jump_std"), name="jump_std")
         if abs(ar_phi) >= 1.0 or not (0.0 <= jp <= 1.0) or js < 0.0:
             raise ValueError(f"Invalid jumps params: ar_phi={ar_phi}, jump_prob={jp}, jump_std={js}.")
     elif kind == "piecewise_step":
+        _check_exact_param_keys(params, frozenset({"change_prob"}), context="piecewise_step")
         cp = _require_finite_float(_get_param(params, "change_prob"), name="change_prob")
         if not (0.0 <= cp <= 1.0):
             raise ValueError(f"piecewise_step change_prob must lie in [0, 1], got {cp}.")
     elif kind == "markov_discrete":
+        _check_exact_param_keys(
+            params, frozenset({"num_states", "transition_probs"}), context="markov_discrete"
+        )
         ns = _require_int(_get_param(params, "num_states"), name="num_states", minimum=2)
         flat = _get_param(params, "transition_probs")
         if not isinstance(flat, tuple) or len(flat) != ns * ns:
             raise ValueError(f"markov_discrete transition_probs must have length {ns * ns}.")
         for row in range(ns):
-            vals = [float(x) for x in flat[row * ns : (row + 1) * ns]]
-            if any(v < 0.0 or not math.isfinite(v) for v in vals) or abs(sum(vals) - 1.0) > 1e-4:
+            vals = [
+                _require_finite_float(x, name=f"transition_probs[{row}]")
+                for x in flat[row * ns : (row + 1) * ns]
+            ]
+            if any(v < 0.0 for v in vals) or abs(sum(vals) - 1.0) > 1e-4:
                 raise ValueError(f"markov_discrete transition_probs row {row} must be a valid distribution.")
     elif kind == "impulse_events":
+        _check_exact_param_keys(
+            params, frozenset({"event_prob", "decay_phi", "bipolar"}), context="impulse_events"
+        )
         ep = _require_finite_float(_get_param(params, "event_prob"), name="event_prob")
         dp = _require_finite_float(_get_param(params, "decay_phi"), name="decay_phi")
         bp = _get_param(params, "bipolar")
@@ -330,16 +373,36 @@ def _validate_root_spec(kind: SignalRootKind, params: tuple[tuple[str, Any], ...
 
 def _validate_node_spec(op: SignalOpKind, params: tuple[tuple[str, Any], ...]) -> None:
     if op == "identity_mix":
+        _check_exact_param_keys(params, frozenset(), context="identity_mix")
         return
     if op == "multiplicative_mix":
+        _check_exact_param_keys(params, frozenset({"mod_depth"}), context="multiplicative_mix")
         md = _require_finite_float(_get_param(params, "mod_depth"), name="mod_depth")
         if md < 0.0:
             raise ValueError(f"multiplicative_mix mod_depth must be >= 0, got {md}.")
     elif op == "phase_mod":
+        _check_exact_param_keys(
+            params,
+            frozenset(
+                {
+                    "mod_mode",
+                    "num_harmonics",
+                    "carrier_freq",
+                    "fm_dev",
+                    "pm_depth",
+                    "am_depth",
+                    "harmonic_weights",
+                    "use_imag",
+                }
+            ),
+            context="phase_mod",
+        )
         pmode = _get_param(params, "mod_mode")
         if pmode not in SUPPORTED_SIGNAL_PHASE_MODES:
             raise ValueError(f"Unsupported phase_mod mod_mode {pmode!r}; allowed={SUPPORTED_SIGNAL_PHASE_MODES}.")
         nh = _require_int(_get_param(params, "num_harmonics"), name="num_harmonics", minimum=1)
+        if pmode == "single" and nh != 1:
+            raise ValueError(f"phase_mod(mod_mode='single') requires num_harmonics=1, got {nh}.")
         fc = _require_finite_float(_get_param(params, "carrier_freq"), name="carrier_freq")
         fm = _require_finite_float(_get_param(params, "fm_dev"), name="fm_dev")
         _require_finite_float(_get_param(params, "pm_depth"), name="pm_depth")
@@ -347,11 +410,21 @@ def _validate_node_spec(op: SignalOpKind, params: tuple[tuple[str, Any], ...]) -
         hw = _get_param(params, "harmonic_weights")
         if not isinstance(hw, tuple) or len(hw) != nh:
             raise ValueError(f"phase_mod harmonic_weights must have length num_harmonics={nh}.")
+        for idx, w in enumerate(hw):
+            _require_finite_float(w, name=f"phase_mod.harmonic_weights[{idx}]")
         if not isinstance(_get_param(params, "use_imag"), bool):
             raise TypeError("phase_mod use_imag must be a bool.")
-        if abs(fc) + abs(fm) >= 0.5:
-            raise ValueError(f"phase_mod |carrier_freq| + |fm_dev| must be < 0.5, got {fc}, {fm}.")
+        if float(nh) * (abs(fc) + abs(fm)) >= 0.5:
+            raise ValueError(
+                f"phase_mod aliasing violation: num_harmonics * (|carrier_freq| + |fm_dev|) = "
+                f"{float(nh) * (abs(fc) + abs(fm)):.4f} >= 0.5."
+            )
     elif op == "resonator":
+        _check_exact_param_keys(
+            params,
+            frozenset({"output_mode", "r_base", "r_mod", "freq_base", "freq_mod", "inv_rms_scale"}),
+            context="resonator",
+        )
         om = _get_param(params, "output_mode")
         if om not in ("real", "imag_allpole"):
             raise ValueError(f"Unsupported resonator output_mode {om!r}; allowed=('real', 'imag_allpole').")
@@ -369,12 +442,14 @@ def _validate_node_spec(op: SignalOpKind, params: tuple[tuple[str, Any], ...]) -
         if fb - fm <= 0.0 or fb + fm >= 0.5:
             raise ValueError(f"Resonator freq range [{fb - fm}, {fb + fm}] must lie in (0, 0.5).")
     elif op == "causal_fir":
+        _check_exact_param_keys(params, frozenset({"taps"}), context="causal_fir")
         taps = _get_param(params, "taps")
         if not isinstance(taps, tuple) or len(taps) < 1:
             raise ValueError("causal_fir taps must be a non-empty sequence.")
         for t in taps:
             _require_finite_float(t, name="causal_fir.tap")
     elif op == "pointwise_nl":
+        _check_exact_param_keys(params, frozenset({"nl", "gain"}), context="pointwise_nl")
         nl = _get_param(params, "nl")
         if nl not in SUPPORTED_SIGNAL_NONLINEARITIES:
             raise ValueError(f"Unsupported pointwise_nl {nl!r}; allowed={SUPPORTED_SIGNAL_NONLINEARITIES}.")
@@ -459,7 +534,9 @@ class SignalRootSpec:
     def __post_init__(self) -> None:
         if self.kind not in SUPPORTED_SIGNAL_ROOTS:
             raise ValueError(f"Unsupported SignalRootSpec kind {self.kind!r}.")
-        _validate_root_spec(self.kind, self.params)
+        canon = _canonicalize_params(self.params, context=f"SignalRootSpec[{self.kind}]")
+        object.__setattr__(self, "params", canon)
+        _validate_root_spec(self.kind, canon)
 
     def to_dict(self) -> dict[str, Any]:
         return {"kind": self.kind, "params": _params_dict(self.params)}
@@ -507,9 +584,13 @@ class SignalDAGNodeSpec:
         _require_int(self.layer, name="SignalDAGNodeSpec.layer", minimum=1)
         if self.op not in SUPPORTED_SIGNAL_OPS:
             raise ValueError(f"Unsupported SignalDAGNodeSpec op {self.op!r}.")
-        if not self.parents:
-            raise ValueError("SignalDAGNodeSpec requires at least one causal parent edge.")
-        _validate_node_spec(self.op, self.params)
+        if not isinstance(self.parents, tuple) or not self.parents:
+            raise ValueError(
+                "SignalDAGNodeSpec.parents must be a non-empty immutable tuple of SignalEdgeSpec."
+            )
+        canon = _canonicalize_params(self.params, context=f"SignalDAGNodeSpec[{self.op}]")
+        object.__setattr__(self, "params", canon)
+        _validate_node_spec(self.op, canon)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -557,6 +638,19 @@ class SignalSCMRecipe:
         _require_int(self.depth, name="depth", minimum=1)
         _require_int(self.channels, name="channels", minimum=1)
         _require_int(self.num_exogenous_covariates, name="num_exogenous_covariates", minimum=0)
+        for seq_name, seq_val in (
+            ("roots", self.roots),
+            ("nodes", self.nodes),
+            ("readout_nodes", self.readout_nodes),
+            ("readout_snr_db", self.readout_snr_db),
+            ("readout_signs", self.readout_signs),
+            ("exogenous_nodes", self.exogenous_nodes),
+        ):
+            if not isinstance(seq_val, tuple):
+                raise TypeError(
+                    f"SignalSCMRecipe.{seq_name} must be an immutable tuple, "
+                    f"got {type(seq_val).__name__}."
+                )
         if not self.roots:
             raise ValueError("SignalSCMRecipe requires at least one root.")
         if len(self.readout_nodes) != self.channels:
@@ -567,6 +661,20 @@ class SignalSCMRecipe:
             raise ValueError("readout_signs length must match channels.")
         if len(self.exogenous_nodes) != self.num_exogenous_covariates:
             raise ValueError("exogenous_nodes length must match num_exogenous_covariates.")
+        for idx, val in enumerate(self.readout_nodes):
+            _require_int(val, name=f"readout_nodes[{idx}]", minimum=0)
+        for idx, val in enumerate(self.exogenous_nodes):
+            _require_int(val, name=f"exogenous_nodes[{idx}]", minimum=0)
+        for idx, val in enumerate(self.readout_snr_db):
+            _require_finite_float(val, name=f"readout_snr_db[{idx}]")
+        for idx, val in enumerate(self.readout_signs):
+            fv = _require_finite_float(val, name=f"readout_signs[{idx}]")
+            if fv not in (-1.0, 1.0):
+                raise ValueError(
+                    f"readout_signs[{idx}] must be strictly -1.0 or +1.0, got {val!r}."
+                )
+        _require_int(self.max_causal_memory_history, name="max_causal_memory_history", minimum=0)
+        _require_int(self.max_resonator_stages, name="max_resonator_stages", minimum=0)
         num_roots = len(self.roots)
         node_layers: list[int] = [0 for _ in range(num_roots)]
         for exo_idx in self.exogenous_nodes:
@@ -643,6 +751,12 @@ class SignalSCMRecipe:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> SignalSCMRecipe:
+        readout_raw = data["readout_nodes"]
+        exo_raw = data["exogenous_nodes"]
+        snr_raw = data["readout_snr_db"]
+        signs_raw = data["readout_signs"]
+        if not all(isinstance(s, (list, tuple)) for s in (readout_raw, exo_raw, snr_raw, signs_raw)):
+            raise TypeError("SignalSCMRecipe sequence fields must be lists or tuples.")
         return cls(
             schema_version=data["schema_version"],
             recipe_seed=data["recipe_seed"],
@@ -651,12 +765,28 @@ class SignalSCMRecipe:
             num_exogenous_covariates=data["num_exogenous_covariates"],
             roots=tuple(SignalRootSpec.from_dict(r) for r in data["roots"]),
             nodes=tuple(SignalDAGNodeSpec.from_dict(n) for n in data["nodes"]),
-            readout_nodes=tuple(int(x) for x in data["readout_nodes"]),
-            readout_snr_db=tuple(float(x) for x in data["readout_snr_db"]),
-            readout_signs=tuple(float(x) for x in data["readout_signs"]),
-            exogenous_nodes=tuple(int(x) for x in data["exogenous_nodes"]),
-            max_causal_memory_history=int(data["max_causal_memory_history"]),
-            max_resonator_stages=int(data["max_resonator_stages"]),
+            readout_nodes=tuple(
+                _require_int(x, name=f"readout_nodes[{i}]", minimum=0)
+                for i, x in enumerate(readout_raw)
+            ),
+            readout_snr_db=tuple(
+                _require_finite_float(x, name=f"readout_snr_db[{i}]")
+                for i, x in enumerate(snr_raw)
+            ),
+            readout_signs=tuple(
+                _require_finite_float(x, name=f"readout_signs[{i}]")
+                for i, x in enumerate(signs_raw)
+            ),
+            exogenous_nodes=tuple(
+                _require_int(x, name=f"exogenous_nodes[{i}]", minimum=0)
+                for i, x in enumerate(exo_raw)
+            ),
+            max_causal_memory_history=_require_int(
+                data["max_causal_memory_history"], name="max_causal_memory_history", minimum=0
+            ),
+            max_resonator_stages=_require_int(
+                data["max_resonator_stages"], name="max_resonator_stages", minimum=0
+            ),
         )
 
     def fingerprint(self) -> str:
@@ -736,7 +866,13 @@ def _sample_root_gp(
     if kernel == "periodic":
         period_frac = float(_get_param(params, "period_frac"))
         num_harmonics = int(_get_param(params, "num_harmonics"))
-        freq0 = 1.0 / max(4.0, period_frac * float(total_len))
+        eff_period = max(4.0, period_frac * float(total_len))
+        freq0 = 1.0 / eff_period
+        if float(num_harmonics) * freq0 >= 0.5:
+            raise ValueError(
+                f"Periodic GP aliasing violation at total_len={total_len}: "
+                f"num_harmonics ({num_harmonics}) / period ({eff_period:.2f}) >= 0.5."
+            )
         # Random-phase harmonic sum in float64 with analytic unit variance 1/sqrt(num_harmonics/2).
         with torch.amp.autocast(device_type=_autocast_device_type(device), enabled=False):
             t_idx = torch.arange(total_len, device=device, dtype=torch.float64)[None, None, :]  # [1, 1, T]
@@ -923,8 +1059,12 @@ class SignalSCMNode(ProcessNode):
     empirical ``std()`` / ``max()`` normalization, zero future-to-past leakage).
     Strictly ``saw_text=False`` and domain-label-free (``emit_labels=False``).
 
-    Lean: ``lean/Aiono/Spectral/RF.lean`` (``signalDAG_prefix_invariance``),
+    Lean: ``lean/Aiono/Spectral/RF.lean`` (``signalDAG_multiParent_strict_prefix_invariance``,
+    ``signalDAG_depth_strict_prefix_invariance``, ``arma11_unit_var_exact``),
     ``lean/Aiono/Causal/Planner.lean``, and ``lean/Aiono/Scan/Affine.lean``.
+    Note: ``impulse_events`` roots start at zero and reach stationary unit variance
+    after initial transient; ``exogenous_nodes`` are in-degree-0 layer-0 roots
+    (they may act as exogenous decoys when unsampled by internal DAG edges).
     """
 
     def __init__(
@@ -1074,9 +1214,18 @@ class SignalSCMNode(ProcessNode):
         self.noise_floor_std_range = validate_range(
             noise_floor_std_range, name="noise_floor_std_range", positive=True
         )
-        if self.noise_floor_std_range[1] * max_gain_f64 > f32_max * 1e-2:
+        f32_tiny = float(torch.finfo(torch.float32).tiny)
+        if self.noise_floor_std_range[0] < f32_tiny or self.noise_floor_std_range[1] > f32_max * 1e-3:
             raise ValueError(
-                f"noise_floor_std_range={self.noise_floor_std_range} * 10^(snr_db/20) risks float32 overflow."
+                f"noise_floor_std_range={self.noise_floor_std_range} is unrepresentable in normal float32."
+            )
+        if (
+            self.noise_floor_std_range[0] * min_gain_f64 < f32_tiny
+            or self.noise_floor_std_range[1] * max(1.0, max_gain_f64) > f32_max * 1e-3
+        ):
+            raise ValueError(
+                f"noise_floor_std_range={self.noise_floor_std_range} combined with "
+                f"snr_db_range={self.snr_db_range} risks float32 overflow/underflow."
             )
         of_lo, of_hi = validate_range(
             origin_frac_range, name="origin_frac_range", positive=True
@@ -1223,13 +1372,15 @@ class SignalSCMNode(ProcessNode):
                     n_params = {"mod_depth": _py_uniform(rs, 0.4, 1.0)}
                 elif op == "phase_mod":
                     pmode = str(_py_choice(rs, self.phase_modes))
-                    fc = _py_uniform(rs, 0.03, 0.22)
-                    fm_dev = _py_uniform(rs, 0.0, min(0.08, 0.42 - fc))
-                    nyq_harm_cap = max(1, int(math.floor(0.46 / max(fc + fm_dev, 1e-6))))
-                    if pmode == "harmonic_stack" and nyq_harm_cap >= 2:
+                    if pmode == "harmonic_stack":
+                        # Sample fc + fm_dev strictly below 0.23 so at least 2 harmonics fit below Nyquist.
+                        fc = _py_uniform(rs, 0.03, 0.16)
+                        fm_dev = _py_uniform(rs, 0.0, min(0.06, 0.22 - fc))
+                        nyq_harm_cap = int(math.floor(0.46 / max(fc + fm_dev, 1e-6)))
                         n_harm = _py_randint(rs, 2, min(7, nyq_harm_cap))
                     else:
-                        pmode = "single"
+                        fc = _py_uniform(rs, 0.03, 0.22)
+                        fm_dev = _py_uniform(rs, 0.0, min(0.08, 0.42 - fc))
                         n_harm = 1
                     raw_hw = [1.0 / float(h + 1) * _py_uniform(rs, 0.5, 1.5) for h in range(n_harm)]
                     hw_norm = math.sqrt(sum(w * w for w in raw_hw))
@@ -1598,6 +1749,10 @@ class SignalSCMNode(ProcessNode):
                 nf_std = torch.full(
                     (batch_size,), nf_val, device=eff_device, dtype=torch.float32
                 )
+                if not bool((torch.isfinite(nf_std) & (nf_std > 0.0)).all().item()):
+                    raise ValueError(
+                        f"noise_floor_std={nf_val!r} underflows or overflows float32."
+                    )
 
             root_signals = [
                 _sample_root_signal(
@@ -1625,9 +1780,10 @@ class SignalSCMNode(ProcessNode):
                 list(recipe.readout_signs), device=eff_device, dtype=torch.float32
             )  # [C]
             amp_gains = nf_std[:, None] * torch.pow(10.0, snr_vec[None, :] / 20.0) * sign_vec[None, :]  # [B, C]
-            if not bool(torch.isfinite(amp_gains).all().item()):
+            if not bool((torch.isfinite(amp_gains) & (amp_gains.abs() > 0.0)).all().item()):
                 raise ValueError(
-                    "SignalSCMNode amplitude gain overflowed float32; reduce snr_db or noise_floor_std."
+                    "SignalSCMNode amplitude gain overflowed or underflowed float32; "
+                    "check snr_db and noise_floor_std."
                 )
             targets = torch.stack(
                 [node_vals[idx] for idx in recipe.readout_nodes], dim=1
@@ -1642,9 +1798,9 @@ class SignalSCMNode(ProcessNode):
                     dtype=torch.float32,
                 )
                 exo_gains = nf_std[:, None] * torch.pow(10.0, exo_snr / 20.0)
-                if not bool(torch.isfinite(exo_gains).all().item()):
+                if not bool((torch.isfinite(exo_gains) & (exo_gains.abs() > 0.0)).all().item()):
                     raise ValueError(
-                        "SignalSCMNode exogenous amplitude gain overflowed float32."
+                        "SignalSCMNode exogenous amplitude gain overflowed or underflowed float32."
                     )
                 exos = torch.stack(
                     [node_vals[idx] for idx in recipe.exogenous_nodes], dim=1
@@ -1779,6 +1935,9 @@ class SignalSCMNode(ProcessNode):
         )
         if self.contract_out_key is not None:
             state.data[self.contract_out_key] = contract
+            from .graph import retire_fq_kf_authority
+
+            retire_fq_kf_authority(state.meta, self.contract_out_key)
 
         state.meta["representation"] = "signal"
         state.meta["_has_disqualifying_role_meta"] = True

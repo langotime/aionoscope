@@ -128,10 +128,12 @@ def _collect_meta_representations(meta: dict[str, Any]) -> set[str]:
         reps.add(str(rf_rep))
     if meta.get("_acoustic_representation") == "acoustic":
         reps.add("acoustic")
+    if meta.get("representation") == "signal":
+        reps.add("signal")
     t1 = meta.get("tier1_params")
     if isinstance(t1, dict):
         for payload in t1.values():
-            if isinstance(payload, dict) and payload.get("representation") in ("iq", "passband", "acoustic"):
+            if isinstance(payload, dict) and payload.get("representation") in ("iq", "passband", "acoustic", "signal"):
                 reps.add(str(payload["representation"]))
     packed = meta.get("packed_mixtures")
     if isinstance(packed, dict):
@@ -158,7 +160,7 @@ def _resolve_upstream_representation(input_state: Observation) -> str | None:
             return str(rep)
     process_meta = utils_extract_process_meta(input_state.meta)
     reps = _collect_meta_representations(process_meta)
-    if "iq" in reps and ("acoustic" in reps or "passband" in reps):
+    if "iq" in reps and ("acoustic" in reps or "passband" in reps or "signal" in reps):
         raise ValueError(
             f"Mixed incompatible upstream representations {sorted(reps)} in process metadata."
         )
@@ -723,7 +725,7 @@ class IQToPassbandView(View):
         process_meta = utils_extract_process_meta(input_state.meta)
         contract_dropped = _check_input_firewall(input_state.meta, name="IQToPassbandView")
         upstream_rep = _resolve_upstream_representation(input_state)
-        if upstream_rep in ("passband", "acoustic"):
+        if upstream_rep in ("passband", "acoustic", "signal"):
             raise ValueError(
                 f"IQToPassbandView requires I/Q input, got representation={upstream_rep!r}."
             )
@@ -839,7 +841,7 @@ class ComplexPowerNormalizeView(View):
             input_state.meta, name="ComplexPowerNormalizeView"
         )
         upstream_rep = _resolve_upstream_representation(input_state)
-        if upstream_rep in ("passband", "acoustic"):
+        if upstream_rep in ("passband", "acoustic", "signal"):
             raise ValueError(
                 f"ComplexPowerNormalizeView requires I/Q input, got representation={upstream_rep!r}."
             )
@@ -1172,6 +1174,11 @@ class AcousticChannelView(View):
                 samples_meta["colored_noise_std"] = col_std
 
             out_x = (desired + total_noise).to(dtype=signal.dtype)
+            if bool(torch.isfinite(signal).all().item()) and not bool(torch.isfinite(out_x).all().item()):
+                raise ValueError(
+                    f"AcousticChannelView produced non-finite output in {signal.dtype}; "
+                    "reduce noise_floor_std_range or colored_noise_ratio_range."
+                )
             if seq_len > 0:
                 sig_pow = desired.square().mean(dim=-1)
                 noi_pow = total_noise.square().mean(dim=-1)

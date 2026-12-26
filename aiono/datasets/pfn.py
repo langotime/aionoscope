@@ -15,7 +15,7 @@ worker- and DDP-safe):
      :class:`ModelInput` objects inside a frozen :class:`PFNEpisode`, keeping
      ``query_labels`` and ``episode_meta`` strictly evaluator-only.
 
-Lean: ``lean/Aiono/Spectral/RF.lean`` (``pfn_episode_label_equivariance``).
+Lean: ``lean/Aiono/Spectral/RF.lean`` (``pfn_episode_sum_perm_invariance``).
 """
 
 from __future__ import annotations

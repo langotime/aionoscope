@@ -2110,17 +2110,21 @@ def _validate_signal_scm_common(cfg: PresetConfig, *, allow_exo: bool) -> None:
     max_gain_f64 = math.pow(10.0, snr_hi / 20.0) if snr_hi < 308.0 else float("inf")
     min_gain_f64 = math.pow(10.0, snr_lo / 20.0) if snr_lo > -308.0 else 0.0
     f32_max = float(torch.finfo(torch.float32).max)
+    f32_tiny = float(torch.finfo(torch.float32).tiny)
     if (
         not math.isfinite(max_gain_f64)
         or max_gain_f64 > f32_max * 1e-4
         or min_gain_f64 <= 0.0
-        or nf_hi * max_gain_f64 > f32_max * 1e-2
+        or nf_lo < f32_tiny
+        or nf_hi > f32_max * 1e-3
+        or nf_lo * min_gain_f64 < f32_tiny
+        or nf_hi * max(1.0, max_gain_f64) > f32_max * 1e-3
     ):
         raise ValueError(
             f"snr_db_range={kw['snr_db_range']} and noise_floor_std_range="
             f"{kw['noise_floor_std_range']} risk float32 overflow/underflow."
         )
-    _ = (rr_lo, nf_lo)
+    _ = rr_lo
     _require_prob(kw["colored_noise_prob"], field_name="colored_noise_prob")
     if kw["artifact_profile"] not in SUPPORTED_ARTIFACT_PROFILES:
         raise ValueError(

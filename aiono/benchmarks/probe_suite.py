@@ -1796,13 +1796,7 @@ def _build_analytic_snr_degradation(
             ],
             base_meta={"saw_text": False},
         ),
-        views={
-            "clean": DenseLatentView(),
-            "iq": ViewChain(
-                DenseLatentView(),
-                RFChannelView(representation="iq", add_awgn=True, jammer_prob=0.0),
-            ),
-        },
+        views={"clean": DenseLatentView()},
     ).to(device)
     out_f = pipe(batch_size=batch_size, device=device, batch_seed=seed)
     spec = InterventionSpec(

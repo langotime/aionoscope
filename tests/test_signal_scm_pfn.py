@@ -223,12 +223,12 @@ def test_signal_scm_all_roots_and_ops_finite_and_unit_scale(device: torch.device
             params=_freeze_params(
                 {
                     "mod_mode": "harmonic_stack",
-                    "num_harmonics": 4,
+                    "num_harmonics": 3,
                     "carrier_freq": 0.1,
                     "fm_dev": 0.03,
                     "pm_depth": 0.5,
                     "am_depth": 0.3,
-                    "harmonic_weights": [0.5, 0.5, 0.5, 0.5],
+                    "harmonic_weights": [0.6, 0.6, 0.52915],
                     "use_imag": False,
                 }
             ),
@@ -831,3 +831,142 @@ def test_round1_review_regressions() -> None:
         batch_size=2, device=torch.device("cpu"), batch_seed=0
     )["clean"]
     assert ssl_obs.view_meta("AcousticChannelView")["representation"] == "signal"
+
+    # Round-2 regressions: immutable recipe tuples, duplicate keys, exact signs/ints,
+    # float32 noise-floor underflow & AWGN overflow, closed-form resonator energy,
+    # phase_modes=("harmonic_stack",), periodic GP Nyquist at replay, and IQ guards on "signal".
+    from aiono import ComplexPowerNormalizeView, IQToPassbandView
+    from aiono.core.types import Observation
+    from aiono.views.channel import AcousticChannelView
+
+    # 1. Mutable lists rejected on SignalSCMRecipe.
+    r_valid = fc_node.sample_recipe(recipe_seed=1)
+    with pytest.raises(TypeError, match="immutable tuple"):
+        SignalSCMRecipe(
+            recipe_seed=1,
+            depth=r_valid.depth,
+            channels=r_valid.channels,
+            num_exogenous_covariates=r_valid.num_exogenous_covariates,
+            roots=r_valid.roots,
+            nodes=r_valid.nodes,
+            readout_nodes=list(r_valid.readout_nodes),  # type: ignore[arg-type]
+            readout_snr_db=r_valid.readout_snr_db,
+            readout_signs=r_valid.readout_signs,
+            exogenous_nodes=r_valid.exogenous_nodes,
+            max_causal_memory_history=r_valid.max_causal_memory_history,
+            max_resonator_stages=r_valid.max_resonator_stages,
+        )
+
+    # 2. Duplicate keys, unknown keys, fractional indices, and non-+-1 signs rejected.
+    with pytest.raises(ValueError, match="duplicate parameter key"):
+        SignalRootSpec(kind="piecewise_step", params=(("change_prob", 0.01), ("change_prob", 0.05)))
+    with pytest.raises(ValueError, match="parameter key mismatch"):
+        SignalRootSpec(kind="piecewise_step", params=(("change_prob", 0.01), ("extra", 1.0)))
+    bad_float_idx = r_valid.to_dict()
+    bad_float_idx["readout_nodes"][0] = 1.9
+    with pytest.raises(TypeError, match="must be an int"):
+        SignalSCMRecipe.from_dict(bad_float_idx)
+    bad_sign = r_valid.to_dict()
+    bad_sign["readout_signs"][0] = 0.0
+    with pytest.raises(ValueError, match="strictly -1.0 or \\+1.0"):
+        SignalSCMRecipe.from_dict(bad_sign)
+
+    # 3. Noise floor underflow / AWGN overflow / SNR underflow rejected.
+    with pytest.raises(ValueError, match="unrepresentable in normal float32"):
+        SignalSCMNode(seq_len=64, history_len=128, noise_floor_std_range=(1e-50, 1e-50))
+    with pytest.raises(ValueError, match="unrepresentable in normal float32"):
+        SignalSCMNode(seq_len=64, history_len=128, noise_floor_std_range=(3e38, 3e38), snr_db_range=(-60.0, -60.0))
+    with pytest.raises(ValueError, match="underflows or overflows float32"):
+        basic.forward_from_recipe(
+            b_rec,
+            batch_size=2,
+            device=torch.device("cpu"),
+            rng=torch.Generator().manual_seed(0),
+            noise_floor_std=1e-50,
+        )
+    bad_snr_rec = b_rec.to_dict()
+    bad_snr_rec["readout_snr_db"][0] = -1000.0
+    with pytest.raises(ValueError, match="overflowed or underflowed float32"):
+        basic.forward_from_recipe(
+            SignalSCMRecipe.from_dict(bad_snr_rec),
+            batch_size=2,
+            device=torch.device("cpu"),
+            rng=torch.Generator().manual_seed(0),
+        )
+    with pytest.raises(ValueError, match="non-finite output"):
+        AcousticChannelView(noise_floor_std_range=(3e38, 3e38))(
+            Observation(
+                x=torch.zeros((2, 2, 16)),
+                y={},
+                meta={"process": {"process": "D", "representation": "signal"}},
+            ),
+            rng=torch.Generator().manual_seed(0),
+        )
+
+    # 4. Closed-form resonator energy exact at r=0.99999, f=0.25 (632.4555...).
+    exact_hi = _single_resonator_inv_rms(0.99999, 0.25, "imag_allpole")
+    assert abs(exact_hi - 632.4555) < 0.01
+
+    # 5. phase_modes=("harmonic_stack",) always emits harmonic_stack (never silently downgrades).
+    hm_node = SignalSCMNode(
+        seq_len=64,
+        history_len=128,
+        channels=2,
+        depth=1,
+        op_kinds=("phase_mod",),
+        phase_modes=("harmonic_stack",),
+    )
+    for seed in range(15):
+        r_hm = hm_node.sample_recipe(recipe_seed=seed)
+        for n in r_hm.nodes:
+            d = dict(n.params)
+            assert d["mod_mode"] == "harmonic_stack"
+            assert d["num_harmonics"] >= 2
+            assert d["num_harmonics"] * (abs(d["carrier_freq"]) + abs(d["fm_dev"])) < 0.5
+
+    # 6. Periodic GP aliasing caught on replay at shorter total_len.
+    gp_short = SignalSCMNode(seq_len=8, history_len=128, channels=1, depth=1, root_kinds=("smooth_gp",))
+    per_rec = SignalSCMRecipe(
+        recipe_seed=0,
+        depth=1,
+        channels=1,
+        num_exogenous_covariates=0,
+        roots=(
+            SignalRootSpec(
+                kind="smooth_gp",
+                params=(
+                    ("kernel", "periodic"),
+                    ("lengthscale_frac", 0.05),
+                    ("num_harmonics", 6),
+                    ("period_frac", 0.04),
+                ),
+            ),
+        ),
+        nodes=(
+            SignalDAGNodeSpec(
+                layer=1,
+                op="identity_mix",
+                parents=(SignalEdgeSpec(0, 1, 1.0),),
+                params=(),
+            ),
+        ),
+        readout_nodes=(1,),
+        readout_snr_db=(10.0,),
+        readout_signs=(1.0,),
+        exogenous_nodes=(),
+        max_causal_memory_history=1,
+        max_resonator_stages=0,
+    )
+    with pytest.raises(ValueError, match="Periodic GP aliasing violation"):
+        gp_short.forward_from_recipe(
+            per_rec, batch_size=2, device=torch.device("cpu"), rng=torch.Generator().manual_seed(0)
+        )
+
+    # 7. IQToPassbandView and ComplexPowerNormalizeView reject real "signal" observations.
+    sig_obs = get_preset("foundational_signal_scm_streaming", seq_len=64, channels=2).pipeline(
+        batch_size=2, device=torch.device("cpu"), batch_seed=0
+    )["clean"]
+    with pytest.raises(ValueError, match="representation='signal'"):
+        IQToPassbandView(carrier_freq=0.25, bandwidth=0.2)(sig_obs)
+    with pytest.raises(ValueError, match="representation='signal'"):
+        ComplexPowerNormalizeView()(sig_obs)
