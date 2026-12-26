@@ -179,6 +179,20 @@ def test_h3_canonicalize_expression_assoc_comm_power_and_dedup(tmp_path) -> None
     assert canonicalize_expression("(a * b)**2") == canonicalize_expression("b * a * a * b")
     assert canonicalize_expression("((a + b) + c) + d") == canonicalize_expression("d + (c + (b + a))")
     assert canonicalize_expression("a - (c * d)") == canonicalize_expression("a + d * (-1.0) * c")
+    # Unary negation & parity reduction.
+    assert canonicalize_expression("x - y") == canonicalize_expression("-y + x")
+    assert canonicalize_expression("-(x * y)") == canonicalize_expression("(-x) * y")
+    assert canonicalize_expression("-(x * y)") == canonicalize_expression("-1 * x * y")
+    assert canonicalize_expression("-(-x)") == canonicalize_expression("x")
+    assert canonicalize_expression("(-x)**2") == canonicalize_expression("x**2")
+    assert canonicalize_expression("(-x)**3") == canonicalize_expression("-(x**3)")
+    # Unified exponent cap preserves associativity above 1,000,000.
+    assert canonicalize_expression("((x**600000) * (x**600000)) * x") == canonicalize_expression(
+        "(x**600000) * ((x**600000) * x)"
+    )
+    assert canonicalize_expression("(x**1000000 * x) * x") == canonicalize_expression(
+        "x**1000000 * (x * x)"
+    )
     # Distinct powers must remain distinct.
     assert canonicalize_expression("x**2 * y") != canonicalize_expression("x * y**2")
 
@@ -255,6 +269,35 @@ def test_m2_m3_cointegration_contract_propagation_both_modes() -> None:
             # through the orthogonalized OU spread scan.
             assert bool(out_contract.obs_mask[0, :, :7].all().item())
             assert not bool(out_contract.obs_mask[0, :, 7:].any().item())
+        else:
+            # preserve_residuals=False replaces latent values with fresh synthetic draws.
+            assert bool(out_contract.obs_mask.all().item())
+
+    # Single active channel passes through unchanged with its original contract.
+    single_contract = ChannelContract(
+        channel_mask=torch.tensor([[True, False, False]], device=device),
+        target_mask=torch.tensor([[False, False, False]], device=device),
+        known_future_mask=torch.tensor([[True, False, False]], device=device),
+        is_binary=torch.zeros((1, 3), dtype=torch.bool, device=device),
+        obs_mask=torch.ones((1, 3, seq_len), dtype=torch.bool, device=device),
+        origin=torch.tensor([12], dtype=torch.int64, device=device),
+        future_cutoff=torch.tensor([[20, 0, 0]], dtype=torch.int64, device=device),
+        is_categorical=torch.zeros((1, 3), dtype=torch.bool, device=device),
+    )
+    single_x = torch.randn((1, 3, seq_len), generator=torch.Generator().manual_seed(31))
+    single_out = CointegrationCouplingNode(rank=1, preserve_residuals=False)(
+        ProcessState(
+            batch_size=1,
+            device=device,
+            data={"latent": single_x.clone(), "channel_contract": single_contract},
+            y={},
+            meta={},
+        ),
+        rng=torch.Generator().manual_seed(37),
+    )
+    torch.testing.assert_close(single_out.data["latent"], single_x, atol=0.0, rtol=0.0)
+    assert bool(single_out.data["channel_contract"].known_future_mask[0, 0].item())
+    assert int(single_out.data["channel_contract"].future_cutoff[0, 0].item()) == 20
 
 
 def test_m1_stochastic_vol_egarch_initial_variance_history_zero() -> None:
@@ -333,20 +376,60 @@ def test_codex_m4_normalize_view_overflow_safe_float16_and_float64() -> None:
         rtol=1e-12,
     )
 
+    # 5. Asymmetric extreme float64 inputs stay finite on both contractless and contracted paths.
+    x_asym = torch.tensor([[[1.2e308, -1.2e308, -1.2e308, -1.2e308]]], dtype=torch.float64)
+    expected_asym = torch.tensor(
+        [[[math.sqrt(3.0), -1.0 / math.sqrt(3.0), -1.0 / math.sqrt(3.0), -1.0 / math.sqrt(3.0)]]],
+        dtype=torch.float64,
+    )
+    out_asym_plain = NormalizeView()(Observation(x=x_asym, y={}, meta={"process": {}}))
+    torch.testing.assert_close(out_asym_plain.x, expected_asym, atol=1e-12, rtol=1e-12)
+    c_asym = ChannelContract.default_univariate(1, 1, 4, x_asym.device)
+    out_asym_contract = NormalizeView(use_arcsinh=True)(
+        Observation(x=x_asym, y={}, meta={"process": {}}, contract=c_asym)
+    )
+    assert bool(torch.isfinite(out_asym_contract.x).all().item())
+    torch.testing.assert_close(out_asym_contract.x, torch.asinh(expected_asym), atol=1e-12, rtol=1e-12)
+
+    # 6. Returned meta['samples'] preserves exact float64 working stats matching applied transform.
+    x_meta = torch.tensor([[[900.0, 940.5]]], dtype=torch.float16)
+    c_meta = ChannelContract.default_univariate(1, 1, 2, x_meta.device)
+    out_meta = NormalizeView()(Observation(x=x_meta, y={}, meta={"process": {}}, contract=c_meta))
+    loc_m = out_meta.meta["samples"]["loc"]
+    scale_m = out_meta.meta["samples"]["scale"]
+    assert loc_m.dtype == torch.float64 and scale_m.dtype == torch.float64
+    rebuilt = ((x_meta.to(torch.float64) - loc_m[:, :, None]) / scale_m[:, :, None]).to(torch.float16)
+    torch.testing.assert_close(rebuilt, out_meta.x, atol=0.0, rtol=0.0)
+
+    # 7. Contractless integer and complex inputs fail fast.
+    with pytest.raises(ValueError, match="floating-point"):
+        NormalizeView()(Observation(x=torch.tensor([[[1, 2, 3]]]), y={}, meta={"process": {}}))
+    with pytest.raises(ValueError, match="complex"):
+        NormalizeView()(
+            Observation(x=torch.tensor([[[1.0 + 1.0j, 2.0 - 1.0j]]]), y={}, meta={"process": {}})
+        )
+
 
 def test_boundary_arithmetic_fixes() -> None:
-    # 1. curriculum_sample_stage_id: u == 0.0 must never select a zero-probability leading stage.
+    # 1. curriculum_sample_stage_id: u == 0.0 never picks leading zero stage; huge finite sums don't overflow.
     probs_lead_zero = torch.tensor([0.0, 1.0], dtype=torch.float32)
     with patch("aiono.core.curriculum.torch.rand", return_value=torch.tensor(0.0, dtype=torch.float32)):
         assert curriculum_sample_stage_id(probs=probs_lead_zero, rng=torch.Generator()) == 1
+    assert curriculum_sample_stage_id(
+        probs=torch.tensor([3e38, 3e38], dtype=torch.float32),
+        rng=torch.Generator().manual_seed(0),
+    ) in (0, 1)
 
-    # 2. _systematic_quota_counts: u = 1 - 2^-53 must still sum exactly to B (never B + 1).
+    # 2. _systematic_quota_counts: u = 1 - 2^-53 sums strictly to B; frac = 1/3 vs offset_u = 2/3 doesn't round up.
     u_edge = torch.tensor(1.0 - 2.0**-53, dtype=torch.float64)
     with patch("aiono.processes.graph.torch.rand", return_value=u_edge):
         assert _systematic_quota_counts((1.0,), 1, cpu_gen=torch.Generator().manual_seed(0)) == [1]
         counts_2 = _systematic_quota_counts((0.5, 0.5), 2, cpu_gen=torch.Generator().manual_seed(0))
         assert sum(counts_2) == 2
         assert counts_2 == [1, 1]
+    with patch("aiono.processes.graph.torch.rand", return_value=torch.tensor(2.0 / 3.0, dtype=torch.float64)):
+        counts_third = _systematic_quota_counts((1.0 / 3.0, 2.0 / 3.0), 1, cpu_gen=torch.Generator().manual_seed(0))
+        assert sum(counts_third) == 1
 
     # 3. blelloch_clamped_affine_scan: empty seq_len == 0 still rejects non-finite y0.
     empty = torch.empty((2, 0), dtype=torch.float32)
@@ -364,6 +447,35 @@ def test_boundary_arithmetic_fixes() -> None:
             freq="D",
             ar_phi_range=(0.99999999, 0.99999999),
         )
+    # Near-unit range (0.99999986, 0.99999996) must never overshoot to phi == 1.0 in float32.
+    cal_near_one = CalendarProfileNode(
+        seq_len=2,
+        history_len=0,
+        channels=1,
+        freq="D",
+        ar_phi_range=(0.99999986, 0.99999996),
+        ar_sigma_range=(1.0, 1.0),
+        emit_calendar_covariates=False,
+    )
+    cal_near_zero = CalendarProfileNode(
+        seq_len=2,
+        history_len=0,
+        channels=1,
+        freq="D",
+        ar_phi_range=(0.99999986, 0.99999996),
+        ar_sigma_range=(0.0, 0.0),
+        emit_calendar_covariates=False,
+    )
+    r_one = cal_near_one(
+        ProcessState(batch_size=1024, device=torch.device("cpu"), data={}, y={}, meta={}),
+        rng=torch.Generator().manual_seed(0),
+    ).data["latent"][:, 0, :].to(torch.float64) - cal_near_zero(
+        ProcessState(batch_size=1024, device=torch.device("cpu"), data={}, y={}, meta={}),
+        rng=torch.Generator().manual_seed(0),
+    ).data["latent"][:, 0, :].to(torch.float64)
+    # Zero innovation gain would produce exact equality r_1 == r_0.
+    assert bool((r_one[:, 1] != r_one[:, 0]).all().item())
+
     # Verify step variance Var(r_1 - phi * r_0) == 1 - phi^2 ≈ 2.0e-5 (not clamped 1.0e-4).
     cal_2 = CalendarProfileNode(
         seq_len=2,

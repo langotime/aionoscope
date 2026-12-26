@@ -79,7 +79,7 @@ def _rebuild_assoc(terms: list[ast.AST], op_type: type[ast.operator]) -> ast.AST
     return acc
 
 
-_MAX_FOLDED_EXPONENT = 1_000_000
+_MAX_FOLDED_EXPONENT = 1 << 53
 
 
 def _as_positive_int_exponent(node: ast.AST) -> int | None:
@@ -94,6 +94,15 @@ def _as_positive_int_exponent(node: ast.AST) -> int | None:
     return None
 
 
+def _is_neg_one_constant(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, (int, float))
+        and not isinstance(node.value, bool)
+        and float(node.value) == -1.0
+    )
+
+
 def _build_power(base: ast.AST, exponent: int) -> ast.AST:
     if exponent == 1:
         return base
@@ -104,11 +113,26 @@ def _build_power(base: ast.AST, exponent: int) -> ast.AST:
     )
 
 
+def _is_one_constant(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, (int, float))
+        and not isinstance(node.value, bool)
+        and float(node.value) == 1.0
+    )
+
+
 def _fold_mult_factors(factors: list[ast.AST]) -> list[ast.AST]:
-    """Collapse repeated multiplicative bases (including positive integer powers)."""
+    """Collapse repeated multiplicative bases, drop ``1.0``, and reduce ``-1.0`` sign parity."""
     grouped: dict[str, tuple[ast.AST, int]] = {}
     passthrough: list[ast.AST] = []
+    neg_one_count = 0
     for factor in factors:
+        if _is_one_constant(factor):
+            continue
+        if _is_neg_one_constant(factor):
+            neg_one_count += 1
+            continue
         exp_val: int | None = None
         base = factor
         if isinstance(factor, ast.BinOp) and isinstance(factor.op, ast.Pow):
@@ -120,7 +144,7 @@ def _fold_mult_factors(factors: list[ast.AST]) -> list[ast.AST]:
         add_exp = 1 if exp_val is None else exp_val
         if key in grouped:
             prev_base, prev_exp = grouped[key]
-            if prev_exp + add_exp <= (1 << 53):
+            if prev_exp + add_exp <= _MAX_FOLDED_EXPONENT:
                 grouped[key] = (prev_base, prev_exp + add_exp)
             else:
                 passthrough.append(factor)
@@ -128,11 +152,15 @@ def _fold_mult_factors(factors: list[ast.AST]) -> list[ast.AST]:
             grouped[key] = (base, add_exp)
     folded = [_build_power(base, exp_total) for base, exp_total in grouped.values()]
     folded.extend(passthrough)
+    if not folded:
+        folded.append(ast.Constant(value=-1.0 if neg_one_count % 2 == 1 else 1.0))
+    elif neg_one_count % 2 == 1:
+        folded.append(ast.Constant(value=-1.0))
     return folded
 
 
 def _normalize_ast_node(node: ast.AST) -> ast.AST:
-    """Canonicalize algebraic ASTs (assoc+comm ``+``/``*``, ``a-b``, power folding, numeric literals)."""
+    """Canonicalize algebraic ASTs (assoc+comm ``+``/``*``, ``a-b``, unary ``-``, power folding)."""
     if isinstance(node, ast.Expression):
         return ast.Expression(body=_normalize_ast_node(node.body))
     if (
@@ -151,7 +179,9 @@ def _normalize_ast_node(node: ast.AST) -> ast.AST:
             and not isinstance(inner.value, bool)
         ):
             return ast.Constant(value=-float(inner.value))
-        return ast.UnaryOp(op=ast.USub(), operand=inner)
+        return _normalize_ast_node(
+            ast.BinOp(left=ast.Constant(value=-1.0), op=ast.Mult(), right=inner)
+        )
     if isinstance(node, ast.BinOp):
         left = _normalize_ast_node(node.left)
         right = _normalize_ast_node(node.right)
@@ -170,9 +200,11 @@ def _normalize_ast_node(node: ast.AST) -> ast.AST:
             if outer_exp is not None:
                 if outer_exp == 1:
                     return left
+                if _is_neg_one_constant(left):
+                    return ast.Constant(value=1.0 if outer_exp % 2 == 0 else -1.0)
                 if isinstance(left, ast.BinOp) and isinstance(left.op, ast.Pow):
                     inner_exp = _as_positive_int_exponent(left.right)
-                    if inner_exp is not None and inner_exp * outer_exp <= (1 << 53):
+                    if inner_exp is not None and inner_exp * outer_exp <= _MAX_FOLDED_EXPONENT:
                         return _build_power(left.left, inner_exp * outer_exp)
                 if isinstance(left, ast.BinOp) and isinstance(left.op, ast.Mult):
                     distributed = [

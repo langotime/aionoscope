@@ -378,7 +378,16 @@ class NormalizeView(View):
             "firewall_has_origin_fitted_transform": True,
             "process": process_meta,
         }
+        if input_state.x.is_complex():
+            raise ValueError(
+                f"NormalizeView does not support complex inputs, got {input_state.x.dtype}."
+            )
         if contract is None:
+            if not input_state.x.is_floating_point():
+                raise ValueError(
+                    "NormalizeView requires a floating-point tensor when contract is None, "
+                    f"got {input_state.x.dtype}."
+                )
             work_x_f64 = input_state.x.to(dtype=torch.float64)  # [B, C, L]
             safe_count_f64 = float(work_x_f64.shape[-1])
             max_abs_f64 = work_x_f64.abs().amax(dim=-1, keepdim=True)  # [B, C, 1]
@@ -393,17 +402,24 @@ class NormalizeView(View):
             var_scaled_f64 = (
                 (scaled_x_f64 - mean_scaled_f64).square().sum(dim=-1, keepdim=True) / safe_count_f64
             )  # [B, C, 1]
-            std_f64 = var_scaled_f64.sqrt() * safe_scale_f64  # [B, C, 1]
+            std_scaled_f64 = var_scaled_f64.sqrt()  # [B, C, 1]
+            std_f64 = std_scaled_f64 * safe_scale_f64  # [B, C, 1]
             if torch.any(std_f64 <= 0):
                 # Add a small epsilon for numerical stability if needed, or raise.
                 # For synthetic data, std should ideally not be zero.
                 raise ValueError("NormalizeView requires positive std for normalization.")
-            normalized_f64 = (work_x_f64 - mean_f64) / (std_f64 + 1e-8)  # [B, C, L]
+            # Use scaled coordinates for extreme magnitudes (> 1e150) so x - mean never overflows
+            # float64 while keeping 1e-8 / scale free of subnormal overflow on tiny inputs.
+            normalized_unscaled = (work_x_f64 - mean_f64) / (std_f64 + 1e-8)  # [B, C, L]
+            normalized_scaled = (scaled_x_f64 - mean_scaled_f64) / (
+                std_scaled_f64 + 1e-8 / safe_scale_f64
+            )  # [B, C, L]
+            normalized_f64 = torch.where(
+                safe_scale_f64 > 1e150, normalized_scaled, normalized_unscaled
+            )  # [B, C, L]
             if self.use_arcsinh:
                 normalized_f64 = torch.asinh(normalized_f64)
-            observed_signal = normalized_f64.to(
-                dtype=input_state.x.dtype if input_state.x.is_floating_point() else torch.float32
-            )  # [B, C, L]
+            observed_signal = normalized_f64.to(dtype=input_state.x.dtype)  # [B, C, L]
         else:
             contract.validate_for_signal(input_state.x, name="NormalizeView")
             seq_len = input_state.x.shape[2]
@@ -461,7 +477,8 @@ class NormalizeView(View):
             var_scaled_f64 = (
                 diff_scaled_f64.square().sum(dim=-1, keepdim=True) / safe_count_f64
             )  # [B, C, 1]
-            std_f64 = var_scaled_f64.sqrt() * safe_scale_f64  # [B, C, 1]
+            std_scaled_f64 = var_scaled_f64.sqrt()  # [B, C, 1]
+            std_f64 = std_scaled_f64 * safe_scale_f64  # [B, C, 1]
             min_std_f64 = 16.0 * torch.finfo(work_x.dtype).eps * max_abs_f64  # [B, C, 1]
             assert contract.is_categorical is not None
             active = (
@@ -481,7 +498,15 @@ class NormalizeView(View):
             scale_f64 = torch.where(
                 nonconst_mask, std_f64 + 1e-8, torch.ones_like(std_f64)
             )  # [B, C, 1]
-            normalized_f64 = (work_x_f64 - loc_f64) / scale_f64  # [B, C, L]
+            normalized_unscaled = (work_x_f64 - loc_f64) / scale_f64  # [B, C, L]
+            normalized_scaled = (
+                (work_x_f64 / safe_scale_f64) - mean_scaled_f64
+            ) / (std_scaled_f64 + 1e-8 / safe_scale_f64)  # [B, C, L]
+            normalized_f64 = torch.where(
+                nonconst_mask & (safe_scale_f64 > 1e150),
+                normalized_scaled,
+                normalized_unscaled,
+            )  # [B, C, L]
             if self.use_arcsinh:
                 normalized_f64 = torch.asinh(normalized_f64)
             normalized = normalized_f64.to(dtype=work_x.dtype)  # [B, C, L]
@@ -494,9 +519,10 @@ class NormalizeView(View):
             else:
                 observed_signal = input_state.x
             if self.return_stats_in_meta:
+                # Preserve exact float64 working statistics so metadata matches the applied transform.
                 meta["samples"] = {
-                    "loc": loc_f64.to(dtype=work_x.dtype).squeeze(-1),
-                    "scale": scale_f64.to(dtype=work_x.dtype).squeeze(-1),
+                    "loc": loc_f64.squeeze(-1),
+                    "scale": scale_f64.squeeze(-1),
                     "use_arcsinh": self.use_arcsinh,
                     "scope": self.scope,
                 }

@@ -7,6 +7,8 @@ Design note:
     implementation executes a Hillis-Steele inclusive parallel prefix scan in
     ``ceil(log2(T))`` vectorized steps (11 steps for ``T = 2048``) with
     ``torch.amp.autocast`` disabled and optional ``float64`` internal precision.
+
+Lean: ``lean/Aiono/Scan/{HillisSteele,Affine,Tropical,Markov}.lean``.
 """
 
 from __future__ import annotations

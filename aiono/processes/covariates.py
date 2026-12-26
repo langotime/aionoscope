@@ -14,6 +14,8 @@ Firewall invariant:
     ``state.meta`` / ``state.data`` / ``state.y`` and NEVER appear in
     ``ChannelContract`` or ``ModelInput``. ``consequence`` channels NEVER
     receive ``known_future_mask=True``.
+
+Lean: ``lean/Aiono/Causal/Interventions.lean``.
 """
 
 from __future__ import annotations

@@ -559,6 +559,8 @@ class CalendarProfileNode(ProcessNode):
         self.emit_calendar_covariates = bool(emit_calendar_covariates)
         self.pad_to_max_channels = bool(pad_to_max_channels)
         self.ar_phi_range = (phi_lo, phi_hi)
+        self._phi_lo_f32 = phi_lo_f32
+        self._phi_hi_f32 = phi_hi_f32
         self.ar_sigma_range = (sig_lo, sig_hi)
         self.use_softplus = bool(use_softplus)
         self.out_key = out_key
@@ -709,7 +711,18 @@ class CalendarProfileNode(ProcessNode):
             bday_slope = sample_uniform_range((0.6, 1.4), (batch_size, channels, 1), rng=rng, device=device)
             det = q_wave + bday_slope * ((bdays[:, None, :] - 65.2) / 2.5)
 
-        phi = sample_uniform_range(self.ar_phi_range, (batch_size, channels, 1), rng=rng, device=device)
+        # Interpolate in float64 and clamp to validated float32 endpoints so float32
+        # rounding can never overshoot to |phi| == 1.0 (zero innovation gain).
+        phi_f64 = sample_uniform_range(
+            self.ar_phi_range,
+            (batch_size, channels, 1),
+            rng=rng,
+            device=device,
+            dtype=torch.float64,
+        )
+        phi = phi_f64.to(dtype=torch.float32).clamp(
+            min=self._phi_lo_f32, max=self._phi_hi_f32
+        )
         sigma = sample_uniform_range(self.ar_sigma_range, (batch_size, channels, 1), rng=rng, device=device)
         gain = torch.sqrt((1.0 - phi.to(dtype=torch.float64).square()).clamp(min=0.0)).to(
             dtype=phi.dtype

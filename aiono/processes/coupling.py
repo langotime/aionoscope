@@ -1446,8 +1446,9 @@ class CausalKernelCouplingNode(ProcessNode):
             b_force = (1.0 - lam[:, :, None]).to(dtype=work_dtype) * delayed_x
             # Bit-exact causal delayed exponential carryover via parallel affine scan.
             adstock_resp = blelloch_affine_scan(a_coeff.to(dtype=work_dtype), b_force)  # [B, C, T]
-            # Scale analytically for stationary unit-var white input: std = sqrt((1 - lam) / (1 + lam)).
-            # (Autocorrelated inputs yield larger variance.)
+            # Scale analytically for stationary unit-var white input: std = sqrt((1 - lam) / (1 + lam))
+            # (capped at 4.0, which limits exact normalization at very large lam; positively
+            # autocorrelated inputs yield larger variance while negatively autocorrelated ones can be smaller).
             ad_gain = torch.sqrt((1.0 + lam) / (1.0 - lam).clamp(min=1e-4))[:, :, None].clamp(max=4.0).to(dtype=work_dtype)
             cand_out = self.self_weight * safe_signal + parent_beta * (adstock_resp * ad_gain)
             upd_ch = in_mode[:, None] & has_parent_cand
@@ -2396,11 +2397,15 @@ class CointegrationCouplingNode(ProcessNode):
         """Apply cointegration coupling with per-row ``effective_rank = min(rank, V_b - 1)``.
 
         When ``preserve_residuals=False`` (default), synthesizes fresh i.i.d.
-        common I(1) trends and orthogonal stationary Blelloch-OU spreads.
+        common I(1) trends and orthogonal stationary Blelloch-OU spreads while
+        still mixing contract flags (``target_mask``, ``known_future_mask``,
+        ``future_cutoff``, ``is_binary``, ``is_categorical``) across active
+        channels via ``_propagate_contract_linear_mix``.
         When ``preserve_residuals=True``, projects the upstream root onto the
         trend subspace, takes strictly causal first differences ``dx_t = x_t - x_{t-1}``
         scaled by prefix-``H`` std, projects them orthogonal to ``loadings``,
-        and drives the stationary OU scan while propagating upstream ``obs_mask``.
+        and drives the stationary OU scan while propagating missingness
+        cumulatively across all later steps via ``cummax``.
         """
         self._record_seed(state, rng)
         signal, contract = _extract_coupling_input(
