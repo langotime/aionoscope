@@ -5,9 +5,11 @@ Lean: ``lean/Aiono/Causal/{Contract,Interventions}.lean``.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 import math
-from typing import Any, Literal
+from typing import Any, Iterator, Literal
 import uuid
 
 import torch
@@ -15,6 +17,24 @@ import torch
 from .events import EventBatch
 
 _UNSET: Any = object()
+_VALIDATE_INTERMEDIATE_CONTRACTS: ContextVar[bool] = ContextVar(
+    "aiono_validate_intermediate_contracts", default=True
+)
+
+
+@contextmanager
+def intermediate_contract_validation(enabled: bool) -> Iterator[None]:
+    """Scope intermediate ``ChannelContract`` GPU invariant syncs for trusted graph hops.
+
+    Never affects boundary validators (``ModelInput.from_observation``,
+    ``to_grouped_forecast_batch``, ``extract_grouped_supervision``), which
+    always call ``ChannelContract.validate_invariants()`` unconditionally.
+    """
+    token = _VALIDATE_INTERMEDIATE_CONTRACTS.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _VALIDATE_INTERMEDIATE_CONTRACTS.reset(token)
 
 InterventionMode = Literal[
     "zero",
@@ -567,6 +587,14 @@ class ChannelContract:
                     f"channel_mask device {device}."
                 )
 
+        if _VALIDATE_INTERMEDIATE_CONTRACTS.get():
+            self.validate_invariants()
+
+    def validate_invariants(self) -> None:
+        """Unconditionally verify subset, disjointness, and [0, L] bounds on all tensors."""
+        is_categorical = self.is_categorical
+        assert is_categorical is not None
+        device = self.channel_mask.device
         # Fuse invariant checks into a single host-device synchronization on CUDA.
         seq_len = self.obs_mask.shape[2]
         bad_target = torch.any(self.target_mask & ~self.channel_mask)
@@ -750,7 +778,9 @@ class ChannelContract:
             is_categorical=self.is_categorical[indices],  # [B', C]
         )
 
-    def permute_channels(self, perm: torch.Tensor) -> ChannelContract:
+    def permute_channels(
+        self, perm: torch.Tensor, *, _trusted_perm: bool = False
+    ) -> ChannelContract:
         """Permute channels per batch row using ``out[b, i] = self[b, perm[b, i]]``."""
         assert self.is_categorical is not None
         if not isinstance(perm, torch.Tensor):
@@ -774,7 +804,11 @@ class ChannelContract:
                 f"ChannelContract.permute_channels perm device {perm.device} does not match "
                 f"contract device {device}."
             )
-        if batch_size > 0 and channels > 0:
+        if (
+            batch_size > 0
+            and channels > 0
+            and (not _trusted_perm or _VALIDATE_INTERMEDIATE_CONTRACTS.get())
+        ):
             sorted_perm, _ = torch.sort(perm, dim=1)  # [B, C]
             expected = torch.arange(channels, device=device, dtype=torch.int64)[None, :].expand(
                 batch_size, channels
@@ -929,6 +963,7 @@ class ModelInput:
                 observation.x,
                 name="ModelInput.from_observation",
             )
+            raw_contract.validate_invariants()
 
         event_mask: torch.Tensor | None = None
         meta = observation.meta if isinstance(observation.meta, dict) else {}

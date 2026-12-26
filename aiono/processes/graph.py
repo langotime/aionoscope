@@ -5,6 +5,7 @@ Lean: ``lean/Aiono/Sampling/Controls.lean``.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
@@ -23,6 +24,7 @@ from ..core.types import (
     InterventionSpec,
     LatentState,
     UPSTREAM_TARGET_COUPLING_KEYS,
+    intermediate_contract_validation,
     validate_interventions,
 )
 from ..core.utils import SAMPLES_PREFIX
@@ -4268,6 +4270,7 @@ class PackedMixtureNode(ProcessOp):
         history_len: int = 0,
         schedule_mode: Literal["multinomial", "deterministic_quota"] = "multinomial",
         validate_branch_isolation: bool = True,
+        validate_intermediate_contracts: bool = True,
     ) -> None:
         """Initialize the packed mixture node."""
         super().__init__()
@@ -4296,6 +4299,11 @@ class PackedMixtureNode(ProcessOp):
             raise TypeError(
                 f"PackedMixtureNode validate_branch_isolation must be a bool, "
                 f"got {type(validate_branch_isolation).__name__}."
+            )
+        if not isinstance(validate_intermediate_contracts, bool):
+            raise TypeError(
+                f"PackedMixtureNode validate_intermediate_contracts must be a bool, "
+                f"got {type(validate_intermediate_contracts).__name__}."
             )
 
         family_modules: dict[str, nn.Module] = {}
@@ -4332,6 +4340,7 @@ class PackedMixtureNode(ProcessOp):
         self.history_len = history_len
         self.schedule_mode: Literal["multinomial", "deterministic_quota"] = schedule_mode
         self.validate_branch_isolation = validate_branch_isolation
+        self.validate_intermediate_contracts = validate_intermediate_contracts
         self._family_key_salt = _stable_name_salt(f"packed_mixture:{family_key}")
 
     def _get_host_probs(self) -> tuple[float, ...]:
@@ -4387,6 +4396,15 @@ class PackedMixtureNode(ProcessOp):
 
     def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
         """Partition rows by family ID, run only active families, and scatter outputs."""
+        ctx = (
+            intermediate_contract_validation(False)
+            if not self.validate_intermediate_contracts
+            else nullcontext()
+        )
+        with ctx:
+            return self._forward_impl(state, rng=rng)
+
+    def _forward_impl(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
         self._record_seed(state, rng)
         batch_size = state.batch_size
         device = _resolve_device(state.device)
@@ -4697,7 +4715,11 @@ class PackedMixtureNode(ProcessOp):
                 if "channel_contract" in self.output_keys
                 else None
             )
-            if isinstance(contract_out, ChannelContract) and isinstance(latent_out, torch.Tensor):
+            if (
+                self.validate_intermediate_contracts
+                and isinstance(contract_out, ChannelContract)
+                and isinstance(latent_out, torch.Tensor)
+            ):
                 contract_out.validate_for_signal(
                     latent_out,
                     name=f"PackedMixtureNode({family_name})",
@@ -5619,6 +5641,7 @@ class ProcessGraph(Process):
         outputs: set[str],
         name: str,
         base_meta: dict[str, Any] | None = None,
+        validate_intermediate_contracts: bool = True,
     ) -> None:
         """Initialize the graph-backed process."""
         super().__init__()
@@ -5629,11 +5652,17 @@ class ProcessGraph(Process):
         allowed = {"latent", "events", "centers", "channel_contract"}
         if not outputs.issubset(allowed):
             raise ValueError(f"ProcessGraph outputs must be in {sorted(allowed)}.")
+        if not isinstance(validate_intermediate_contracts, bool):
+            raise TypeError(
+                "ProcessGraph validate_intermediate_contracts must be a bool, "
+                f"got {type(validate_intermediate_contracts).__name__}."
+            )
 
         self.graph = _normalize_graphspec(graph)
         self.outputs = set(outputs)
         self.name = name
         self.base_meta = dict(base_meta or {})
+        self.validate_intermediate_contracts = validate_intermediate_contracts
 
     def forward(
         self,
@@ -5669,8 +5698,14 @@ class ProcessGraph(Process):
         )
         orig_meta = state.meta
         orig_meta["_rng_owned_by_graph"] = True
+        ctx = (
+            intermediate_contract_validation(False)
+            if not self.validate_intermediate_contracts
+            else nullcontext()
+        )
         try:
-            state = self.graph(state, rng=generator)
+            with ctx:
+                state = self.graph(state, rng=generator)
         finally:
             orig_meta.pop("_rng_owned_by_graph", None)
             state.meta.pop("_rng_owned_by_graph", None)

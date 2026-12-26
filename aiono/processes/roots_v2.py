@@ -47,6 +47,7 @@ from ._tier1_common import (
 )
 from .graph import (
     ProcessNode,
+    ProcessOp,
     ProcessState,
     _HostProbsCache,
     _derive_host_seed_from_rng,
@@ -1051,7 +1052,7 @@ class RootDirichletMixupNode(ProcessNode):
     def __init__(
         self,
         *,
-        base_root: ProcessNode,
+        base_root: ProcessOp,
         max_components: int = 3,
         alpha: float = 1.0,
         crossfade_prob: float = 0.5,
@@ -1061,9 +1062,9 @@ class RootDirichletMixupNode(ProcessNode):
         node_name: str = "RootDirichletMixupNode",
     ) -> None:
         super().__init__()
-        if not isinstance(base_root, ProcessNode):
+        if not isinstance(base_root, ProcessOp):
             raise TypeError(
-                f"base_root must be a ProcessNode, got {type(base_root).__name__}."
+                f"base_root must be a ProcessOp, got {type(base_root).__name__}."
             )
         if isinstance(max_components, bool) or not isinstance(max_components, int) or max_components < 2:
             raise ValueError(f"max_components must be an int >= 2, got {max_components!r}.")

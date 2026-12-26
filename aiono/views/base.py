@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import Any
 
 import torch
@@ -48,12 +49,22 @@ class ViewChain(View):
         *views: A sequence of `View` modules to chain together.
     """
 
-    def __init__(self, *views: View) -> None:
+    def __init__(
+        self,
+        *views: View,
+        validate_intermediate_contracts: bool = True,
+    ) -> None:
         """Initialize the chain with one or more views."""
         super().__init__()
         if not views:
             raise ValueError("ViewChain requires at least one view.")
+        if not isinstance(validate_intermediate_contracts, bool):
+            raise TypeError(
+                "validate_intermediate_contracts must be a bool, "
+                f"got {type(validate_intermediate_contracts).__name__}."
+            )
         self.views = nn.ModuleList(views)
+        self.validate_intermediate_contracts = validate_intermediate_contracts
 
     def forward(
         self,
@@ -97,29 +108,38 @@ class ViewChain(View):
                             f"Got {type(entry).__name__}."
                         )
                 views_trace = list(existing_views)
-        for view, child_rng in zip(self.views, child_generators, strict=True):
-            output = view(output, rng=child_rng)
-            if not isinstance(output, Observation):
-                raise TypeError("ViewChain must end with an Observation.")
-            if output.contract is not None:
-                output.contract.validate_for_signal(
-                    output.x,
-                    name=f"ViewChain({view.__class__.__name__})",
+        from ..core.types import intermediate_contract_validation
+        from ._signal import views_propagate_firewall_meta
+
+        ctx = (
+            intermediate_contract_validation(False)
+            if not self.validate_intermediate_contracts
+            else nullcontext()
+        )
+        with ctx:
+            for view, child_rng in zip(self.views, child_generators, strict=True):
+                output = view(output, rng=child_rng)
+                if not isinstance(output, Observation):
+                    raise TypeError("ViewChain must end with an Observation.")
+                if self.validate_intermediate_contracts and output.contract is not None:
+                    output.contract.validate_for_signal(
+                        output.x,
+                        name=f"ViewChain({view.__class__.__name__})",
+                    )
+                process_meta = utils_extract_process_meta(output.meta)
+                if isinstance(view, ViewChain) and isinstance(output.meta.get("views"), list):
+                    views_trace.extend(
+                        entry for entry in output.meta["views"] if isinstance(entry, dict)
+                    )
+                else:
+                    view_meta = dict(output.meta)
+                    view_meta.pop("process", None)
+                    view_meta.pop("views", None)
+                    views_trace.append(view_meta)
+                output = output.with_updates(
+                    meta={**output.meta, "views": views_trace},
+                    preserve_alignment=True,
                 )
-            process_meta = utils_extract_process_meta(output.meta)
-            if isinstance(view, ViewChain) and isinstance(output.meta.get("views"), list):
-                views_trace.extend(
-                    entry for entry in output.meta["views"] if isinstance(entry, dict)
-                )
-            else:
-                view_meta = dict(output.meta)
-                view_meta.pop("process", None)
-                view_meta.pop("views", None)
-                views_trace.append(view_meta)
-            output = output.with_updates(
-                meta={**output.meta, "views": views_trace},
-                preserve_alignment=True,
-            )
         if not isinstance(output, Observation):
             raise TypeError("ViewChain must end with an Observation.")
         process_meta = utils_extract_process_meta(output.meta)
@@ -127,7 +147,6 @@ class ViewChain(View):
             "process": process_meta,
             "views": views_trace,
         }
-        from ._signal import views_propagate_firewall_meta
 
         views_propagate_firewall_meta(input_state, meta)
         return output.with_updates(meta=meta, preserve_alignment=True)

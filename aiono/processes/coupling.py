@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from typing import Literal
 
 import torch
 import torch.nn.functional as F
@@ -1577,6 +1578,7 @@ class CausalLaggedSCMNode(ProcessNode):
         num_latent_roots: int = 0,
         per_edge_activations: bool = False,
         distinct_gating_parent: bool = False,
+        compute_provenance_digest: bool = True,
         in_key: str = "latent",
         out_key: str = "latent",
         contract_key: str | None = "channel_contract",
@@ -1605,6 +1607,11 @@ class CausalLaggedSCMNode(ProcessNode):
             raise TypeError(
                 f"distinct_gating_parent must be a bool, got {type(distinct_gating_parent).__name__}."
             )
+        if not isinstance(compute_provenance_digest, bool):
+            raise TypeError(
+                "compute_provenance_digest must be a bool, "
+                f"got {type(compute_provenance_digest).__name__}."
+            )
         mech_tuple = tuple(mechanisms)
         validate_unique_names(
             mech_tuple, allowed=SUPPORTED_SCM_MECHANISMS, context="CausalLaggedSCMNode"
@@ -1631,6 +1638,7 @@ class CausalLaggedSCMNode(ProcessNode):
         self.num_latent_roots = num_latent_roots
         self.per_edge_activations = per_edge_activations
         self.distinct_gating_parent = distinct_gating_parent
+        self.compute_provenance_digest = compute_provenance_digest
         self.in_key = in_key
         self.out_key = out_key
         self.contract_key = contract_key
@@ -1714,9 +1722,15 @@ class CausalLaggedSCMNode(ProcessNode):
             src=needs_edge[:, None],
         ).reshape(batch_size, channels, channels)
         edge_mask = edge_mask | (forced_mask & allowed)
-        raw_weights = (
-            torch.randn((batch_size, channels, channels), generator=rng, device=device)
-        ) * edge_mask.to(dtype=torch.float32)  # [B, C, C]
+        raw_weight_draw = torch.randn(
+            (batch_size, channels, channels), generator=rng, device=device
+        )
+        raw_weight_draw = torch.where(
+            raw_weight_draw == 0.0,
+            torch.full_like(raw_weight_draw, 1e-6),
+            raw_weight_draw,
+        )
+        raw_weights = raw_weight_draw * edge_mask.to(dtype=torch.float32)  # [B, C, C]
         w_norm = raw_weights.norm(dim=-1, keepdim=True).clamp(min=1e-6)  # [B, C, 1]
         has_parent = edge_mask.any(dim=-1, keepdim=True)  # [B, C, 1]
         weights = torch.where(has_parent, raw_weights / w_norm, torch.zeros_like(raw_weights))  # [B, C, C]
@@ -1809,7 +1823,13 @@ class CausalLaggedSCMNode(ProcessNode):
                 & child_elig[:, :, None]
                 & coupled_row[:, None, None]
             )  # [B, C, U]
-            raw_uw = torch.randn((batch_size, channels, u_cnt), generator=rng, device=device) * latent_edge_mask.to(torch.float32)
+            raw_uw_draw = torch.randn((batch_size, channels, u_cnt), generator=rng, device=device)
+            raw_uw_draw = torch.where(
+                raw_uw_draw == 0.0,
+                torch.full_like(raw_uw_draw, 1e-6),
+                raw_uw_draw,
+            )
+            raw_uw = raw_uw_draw * latent_edge_mask.to(torch.float32)
             uw_norm = raw_uw.norm(dim=-1, keepdim=True).clamp(min=1e-6)
             latent_weights = torch.where(
                 latent_edge_mask.any(dim=-1, keepdim=True),
@@ -2210,9 +2230,12 @@ class CausalLaggedSCMNode(ProcessNode):
                     f"does not match {(batch_size, channels)}."
                 )
             dag_meta["anticipatory_target_mask"] = prior_ant.to(device=device, dtype=torch.bool)
-        from .graph import compute_fq_row_sha256
+        if self.compute_provenance_digest:
+            from .graph import compute_fq_row_sha256
 
-        dag_meta["_dag_row_sha256"] = compute_fq_row_sha256(state.data[self.out_key])
+            dag_meta["_dag_row_sha256"] = compute_fq_row_sha256(state.data[self.out_key])
+        else:
+            dag_meta["compute_provenance_digest"] = False
         state.meta["causal_dag"] = dag_meta
         _record_required_history_len(state.meta, self.history_len)
         utils_invalidate_oracle_meta(state.meta, reason=self.node_name)
@@ -2416,6 +2439,10 @@ class CointegrationCouplingNode(ProcessNode):
         )
         batch_size, channels, total_len = signal.shape
         device = signal.device
+        if signal.is_complex():
+            raise ValueError(
+                f"{self.node_name} expects a real-valued signal tensor, got dtype {signal.dtype}."
+            )
         if channels == 1:
             state.data[self.out_key] = (
                 signal if signal.is_floating_point() else signal.to(dtype=torch.float32)
@@ -2424,6 +2451,12 @@ class CointegrationCouplingNode(ProcessNode):
                 state.data[self.contract_key] = contract
             _propagate_signal_lineage(state.meta, in_key=self.in_key, out_key=self.out_key)
             return state
+
+        out_dtype = signal.dtype if signal.is_floating_point() else torch.float32
+        # Keep fp32 bit-exact; run fp64 inputs in fp64 and fp16/bf16 in fp32 before casting back.
+        work_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
+        sig_out = signal if signal.is_floating_point() else signal.to(dtype=out_dtype)
+        sig_work = signal.to(dtype=work_dtype)  # [B, C, H + L]
 
         rank = self.rank if self.rank is not None else max(1, min(2, channels - 1))
         if rank >= channels:
@@ -2461,12 +2494,16 @@ class CointegrationCouplingNode(ProcessNode):
             loadings,
             torch.zeros_like(loadings),
         )  # [B, C, r]
+        loadings_work = loadings.to(dtype=work_dtype)  # [B, C, r]
 
         phi = sample_uniform_range(self.spread_phi_range, (batch_size, 1, 1), rng=rng, device=device)  # [B, 1, 1]
         innov_gain = torch.sqrt((1.0 - phi * phi).clamp(min=1e-4))  # [B, 1, 1]
         spread_ratio = sample_uniform_range(
             self.spread_ratio_range, (batch_size, 1, 1), rng=rng, device=device
         )  # [B, 1, 1]
+        phi_work = phi.to(dtype=work_dtype)
+        innov_gain_work = innov_gain.to(dtype=work_dtype)
+        spread_ratio_work = spread_ratio.to(dtype=work_dtype)
 
         dx_obs: torch.Tensor | None = None
         if self.preserve_residuals:
@@ -2475,12 +2512,12 @@ class CointegrationCouplingNode(ProcessNode):
                     f"{self.node_name} signal length {total_len} must be >= history_len={self.history_len}."
                 )
             safe_signal = torch.where(
-                obs_in & valid_src[:, :, None], signal, torch.zeros_like(signal)
+                obs_in & valid_src[:, :, None], sig_work, torch.zeros_like(sig_work)
             )  # [B, C, H + L]
             trend_part = torch.einsum(
                 "bcr,brt->bct",
-                loadings,
-                torch.einsum("bcr,bct->brt", loadings, safe_signal),
+                loadings_work,
+                torch.einsum("bcr,bct->brt", loadings_work, safe_signal),
             )  # [B, C, H + L]
 
             dx = torch.zeros_like(safe_signal)  # [B, C, H + L]
@@ -2501,7 +2538,7 @@ class CointegrationCouplingNode(ProcessNode):
             p_dx = dx[:, :, p_start : self.history_len]  # [B, C, Hp]
             p_mask = dx_avail[:, :, p_start : self.history_len] & torch.isfinite(p_dx)  # [B, C, Hp]
             p_cnt = p_mask.sum(dim=-1, keepdim=True)  # [B, C, 1]
-            safe_cnt = p_cnt.clamp(min=1).to(dtype=dx.dtype)
+            safe_cnt = p_cnt.clamp(min=1).to(dtype=work_dtype)
             p_zero = torch.where(p_mask, p_dx, torch.zeros_like(p_dx))
             p_mean = p_zero.sum(dim=-1, keepdim=True) / safe_cnt
             p_diff = torch.where(p_mask, p_dx - p_mean, torch.zeros_like(p_dx))
@@ -2514,8 +2551,8 @@ class CointegrationCouplingNode(ProcessNode):
             )  # [B, C, H + L]
             proj_dx = torch.einsum(
                 "bcr,brt->bct",
-                loadings,
-                torch.einsum("bcr,bct->brt", loadings, dx_scaled),
+                loadings_work,
+                torch.einsum("bcr,bct->brt", loadings_work, dx_scaled),
             )  # [B, C, H + L]
             orth_innov = torch.where(
                 valid_src[:, :, None],
@@ -2523,8 +2560,8 @@ class CointegrationCouplingNode(ProcessNode):
                 torch.zeros_like(dx_scaled),
             )  # [B, C, H + L]
             spread = blelloch_affine_scan(
-                phi.expand(batch_size, channels, total_len),
-                innov_gain * orth_innov,
+                phi_work.expand(batch_size, channels, total_len),
+                innov_gain_work * orth_innov,
             )  # [B, C, H + L]
         else:
             factor_innov = torch.randn(
@@ -2532,39 +2569,48 @@ class CointegrationCouplingNode(ProcessNode):
             )  # [B, r, H + L]
             factor_innov = torch.where(
                 rank_slot_active[:, :, None], factor_innov, torch.zeros_like(factor_innov)
-            )
+            ).to(dtype=work_dtype)
             # Analytical random-walk scale 1 / sqrt(H + L) (zero whole-window standardization!).
             common_trends = torch.cumsum(factor_innov, dim=-1) / math.sqrt(float(total_len))  # [B, r, H + L]
-            trend_part = torch.einsum("bcr,brt->bct", loadings, common_trends)  # [B, C, H + L]
+            trend_part = torch.einsum("bcr,brt->bct", loadings_work, common_trends)  # [B, C, H + L]
 
             raw_spread_innov = torch.randn(
                 (batch_size, channels, total_len), generator=rng, device=device, dtype=torch.float32
             )  # [B, C, H + L]
             raw_spread_innov = torch.where(
                 valid_src[:, :, None], raw_spread_innov, torch.zeros_like(raw_spread_innov)
-            )
+            ).to(dtype=work_dtype)
             proj_back = torch.einsum(
                 "bcr,brt->bct",
-                loadings,
-                torch.einsum("bcr,bct->brt", loadings, raw_spread_innov),
+                loadings_work,
+                torch.einsum("bcr,bct->brt", loadings_work, raw_spread_innov),
             )  # [B, C, H + L]
             orth_innov = raw_spread_innov - proj_back  # [B, C, H + L]
             raw_init = torch.randn(
                 (batch_size, channels), generator=rng, device=device, dtype=torch.float32
             )  # [B, C]
-            raw_init = torch.where(valid_src, raw_init, torch.zeros_like(raw_init))
+            raw_init = torch.where(valid_src, raw_init, torch.zeros_like(raw_init)).to(
+                dtype=work_dtype
+            )
             orth_y0 = raw_init - torch.einsum(
-                "bcr,br->bc", loadings, torch.einsum("bcr,bc->br", loadings, raw_init)
+                "bcr,br->bc",
+                loadings_work,
+                torch.einsum("bcr,bc->br", loadings_work, raw_init),
             )  # [B, C]
             spread = blelloch_affine_scan(
-                phi.expand(batch_size, channels, total_len),
-                innov_gain * orth_innov,
+                phi_work.expand(batch_size, channels, total_len),
+                innov_gain_work * orth_innov,
                 y0=orth_y0,
             )  # [B, C, H + L]
 
-        out_mixed = trend_part + spread_ratio * spread  # [B, C, H + L]
+        out_mixed = trend_part + spread_ratio_work * spread  # [B, C, H + L]
         out_mixed = torch.where(valid_src[:, :, None], out_mixed, torch.zeros_like(out_mixed))
-        out = torch.where(coupled_row[:, None, None], out_mixed, signal)  # [B, C, H + L]
+        if out_dtype in (torch.float16, torch.bfloat16):
+            fmax = float(torch.finfo(out_dtype).max)
+            out_cast = out_mixed.clamp(min=-fmax, max=fmax).to(dtype=out_dtype)
+        else:
+            out_cast = out_mixed.to(dtype=out_dtype)
+        out = torch.where(coupled_row[:, None, None], out_cast, sig_out)  # [B, C, H + L]
 
         state.data[self.out_key] = out
         if contract is not None and self.contract_key is not None:
@@ -2898,3 +2944,113 @@ class HistoryCropNode(ProcessNode):
             incoming_signal=(state.data[self.out_key] if self.out_key != self.in_key else None),
         )
         return state
+
+
+def _build_v2_coupling_mixture(
+    *,
+    history_len: int,
+    include_identity: bool = True,
+    weights: Sequence[float] | None = None,
+    family_key: str = "coupling_family_id",
+    in_key: str = "latent",
+    out_key: str = "latent",
+    contract_key: str = "channel_contract",
+    schedule_mode: Literal["multinomial", "deterministic_quota"] = "multinomial",
+    validate_branch_isolation: bool = True,
+    validate_intermediate_contracts: bool = True,
+    compute_provenance_digest: bool = True,
+    scm_num_hops: int = 2,
+    scm_min_lag: int = 1,
+    scm_max_lag: int = 8,
+    scm_num_latent_roots: int = 0,
+    scm_per_edge_activations: bool = False,
+    scm_distinct_gating_parent: bool = False,
+    kernel_max_lag: int | None = None,
+    kernel_scale_margin: int = 8,
+):
+    """Build the shared v2 causal coupling mixture (all 6 non-identity couplings + optional identity)."""
+    from .graph import PackedMixtureNode
+
+    if kernel_max_lag is not None:
+        eff_kernel_max_lag = int(kernel_max_lag)
+        eff_kernel_modes: tuple[str, ...] = ("arbitrary_lag", "adstock", "shared_event_impulse")
+        validate_kernel_budget = True
+    elif history_len >= kernel_scale_margin + 1:
+        eff_kernel_max_lag = min(64, history_len - kernel_scale_margin)
+        eff_kernel_modes = ("arbitrary_lag", "adstock", "shared_event_impulse")
+        validate_kernel_budget = True
+    else:
+        eff_kernel_max_lag = 1
+        eff_kernel_modes = ("shared_event_impulse",)
+        validate_kernel_budget = False
+
+    families: dict[str, ProcessNode] = {}
+    if include_identity:
+        families["identity"] = IdentityCouplingNode(
+            in_key=in_key,
+            out_key=out_key,
+            contract_key=contract_key,
+        )
+    families.update(
+        {
+            "linear": LinearFactorCouplingNode(
+                mode="power_law",
+                in_key=in_key,
+                out_key=out_key,
+                contract_key=contract_key,
+            ),
+            "functional": FunctionalCouplingNode(
+                max_lag=4,
+                history_len=history_len,
+                in_key=in_key,
+                out_key=out_key,
+                contract_key=contract_key,
+            ),
+            "scm": CausalLaggedSCMNode(
+                history_len=history_len,
+                num_hops=scm_num_hops,
+                min_lag=scm_min_lag,
+                max_lag=scm_max_lag,
+                num_latent_roots=scm_num_latent_roots,
+                per_edge_activations=scm_per_edge_activations,
+                distinct_gating_parent=scm_distinct_gating_parent,
+                compute_provenance_digest=compute_provenance_digest,
+                in_key=in_key,
+                out_key=out_key,
+                contract_key=contract_key,
+            ),
+            "coint": CointegrationCouplingNode(
+                preserve_residuals=True,
+                history_len=history_len,
+                in_key=in_key,
+                out_key=out_key,
+                contract_key=contract_key,
+            ),
+            "regime": RegimeCouplingNode(
+                lag=2,
+                in_key=in_key,
+                out_key=out_key,
+                contract_key=contract_key,
+            ),
+            "kernel": CausalKernelCouplingNode(
+                history_len=history_len,
+                modes=eff_kernel_modes,
+                max_lag=eff_kernel_max_lag,
+                scale_margin=kernel_scale_margin,
+                validate_history_budget=validate_kernel_budget,
+                in_key=in_key,
+                out_key=out_key,
+                contract_key=contract_key,
+            ),
+        }
+    )
+    return PackedMixtureNode(
+        families=families,
+        weights=weights,
+        output_keys={out_key, contract_key},
+        family_key=family_key,
+        history_len=history_len,
+        schedule_mode=schedule_mode,
+        validate_branch_isolation=validate_branch_isolation,
+        validate_intermediate_contracts=validate_intermediate_contracts,
+    )

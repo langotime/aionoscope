@@ -283,6 +283,7 @@ def to_grouped_forecast_batch(
             f"got dtype={raw_x.dtype}, shape={tuple(raw_x.shape)}."
         )
     contract.validate_for_signal(raw_x, name="to_grouped_forecast_batch")
+    contract.validate_invariants()
     if (
         model_input.available_mask.dtype != torch.bool
         or tuple(model_input.available_mask.shape) != tuple(raw_x.shape)
@@ -547,6 +548,7 @@ def extract_grouped_supervision(
             f"extract_grouped_supervision expects Observation.x [B, C, L], got {tuple(raw_x.shape)}."
         )
     contract.validate_for_signal(raw_x, name="extract_grouped_supervision")
+    contract.validate_invariants()
     expected_shape = (batch.num_groups, batch.source_num_channels, batch.source_seq_len)
     if tuple(raw_x.shape) != expected_shape:
         raise ValueError(

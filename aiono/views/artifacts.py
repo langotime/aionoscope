@@ -1091,7 +1091,11 @@ class VariatePermutationView(View):
 
         perm_3d = perm[:, :, None].expand(batch_size, channels, seq_len)  # [B, C, L]
         out_x = torch.gather(signal, dim=1, index=perm_3d)  # [B, C, L]
-        out_contract = contract.permute_channels(perm) if contract is not None else None
+        out_contract = (
+            contract.permute_channels(perm, _trusted_perm=(seed is not None))
+            if contract is not None
+            else None
+        )
 
         # Never mutate input_state.y or shared process_meta in place.
         y_out = dict(input_state.y)

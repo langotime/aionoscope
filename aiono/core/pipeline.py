@@ -12,7 +12,12 @@ from ..core.rng import (
     rng_split,
     rng_split_from_seed,
 )
-from ..core.types import InterventionSet, Observation, validate_interventions
+from ..core.types import (
+    InterventionSet,
+    Observation,
+    intermediate_contract_validation,
+    validate_interventions,
+)
 from ..processes.base import Process
 from ..views.base import View, ViewChain
 
@@ -48,16 +53,28 @@ class SynthPipeline(nn.Module):
             represents a named "view" of the data (e.g., "clean", "noisy").
     """
 
-    def __init__(self, process: Process, views: dict[str, nn.Module]):
+    def __init__(
+        self,
+        process: Process,
+        views: dict[str, nn.Module],
+        *,
+        validate_intermediate_contracts: bool = True,
+    ):
         """Initialize the pipeline with a process and view dictionary."""
         super().__init__()
 
         if not isinstance(views, dict) or not views:
             raise ValueError("views must be a non-empty dict[str, nn.Module].")
+        if not isinstance(validate_intermediate_contracts, bool):
+            raise TypeError(
+                "validate_intermediate_contracts must be a bool, "
+                f"got {type(validate_intermediate_contracts).__name__}."
+            )
 
         self.process = process
         wrapped = {name: _wrap_view(view) for name, view in views.items()}
         self.views = nn.ModuleDict(wrapped)
+        self.validate_intermediate_contracts = validate_intermediate_contracts
 
     def forward(
         self,
@@ -142,18 +159,19 @@ class SynthPipeline(nn.Module):
             process_kwargs["interventions"] = validated_interventions
         if preloaded_shards is not None:
             process_kwargs["preloaded_shards"] = preloaded_shards
-        latent = self.process(batch_size, device, **process_kwargs)
+        with intermediate_contract_validation(self.validate_intermediate_contracts):
+            latent = self.process(batch_size, device, **process_kwargs)
 
-        batch: dict[str, Observation] = {}
-        for (name, view), view_rng in zip(self.views.items(), view_rngs, strict=True):
-            observation = view(latent, rng=view_rng)
-            meta = dict(observation.meta)
-            process_meta = meta.get("process")
-            if isinstance(process_meta, dict):
-                meta["process"] = {**process_meta, "pipeline_seed_mode": seed_mode}
-            else:
-                meta["pipeline_seed_mode"] = seed_mode
-            meta["pipeline_seed"] = seed
-            batch[name] = observation.with_updates(meta=meta)
+            batch: dict[str, Observation] = {}
+            for (name, view), view_rng in zip(self.views.items(), view_rngs, strict=True):
+                observation = view(latent, rng=view_rng)
+                meta = dict(observation.meta)
+                process_meta = meta.get("process")
+                if isinstance(process_meta, dict):
+                    meta["process"] = {**process_meta, "pipeline_seed_mode": seed_mode}
+                else:
+                    meta["pipeline_seed_mode"] = seed_mode
+                meta["pipeline_seed"] = seed
+                batch[name] = observation.with_updates(meta=meta)
 
         return batch
