@@ -11,8 +11,10 @@ categories (zero YAML/Hydra dependencies, pure deeply-immutable JSON-safe config
   ``foundational_forecast_grouped``, ``foundational_hybrid_full``).
 - ``domain``: domain-specific generators kept separate from foundational
   training (``domain_ecg_ptbxl``).
-- ``eval``: holdout-only evaluation presets with zero oracle-invalidating views
-  (``eval_clean_ood_splits``).
+- ``eval``: evaluation presets — holdout-only ``eval_clean_ood_splits`` (zero
+  oracle-invalidating views) and seed-generated spectrum benchmarks
+  (``eval_rf_protocols``, ``eval_acoustic_formants``,
+  ``eval_spectrogram_patterns``; these carry no oracle).
 
 Downstream tracks (e.g. Track B signal/SCM/PFN presets) can register additional
 presets cleanly via :func:`register_preset`.
@@ -77,6 +79,17 @@ from .processes.nodes import (
     UnionEventsNode,
 )
 from .processes.shard_pool import build_hybrid_multivariate_pipeline
+from .processes.spectral import (
+    SUPPORTED_ACOUSTIC_MODES,
+    SUPPORTED_RF_MODULATIONS,
+    SUPPORTED_SPECTROGRAM_PATTERNS,
+    _worst_case_rf_half_edge,
+    build_eval_acoustic_formants_pipeline,
+    build_eval_rf_protocols_pipeline,
+    build_eval_spectrogram_patterns_pipeline,
+    resonator_burnin_history,
+)
+from .processes._tier1_common import validate_unique_names
 from .processes.stochastic import _build_v2_root_mixture
 from .kernels.ptbxl import make_ptbxl_kernel_bank, ptbxl_kernel_size
 from .ptbxl import PTBXLLabelSetSampler, ptbxl_all_codes
@@ -1818,6 +1831,246 @@ def _build_eval_clean_ood_splits(cfg: PresetConfig) -> SynthPipeline:
     return pipeline
 
 
+def _validate_eval_rf_protocols(cfg: PresetConfig) -> None:
+    kw = cfg.kwargs
+    _require_int(kw["seq_len"], field_name="seq_len", minimum=1)
+    hist = _require_int(kw["history_len"], field_name="history_len", minimum=0)
+    _require_pair_int(kw["num_emitters_range"], field_name="num_emitters_range", minimum=1)
+    mods = kw["modulations"]
+    if not isinstance(mods, (list, tuple)) or not mods or not all(isinstance(m, str) for m in mods):
+        raise ValueError(f"modulations must be a non-empty string sequence, got {mods!r}.")
+    validate_unique_names(tuple(mods), allowed=SUPPORTED_RF_MODULATIONS, context="eval_rf_protocols.modulations")
+    sps_lo, sps_hi = _require_pair_int(kw["samples_per_symbol_range"], field_name="samples_per_symbol_range", minimum=2)
+    _require_pair_float(kw["snr_db_range"], field_name="snr_db_range")
+    _require_pair_float(kw["noise_floor_std_range"], field_name="noise_floor_std_range", low_min=0.0, strict_low=True)
+    fc_lo, fc_hi = _require_pair_float(kw["carrier_freq_range"], field_name="carrier_freq_range", low_min=-0.35, high_max=0.35)
+    _require_prob(kw["burst_prob"], field_name="burst_prob")
+    with_mp = _require_bool(kw["with_multipath"], field_name="with_multipath")
+    uses_fir = any(m in ("ook", "ask4", "bpsk", "qpsk", "qam16", "gfsk") for m in mods)
+    min_rf_h = (6 * sps_hi if uses_fir else 0) + (8 if with_mp else 0)
+    if hist < min_rf_h:
+        raise ValueError(
+            f"eval_rf_protocols history_len={hist} is insufficient for summed causal FIR requirement {min_rf_h}."
+        )
+    _require_prob(kw["jammer_prob"], field_name="jammer_prob")
+    _require_bool(kw["normalize"], field_name="normalize")
+    _require_bool(kw["permute_pairs"], field_name="permute_pairs")
+    with_pb = _require_bool(kw["with_passband_view"], field_name="with_passband_view")
+    pb_fc = _require_nonneg_float(kw["passband_carrier_freq"], field_name="passband_carrier_freq", strict=True)
+    pb_bw = _require_nonneg_float(kw["passband_bandwidth"], field_name="passband_bandwidth", strict=True)
+    if with_pb:
+        worst_edge = _worst_case_rf_half_edge(
+            tuple(mods),
+            carrier_freq_range=(fc_lo, fc_hi),
+            cfo_range=(-0.03, 0.03),
+            samples_per_symbol_range=(sps_lo, sps_hi),
+            rrc_beta_range=(0.2, 0.5),
+            ofdm_n_fft=64,
+            ofdm_guard_subcarriers=8,
+        )
+        max_allow = min(pb_fc, 0.5 - pb_fc)
+        if not (0.5 * pb_bw < pb_fc < 0.5 - 0.5 * pb_bw) or worst_edge >= max_allow:
+            raise ValueError(
+                f"eval_rf_protocols(with_passband_view=True) anti-aliasing violation: "
+                f"worst_edge={worst_edge:.4f}, passband_fc={pb_fc:.4f}, bw={pb_bw:.4f}."
+            )
+    _require_bool(kw["emit_labels"], field_name="emit_labels")
+
+
+def _build_eval_rf_protocols(cfg: PresetConfig) -> SynthPipeline:
+    kw = cfg.kwargs
+    return build_eval_rf_protocols_pipeline(
+        seq_len=int(kw["seq_len"]),
+        history_len=int(kw["history_len"]),
+        num_emitters_range=(int(kw["num_emitters_range"][0]), int(kw["num_emitters_range"][1])),
+        modulations=tuple(str(m) for m in kw["modulations"]),
+        samples_per_symbol_range=(
+            int(kw["samples_per_symbol_range"][0]),
+            int(kw["samples_per_symbol_range"][1]),
+        ),
+        snr_db_range=(float(kw["snr_db_range"][0]), float(kw["snr_db_range"][1])),
+        noise_floor_std_range=(
+            float(kw["noise_floor_std_range"][0]),
+            float(kw["noise_floor_std_range"][1]),
+        ),
+        carrier_freq_range=(float(kw["carrier_freq_range"][0]), float(kw["carrier_freq_range"][1])),
+        burst_prob=float(kw["burst_prob"]),
+        with_multipath=bool(kw["with_multipath"]),
+        jammer_prob=float(kw["jammer_prob"]),
+        normalize=bool(kw["normalize"]),
+        permute_pairs=bool(kw["permute_pairs"]),
+        with_passband_view=bool(kw["with_passband_view"]),
+        passband_carrier_freq=float(kw["passband_carrier_freq"]),
+        passband_bandwidth=float(kw["passband_bandwidth"]),
+        emit_labels=bool(kw["emit_labels"]),
+    )
+
+
+def _validate_eval_acoustic_formants(cfg: PresetConfig) -> None:
+    kw = cfg.kwargs
+    seq_len = _require_int(kw["seq_len"], field_name="seq_len", minimum=1)
+    hist_raw = kw["history_len"]
+    hist = None if hist_raw is None else _require_int(hist_raw, field_name="history_len", minimum=0)
+    modes = kw["modes"]
+    if not isinstance(modes, (list, tuple)) or not modes or not all(isinstance(m, str) for m in modes):
+        raise ValueError(f"modes must be a non-empty string sequence, got {modes!r}.")
+    validate_unique_names(tuple(modes), allowed=SUPPORTED_ACOUSTIC_MODES, context="eval_acoustic_formants.modes")
+    _require_pair_int(kw["num_harmonics_range"], field_name="num_harmonics_range", minimum=1)
+    _, nf_hi = _require_pair_int(kw["num_formants_range"], field_name="num_formants_range", minimum=1)
+    if nf_hi > 3:
+        raise ValueError(f"num_formants_range[1] must be <= 3, got {nf_hi}.")
+    topo = kw["formant_topology"]
+    if topo not in ("parallel", "cascade"):
+        raise ValueError(f"formant_topology must be 'parallel' or 'cascade', got {topo!r}.")
+    rmode = kw["resonator_output_mode"]
+    if rmode not in ("imag_allpole", "real"):
+        raise ValueError(f"resonator_output_mode must be 'imag_allpole' or 'real', got {rmode!r}.")
+    ff_lo, ff_hi = _require_pair_float(kw["formant_freq_range"], field_name="formant_freq_range", low_min=0.03, high_max=0.45)
+    max_r = 0.95 if topo == "cascade" else 0.98
+    fr_lo, fr_hi = _require_pair_float(kw["formant_radius_range"], field_name="formant_radius_range", low_min=0.0, high_max=max_r, strict_low=True)
+    if rmode == "imag_allpole":
+        sin_min = min(math.sin(2.0 * math.pi * ff_lo), math.sin(2.0 * math.pi * ff_hi))
+        if fr_lo * sin_min <= 1e-12:
+            raise ValueError(
+                f"imag_allpole requires r_min * sin_min > 1e-12, got {fr_lo * sin_min:.3e}."
+            )
+    tol = _require_nonneg_float(kw["decay_tol"], field_name="decay_tol", strict=True)
+    if tol >= 1.0:
+        raise ValueError(f"decay_tol must be strictly in (0, 1), got {tol}.")
+    _require_pair_float(kw["snr_db_range"], field_name="snr_db_range")
+    _require_pair_float(kw["noise_floor_std_range"], field_name="noise_floor_std_range", low_min=0.0, strict_low=True)
+    with_rev = _require_bool(kw["with_reverb"], field_name="with_reverb")
+    rir_len = _require_int(kw["rir_len"], field_name="rir_len", minimum=1)
+    mic_len = _require_int(kw["mic_fir_len"], field_name="mic_fir_len", minimum=0)
+    if mic_len != 0 and mic_len < 3:
+        raise ValueError(f"mic_fir_len must be 0 or >= 3, got {mic_len}.")
+    stage_delay = ((nf_hi if topo == "cascade" else 1) if rmode == "imag_allpole" else 0)
+    mic_delay = 1 if (with_rev and mic_len > 0) else 0
+    min_slot_len = (
+        max(5, int(math.ceil(12.0 / max(1e-3, 1.0 - fr_hi))))
+        if topo == "cascade"
+        else 5
+    )
+    if (seq_len - stage_delay - mic_delay) < min_slot_len * 3:
+        raise ValueError(
+            f"eval_acoustic_formants seq_len={seq_len} is too short for 3 ADSR event slots "
+            f"(min_slot_len={min_slot_len}, stage_delay={stage_delay}, mic_delay={mic_delay})."
+        )
+    if hist is not None:
+        burnin = resonator_burnin_history(
+            fr_hi,
+            tol,
+            num_stages=nf_hi,
+            topology=topo,
+            output_mode=rmode,
+            freq_range=(ff_lo, ff_hi),
+        )
+        rev_tail = ((rir_len - 1) + ((mic_len - 1) if mic_len > 0 else 0)) if with_rev else 0
+        if hist < burnin + rev_tail:
+            raise ValueError(
+                f"eval_acoustic_formants history_len={hist} is insufficient for "
+                f"burn-in + reverb requirement {burnin + rev_tail}."
+            )
+    _require_bool(kw["use_fft_conv"], field_name="use_fft_conv")
+    _require_prob(kw["colored_noise_prob"], field_name="colored_noise_prob")
+    _require_bool(kw["emit_labels"], field_name="emit_labels")
+
+
+def _build_eval_acoustic_formants(cfg: PresetConfig) -> SynthPipeline:
+    kw = cfg.kwargs
+    h_raw = kw["history_len"]
+    return build_eval_acoustic_formants_pipeline(
+        seq_len=int(kw["seq_len"]),
+        history_len=None if h_raw is None else int(h_raw),
+        modes=tuple(str(m) for m in kw["modes"]),
+        num_harmonics_range=(
+            int(kw["num_harmonics_range"][0]),
+            int(kw["num_harmonics_range"][1]),
+        ),
+        num_formants_range=(
+            int(kw["num_formants_range"][0]),
+            int(kw["num_formants_range"][1]),
+        ),
+        formant_freq_range=(
+            float(kw["formant_freq_range"][0]),
+            float(kw["formant_freq_range"][1]),
+        ),
+        formant_radius_range=(
+            float(kw["formant_radius_range"][0]),
+            float(kw["formant_radius_range"][1]),
+        ),
+        formant_topology=str(kw["formant_topology"]),  # type: ignore[arg-type]
+        resonator_output_mode=str(kw["resonator_output_mode"]),  # type: ignore[arg-type]
+        decay_tol=float(kw["decay_tol"]),
+        snr_db_range=(float(kw["snr_db_range"][0]), float(kw["snr_db_range"][1])),
+        noise_floor_std_range=(
+            float(kw["noise_floor_std_range"][0]),
+            float(kw["noise_floor_std_range"][1]),
+        ),
+        with_reverb=bool(kw["with_reverb"]),
+        rir_len=int(kw["rir_len"]),
+        mic_fir_len=int(kw["mic_fir_len"]),
+        use_fft_conv=bool(kw["use_fft_conv"]),
+        colored_noise_prob=float(kw["colored_noise_prob"]),
+        emit_labels=bool(kw["emit_labels"]),
+    )
+
+
+def _validate_eval_spectrogram_patterns(cfg: PresetConfig) -> None:
+    kw = cfg.kwargs
+    _require_int(kw["seq_len"], field_name="seq_len", minimum=1)
+    n_fft = _require_int(kw["n_fft"], field_name="n_fft", minimum=4)
+    hop = _require_int(kw["hop_length"], field_name="hop_length", minimum=1)
+    hist = _require_int(kw["history_len"], field_name="history_len", minimum=n_fft)
+    if n_fft % hop != 0 or (n_fft // hop) < 2:
+        raise ValueError(
+            f"Periodic Hann COLA requires n_fft % hop_length == 0 and n_fft // hop_length >= 2; "
+            f"got n_fft={n_fft}, hop_length={hop}."
+        )
+    pats = kw["patterns"]
+    if not isinstance(pats, (list, tuple)) or not pats or not all(isinstance(p, str) for p in pats):
+        raise ValueError(f"patterns must be a non-empty string sequence, got {pats!r}.")
+    validate_unique_names(tuple(pats), allowed=SUPPORTED_SPECTROGRAM_PATTERNS, context="eval_spectrogram_patterns.patterns")
+    _require_pair_float(kw["snr_db_range"], field_name="snr_db_range")
+    _require_pair_float(kw["noise_floor_std_range"], field_name="noise_floor_std_range", low_min=0.0, strict_low=True)
+    with_reverb = _require_bool(kw["with_reverb"], field_name="with_reverb")
+    rir_len = _require_int(kw["rir_len"], field_name="rir_len", minimum=1)
+    mic_len = _require_int(kw["mic_fir_len"], field_name="mic_fir_len", minimum=0)
+    if mic_len != 0 and mic_len < 3:
+        raise ValueError(f"mic_fir_len must be 0 or >= 3, got {mic_len}.")
+    if with_reverb:
+        min_h = n_fft + (rir_len - 1) + ((mic_len - 1) if mic_len > 0 else 0)
+        if hist < min_h:
+            raise ValueError(
+                f"history_len={hist} is insufficient for n_fft + reverb tail ({min_h})."
+            )
+    _require_bool(kw["use_fft_conv"], field_name="use_fft_conv")
+    _require_prob(kw["colored_noise_prob"], field_name="colored_noise_prob")
+    _require_bool(kw["emit_labels"], field_name="emit_labels")
+
+
+def _build_eval_spectrogram_patterns(cfg: PresetConfig) -> SynthPipeline:
+    kw = cfg.kwargs
+    return build_eval_spectrogram_patterns_pipeline(
+        seq_len=int(kw["seq_len"]),
+        history_len=int(kw["history_len"]),
+        n_fft=int(kw["n_fft"]),
+        hop_length=int(kw["hop_length"]),
+        patterns=tuple(str(p) for p in kw["patterns"]),
+        snr_db_range=(float(kw["snr_db_range"][0]), float(kw["snr_db_range"][1])),
+        noise_floor_std_range=(
+            float(kw["noise_floor_std_range"][0]),
+            float(kw["noise_floor_std_range"][1]),
+        ),
+        with_reverb=bool(kw["with_reverb"]),
+        rir_len=int(kw["rir_len"]),
+        mic_fir_len=int(kw["mic_fir_len"]),
+        use_fft_conv=bool(kw["use_fft_conv"]),
+        colored_noise_prob=float(kw["colored_noise_prob"]),
+        emit_labels=bool(kw["emit_labels"]),
+    )
+
+
 @dataclass(frozen=True)
 class _PresetSpec:
     category: PresetCategory
@@ -2230,6 +2483,87 @@ def _register_builtin_presets() -> None:
         default_adapter_kwargs={"norm_scope": "none", "binary_mode": "declared"},
         builder=_build_eval_clean_ood_splits,
         validator=_validate_eval_clean_ood_splits,
+    )
+    register_preset(
+        "eval_rf_protocols",
+        category="eval",
+        contract_mode="raw_eval",
+        default_kwargs={
+            "seq_len": 1024,
+            "history_len": 64,
+            "num_emitters_range": [1, 3],
+            "modulations": list(SUPPORTED_RF_MODULATIONS),
+            "samples_per_symbol_range": [4, 8],
+            "snr_db_range": [0.0, 20.0],
+            "noise_floor_std_range": [0.05, 0.25],
+            "carrier_freq_range": [-0.2, 0.2],
+            "burst_prob": 0.5,
+            "with_multipath": True,
+            "jammer_prob": 0.2,
+            "normalize": False,
+            "permute_pairs": False,
+            "with_passband_view": False,
+            "passband_carrier_freq": 0.25,
+            "passband_bandwidth": 0.2,
+            "emit_labels": True,
+        },
+        default_pool_kwargs={"pool_steps": 1},
+        default_adapter_kwargs={"norm_scope": "none", "binary_mode": "declared"},
+        builder=_build_eval_rf_protocols,
+        validator=_validate_eval_rf_protocols,
+    )
+    register_preset(
+        "eval_acoustic_formants",
+        category="eval",
+        contract_mode="raw_eval",
+        default_kwargs={
+            "seq_len": 1024,
+            "history_len": None,
+            "modes": list(SUPPORTED_ACOUSTIC_MODES),
+            "num_harmonics_range": [5, 16],
+            "num_formants_range": [2, 3],
+            "formant_freq_range": [0.03, 0.42],
+            "formant_radius_range": [0.80, 0.92],
+            "formant_topology": "parallel",
+            "resonator_output_mode": "imag_allpole",
+            "decay_tol": 1e-3,
+            "snr_db_range": [0.0, 20.0],
+            "noise_floor_std_range": [0.05, 0.25],
+            "with_reverb": True,
+            "rir_len": 33,
+            "mic_fir_len": 15,
+            "use_fft_conv": False,
+            "colored_noise_prob": 0.5,
+            "emit_labels": True,
+        },
+        default_pool_kwargs={"pool_steps": 1},
+        default_adapter_kwargs={"norm_scope": "none", "binary_mode": "declared"},
+        builder=_build_eval_acoustic_formants,
+        validator=_validate_eval_acoustic_formants,
+    )
+    register_preset(
+        "eval_spectrogram_patterns",
+        category="eval",
+        contract_mode="raw_eval",
+        default_kwargs={
+            "seq_len": 1024,
+            "history_len": 112,
+            "n_fft": 64,
+            "hop_length": 16,
+            "patterns": list(SUPPORTED_SPECTROGRAM_PATTERNS),
+            "snr_db_range": [0.0, 20.0],
+            "noise_floor_std_range": [0.05, 0.25],
+            "with_reverb": False,
+            "rir_len": 33,
+            "mic_fir_len": 0,
+            "use_fft_conv": False,
+            "colored_noise_prob": 0.5,
+            "emit_labels": True,
+        },
+        default_pool_kwargs={"pool_steps": 1},
+        default_adapter_kwargs={"norm_scope": "none", "binary_mode": "declared"},
+        builder=_build_eval_spectrogram_patterns,
+        validator=_validate_eval_spectrogram_patterns,
     )
 
 

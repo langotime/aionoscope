@@ -65,7 +65,12 @@ def test_preset_ladder_exports_and_categories() -> None:
         "foundational_hybrid_full",
     }
     assert list_presets("domain") == ("domain_ecg_ptbxl",)
-    assert list_presets("eval") == ("eval_clean_ood_splits",)
+    assert set(list_presets("eval")) == {
+        "eval_clean_ood_splits",
+        "eval_rf_protocols",
+        "eval_acoustic_formants",
+        "eval_spectrogram_patterns",
+    }
     assert set(list_presets()) == {
         *list_presets("narrow"),
         *list_presets("foundational"),
@@ -703,3 +708,62 @@ def test_eval_varx_oracle_probe(tmp_path: Path) -> None:
         )
     with pytest.raises(TypeError, match="row_id"):
         eval_varx_oracle_probe(bank_dir, row_ids=[True], origin=16, horizon=8, allowed_splits=("val",))
+
+
+def test_s2_eval_presets_build_sample_and_strict_validation() -> None:
+    # All three S2 eval presets build, sample cleanly, and reject invalid overrides strictly.
+    rf = get_preset("eval_rf_protocols", seq_len=128)
+    rf_out = rf.pipeline(batch_size=2, device=torch.device("cpu"), batch_seed=1)
+    assert rf_out["iq"].x.shape == (2, 2, 128)
+
+    ac = get_preset("eval_acoustic_formants", seq_len=128, history_len=None)
+    ac_out = ac.pipeline(batch_size=2, device=torch.device("cpu"), batch_seed=2)
+    assert ac_out["noisy"].x.shape == (2, 1, 128)
+
+    sp = get_preset("eval_spectrogram_patterns", seq_len=128)
+    sp_out = sp.pipeline(batch_size=2, device=torch.device("cpu"), batch_seed=3)
+    assert sp_out["noisy"].x.shape == (2, 1, 128)
+
+    with pytest.raises(TypeError):
+        get_preset("eval_rf_protocols", normalize="false")
+    with pytest.raises(TypeError):
+        get_preset("eval_rf_protocols", seq_len=256.9)
+    with pytest.raises(TypeError):
+        get_preset("eval_acoustic_formants", emit_labels="false")
+    with pytest.raises(TypeError):
+        get_preset("eval_acoustic_formants", with_reverb="false")
+    with pytest.raises(ValueError):
+        get_preset("eval_acoustic_formants", snr_db_range=[0.0, 10.0, 20.0])
+    with pytest.raises(TypeError):
+        get_preset("eval_spectrogram_patterns", n_fft=64.5)
+    with pytest.raises(ValueError):
+        get_preset_config("eval_spectrogram_patterns", history_len=10)
+    with pytest.raises(ValueError):
+        get_preset_config("eval_acoustic_formants", formant_radius_range=[0.8, 0.96], formant_topology="cascade")
+    with pytest.raises(ValueError):
+        get_preset_config("eval_rf_protocols", history_len=48)
+    with pytest.raises(ValueError):
+        get_preset_config("eval_acoustic_formants", history_len=100)
+    with pytest.raises(ValueError):
+        get_preset_config("eval_rf_protocols", modulations=["foo"])
+    with pytest.raises(ValueError):
+        get_preset_config("eval_acoustic_formants", modes=["foo"])
+    with pytest.raises(ValueError):
+        get_preset_config("eval_spectrogram_patterns", patterns=["xxx"])
+    with pytest.raises(ValueError):
+        get_preset_config("eval_acoustic_formants", formant_radius_range=[1e-12, 1e-12], formant_freq_range=[0.03, 0.03])
+    with pytest.raises(ValueError):
+        get_preset_config("eval_rf_protocols", samples_per_symbol_range=[1, 1])
+    with pytest.raises(ValueError):
+        get_preset_config("eval_rf_protocols", carrier_freq_range=[0.4, 0.4])
+    with pytest.raises(ValueError):
+        get_preset_config("eval_rf_protocols", with_passband_view=True)
+    with pytest.raises(ValueError):
+        get_preset_config("eval_acoustic_formants", seq_len=16)
+    with pytest.raises(ValueError, match="too short for 3 ADSR event slots"):
+        get_preset_config(
+            "eval_acoustic_formants",
+            seq_len=256,
+            formant_topology="cascade",
+            formant_radius_range=[0.95, 0.95],
+        )

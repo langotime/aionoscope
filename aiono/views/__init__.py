@@ -7,7 +7,12 @@ from .artifacts import (
     VariatePermutationView,
 )
 from .base import View, ViewChain
-from .channel import ComplexPowerNormalizeView, IQToPassbandView, RFChannelView
+from .channel import (
+    AcousticChannelView,
+    ComplexPowerNormalizeView,
+    IQToPassbandView,
+    RFChannelView,
+)
 from .dense import DenseLatentView
 from .ecg_leads import ECGLeadsView
 from .events import EventImpulseView, EventStreamView, KernelConvView
@@ -50,6 +55,7 @@ from .v2_views import (
 )
 
 __all__ = [
+    "AcousticChannelView",
     "BaselineWanderView",
     "CausalTimeWarpView",
     "ChirpView",

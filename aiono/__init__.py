@@ -176,15 +176,26 @@ from .processes.shard_pool import (
     build_hybrid_multivariate_pipeline,
 )
 from .processes.spectral import (
+    AcousticReverbNode,
     CausalLinearMemoryOp,
+    HarmonicAcousticNode,
     PhaseModulatorOp,
     RFModulationNode,
     RFMultipathNode,
+    SUPPORTED_ACOUSTIC_MODES,
     SUPPORTED_RF_MODULATIONS,
+    SUPPORTED_SPECTROGRAM_PATTERNS,
+    SpectrogramPatchNode,
+    build_eval_acoustic_formants_pipeline,
+    build_eval_rf_protocols_pipeline,
+    build_eval_spectrogram_patterns_pipeline,
+    build_v2_spectrum_pipeline,
     collect_causal_memory_history,
+    design_bandpass_fir_fp64,
     design_causal_gaussian_pulse_fp64,
     design_rrc_fir_fp64,
     record_causal_memory_history,
+    resonator_burnin_history,
 )
 from .processes.stochastic import (
     AdditiveETSNode,
@@ -240,7 +251,12 @@ from .views.artifacts import (
     TargetEncodeCategoricalView,
     VariatePermutationView,
 )
-from .views.channel import ComplexPowerNormalizeView, IQToPassbandView, RFChannelView
+from .views.channel import (
+    AcousticChannelView,
+    ComplexPowerNormalizeView,
+    IQToPassbandView,
+    RFChannelView,
+)
 from .views.dense import DenseLatentView
 from .views.ecg_leads import ECGLeadsView
 from .views.events import EventImpulseView, EventStreamView, KernelConvView
@@ -492,16 +508,28 @@ __all__ = [
     "apply_channel_intervention",
     "apply_prefix_h_normalization",
     "PhaseModulatorOp",
+    "AcousticChannelView",
+    "AcousticReverbNode",
+    "HarmonicAcousticNode",
     "RFChannelView",
     "RFModulationNode",
     "RFMultipathNode",
+    "SpectrogramPatchNode",
     "ComplexPowerNormalizeView",
     "IQToPassbandView",
+    "SUPPORTED_ACOUSTIC_MODES",
     "SUPPORTED_RF_MODULATIONS",
+    "SUPPORTED_SPECTROGRAM_PATTERNS",
+    "build_eval_acoustic_formants_pipeline",
+    "build_eval_rf_protocols_pipeline",
+    "build_eval_spectrogram_patterns_pipeline",
+    "build_v2_spectrum_pipeline",
     "collect_causal_memory_history",
+    "design_bandpass_fir_fp64",
     "design_causal_gaussian_pulse_fp64",
     "design_rrc_fir_fp64",
     "record_causal_memory_history",
+    "resonator_burnin_history",
     "resonator_pole_scan",
     "blelloch_clamped_affine_scan",
     "blelloch_complex_affine_scan",

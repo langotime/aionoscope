@@ -1,4 +1,4 @@
-"""Post-crop RF observation channel views preserving I/Q and causality invariants.
+"""Post-crop RF and acoustic observation channel views preserving causality invariants.
 
 Provides:
     - ``RFChannelView``: strictly memoryless post-crop RF impairments (CFO in
@@ -6,6 +6,10 @@ Provides:
       overflow-safe memoryless Rapp envelope PA, noise-floor-calibrated CW jammer,
       noise-floor-first AWGN with separate retrospective ``realized_snr_db`` and
       ``realized_sinr_db`` logging).
+    - ``AcousticChannelView``: strictly memoryless/streaming post-crop acoustic
+      impairments (noise-floor-first AWGN plus oversampled 7-smooth Parseval
+      colored background noise with zero whole-window empirical ``std()`` and
+      retrospective ``realized_snr_db`` logging).
     - ``IQToPassbandView``: causal ``[B, 2M, L] -> [B, M, L]`` upconversion
       ``sqrt(2) * Re(z * exp(j 2π f_c t))`` enforcing anti-aliasing against BOTH
       declared ``bandwidth`` and upstream occupied spectrum (incl. CFO), collapsing
@@ -16,7 +20,7 @@ Provides:
       ``sin(theta) != 0``, ``firewall_has_origin_fitted_transform = True``,
       rejects upstream ``VariatePermutationView`` and ``passband`` inputs).
 
-Lean: ``lean/Aiono/Spectral/RF.lean``.
+Lean: ``lean/Aiono/Spectral/RF.lean`` and ``lean/Aiono/GP/Sampling.lean``.
 """
 
 from __future__ import annotations
@@ -30,26 +34,36 @@ from ..core.rng import rng_make_generator
 from ..core.types import ChannelContract, LatentState, Observation
 from ..core.utils import utils_extract_process_meta
 from ..processes._scan import _autocast_device_type
-from ..processes._tier1_common import sample_uniform_range, validate_range
+from ..processes._tier1_common import (
+    next_7_smooth,
+    parseval_unit_variance_irfft,
+    sample_uniform_range,
+    validate_range,
+)
 from ..processes.spectral import validate_iq_pair_contract
-from ._signal import _iter_view_entries, views_invalidate_binary, views_propagate_firewall_meta
+from ._signal import (
+    _iter_view_entries,
+    views_has_event_stream,
+    views_invalidate_binary,
+    views_propagate_firewall_meta,
+)
 from .artifacts import _check_input_firewall
 from .base import View
 
 _TWO_PI: float = 2.0 * math.pi
 
 
-def _gather_rf_field(
+def _gather_tier1_field(
     process_meta: dict[str, Any],
     field_name: str,
     *,
     batch_size: int,
     device: torch.device,
 ) -> tuple[torch.Tensor | None, bool]:
-    """Recursively assemble a per-row 1-D RF field from ``tier1_params`` / ``packed_mixtures``.
+    """Recursively assemble a per-row 1-D field from ``tier1_params`` / ``packed_mixtures``.
 
     Returns ``(tensor_or_none, complete)``. Fails fast if a single row maps to
-    conflicting entries from multiple distinct RF nodes.
+    conflicting entries from multiple distinct nodes.
     """
     top_hits: list[torch.Tensor] = []
     t1 = process_meta.get("tier1_params")
@@ -88,14 +102,14 @@ def _gather_rf_field(
             sub_b = int(rows.shape[0])
             if sub_b == 0:
                 continue
-            sub_val, sub_complete = _gather_rf_field(
+            sub_val, sub_complete = _gather_tier1_field(
                 fam_payload, field_name, batch_size=sub_b, device=device
             )
             if sub_val is None or not sub_complete:
                 continue
             if bool(torch.any(covered.index_select(0, rows)).item()):
                 raise ValueError(
-                    f"Overlapping packed_mixtures row coverage for RF field '{field_name}'."
+                    f"Overlapping packed_mixtures row coverage for field '{field_name}'."
                 )
             if out is None:
                 out = torch.zeros((batch_size,), dtype=torch.float32, device=device)
@@ -106,34 +120,54 @@ def _gather_rf_field(
     return out, bool(covered.all().item())
 
 
-def _resolve_upstream_representation(input_state: Observation) -> str | None:
-    """Resolve the most recent explicit signal representation (``'iq'`` or ``'passband'``)."""
-    # Check top-level representation on the immediate input first so prepended
-    # VariatePermutationView entries never mask a later passband conversion (H8).
-    direct_rep = input_state.meta.get("representation")
-    if direct_rep in ("iq", "passband"):
-        return str(direct_rep)
-    entries = _iter_view_entries(input_state.meta)
-    for entry in reversed(entries):
-        rep = entry.get("representation")
-        if rep in ("iq", "passband"):
-            return str(rep)
-    process_meta = utils_extract_process_meta(input_state.meta)
-    if process_meta.get("_rf_representation") in ("iq", "passband"):
-        return str(process_meta["_rf_representation"])
-    t1 = process_meta.get("tier1_params")
+def _collect_meta_representations(meta: dict[str, Any]) -> set[str]:
+    """Recursively collect representation tags declared inside process metadata."""
+    reps: set[str] = set()
+    rf_rep = meta.get("_rf_representation")
+    if rf_rep in ("iq", "passband"):
+        reps.add(str(rf_rep))
+    if meta.get("_acoustic_representation") == "acoustic":
+        reps.add("acoustic")
+    t1 = meta.get("tier1_params")
     if isinstance(t1, dict):
         for payload in t1.values():
-            if isinstance(payload, dict) and payload.get("representation") in ("iq", "passband"):
-                return str(payload["representation"])
-    packed = process_meta.get("packed_mixtures")
+            if isinstance(payload, dict) and payload.get("representation") in ("iq", "passband", "acoustic"):
+                reps.add(str(payload["representation"]))
+    packed = meta.get("packed_mixtures")
     if isinstance(packed, dict):
         for mix_entry in packed.values():
             if not isinstance(mix_entry, dict) or not isinstance(mix_entry.get("family_meta"), dict):
                 continue
             for fam_payload in mix_entry["family_meta"].values():
-                if isinstance(fam_payload, dict) and fam_payload.get("_rf_representation") == "iq":
-                    return "iq"
+                if isinstance(fam_payload, dict):
+                    reps.update(_collect_meta_representations(fam_payload))
+    return reps
+
+
+def _resolve_upstream_representation(input_state: Observation) -> str | None:
+    """Resolve the most recent explicit signal representation (``'iq'``, ``'passband'``, or ``'acoustic'``)."""
+    # Check top-level representation on the immediate input first so prepended
+    # VariatePermutationView entries never mask a later passband conversion (H8).
+    direct_rep = input_state.meta.get("representation")
+    if direct_rep in ("iq", "passband", "acoustic"):
+        return str(direct_rep)
+    entries = _iter_view_entries(input_state.meta)
+    for entry in reversed(entries):
+        rep = entry.get("representation")
+        if rep in ("iq", "passband", "acoustic"):
+            return str(rep)
+    process_meta = utils_extract_process_meta(input_state.meta)
+    reps = _collect_meta_representations(process_meta)
+    if "iq" in reps and ("acoustic" in reps or "passband" in reps):
+        raise ValueError(
+            f"Mixed incompatible upstream representations {sorted(reps)} in process metadata."
+        )
+    if "iq" in reps:
+        return "iq"
+    if "passband" in reps:
+        return "passband"
+    if "acoustic" in reps:
+        return "acoustic"
     return None
 
 
@@ -163,7 +197,7 @@ def _extract_upstream_max_freq(
     device: torch.device,
 ) -> float | None:
     """Compute conservative upper bound on baseband occupied frequency incl. upstream CFO/jammer."""
-    base_freq, _ = _gather_rf_field(
+    base_freq, _ = _gather_tier1_field(
         process_meta, "rf_max_occupied_freq", batch_size=batch_size, device=device
     )
     max_edge: float | None = float(base_freq.max().item()) if base_freq is not None else None
@@ -347,7 +381,7 @@ class RFChannelView(View):
                 dtype=torch.float32,
             )
         else:
-            upstream_std, complete = _gather_rf_field(
+            upstream_std, complete = _gather_tier1_field(
                 process_meta, "rf_noise_floor_std", batch_size=batch_size, device=device
             )
             if upstream_std is None or not complete:
@@ -687,8 +721,10 @@ class IQToPassbandView(View):
         process_meta = utils_extract_process_meta(input_state.meta)
         contract_dropped = _check_input_firewall(input_state.meta, name="IQToPassbandView")
         upstream_rep = _resolve_upstream_representation(input_state)
-        if upstream_rep == "passband":
-            raise ValueError("IQToPassbandView requires I/Q input, got representation='passband'.")
+        if upstream_rep in ("passband", "acoustic"):
+            raise ValueError(
+                f"IQToPassbandView requires I/Q input, got representation={upstream_rep!r}."
+            )
         _check_upstream_iq_permutation(input_state, name="IQToPassbandView", reject_all=False)
 
         signal = input_state.x
@@ -801,9 +837,9 @@ class ComplexPowerNormalizeView(View):
             input_state.meta, name="ComplexPowerNormalizeView"
         )
         upstream_rep = _resolve_upstream_representation(input_state)
-        if upstream_rep == "passband":
+        if upstream_rep in ("passband", "acoustic"):
             raise ValueError(
-                "ComplexPowerNormalizeView requires I/Q input, got representation='passband'."
+                f"ComplexPowerNormalizeView requires I/Q input, got representation={upstream_rep!r}."
             )
         _check_upstream_iq_permutation(
             input_state, name="ComplexPowerNormalizeView", reject_all=True
@@ -920,6 +956,239 @@ class ComplexPowerNormalizeView(View):
             meta["rf_max_occupied_freq"] = up_edge
         if self.return_stats_in_meta:
             meta["samples"] = {"scale": scale_f64.squeeze(-1)}
+        if contract_dropped:
+            meta["contract_dropped"] = True
+        views_propagate_firewall_meta(input_state, meta)
+        return input_state.with_updates(
+            x=out_x,
+            meta=meta,
+            contract=out_contract,
+            preserve_alignment=True,
+        )
+
+
+class AcousticChannelView(View):
+    """Post-crop memoryless/streaming acoustic channel impairments (R1, R2).
+
+    Adds noise-floor-first AWGN and optional oversampled 7-smooth Parseval
+    colored background noise (``next_7_smooth(max(2 * seq_len, 64))`` +
+    ``parseval_unit_variance_irfft``; zero whole-window empirical ``std()``).
+    Logs realized SNR strictly retrospectively in ``meta["samples"]`` and
+    preserves ``ChannelContract`` and ``SuperBatchPool`` slicing cleanly.
+
+    Rejects upstream ``representation="iq"`` (use ``RFChannelView``) and
+    ``EventStreamView`` outputs.
+
+    Lean: ``lean/Aiono/Spectral/RF.lean`` and ``lean/Aiono/GP/Sampling.lean``.
+    """
+
+    def __init__(
+        self,
+        *,
+        noise_floor_std_range: tuple[float, float] | None = None,
+        add_awgn: bool = True,
+        colored_noise_prob: float = 0.0,
+        colored_noise_alpha_range: tuple[float, float] = (0.5, 2.0),
+        colored_noise_ratio_range: tuple[float, float] = (0.25, 1.0),
+    ) -> None:
+        super().__init__()
+        self.noise_floor_std_range = (
+            None
+            if noise_floor_std_range is None
+            else validate_range(noise_floor_std_range, name="noise_floor_std_range", positive=True)
+        )
+        if not isinstance(add_awgn, bool):
+            raise TypeError(f"add_awgn must be a bool, got {type(add_awgn).__name__}.")
+        if not (0.0 <= float(colored_noise_prob) <= 1.0):
+            raise ValueError(
+                f"colored_noise_prob must lie in [0, 1], got {colored_noise_prob!r}."
+            )
+        self.add_awgn = add_awgn
+        self.colored_noise_prob = float(colored_noise_prob)
+        self.colored_noise_alpha_range = validate_range(
+            colored_noise_alpha_range, name="colored_noise_alpha_range"
+        )
+        if self.colored_noise_alpha_range[0] < 0.0:
+            raise ValueError(
+                f"colored_noise_alpha_range low must be >= 0, got {self.colored_noise_alpha_range}."
+            )
+        self.colored_noise_ratio_range = validate_range(
+            colored_noise_ratio_range, name="colored_noise_ratio_range"
+        )
+        if self.colored_noise_ratio_range[0] < 0.0:
+            raise ValueError(
+                f"colored_noise_ratio_range low must be >= 0, got {self.colored_noise_ratio_range}."
+            )
+
+    def forward(
+        self,
+        input_state: LatentState | Observation,
+        *,
+        rng: torch.Generator | None = None,
+    ) -> Observation:
+        """Apply noise-floor-first AWGN and oversampled Parseval colored background noise."""
+        if isinstance(input_state, LatentState):
+            raise TypeError("AcousticChannelView expects an Observation, got LatentState.")
+        if views_has_event_stream(input_state.meta):
+            raise TypeError(
+                "AcousticChannelView expects a dense signal Observation [B, C, L], "
+                "not EventStreamView output."
+            )
+        process_meta = utils_extract_process_meta(input_state.meta)
+        contract_dropped = _check_input_firewall(input_state.meta, name="AcousticChannelView")
+        upstream_rep = _resolve_upstream_representation(input_state)
+        if upstream_rep == "iq":
+            raise ValueError(
+                "AcousticChannelView operates on real acoustic/passband signals, got "
+                "representation='iq'. Use RFChannelView for I/Q signals."
+            )
+
+        signal = input_state.x  # [B, C, L]
+        if signal.ndim != 3:
+            raise ValueError(
+                f"AcousticChannelView expects x with shape [B, C, L], got {tuple(signal.shape)}."
+            )
+        if signal.is_complex() or not signal.is_floating_point():
+            raise TypeError(
+                f"AcousticChannelView expects real floating-point tensor, got {signal.dtype}."
+            )
+        contract = input_state.contract
+        if contract is not None:
+            contract.validate_for_signal(signal, name="AcousticChannelView")
+
+        batch_size, channels, seq_len = signal.shape
+        device = signal.device
+        generator, seed, _ = rng_make_generator(rng=rng, device=device)
+
+        if self.noise_floor_std_range is not None:
+            noise_floor_std = sample_uniform_range(
+                self.noise_floor_std_range,
+                (batch_size,),
+                rng=generator,
+                device=device,
+                dtype=torch.float32,
+            )
+        else:
+            upstream_std, complete = _gather_tier1_field(
+                process_meta, "acoustic_noise_floor_std", batch_size=batch_size, device=device
+            )
+            if upstream_std is None or not complete:
+                raise ValueError(
+                    "AcousticChannelView requires noise_floor_std_range when upstream "
+                    "tier1_params (including packed_mixtures) does not provide complete "
+                    "acoustic_noise_floor_std coverage."
+                )
+            noise_floor_std = upstream_std
+
+        samples_meta: dict[str, Any] = {
+            "noise_floor_std": noise_floor_std,
+        }
+        fft_len = 0
+        oversampled = False
+        total_noise_added = torch.zeros((batch_size,), dtype=torch.bool, device=device)
+
+        with torch.amp.autocast(device_type=_autocast_device_type(device), enabled=False):
+            desired = signal.to(dtype=torch.float64)
+            total_noise = torch.zeros_like(desired)
+
+            if self.add_awgn:
+                awgn = (
+                    torch.randn(
+                        (batch_size, channels, seq_len),
+                        generator=generator,
+                        device=device,
+                        dtype=torch.float64,
+                    )
+                    * noise_floor_std.to(dtype=torch.float64)[:, None, None]
+                )
+                total_noise = total_noise + awgn
+                total_noise_added = total_noise_added | (noise_floor_std > 0.0)
+
+            if self.colored_noise_prob > 0.0:
+                col_active = (
+                    torch.rand((batch_size,), generator=generator, device=device)
+                    < self.colored_noise_prob
+                )
+                col_alpha = sample_uniform_range(
+                    self.colored_noise_alpha_range,
+                    (batch_size,),
+                    rng=generator,
+                    device=device,
+                    dtype=torch.float32,
+                )
+                col_ratio = sample_uniform_range(
+                    self.colored_noise_ratio_range,
+                    (batch_size,),
+                    rng=generator,
+                    device=device,
+                    dtype=torch.float32,
+                )
+                col_std = torch.where(
+                    col_active,
+                    noise_floor_std * col_ratio,
+                    torch.zeros_like(noise_floor_std),
+                )
+                if signal.numel() == 0:
+                    colored = torch.zeros_like(desired)
+                elif seq_len == 1:
+                    colored = (
+                        torch.randn(
+                            (batch_size, channels, 1),
+                            generator=generator,
+                            device=device,
+                            dtype=torch.float64,
+                        )
+                        * col_std.to(dtype=torch.float64)[:, None, None]
+                    )
+                else:
+                    fft_len = next_7_smooth(max(2 * seq_len, 64))
+                    num_freqs = fft_len // 2 + 1
+                    freqs = torch.arange(num_freqs, device=device, dtype=torch.float32)  # [F]
+                    psd = freqs[None, None, :].clamp(min=1.0).pow(-col_alpha[:, None, None])  # [B, 1, F]
+                    psd = psd.clone()
+                    psd[:, :, 0] = 0.0
+                    full_col = parseval_unit_variance_irfft(
+                        psd.expand(batch_size, channels, num_freqs),
+                        fft_len,
+                        rng=generator,
+                        device=device,
+                    )  # [B, C, fft_len]
+                    colored = full_col[:, :, :seq_len].to(dtype=torch.float64) * col_std.to(
+                        dtype=torch.float64
+                    )[:, None, None]
+                    oversampled = True
+                total_noise = total_noise + colored
+                total_noise_added = total_noise_added | (col_std > 0.0)
+                samples_meta["colored_noise_active"] = col_active
+                samples_meta["colored_noise_alpha"] = col_alpha
+                samples_meta["colored_noise_std"] = col_std
+
+            out_x = (desired + total_noise).to(dtype=signal.dtype)
+            if seq_len > 0:
+                sig_pow = desired.square().mean(dim=-1)
+                noi_pow = total_noise.square().mean(dim=-1)
+                snr_ratio = 10.0 * torch.log10(
+                    sig_pow.clamp(min=1e-24) / noi_pow.clamp(min=1e-24)
+                )
+                zero_noise_val = torch.where(
+                    sig_pow > 0.0,
+                    torch.full_like(snr_ratio, float("inf")),
+                    torch.full_like(snr_ratio, float("nan")),
+                )
+                samples_meta["realized_snr_db"] = torch.where(
+                    noi_pow > 0.0, snr_ratio, zero_noise_val
+                ).to(dtype=torch.float32)
+
+        out_contract = views_invalidate_binary(contract, total_noise_added)
+        meta: dict[str, Any] = {
+            "view": "AcousticChannelView",
+            "representation": upstream_rep if upstream_rep is not None else "acoustic",
+            "seed": seed,
+            "fft_len": fft_len,
+            "oversampled": oversampled,
+            "samples": samples_meta,
+            "process": process_meta,
+        }
         if contract_dropped:
             meta["contract_dropped"] = True
         views_propagate_firewall_meta(input_state, meta)

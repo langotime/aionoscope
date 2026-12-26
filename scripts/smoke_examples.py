@@ -378,6 +378,23 @@ def _phase_p2_presets_and_probes_smoke(device: torch.device) -> SmokeResult:
     )
 
 
+def _phase_s2_spectrum_smoke(device: torch.device) -> SmokeResult:
+    import importlib.util
+    from pathlib import Path
+
+    script_path = Path(__file__).resolve().parent.parent / "examples" / "23_v2_spectrum_rf_and_acoustic.py"
+    spec = importlib.util.spec_from_file_location("example_23_phase_s2", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    summary = mod.run_demo(seq_len=256, batch_size=4, device=device)
+    return SmokeResult(
+        name="phase_s2_spectrum",
+        shape=tuple(summary["acoustic_shape"]),
+        labels=list(summary["unified_labels"]),
+    )
+
+
 def run_smoke_examples() -> list[SmokeResult]:
     device = _resolve_device()
     return [
@@ -387,6 +404,7 @@ def run_smoke_examples() -> list[SmokeResult]:
         _ptbxl_smoke(device),
         _phase7b_long_range_smoke(device),
         _phase_p2_presets_and_probes_smoke(device),
+        _phase_s2_spectrum_smoke(device),
     ]
 
 
