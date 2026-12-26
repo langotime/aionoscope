@@ -326,11 +326,12 @@ class PhaseModulatorOp(nn.Module):
                 if phase_offset is not None and phase_offset.ndim >= 2:
                     lead_shapes.append(tuple(phase_offset.shape[:-2]))
                 if phase0 is not None and phase0.ndim >= 1:
-                    lead_shapes.append(
-                        tuple(phase0.shape[:-1])
-                        if phase0.shape[-1] == num_carriers
-                        else tuple(phase0.shape)
-                    )
+                    if phase0.shape[-1] not in (1, num_carriers):
+                        raise ValueError(
+                            f"PhaseModulatorOp(mode='carrier_grid') phase0 last dim must be 1 or "
+                            f"{num_carriers}, got shape {tuple(phase0.shape)}."
+                        )
+                    lead_shapes.append(tuple(phase0.shape[:-1]))
                 lead = torch.broadcast_shapes(*lead_shapes) if lead_shapes else ()
                 empty = torch.empty((*lead, 0), dtype=out_dtype, device=device)
                 return empty, empty.clone()
@@ -1429,24 +1430,33 @@ class RFModulationNode(ProcessNode):
                 burst_dur + em_tail,
                 (total_len - burst_start).clamp(min=0),
             )
-            eff_dur = eff_dur_int.to(dtype=torch.float32)
-            # Mark inactive if zeroed over the entire visible portion of its burst support.
-            in_visible_burst = (
-                (t_grid >= self.history_len)
-                & (t_grid >= burst_start[:, None])
+            # Track survival over the full pre-crop timeline so upstream multipath
+            # can still expand a surviving history burst into the visible window;
+            # HistoryCropNode drops events that end at or before history_len when no
+            # multipath tail extends past H.
+            in_burst = (
+                (t_grid >= burst_start[:, None])
                 & (t_grid < (burst_start + eff_dur_int)[:, None])
             )
-            survives_visible = (in_visible_burst & survives).any(dim=1)
-            eff_em_active = em_active & survives_visible
-            eff_em_total = em_active & survives.any(dim=1)
+            support = in_burst & survives
+            eff_em_active = em_active & support.any(dim=1)
+            first_idx = torch.where(support, t_grid, torch.full_like(t_grid, total_len)).amin(dim=1)
+            last_idx = torch.where(support, t_grid, torch.full_like(t_grid, -1)).amax(dim=1)
+            trimmed_start = torch.where(eff_em_active, first_idx, burst_start)
+            trimmed_dur = torch.where(
+                eff_em_active,
+                (last_idx - first_idx + 1).clamp(min=0),
+                torch.zeros_like(eff_dur_int),
+            )
+            eff_dur = trimmed_dur.to(dtype=torch.float32)
             all_mod_ids[:, em_idx] = torch.where(
-                eff_em_total, global_mod_id, torch.full_like(global_mod_id, -1)
+                eff_em_active, global_mod_id, torch.full_like(global_mod_id, -1)
             )
             all_snr_db[:, em_idx] = snr_db
             all_carrier_freq[:, em_idx] = em_eff_fc
             all_bandwidth[:, em_idx] = em_eff_bw
             event_mask[:, em_idx] = eff_em_active
-            event_times[:, em_idx] = burst_start.to(dtype=torch.float32)
+            event_times[:, em_idx] = trimmed_start.to(dtype=torch.float32)
             event_params[:, em_idx, 0] = float(em_idx)
             event_params[:, em_idx, 1] = eff_dur
             event_params[:, em_idx, 2] = eff_em_active.to(dtype=torch.float32)
@@ -1482,6 +1492,9 @@ class RFModulationNode(ProcessNode):
                 meta={"node_name": self.node_name, "time_unit": "samples"},
             )
 
+        eff_emitter_mask = event_mask.clone()
+        eff_num_emitters = eff_emitter_mask.sum(dim=1)
+
         record_tier1_meta(
             state,
             node_key=self.node_name,
@@ -1490,8 +1503,8 @@ class RFModulationNode(ProcessNode):
                 "num_iq_pairs": 1,
                 "rf_noise_floor_std": noise_floor_std,
                 "rf_max_occupied_freq": rf_max_occupied_freq,
-                "num_emitters": num_emitters,
-                "emitter_mask": emitter_mask,
+                "num_emitters": eff_num_emitters,
+                "emitter_mask": eff_emitter_mask,
                 "intervened_mask": all_intervened,
                 "modulation_ids": all_mod_ids,
                 "snr_db": all_snr_db,
@@ -1508,9 +1521,9 @@ class RFModulationNode(ProcessNode):
 
         if self.emit_labels:
             state.y["rf_modulations"] = all_mod_ids
-            state.y["rf_emitter_mask"] = emitter_mask
+            state.y["rf_emitter_mask"] = eff_emitter_mask
             state.y["rf_snr_db"] = all_snr_db
-            state.y["rf_num_emitters"] = num_emitters
+            state.y["rf_num_emitters"] = eff_num_emitters
             label_names = dict(state.meta.get("label_names", {}))
             label_names["rf_modulations"] = list(SUPPORTED_RF_MODULATIONS)
             state.meta["label_names"] = label_names
@@ -1595,6 +1608,15 @@ class RFMultipathNode(ProcessNode):
             )
 
         raw_contract: ChannelContract | None = None
+        if (
+            self.out_key == "latent"
+            and "channel_contract" in state.data
+            and self.contract_key != "channel_contract"
+        ):
+            raise ValueError(
+                f"{self.node_name} cannot bypass 'channel_contract' validation when writing "
+                f"to out_key='latent' (got contract_key={self.contract_key!r})."
+            )
         if self.contract_key is not None and self.contract_key in state.data:
             cand = state.data[self.contract_key]
             if not isinstance(cand, ChannelContract):
@@ -1606,11 +1628,6 @@ class RFMultipathNode(ProcessNode):
             # C1: reject unaligned pair roles/cutoffs/masks before mixing I and Q.
             validate_iq_pair_contract(cand, name=self.node_name)
             raw_contract = cand
-        elif self.out_key == "latent" and "channel_contract" in state.data:
-            raise ValueError(
-                f"{self.node_name} cannot bypass 'channel_contract' validation when writing "
-                f"to out_key='latent' (got contract_key={self.contract_key!r})."
-            )
 
         upstream_req = collect_causal_memory_history(state.meta)
         summed_req = upstream_req + (self.num_taps - 1)

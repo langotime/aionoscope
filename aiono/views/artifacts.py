@@ -1239,6 +1239,11 @@ class VariatePermutationView(View):
             "channel_coordinates": "permuted",
             "process": out_process_meta,
         }
+        if isinstance(input_state.meta, dict):
+            if "representation" in input_state.meta:
+                meta["representation"] = input_state.meta["representation"]
+            if "rf_max_occupied_freq" in input_state.meta:
+                meta["rf_max_occupied_freq"] = input_state.meta["rf_max_occupied_freq"]
         if prior_perm_count > 0:
             meta["stacked_permutation"] = True
         if contract_dropped:
