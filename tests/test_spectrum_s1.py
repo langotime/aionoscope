@@ -894,7 +894,8 @@ def test_spectrum_s1_cuda_end_to_end_and_do_emitter() -> None:
     # (before origin-fitted ComplexPowerNormalizeView, whose default origin covers full L).
     assert torch.equal(base["iq_raw"].x[:, :, :96], cf["iq_raw"].x[:, :, :96])
     assert not torch.equal(base["iq_raw"].x[:, :, 96:], cf["iq_raw"].x[:, :, 96:])
-    assert base["iq"].meta["firewall_has_origin_fitted_transform"] is True
+    assert base["iq"].view_meta("ComplexPowerNormalizeView")["firewall_has_origin_fitted_transform"] is True
+    assert ModelInput.from_observation(base["iq"], mask_unavailable=True).has_origin_fitted_transform is True
 
     # SuperBatchPool slice & mid-pool resume parity on CUDA.
     pool_full = list(
