@@ -8,8 +8,25 @@ from .aiono_basic_components import (
     UniformRange,
     resolve_aiono_basic_components_periodic_contract,
 )
+from .probe_suite import (
+    ALL_PROBE_NAMES,
+    CORE_PROBE_NAMES,
+    LONG_RANGE_PROBE_NAME,
+    ProbeArm,
+    ProbeCase,
+    ProbeExpectation,
+    build_probe_suite,
+    eval_varx_oracle_probe,
+    evaluate_probe,
+)
 
 __all__ = [
+    "ALL_PROBE_NAMES",
+    "CORE_PROBE_NAMES",
+    "LONG_RANGE_PROBE_NAME",
+    "ProbeArm",
+    "ProbeCase",
+    "ProbeExpectation",
     "ResolvedPeriodicSignalConfig",
     "ResolvedAionoBasicComponentsPeriodicContract",
     "AIONO_BASIC_COMPONENTS_BASELINE_SAMPLING_FREQUENCY_HZ",
@@ -17,5 +34,8 @@ __all__ = [
     "AIONO_BASIC_COMPONENTS_BENCHMARK_VERSION",
     "AionoBasicComponentsPeriodicConfig",
     "UniformRange",
+    "build_probe_suite",
+    "eval_varx_oracle_probe",
+    "evaluate_probe",
     "resolve_aiono_basic_components_periodic_contract",
 ]

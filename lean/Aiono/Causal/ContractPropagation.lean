@@ -3,12 +3,15 @@ module
 public import Aiono.Causal.Contract
 public import Mathlib.Algebra.BigOperators.Fin
 public import Mathlib.Analysis.SpecialFunctions.Arsinh
+public import Mathlib.Analysis.SpecialFunctions.Log.Deriv
+public import Mathlib.Analysis.SpecialFunctions.Pow.Real
 public import Mathlib.Basic.Real.Basic
 public import Mathlib.Data.Fin.Basic
 public import Mathlib.Data.List.Sort
 import Mathlib.Tactic.FieldSimp
 import Mathlib.Tactic.Linarith
 import Mathlib.Tactic.NormNum
+import Mathlib.Tactic.Positivity
 import Mathlib.Tactic.Ring
 
 /-! End-to-end causal contract propagation, streaming firewall counterexamples,
@@ -1153,5 +1156,130 @@ theorem kernelConv_unflipped_reversal_counterexample :
   have h5 : h ⟨5, by omega⟩ = 1 := by simp [h]
   rw [hraw, hflip, h45, h5]
   norm_num
+
+/-! ### 4. `ObservationLinkView` inverse Box–Cox (`aiono/views/v2_views.py::ObservationLinkView`) -/
+
+/-- Forward Box–Cox transform `(x^λ - 1) / λ` on `x > 0`, `λ > 0`. -/
+noncomputable def boxCoxFwd (lam x : ℝ) : ℝ :=
+  (x ^ lam - 1) / lam
+
+/-- Unclamped inverse Box–Cox transform `exp(log(1 + λ y) / λ)` matching
+`ObservationLinkView.forward` (`torch.exp(torch.log1p(lam * cur) / lam)`). -/
+noncomputable def boxCoxInv (lam y : ℝ) : ℝ :=
+  Real.exp (Real.log (1 + lam * y) / lam)
+
+/-- Clamped inverse Box–Cox transform for the `λ ≥ 1e-4` logarithmic branch of
+`ObservationLinkView.forward`: clamps `λ * y` below at `-1 + eps` and the
+exponent to `[-maxLog, maxLog]`. (For `λ < 1e-4`, Python switches to
+`exp(clamp(y, -maxLog, maxLog))`, formalized in `boxCoxInvRuntime`.) -/
+noncomputable def boxCoxInvClamped (lam eps maxLog y : ℝ) : ℝ :=
+  Real.exp (max (-maxLog) (min maxLog (Real.log (1 + max (-1 + eps) (lam * y)) / lam)))
+
+/-- Full piecewise clamped inverse Box–Cox transform matching
+`ObservationLinkView.forward` across both `λ < 1e-4` and `λ ≥ 1e-4`. -/
+noncomputable def boxCoxInvRuntime (lam eps maxLog y : ℝ) : ℝ :=
+  if lam < (1e-4 : ℝ) then
+    Real.exp (max (-maxLog) (min maxLog y))
+  else
+    boxCoxInvClamped lam eps maxLog y
+
+/-- Inverse Box–Cox is strictly positive everywhere on `ℝ`. -/
+theorem boxCoxInv_pos (lam y : ℝ) : 0 < boxCoxInv lam y :=
+  Real.exp_pos _
+
+/-- Inverse Box–Cox is strictly increasing on the unclamped domain `{y | -1 / λ < y}` for `λ > 0`. -/
+theorem boxCoxInv_strictMonoOn {lam : ℝ} (hlam : 0 < lam) :
+    StrictMonoOn (boxCoxInv lam) {y : ℝ | -1 / lam < y} := by
+  intro y₁ hy₁ y₂ hy₂ hlt
+  have hpos1 : 0 < 1 + lam * y₁ := by
+    have hmul : -1 < lam * y₁ := by
+      have := (div_lt_iff₀ hlam).mp hy₁
+      linarith
+    linarith
+  have harg_lt : 1 + lam * y₁ < 1 + lam * y₂ := by nlinarith
+  have hlog_lt : Real.log (1 + lam * y₁) < Real.log (1 + lam * y₂) :=
+    Real.log_lt_log hpos1 harg_lt
+  exact Real.exp_lt_exp.mpr (div_lt_div_of_pos_right hlog_lt hlam)
+
+/-- Exact left inverse on `x > 0`, `λ > 0`: `boxCoxInv λ (boxCoxFwd λ x) = x`. -/
+theorem boxCoxInv_boxCoxFwd {lam x : ℝ} (hlam : 0 < lam) (hx : 0 < x) :
+    boxCoxInv lam (boxCoxFwd lam x) = x := by
+  unfold boxCoxInv boxCoxFwd
+  have hne : lam ≠ 0 := ne_of_gt hlam
+  have harg : 1 + lam * ((x ^ lam - 1) / lam) = x ^ lam := by
+    field_simp [hne]
+    ring
+  rw [harg, Real.rpow_def_of_pos hx, Real.log_exp]
+  have hdiv : Real.log x * lam / lam = Real.log x := by field_simp [hne]
+  rw [hdiv, Real.exp_log hx]
+
+/-- Exact right inverse on `-1 / λ < y`, `λ > 0`: `boxCoxFwd λ (boxCoxInv λ y) = y`. -/
+theorem boxCoxFwd_boxCoxInv {lam y : ℝ} (hlam : 0 < lam) (hy : -1 / lam < y) :
+    boxCoxFwd lam (boxCoxInv lam y) = y := by
+  unfold boxCoxFwd boxCoxInv
+  have hne : lam ≠ 0 := ne_of_gt hlam
+  have hpos : 0 < 1 + lam * y := by
+    have hmul : -1 < lam * y := by
+      have := (div_lt_iff₀ hlam).mp hy
+      linarith
+    linarith
+  rw [Real.rpow_def_of_pos (Real.exp_pos _), Real.log_exp]
+  have hmul : Real.log (1 + lam * y) / lam * lam = Real.log (1 + lam * y) := by
+    field_simp [hne]
+  rw [hmul, Real.exp_log hpos]
+  field_simp [hne]
+  ring
+
+/-- Limit continuity as `λ → 0⁺`: `boxCoxInv λ y → exp(y)` for every `y : ℝ`
+(justifying the `lam < 1e-4` switch to `exp(y)` in `ObservationLinkView.forward`). -/
+theorem boxCoxInv_tendsto_exp (y : ℝ) :
+    Filter.Tendsto (fun lam : ℝ => boxCoxInv lam y)
+      (nhdsWithin 0 (Set.Ioi 0)) (nhds (Real.exp y)) := by
+  have hderiv : HasDerivAt (fun lam : ℝ => Real.log (1 + lam * y)) y 0 := by
+    have hlin : HasDerivAt (fun lam : ℝ => 1 + lam * y) y 0 := by
+      simpa using ((hasDerivAt_id (0 : ℝ)).mul_const y).const_add (1 : ℝ)
+    have hlog := HasDerivAt.log hlin (by norm_num : (1 + (0 : ℝ) * y) ≠ 0)
+    simpa using hlog
+  have hslope : Filter.Tendsto (fun lam : ℝ => Real.log (1 + lam * y) / lam)
+      (nhdsWithin 0 {0}ᶜ) (nhds y) := by
+    have hs := hderiv.tendsto_slope_zero
+    refine hs.congr fun lam => ?_
+    simp [smul_eq_mul, div_eq_inv_mul]
+  have hsub : nhdsWithin (0 : ℝ) (Set.Ioi 0) ≤ nhdsWithin (0 : ℝ) {0}ᶜ :=
+    nhdsWithin_mono 0 fun _ hx => ne_of_gt hx
+  exact (Real.continuous_exp.tendsto y).comp (hslope.mono_left hsub)
+
+/-- Under the input/exponent clamps used in `ObservationLinkView.forward` (`λ ≥ 1e-4` branch),
+`boxCoxInvClamped λ eps maxLog` is globally non-decreasing on all of `ℝ` for any `λ > 0`,
+`eps > 0` (the exponent clamp `[-maxLog, maxLog]` is separate from the `λ → 0⁺` limit). -/
+theorem boxCoxInvClamped_monotone {lam eps maxLog : ℝ} (hlam : 0 < lam) (heps : 0 < eps) :
+    Monotone (boxCoxInvClamped lam eps maxLog) := by
+  intro y₁ y₂ hle
+  unfold boxCoxInvClamped
+  have harg_pos : 0 < 1 + max (-1 + eps) (lam * y₁) := by
+    have h1 : -1 + eps ≤ max (-1 + eps) (lam * y₁) := le_max_left _ _
+    linarith
+  have harg_le : 1 + max (-1 + eps) (lam * y₁) ≤ 1 + max (-1 + eps) (lam * y₂) := by
+    have : lam * y₁ ≤ lam * y₂ := mul_le_mul_of_nonneg_left hle (le_of_lt hlam)
+    linarith [max_le_max_left (-1 + eps) this]
+  have hlog_le :
+      Real.log (1 + max (-1 + eps) (lam * y₁)) ≤ Real.log (1 + max (-1 + eps) (lam * y₂)) :=
+    Real.log_le_log harg_pos harg_le
+  have hdiv_le :
+      Real.log (1 + max (-1 + eps) (lam * y₁)) / lam ≤
+        Real.log (1 + max (-1 + eps) (lam * y₂)) / lam :=
+    div_le_div_of_nonneg_right hlog_le (le_of_lt hlam)
+  exact Real.exp_le_exp.mpr (max_le_max_left (-maxLog) (min_le_min_left maxLog hdiv_le))
+
+/-- Global monotonicity of the full piecewise runtime inverse Box–Cox transform
+(`λ < 1e-4` exponential branch and `λ ≥ 1e-4` clamped logarithmic branch). -/
+theorem boxCoxInvRuntime_monotone {lam eps maxLog : ℝ} (_hlam : 0 ≤ lam) (heps : 0 < eps) :
+    Monotone (boxCoxInvRuntime lam eps maxLog) := by
+  unfold boxCoxInvRuntime
+  split_ifs with hsmall
+  · intro y₁ y₂ hle
+    exact Real.exp_le_exp.mpr (max_le_max_left (-maxLog) (min_le_min_left maxLog hle))
+  · have hpos : 0 < lam := by linarith
+    exact boxCoxInvClamped_monotone hpos heps
 
 end Aiono.Causal

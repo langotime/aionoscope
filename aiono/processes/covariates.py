@@ -5175,6 +5175,10 @@ class CovariateForecastNode(ProcessNode):
     channels, and optional exact families (``schedule``, ``price``, ``setpoint``, ``calendar``)
     remain bit-identically untouched (excluding ``confounded_proxy``, ``consequence``,
     indirectly modified intermediates, and decoys paired with modified intermediates).
+
+    Lean: ``lean/Aiono/Stochastic/Variance.lean`` (``forecastErrVar_mono``,
+    ``forecastErrVar_strictMono_iff``, ``forecastErrVar_clamp_plateau_counterexample``,
+    ``covariateForecast_bit_identity``).
     """
 
     def __init__(

@@ -359,6 +359,25 @@ def _phase7b_long_range_smoke(device: torch.device) -> SmokeResult:
     )
 
 
+def _phase_p2_presets_and_probes_smoke(device: torch.device) -> SmokeResult:
+    import importlib.util
+    from pathlib import Path
+
+    script_path = Path(__file__).resolve().parent.parent / "examples" / "22_v2_presets_and_probe_suite.py"
+    spec = importlib.util.spec_from_file_location("example_22_p2", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    summary = mod.run_demo(device=device)
+    assert summary["synthetic_in_distribution_only"] is True
+    assert all(summary["probe_sanity"].values())
+    return SmokeResult(
+        name="p2_presets_and_probe_suite",
+        shape=tuple(summary["ssl_shape"]),
+        labels=sorted(summary["probe_sanity"].keys()),
+    )
+
+
 def run_smoke_examples() -> list[SmokeResult]:
     device = _resolve_device()
     return [
@@ -367,6 +386,7 @@ def run_smoke_examples() -> list[SmokeResult]:
         _basic_components_smoke(device),
         _ptbxl_smoke(device),
         _phase7b_long_range_smoke(device),
+        _phase_p2_presets_and_probes_smoke(device),
     ]
 
 

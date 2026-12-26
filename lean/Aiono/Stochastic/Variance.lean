@@ -7,6 +7,7 @@ public import Mathlib.Analysis.SpecificLimits.Basic
 public import Mathlib.Analysis.SpecificLimits.Normed
 public import Mathlib.Analysis.SpecialFunctions.Gamma.Basic
 public import Mathlib.Analysis.SpecialFunctions.Gaussian.GaussianIntegral
+public import Mathlib.Analysis.SpecialFunctions.Pow.Real
 public import Mathlib.Analysis.SpecialFunctions.Trigonometric.Basic
 public import Mathlib.Data.Matrix.Basic
 public import Mathlib.Data.Matrix.Mul
@@ -1162,5 +1163,315 @@ theorem cointegration_preserve_residuals_ou_mem_ker {C r : ℕ} (Λ : Matrix (Fi
       _ = (Λᵀ *ᵥ β) ⬝ᵥ trend := by rw [← Matrix.mulVec_transpose]
       _ = 0 := by rw [hβ, zero_dotProduct]
   rw [htrend0, zero_add, dotProduct_smul, smul_eq_mul]
+
+/-! ## 8. `CovariateForecastNode` Error-Variance Recursion & Bit-Identity (`covariates.py`) -/
+
+/-- Per-lead innovation variance `σ_0² * max(h / D, 1e-6)^{2g}` matching
+`CovariateForecastNode.forward` (`sigma_base * (lead_step / horizon).clamp(min=1e-6).pow(growth_exp)`). -/
+noncomputable def forecastErrStepVar (sigma0 D g : ℝ) (h : ℕ) : ℝ :=
+  sigma0 ^ 2 * Real.rpow (max ((h : ℝ) / D) (1e-6 : ℝ)) (2 * g)
+
+/-- Conditional forecast error-variance recursion `V_0 = 0`,
+`V_{h+1} = φ² V_h + σ_0² max((h+1)/D, 1e-6)^{2g}` (for `h = lead_step` past `origin`),
+modeled directly as the scalar recurrence for independent unit-variance innovations. -/
+noncomputable def forecastErrVar (φ sigma0 D g : ℝ) : ℕ → ℝ
+  | 0 => 0
+  | h + 1 => φ ^ 2 * forecastErrVar φ sigma0 D g h + forecastErrStepVar sigma0 D g (h + 1)
+
+theorem forecastErrStepVar_nonneg (sigma0 D g : ℝ) (h : ℕ) :
+    0 ≤ forecastErrStepVar sigma0 D g h := by
+  unfold forecastErrStepVar
+  have hbase : 0 ≤ max ((h : ℝ) / D) (1e-6 : ℝ) :=
+    le_trans (by norm_num) (le_max_right _ _)
+  exact mul_nonneg (sq_nonneg sigma0) (Real.rpow_nonneg hbase _)
+
+theorem forecastErrStepVar_mono {sigma0 D g : ℝ} (hD : 0 < D) (hg : 0 ≤ g) :
+    Monotone (forecastErrStepVar sigma0 D g) := by
+  intro h₁ h₂ hle
+  unfold forecastErrStepVar
+  have hpos1 : 0 < max ((h₁ : ℝ) / D) (1e-6 : ℝ) :=
+    lt_of_lt_of_le (by norm_num) (le_max_right _ _)
+  have hratio : (h₁ : ℝ) / D ≤ (h₂ : ℝ) / D :=
+    div_le_div_of_nonneg_right (Nat.cast_le.mpr hle) (le_of_lt hD)
+  have hmax : max ((h₁ : ℝ) / D) (1e-6 : ℝ) ≤ max ((h₂ : ℝ) / D) (1e-6 : ℝ) :=
+    max_le_max_right _ hratio
+  exact mul_le_mul_of_nonneg_left
+    (Real.rpow_le_rpow (le_of_lt hpos1) hmax (by linarith)) (sq_nonneg sigma0)
+
+theorem forecastErrVar_nonneg (φ sigma0 D g : ℝ) : ∀ h : ℕ, 0 ≤ forecastErrVar φ sigma0 D g h
+  | 0 => le_rfl
+  | h + 1 =>
+      add_nonneg
+        (mul_nonneg (sq_nonneg φ) (forecastErrVar_nonneg φ sigma0 D g h))
+        (forecastErrStepVar_nonneg sigma0 D g (h + 1))
+
+/-- **Monotonicity for all `φ ∈ (-1, 1)` (including negative `φ`):** because the recursion
+propagates `φ² ≥ 0` and per-lead innovation variance is non-decreasing, `V_h` is monotone
+non-decreasing on `ℕ`. -/
+theorem forecastErrVar_mono {φ sigma0 D g : ℝ} (_hφ : |φ| < 1) (hD : 0 < D) (hg : 0 ≤ g) :
+    Monotone (forecastErrVar φ sigma0 D g) := by
+  have hstep_mono := forecastErrStepVar_mono (sigma0 := sigma0) hD hg
+  have hinc : ∀ h : ℕ, forecastErrVar φ sigma0 D g h ≤ forecastErrVar φ sigma0 D g (h + 1) := by
+    intro h
+    induction h with
+    | zero =>
+        simp only [forecastErrVar, mul_zero, zero_add]
+        exact forecastErrStepVar_nonneg sigma0 D g 1
+    | succ h ih =>
+        have hstep := hstep_mono (Nat.le_succ (h + 1))
+        change φ ^ 2 * forecastErrVar φ sigma0 D g h + forecastErrStepVar sigma0 D g (h + 1) ≤
+          φ ^ 2 * forecastErrVar φ sigma0 D g (h + 1) + forecastErrStepVar sigma0 D g (h + 2)
+        nlinarith [sq_nonneg φ]
+  exact monotone_nat_of_le_succ hinc
+
+/-- **Exact strict-monotonicity characterization:** for `|φ| < 1`, `σ_0 ≥ 0`, `g ≥ 0`, and
+unclamped horizon `0 < D ≤ 10⁶` (so `1 / D ≥ 1e-6`), `V_h` is strictly increasing on `ℕ`
+**iff** `σ_0 > 0 ∧ (φ ≠ 0 ∨ g > 0)`. -/
+theorem forecastErrVar_strictMono_iff {φ sigma0 D g : ℝ}
+    (_hφ : |φ| < 1) (hσ : 0 ≤ sigma0) (hD_pos : 0 < D) (hD_le : D ≤ 1e6) (hg : 0 ≤ g) :
+    StrictMono (forecastErrVar φ sigma0 D g) ↔ 0 < sigma0 ∧ (φ ≠ 0 ∨ 0 < g) := by
+  have hstep_mono := forecastErrStepVar_mono (sigma0 := sigma0) hD_pos hg
+  constructor
+  · intro hstrict
+    have h01 : forecastErrVar φ sigma0 D g 0 < forecastErrVar φ sigma0 D g 1 :=
+      hstrict (Nat.zero_lt_one)
+    have hσ_pos : 0 < sigma0 := by
+      by_contra hnot
+      have h0 : sigma0 = 0 := le_antisymm (not_lt.mp hnot) hσ
+      simp [forecastErrVar, forecastErrStepVar, h0] at h01
+    refine ⟨hσ_pos, ?_⟩
+    by_contra hneither
+    push Not at hneither
+    have hg0 : g = 0 := le_antisymm hneither.2 hg
+    have h12 : forecastErrVar φ sigma0 D g 1 < forecastErrVar φ sigma0 D g 2 :=
+      hstrict (by omega)
+    simp [forecastErrVar, forecastErrStepVar, hneither.1, hg0] at h12
+  · rintro ⟨hσ_pos, hcond⟩
+    have hσ2 : 0 < sigma0 ^ 2 := sq_pos_of_pos hσ_pos
+    have hinc : ∀ h : ℕ, forecastErrVar φ sigma0 D g h < forecastErrVar φ sigma0 D g (h + 1) := by
+      intro h
+      induction h with
+      | zero =>
+          simp only [forecastErrVar, mul_zero, zero_add]
+          unfold forecastErrStepVar
+          have hpos : 0 < max (((1 : ℕ) : ℝ) / D) (1e-6 : ℝ) :=
+            lt_of_lt_of_le (by norm_num) (le_max_right _ _)
+          exact mul_pos hσ2 (Real.rpow_pos_of_pos hpos _)
+      | succ h ih =>
+          change φ ^ 2 * forecastErrVar φ sigma0 D g h + forecastErrStepVar sigma0 D g (h + 1) <
+            φ ^ 2 * forecastErrVar φ sigma0 D g (h + 1) + forecastErrStepVar sigma0 D g (h + 2)
+          rcases hcond with hφ_ne | hg_pos
+          · have hφ2 : 0 < φ ^ 2 := sq_pos_of_ne_zero hφ_ne
+            have hstep := hstep_mono (Nat.le_succ (h + 1))
+            nlinarith
+          · have h1D : (1e-6 : ℝ) ≤ ((h + 1 : ℕ) : ℝ) / D := by
+              rw [le_div_iff₀ hD_pos]
+              have hge1 : (1 : ℝ) ≤ ((h + 1 : ℕ) : ℝ) := by exact_mod_cast (Nat.succ_pos h)
+              nlinarith
+            have h12 : ((h + 1 : ℕ) : ℝ) / D < ((h + 2 : ℕ) : ℝ) / D :=
+              div_lt_div_of_pos_right (by push_cast; linarith) hD_pos
+            have hmax_lt :
+                max (((h + 1 : ℕ) : ℝ) / D) (1e-6 : ℝ) <
+                  max (((h + 2 : ℕ) : ℝ) / D) (1e-6 : ℝ) := by
+              rw [max_eq_left h1D, max_eq_left (le_trans h1D (le_of_lt h12))]
+              exact h12
+            have hrp_lt :
+                Real.rpow (max (((h + 1 : ℕ) : ℝ) / D) (1e-6 : ℝ)) (2 * g) <
+                  Real.rpow (max (((h + 2 : ℕ) : ℝ) / D) (1e-6 : ℝ)) (2 * g) :=
+              Real.rpow_lt_rpow
+                (le_trans (by norm_num) (le_max_right _ _)) hmax_lt (by linarith)
+            have hstep_lt :
+                forecastErrStepVar sigma0 D g (h + 1) <
+                  forecastErrStepVar sigma0 D g (h + 2) :=
+              mul_lt_mul_of_pos_left hrp_lt hσ2
+            nlinarith [sq_nonneg φ]
+    exact strictMono_nat_of_lt_succ hinc
+
+/-- Witness showing the `1e-6` clamp can break strict monotonicity for sufficiently large `D`
+(`0 < D ≤ 10⁶` is sufficient for the unclamped characterization in `forecastErrVar_strictMono_iff`,
+not sharp for all `g > 0`): at `φ = 0, σ_0 = 1, g = 1, D = 10⁷`, the `1e-6` clamp makes `V_1 = V_2`. -/
+theorem forecastErrVar_clamp_plateau_counterexample :
+    forecastErrVar 0 1 (1e7 : ℝ) 1 1 = forecastErrVar 0 1 (1e7 : ℝ) 1 2 := by
+  have h1 : (1 : ℝ) / (1e7 : ℝ) ≤ (1e-6 : ℝ) := by norm_num
+  have h2 : (2 : ℝ) / (1e7 : ℝ) ≤ (1e-6 : ℝ) := by norm_num
+  have hv1 : forecastErrStepVar 1 (1e7 : ℝ) 1 1 = (1e-6 : ℝ) ^ (2 : ℝ) := by
+    unfold forecastErrStepVar; norm_num [max_eq_right h1]
+  have hv2 : forecastErrStepVar 1 (1e7 : ℝ) 1 2 = (1e-6 : ℝ) ^ (2 : ℝ) := by
+    unfold forecastErrStepVar; norm_num [max_eq_right h2]
+  change 0 ^ 2 * 0 + forecastErrStepVar 1 (1e7 : ℝ) 1 1 =
+    0 ^ 2 * forecastErrVar 0 1 (1e7 : ℝ) 1 1 + forecastErrStepVar 1 (1e7 : ℝ) 1 2
+  rw [hv1, hv2]
+  ring
+
+/-- Pure eligibility/update mask mirroring `CovariateForecastNode.forward`. -/
+def covariateForecastOut {C L : ℕ}
+    (origin : ℕ) (chMask kfMask tgtMask isBin isCat isExact : Fin C → Bool)
+    (signal issued : Fin C → Fin L → ℝ) (c : Fin C) (t : Fin L) : ℝ :=
+  let eligible := chMask c && kfMask c && !tgtMask c && !isBin c && !isCat c && !isExact c
+  let isFuture := decide (origin ≤ t.val)
+  if eligible && isFuture then issued c t else signal c t
+
+/-- Pre-origin steps (`t < origin`), inactive/non-known-future/target channels, exact families,
+binary channels, and categorical channels remain bit-identically untouched by
+`CovariateForecastNode`. -/
+theorem covariateForecast_bit_identity {C L : ℕ}
+    (origin : ℕ) (chMask kfMask tgtMask isBin isCat isExact : Fin C → Bool)
+    (signal issued : Fin C → Fin L → ℝ) (c : Fin C) (t : Fin L)
+    (hexempt :
+      t.val < origin ∨ chMask c = false ∨ kfMask c = false ∨ tgtMask c = true ∨
+        isExact c = true ∨ isBin c = true ∨ isCat c = true) :
+    covariateForecastOut origin chMask kfMask tgtMask isBin isCat isExact signal issued c t =
+      signal c t := by
+  unfold covariateForecastOut
+  rcases hexempt with ht | hch | hkf | htgt | hex | hbin | hcat
+  · simp [show ¬ origin ≤ t.val by omega]
+  · simp [hch]
+  · simp [hkf]
+  · simp [htgt]
+  · simp [hex]
+  · simp [hbin]
+  · simp [hcat]
+
+/-! ## 9. `RegimeOUNode` Fixed-Regime Stationary Variance & Geometric Rate (`stochastic.py`) -/
+
+/-- **Fixed-regime stationary variance corollary of `ar1_stationary_var`:**
+for a single fixed regime `(θ > 0, dt > 0, σ > 0, μ)` with exact exponential discretization
+`a = exp(-θ dt)`, `exact_std = σ * √((1 - a²) / (2θ))`, and `Var(x_0) = σ² / (2θ)`,
+`RegimeOUNode` maintains exact marginal variance `σ² / (2θ)` for all `t : ℕ`.
+(Scoped strictly to a fixed regime; regime-switching mixtures fall outside this identity.) -/
+theorem regimeOU_fixed_stationary_var {A : Type*} [CommRing A] [Algebra ℝ A]
+    (M : ExpectationModel A) {θ dt μ σ : ℝ} (hθ : 0 < θ) (hdt : 0 < dt) (hσ : 0 < σ)
+    (x ε : ℕ → A)
+    (hrec : ∀ t,
+      let a := Real.exp (-θ * dt)
+      let exactStd := σ * Real.sqrt ((1 - a ^ 2) / (2 * θ))
+      x (t + 1) = a • x t + (algebraMap ℝ A (μ * (1 - a)) + exactStd • ε t))
+    (hε : ∀ t, M.var (ε t) = 1)
+    (huncorr : ∀ t, M.cov (x t) (ε t) = 0)
+    (hx0 : M.var (x 0) = σ ^ 2 / (2 * θ)) :
+    ∀ t : ℕ, M.var (x t) = σ ^ 2 / (2 * θ) := by
+  set a : ℝ := Real.exp (-θ * dt)
+  set statStd : ℝ := σ / Real.sqrt (2 * θ)
+  have h2θ : 0 < 2 * θ := by linarith
+  have hsqrt_pos : 0 < Real.sqrt (2 * θ) := Real.sqrt_pos.mpr h2θ
+  have hstd_pos : 0 < statStd := div_pos hσ hsqrt_pos
+  have ha_pos : 0 < a := Real.exp_pos _
+  have ha_lt1 : a < 1 := Real.exp_lt_one_iff.mpr (by nlinarith)
+  have habs_a : |a| < 1 := abs_lt.mpr ⟨by linarith, ha_lt1⟩
+  have h1a2 : 0 ≤ 1 - a ^ 2 := by nlinarith
+  have hstd_sq : statStd ^ 2 = σ ^ 2 / (2 * θ) := by
+    dsimp only [statStd]
+    rw [div_pow, Real.sq_sqrt (le_of_lt h2θ)]
+  let y : ℕ → A := fun t => statStd⁻¹ • (x t - algebraMap ℝ A μ)
+  have hcenter_sub : ∀ (c : ℝ) (z : A), M.center (z - algebraMap ℝ A c) = M.center z := by
+    intro c z
+    unfold ExpectationModel.center
+    rw [map_sub, M.E_algebraMap, map_sub]
+    ring
+  have hvar_y : ∀ t, M.var (y t) = (statStd⁻¹) ^ 2 * M.var (x t) := by
+    intro t
+    dsimp only [y]
+    rw [M.var_smul]
+    unfold ExpectationModel.var
+    rw [hcenter_sub]
+  have hy_rec : ∀ t, y (t + 1) = a • y t + Real.sqrt (1 - a ^ 2) • ε t := by
+    intro t
+    dsimp only [y]
+    have ht := hrec t
+    dsimp only at ht
+    have hcoeff :
+        statStd⁻¹ * (σ * Real.sqrt ((1 - a ^ 2) / (2 * θ))) = Real.sqrt (1 - a ^ 2) := by
+      dsimp only [statStd]
+      rw [Real.sqrt_div h1a2]
+      field_simp [ne_of_gt hσ, ne_of_gt hsqrt_pos]
+    rw [ht]
+    have heq1 :
+        a • x t + (algebraMap ℝ A (μ * (1 - a)) +
+          (σ * Real.sqrt ((1 - a ^ 2) / (2 * θ))) • ε t) - algebraMap ℝ A μ =
+        a • (x t - algebraMap ℝ A μ) + (σ * Real.sqrt ((1 - a ^ 2) / (2 * θ))) • ε t := by
+      simp only [Algebra.smul_def, map_mul, map_sub, map_one]
+      ring
+    rw [heq1, smul_add, smul_smul, smul_smul, hcoeff, mul_comm statStd⁻¹ a, ← smul_smul]
+  have hy_uncorr : ∀ t, M.cov (y t) (ε t) = 0 := by
+    intro t
+    dsimp only [y, ExpectationModel.cov]
+    rw [M.center_smul, hcenter_sub, smul_mul_assoc, map_smul, smul_eq_mul]
+    change statStd⁻¹ * M.cov (x t) (ε t) = 0
+    rw [huncorr t, mul_zero]
+  have hy0 : M.var (y 0) = 1 := by
+    rw [hvar_y 0, hx0, ← hstd_sq, inv_pow, inv_mul_cancel₀ (ne_of_gt (sq_pos_of_pos hstd_pos))]
+  have hunit := ar1_stationary_var M habs_a y ε hy_rec hε hy_uncorr hy0
+  intro t
+  have hvt := hunit t
+  rw [hvar_y t, inv_pow] at hvt
+  have hsq_ne : statStd ^ 2 ≠ 0 := ne_of_gt (sq_pos_of_pos hstd_pos)
+  have hmx : M.var (x t) = statStd ^ 2 := by
+    have := congrArg (fun r => statStd ^ 2 * r) hvt
+    simpa [← mul_assoc, mul_inv_cancel₀ hsq_ne] using this
+  rwa [hstd_sq] at hmx
+
+/-- **Geometric variance convergence rate for fixed-regime `RegimeOUNode`:**
+for arbitrary initial variance `Var(x_0)`,
+`Var(x_t) - σ² / (2θ) = a^{2t} * (Var(x_0) - σ² / (2θ))` with `a = exp(-θ dt)`,
+and therefore `Var(x_t) → σ² / (2θ)` as `t → ∞`. -/
+theorem regimeOU_variance_convergence {A : Type*} [CommRing A] [Algebra ℝ A]
+    (M : ExpectationModel A) {θ dt μ σ : ℝ} (hθ : 0 < θ) (hdt : 0 < dt)
+    (x ε : ℕ → A)
+    (hrec : ∀ t,
+      let a := Real.exp (-θ * dt)
+      let exactStd := σ * Real.sqrt ((1 - a ^ 2) / (2 * θ))
+      x (t + 1) = a • x t + (algebraMap ℝ A (μ * (1 - a)) + exactStd • ε t))
+    (hε : ∀ t, M.var (ε t) = 1)
+    (huncorr : ∀ t, M.cov (x t) (ε t) = 0) :
+    let a := Real.exp (-θ * dt)
+    let vStar := σ ^ 2 / (2 * θ)
+    (∀ t : ℕ, M.var (x t) - vStar = (a ^ 2) ^ t * (M.var (x 0) - vStar)) ∧
+      Filter.Tendsto (fun t : ℕ => M.var (x t)) Filter.atTop (nhds vStar) := by
+  intro a vStar
+  have h2θ : 0 < 2 * θ := by linarith
+  have ha_pos : 0 < a := Real.exp_pos _
+  have ha_lt1 : a < 1 := Real.exp_lt_one_iff.mpr (by nlinarith)
+  have h1a2 : 0 ≤ 1 - a ^ 2 := by nlinarith
+  have hstep : ∀ t : ℕ, M.var (x (t + 1)) - vStar = a ^ 2 * (M.var (x t) - vStar) := by
+    intro t
+    have ht := hrec t
+    dsimp only at ht
+    set exactStd : ℝ := σ * Real.sqrt ((1 - a ^ 2) / (2 * θ))
+    have hcenter_shift : ∀ (c : ℝ) (z : A), M.center (algebraMap ℝ A c + z) = M.center z := by
+      intro c z
+      unfold ExpectationModel.center
+      rw [map_add, M.E_algebraMap, map_add]
+      ring
+    have hvar_shift : ∀ (c : ℝ) (z : A), M.var (algebraMap ℝ A c + z) = M.var z := by
+      intro c z; unfold ExpectationModel.var; rw [hcenter_shift]
+    have hcov_shift : ∀ (c : ℝ) (z₁ z₂ : A), M.cov z₁ (algebraMap ℝ A c + z₂) = M.cov z₁ z₂ := by
+      intro c z₁ z₂; unfold ExpectationModel.cov; rw [hcenter_shift]
+    have hcov0 : M.cov (a • x t) (exactStd • ε t) = 0 := by
+      unfold ExpectationModel.cov
+      rw [M.center_smul, M.center_smul, smul_mul_smul_comm, map_smul, smul_eq_mul]
+      change (a * exactStd) * M.cov (x t) (ε t) = 0
+      rw [huncorr t, mul_zero]
+    have hexact_sq : exactStd ^ 2 = (1 - a ^ 2) * vStar := by
+      dsimp only [exactStd, vStar]
+      rw [mul_pow, Real.sq_sqrt (div_nonneg h1a2 (le_of_lt h2θ))]
+      ring
+    rw [ht, M.var_add_eq, hvar_shift, hcov_shift, M.var_smul, M.var_smul, hε t, mul_one,
+      hcov0, hexact_sq]
+    ring
+  have hdiff : ∀ t : ℕ, M.var (x t) - vStar = (a ^ 2) ^ t * (M.var (x 0) - vStar) := by
+    intro t
+    induction t with
+    | zero => simp
+    | succ t ih =>
+        rw [hstep t, ih, pow_succ']
+        ring
+  refine ⟨hdiff, ?_⟩
+  have hpow0 : Filter.Tendsto (fun t : ℕ => (a ^ 2) ^ t) Filter.atTop (nhds 0) :=
+    tendsto_pow_atTop_nhds_zero_of_lt_one (sq_nonneg a) (by nlinarith)
+  have hlim : Filter.Tendsto (fun t : ℕ => (a ^ 2) ^ t * (M.var (x 0) - vStar) + vStar)
+      Filter.atTop (nhds (0 * (M.var (x 0) - vStar) + vStar)) :=
+    (hpow0.mul_const _).add_const vStar
+  simp only [zero_mul, zero_add] at hlim
+  exact hlim.congr fun t => by linarith [hdiff t]
 
 end Aiono.Stochastic

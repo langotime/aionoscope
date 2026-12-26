@@ -500,7 +500,11 @@ class TSINode(ProcessNode):
 
 
 class RegimeOUNode(ProcessNode):
-    """Regime-switching Ornstein-Uhlenbeck SDE via parallel Markov & affine scans."""
+    """Regime-switching Ornstein-Uhlenbeck SDE via parallel Markov & affine scans.
+
+    Lean: ``lean/Aiono/Stochastic/Variance.lean`` (``regimeOU_fixed_stationary_var``,
+    ``regimeOU_variance_convergence``; scoped to fixed regimes).
+    """
 
     def __init__(
         self,
