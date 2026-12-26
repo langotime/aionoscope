@@ -108,6 +108,11 @@ def _gather_rf_field(
 
 def _resolve_upstream_representation(input_state: Observation) -> str | None:
     """Resolve the most recent explicit signal representation (``'iq'`` or ``'passband'``)."""
+    # Check top-level representation on the immediate input first so prepended
+    # VariatePermutationView entries never mask a later passband conversion (H8).
+    direct_rep = input_state.meta.get("representation")
+    if direct_rep in ("iq", "passband"):
+        return str(direct_rep)
     entries = _iter_view_entries(input_state.meta)
     for entry in reversed(entries):
         rep = entry.get("representation")
@@ -157,22 +162,40 @@ def _extract_upstream_max_freq(
     batch_size: int,
     device: torch.device,
 ) -> float | None:
-    """Compute conservative upper bound on baseband occupied frequency incl. upstream CFO."""
+    """Compute conservative upper bound on baseband occupied frequency incl. upstream CFO/jammer."""
     base_freq, _ = _gather_rf_field(
         process_meta, "rf_max_occupied_freq", batch_size=batch_size, device=device
     )
     max_edge: float | None = float(base_freq.max().item()) if base_freq is not None else None
+    meta_scalar = process_meta.get("_rf_max_occupied_freq")
+    if isinstance(meta_scalar, (int, float)) and not isinstance(meta_scalar, bool):
+        max_edge = max(max_edge or 0.0, float(meta_scalar))
+    direct_edge = input_state.meta.get("rf_max_occupied_freq")
+    if isinstance(direct_edge, (int, float)) and not isinstance(direct_edge, bool):
+        max_edge = max(max_edge or 0.0, float(direct_edge))
     for entry in _iter_view_entries(input_state.meta):
+        entry_edge = entry.get("rf_max_occupied_freq")
+        if isinstance(entry_edge, (int, float)) and not isinstance(entry_edge, bool):
+            max_edge = max(max_edge or 0.0, float(entry_edge))
         if entry.get("view") != "RFChannelView":
+            continue
+        if isinstance(entry.get("rf_max_occupied_freq"), (int, float)) and not isinstance(
+            entry.get("rf_max_occupied_freq"), bool
+        ):
+            # Already includes this RFChannelView's CFO and jammer frequencies.
             continue
         samples = entry.get("samples")
         if isinstance(samples, dict) and isinstance(samples.get("cfo_cycles_per_sample"), torch.Tensor):
             cfo_max = float(samples["cfo_cycles_per_sample"].abs().max().item())
-            if max_edge is not None:
-                max_edge += cfo_max
-        if isinstance(samples, dict) and isinstance(samples.get("jammer_active"), torch.Tensor):
-            if bool(samples["jammer_active"].any().item()):
-                max_edge = max(max_edge or 0.0, 0.35)
+            max_edge = (max_edge or 0.0) + cfo_max if max_edge is not None or cfo_max > 0.0 else max_edge
+        if (
+            isinstance(samples, dict)
+            and isinstance(samples.get("jammer_active"), torch.Tensor)
+            and bool(samples["jammer_active"].any().item())
+            and isinstance(samples.get("jammer_freq"), torch.Tensor)
+        ):
+            j_freqs = samples["jammer_freq"].abs()[samples["jammer_active"]]
+            max_edge = max(max_edge or 0.0, float(j_freqs.max().item()))
     return max_edge
 
 
@@ -360,7 +383,7 @@ class RFChannelView(View):
                         device=device,
                         dtype=torch.float64,
                     )
-                    env_mag = torch.sqrt(sig_re.square() + sig_im.square())
+                    env_mag = torch.hypot(sig_re, sig_im)
                     ratio = env_mag / sat_amp[:, :, None]
                     p_exp = 2.0 * self.rapp_smoothness
                     inv_p_exp = 1.0 / p_exp
@@ -479,6 +502,7 @@ class RFChannelView(View):
                     jam_im = j_amp[:, :, None] * torch.sin(j_phase)
                     samples_meta["jammer_active"] = has_jammer
                     samples_meta["jammer_jnr_db"] = jnr_db.to(dtype=torch.float32)
+                    samples_meta["jammer_freq"] = j_freq.to(dtype=torch.float32)
 
                 # 5. Noise-floor-first complex AWGN: E[n_I^2] = E[n_Q^2] = sigma^2 / 2.
                 if self.add_awgn:
@@ -552,6 +576,7 @@ class RFChannelView(View):
                     jam_r = j_amp[:, :, None] * torch.cos(j_phase)
                     samples_meta["jammer_active"] = has_jammer
                     samples_meta["jammer_jnr_db"] = jnr_db.to(dtype=torch.float32)
+                    samples_meta["jammer_freq"] = j_freq.to(dtype=torch.float32)
 
                 if self.add_awgn:
                     noise_r = (
@@ -586,6 +611,22 @@ class RFChannelView(View):
             "samples": samples_meta,
             "process": process_meta,
         }
+        if self.representation == "iq":
+            up_edge = _extract_upstream_max_freq(
+                input_state, process_meta, batch_size=batch_size, device=device
+            )
+            cur_edge = up_edge
+            cfo_t = samples_meta.get("cfo_cycles_per_sample")
+            if isinstance(cfo_t, torch.Tensor):
+                cfo_max = float(cfo_t.abs().max().item())
+                if cur_edge is not None or cfo_max > 0.0:
+                    cur_edge = (cur_edge or 0.0) + cfo_max
+            jam_act = samples_meta.get("jammer_active")
+            jam_fr = samples_meta.get("jammer_freq")
+            if isinstance(jam_act, torch.Tensor) and isinstance(jam_fr, torch.Tensor) and bool(jam_act.any().item()):
+                cur_edge = max(cur_edge or 0.0, float(jam_fr.abs()[jam_act].max().item()))
+            if cur_edge is not None:
+                meta["rf_max_occupied_freq"] = cur_edge
         if contract_dropped:
             meta["contract_dropped"] = True
         views_propagate_firewall_meta(input_state, meta)
@@ -832,8 +873,8 @@ class ComplexPowerNormalizeView(View):
 
             safe_re = torch.where(stats_mask, sig_re, torch.zeros_like(sig_re))
             safe_im = torch.where(stats_mask, sig_im, torch.zeros_like(sig_im))
-            # Rotation-invariant magnitude pre-scaling and float64 validity threshold.
-            mag = torch.sqrt(safe_re.square() + safe_im.square())
+            # Rotation-invariant overflow-safe hypotenuse pre-scaling and float64 validity threshold.
+            mag = torch.hypot(safe_re, safe_im)
             max_mag = mag.amax(dim=-1, keepdim=True)
             safe_pre = torch.where(max_mag > 0.0, max_mag, torch.ones_like(max_mag))
             scaled_re = safe_re / safe_pre
@@ -872,6 +913,11 @@ class ComplexPowerNormalizeView(View):
             "firewall_has_origin_fitted_transform": True,
             "process": process_meta,
         }
+        up_edge = _extract_upstream_max_freq(
+            input_state, process_meta, batch_size=batch_size, device=signal.device
+        )
+        if up_edge is not None:
+            meta["rf_max_occupied_freq"] = up_edge
         if self.return_stats_in_meta:
             meta["samples"] = {"scale": scale_f64.squeeze(-1)}
         if contract_dropped:

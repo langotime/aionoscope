@@ -33,7 +33,7 @@ def interveneEmitter {K : ℕ} (emitters : Fin K → ℕ → ℝ) (target : Fin 
 
 /-- **Noise-Floor-First Prefix Parity (R1, R7):**
 because `σ` is drawn independently of all emitter waveforms, intervening on `target`
-over `[t_start, t_end)` leaves the observed mixture bit-identical for every `t < t_start`. -/
+over `[t_start, t_end)` leaves the observed mixture identical over `ℝ` for every `t < t_start`. -/
 theorem noise_floor_first_prefix_parity {K : ℕ} (emitters : Fin K → ℕ → ℝ)
     (target : Fin K) (t_start t_end : ℕ) (replacement : ℕ → ℝ)
     (σ : ℝ) (unitNoise : ℕ → ℝ) {t : ℕ} (ht : t < t_start) :

@@ -320,14 +320,18 @@ class PhaseModulatorOp(nn.Module):
                         "PhaseModulatorOp(mode='carrier_grid') requires seq_len or [..., K, T] amp/phase_offset."
                     )
             if seq_len == 0:
+                lead_shapes: list[tuple[int, ...]] = []
                 if amp is not None and amp.ndim >= 2:
-                    lead = amp.shape[:-2]
-                elif phase_offset is not None and phase_offset.ndim >= 2:
-                    lead = phase_offset.shape[:-2]
-                elif phase0 is not None and phase0.ndim >= 1:
-                    lead = phase0.shape[:-1] if phase0.shape[-1] == num_carriers else phase0.shape
-                else:
-                    lead = ()
+                    lead_shapes.append(tuple(amp.shape[:-2]))
+                if phase_offset is not None and phase_offset.ndim >= 2:
+                    lead_shapes.append(tuple(phase_offset.shape[:-2]))
+                if phase0 is not None and phase0.ndim >= 1:
+                    lead_shapes.append(
+                        tuple(phase0.shape[:-1])
+                        if phase0.shape[-1] == num_carriers
+                        else tuple(phase0.shape)
+                    )
+                lead = torch.broadcast_shapes(*lead_shapes) if lead_shapes else ()
                 empty = torch.empty((*lead, 0), dtype=out_dtype, device=device)
                 return empty, empty.clone()
             with torch.amp.autocast(device_type=_autocast_device_type(device), enabled=False):
@@ -843,7 +847,11 @@ def _sample_lora_css_waveform(
     rng: torch.Generator,
     device: torch.device,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Generate orthogonal phase-continuous LoRa CSS waveform (``BT = 2^SF``, ``osr = 4``)."""
+    """Generate phase-continuous LoRa-style CSS waveform (``BT = 2^SF``, ``osr = 4``).
+
+    Note: oversampled wrapped discrete chirps have small non-zero off-diagonal
+    cross-correlation at low SF (distinct from ideal symbol-rate ``1/B`` dechirping).
+    """
     num_chips = 1 << sf
     chirp_len = num_chips * _LORA_OSR  # BW * T_sym = 0.25 * 4 * 2^SF == 2^SF
     num_syms = math.ceil((total_len + chirp_len) / chirp_len)
@@ -1194,6 +1202,11 @@ class RFModulationNode(ProcessNode):
     def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
         """Sample multi-emitter IQ baseband signal with noise-floor-first causal power."""
         self._record_seed(state, rng)
+        if state.meta.get("_history_cropped") is True:
+            raise ValueError(
+                f"{self.node_name} cannot run after HistoryCropNode; place RF roots strictly "
+                "pre-crop (R2)."
+            )
         batch_size = state.batch_size
         device = state.device
         total_len = self.total_len
@@ -1391,7 +1404,7 @@ class RFModulationNode(ProcessNode):
             em_re = em_re * active_scale[:, None]
             em_im = em_im * active_scale[:, None]
 
-            full_zeroed = False
+            survives = torch.ones((batch_size, total_len), dtype=torch.bool, device=device)
             for spec in interventions_by_emitter.get(em_idx, ()):
                 t_start = 0 if spec.t_start is None else spec.t_start
                 t_end = total_len if spec.t_end is None else spec.t_end
@@ -1402,27 +1415,36 @@ class RFModulationNode(ProcessNode):
                 if spec.mode == "zero":
                     em_re = torch.where(t_active, torch.zeros_like(em_re), em_re)
                     em_im = torch.where(t_active, torch.zeros_like(em_im), em_im)
-                    if t_start == 0 and t_end == total_len:
-                        full_zeroed = True
+                    survives = survives & ~t_active
                 else:
                     em_re = torch.where(t_active, em_re * spec.value, em_re)
                     em_im = torch.where(t_active, em_im * spec.value, em_im)
+                    if spec.value == 0.0:
+                        survives = survives & ~t_active
 
             total_re = total_re + em_re
             total_im = total_im + em_im
 
+            eff_dur_int = torch.minimum(
+                burst_dur + em_tail,
+                (total_len - burst_start).clamp(min=0),
+            )
+            eff_dur = eff_dur_int.to(dtype=torch.float32)
+            # Mark inactive if zeroed over the entire visible portion of its burst support.
+            in_visible_burst = (
+                (t_grid >= self.history_len)
+                & (t_grid >= burst_start[:, None])
+                & (t_grid < (burst_start + eff_dur_int)[:, None])
+            )
+            survives_visible = (in_visible_burst & survives).any(dim=1)
+            eff_em_active = em_active & survives_visible
+            eff_em_total = em_active & survives.any(dim=1)
             all_mod_ids[:, em_idx] = torch.where(
-                em_active, global_mod_id, torch.full_like(global_mod_id, -1)
+                eff_em_total, global_mod_id, torch.full_like(global_mod_id, -1)
             )
             all_snr_db[:, em_idx] = snr_db
             all_carrier_freq[:, em_idx] = em_eff_fc
             all_bandwidth[:, em_idx] = em_eff_bw
-
-            eff_dur = torch.minimum(
-                burst_dur + em_tail,
-                (total_len - burst_start).clamp(min=0),
-            ).to(dtype=torch.float32)
-            eff_em_active = torch.zeros_like(em_active) if full_zeroed else em_active
             event_mask[:, em_idx] = eff_em_active
             event_times[:, em_idx] = burst_start.to(dtype=torch.float32)
             event_params[:, em_idx, 0] = float(em_idx)
@@ -1439,13 +1461,14 @@ class RFModulationNode(ProcessNode):
             is_binary=is_binary,
         )
 
-        # Conservative per-row max occupied baseband frequency |f_k| + BW_k / 2 across active emitters.
+        # Conservative per-row max occupied baseband frequency |f_k| + BW_k / 2 across surviving emitters.
         em_edge = all_carrier_freq.abs() + 0.5 * all_bandwidth  # [B, K_max]
-        em_edge_active = torch.where(emitter_mask, em_edge, torch.zeros_like(em_edge))
+        em_edge_active = torch.where(event_mask, em_edge, torch.zeros_like(em_edge))
         rf_max_occupied_freq = em_edge_active.amax(dim=1)  # [B]
 
         state.meta["_has_disqualifying_role_meta"] = True
         state.meta["_rf_representation"] = "iq"
+        state.meta["_rf_max_occupied_freq"] = float(rf_max_occupied_freq.max().item())
         req_kernel_len = max(self._required_filter_len(), max_filter_tail_seen + 1)
         req_history = record_causal_memory_history(state.meta, req_kernel_len)
 
@@ -1583,6 +1606,11 @@ class RFMultipathNode(ProcessNode):
             # C1: reject unaligned pair roles/cutoffs/masks before mixing I and Q.
             validate_iq_pair_contract(cand, name=self.node_name)
             raw_contract = cand
+        elif self.out_key == "latent" and "channel_contract" in state.data:
+            raise ValueError(
+                f"{self.node_name} cannot bypass 'channel_contract' validation when writing "
+                f"to out_key='latent' (got contract_key={self.contract_key!r})."
+            )
 
         upstream_req = collect_causal_memory_history(state.meta)
         summed_req = upstream_req + (self.num_taps - 1)
@@ -1665,10 +1693,13 @@ class RFMultipathNode(ProcessNode):
             ev = state.data[self.events_key]
             if ev.schema.time_unit == "samples" and "duration" in ev.schema.param_names:
                 dur_idx = ev.schema.param_id("duration")
+                raw_dur = ev.params[:, :, dur_idx]
+                if bool(torch.any(ev.mask & (raw_dur < 0.0)).item()):
+                    raise ValueError(f"{self.node_name} requires non-negative event durations.")
                 new_params = ev.params.clone()
                 max_dur = (float(total_len) - ev.times).clamp(min=0.0)
                 new_params[:, :, dur_idx] = torch.minimum(
-                    new_params[:, :, dur_idx] + float(self.num_taps - 1),
+                    raw_dur + float(self.num_taps - 1),
                     max_dur,
                 )
                 state.data[self.events_key] = EventBatch(

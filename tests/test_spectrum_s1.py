@@ -1028,3 +1028,118 @@ def test_review_fixes_cpm_ook_metadata_antialias_and_planner() -> None:
             ),
             rng=torch.Generator().manual_seed(0),
         )
+
+    # C1 bypass: RFMultipathNode rejects contract_key=None when channel_contract exists.
+    with pytest.raises(ValueError, match="cannot bypass 'channel_contract'"):
+        RFMultipathNode(history_len=4, num_taps=4, contract_key=None)(
+            ProcessState(
+                batch_size=1,
+                device=torch.device("cpu"),
+                data={
+                    "latent": torch.zeros((1, 2, 16)),
+                    "channel_contract": ChannelContract.default_univariate(1, 2, 16, torch.device("cpu")),
+                },
+                y={},
+                meta={},
+            ),
+            rng=torch.Generator().manual_seed(0),
+        )
+
+    # H2: RFModulationNode rejects post-crop execution.
+    with pytest.raises(ValueError, match="cannot run after HistoryCropNode"):
+        msk_node(
+            ProcessState(
+                batch_size=1,
+                device=torch.device("cpu"),
+                data={},
+                y={},
+                meta={"_history_cropped": True},
+            ),
+            rng=torch.Generator().manual_seed(0),
+        )
+
+    # H7: RFChannelView -> ComplexPowerNormalizeView -> IQToPassbandView retains CFO edge.
+    base_iq = Observation(
+        x=torch.randn((2, 2, 64), generator=torch.Generator().manual_seed(1)),
+        y={},
+        meta={"process": {"seed": 1}},
+    )
+    cfo_only = RFChannelView(
+        representation="iq", cfo_range=(0.3, 0.3), noise_floor_std_range=(0.1, 0.1), add_awgn=False
+    )(base_iq, rng=torch.Generator().manual_seed(2))
+    normed_cfo = ComplexPowerNormalizeView()(cfo_only)
+    with pytest.raises(ValueError, match="anti-aliasing violation against upstream spectrum"):
+        IQToPassbandView(carrier_freq=0.25, bandwidth=0.2)(normed_cfo)
+
+    # H8: perm -> upconvert -> upconvert must reject second passband conversion.
+    p_iq = Observation(
+        x=torch.randn((2, 4, 64), generator=torch.Generator().manual_seed(3)),
+        y={},
+        meta={"process": {"seed": 3}},
+    )
+    permed_4 = VariatePermutationView(block_size=2)(p_iq, rng=torch.Generator().manual_seed(4))
+    pb_2 = IQToPassbandView(carrier_freq=0.25, bandwidth=0.2)(permed_4)
+    with pytest.raises(ValueError, match="representation='passband'"):
+        IQToPassbandView(carrier_freq=0.25, bandwidth=0.2)(pb_2)
+
+    # H9 / M11: float64 hypot prevents overflow at 1e200.
+    huge = torch.zeros((1, 2, 16), dtype=torch.float64)
+    huge[0, 0, :] = 1e200
+    huge_obs = Observation(x=huge, y={}, meta={"process": {"seed": 5}})
+    huge_norm = ComplexPowerNormalizeView()(huge_obs)
+    torch.testing.assert_close(huge_norm.x[0, 0, :], torch.ones(16, dtype=torch.float64), rtol=1e-12, atol=1e-12)
+    huge_rapp = RFChannelView(
+        representation="iq",
+        rapp_smoothness=2.0,
+        rapp_saturation_amp_range=(1.0, 1.0),
+        noise_floor_std_range=(0.1, 0.1),
+        add_awgn=False,
+    )(huge_obs, rng=torch.Generator().manual_seed(6))
+    torch.testing.assert_close(huge_rapp.x[0, 0, :], torch.ones(16, dtype=torch.float64), rtol=1e-12, atol=1e-12)
+
+    # M5: RFMultipathNode rejects negative durations before adding tail.
+    neg_ev = EventBatch(
+        times=torch.zeros((1, 1)),
+        type_ids=torch.zeros((1, 1), dtype=torch.int64),
+        params=torch.tensor([[[-0.0, -1.0, 1.0]]]),
+        mask=torch.ones((1, 1), dtype=torch.bool),
+        schema=EventSchema(type_names=["rf_burst"], param_names=["emitter_id", "duration", "active"], time_unit="samples"),
+        meta={},
+    )
+    with pytest.raises(ValueError, match="non-negative"):
+        RFMultipathNode(history_len=4, num_taps=4)(
+            ProcessState(
+                batch_size=1,
+                device=torch.device("cpu"),
+                data={"latent": torch.zeros((1, 2, 16)), "events": neg_ev},
+                y={},
+                meta={},
+            ),
+            rng=torch.Generator().manual_seed(0),
+        )
+
+    # M10: carrier_grid seq_len == 0 broadcasts phase0 and amp leading dims consistently.
+    cg = PhaseModulatorOp(mode="carrier_grid")
+    e_re, _ = cg(
+        carrier_freqs=torch.tensor([0.1, 0.2, 0.3]),
+        phase0=torch.zeros((2, 3)),
+        amp=torch.ones((3, 0)),
+    )
+    assert e_re.shape == (2, 0)
+
+    # Intervention metadata: t_start=H zero and full-window scale(0.0) deactivate events and occupied freq.
+    ofdm_node = RFModulationNode(
+        seq_len=64, history_len=16, modulations=("ofdm",), burst_prob=0.0, node_name="RFModulationNode"
+    )
+    for spec in (
+        InterventionSpec(target_channel=0, mode="zero", t_start=16, node_name="RFModulationNode"),
+        InterventionSpec(target_channel=0, mode="scale", value=0.0, t_start=0, node_name="RFModulationNode"),
+    ):
+        st_z = ofdm_node(
+            ProcessState(
+                batch_size=2, device=torch.device("cpu"), data={}, y={}, meta={}, interventions=(spec,)
+            ),
+            rng=torch.Generator().manual_seed(14),
+        )
+        assert not bool(st_z.data["events"].mask.any().item())
+        assert st_z.meta["_rf_max_occupied_freq"] == 0.0

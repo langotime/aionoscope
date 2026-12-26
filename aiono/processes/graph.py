@@ -658,6 +658,18 @@ def _propagate_role_firewall_meta(
     ):
         dst_meta["_rf_representation"] = "iq"
 
+    # Propagate conservative scalar max occupied baseband frequency across Switch/Parallel/Scope/PackedMixtureNode.
+    src_max_f = src_meta.get("_rf_max_occupied_freq")
+    if isinstance(src_max_f, (int, float)) and not isinstance(src_max_f, bool):
+        dst_max_f = dst_meta.get("_rf_max_occupied_freq")
+        prev_f = (
+            float(dst_max_f)
+            if isinstance(dst_max_f, (int, float)) and not isinstance(dst_max_f, bool)
+            else 0.0
+        )
+        if float(src_max_f) > prev_f:
+            dst_meta["_rf_max_occupied_freq"] = float(src_max_f)
+
     # Propagate source-identity counter, per-key token sets, and single-source IDs (M33, L31, Seat 1 M1).
     src_next = src_meta.get("_next_signal_source_id")
     if isinstance(src_next, int) and not isinstance(src_next, bool):
