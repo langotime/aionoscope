@@ -26,7 +26,11 @@ Notes:
   holds strictly on the positive-energy regime `0 < denom` (`1e-12 ≤ denom` in Python).
 - Modified Bessel `I_k(z)` generating identity and Jacobi–Anger harmonic Fourier series are
   proved directly via complex `(p, q) ∈ ℕ × ℕ` factorization of `exp((z/2) e^{iθ}) exp((z/2) e^{-iθ})`,
-  and bridged straight into `Aiono.GP.periodic_product_Linf_error_bound`. -/
+  and bridged straight into `Aiono.GP.periodic_product_Linf_error_bound`. Note: Python's
+  `_jacobi_anger_weights` initializes Miller's backward recurrence at a finite horizon
+  `f_{top+1} = 0, f_top = 1` and normalizes by a finite sum with cumulative stopping; that
+  finite-horizon boundary condition and floating-point rounding are outside this infinite-series
+  exact-`ℝ` proof. -/
 
 open Finset
 open scoped BigOperators
@@ -52,9 +56,11 @@ def rfftBinWeight (m k : ℕ) : ℝ :=
 theorem inv_sqrt2_sq : (1 / Real.sqrt 2 : ℝ) ^ 2 = 1 / 2 := by
   rw [div_pow, one_pow, Real.sq_sqrt (by norm_num)]
 
-/-- Algebraic specification of independent zero-mean Hermitian unit-power bins
+/-- Algebraic second-moment specification of zero-mean uncorrelated Hermitian unit-power bins
 matching `sample_hermitian_unit_noise`: DC (and Nyquist when `m` is even) are real with
-variance `1`; interior bins have independent `re, im` each with variance `1 / 2`. -/
+variance `1`; interior bins have uncorrelated `re, im` each with variance `1 / 2`.
+(This structure captures second moments and zero cross-covariances only, not Gaussianity or
+full statistical independence.) -/
 structure HermitianUnitNoise {A : Type*} [CommRing A] [Algebra ℝ A]
     (M : Aiono.Stochastic.ExpectationModel A) (m : ℕ) where
   re : Fin (numRfftFreqs m) → A
@@ -747,8 +753,9 @@ theorem draw_from_circulant_eigvals_cov_eq_clipped {A : Type*} [CommRing A] [Alg
     rw [hangle, Real.cos_neg]
 
 /-- When all circulant eigenvalues are nonnegative, `_draw_from_circulant_eigvals` achieves
-the exact unclipped `circulantEmbed m r` covariance (and thus exact `toeplitzMat T r` on the
-leading `T × T` submatrix under Wood–Chan `m ≥ max 1 (2 * (T - 1))`). -/
+the exact unclipped `circulantEmbed m r` covariance (pairing with
+`Aiono.GP.wood_chan_submatrix_exact` for the leading `T × T` Toeplitz submatrix under
+Wood–Chan `m ≥ max 1 (2 * (T - 1))`). -/
 theorem draw_from_circulant_eigvals_cov_eq_exact {A : Type*} [CommRing A] [Algebra ℝ A]
     {M : Aiono.Stochastic.ExpectationModel A} {m : ℕ} (hm : 0 < m)
     (Z : HermitianUnitNoise M m) (r : ℕ → ℝ)
@@ -896,8 +903,8 @@ theorem besselI_pos (k : ℕ) {z : ℝ} (hz : 0 < z) : 0 < besselI k z := by
     rw [zero_div, zero_pow this, zero_div]
   simp [hz]
 
-/-- **Exact 3-Term Modified Bessel Recurrence (certifying Miller's recurrence in
-`gp_bank.py::_jacobi_anger_weights`):**
+/-- **Exact 3-Term Modified Bessel Recurrence (the exact infinite-series recurrence behind
+Miller's algorithm in `gp_bank.py::_jacobi_anger_weights`):**
 `I_{k-1}(z) - (2 k / z) I_k(z) = I_{k+1}(z)` for all `k ≥ 1` and `z > 0`. -/
 theorem besselI_recurrence {k : ℕ} (hk : 1 ≤ k) {z : ℝ} (hz : 0 < z) :
     besselI (k - 1) z - (2 * (k : ℝ) / z) * besselI k z = besselI (k + 1) z := by
@@ -1209,9 +1216,11 @@ theorem besselWeight_tsum_eq_one (z : ℝ) : ∑' k : ℕ, besselWeight z k = 1 
     _ = Real.exp (-z) * Real.exp z := by rw [besselI_generating_identity]
     _ = 1 := by rw [← Real.exp_add, neg_add_cancel, Real.exp_zero]
 
-/-- Rescaling invariance of Miller's backward-recurrence normalization in
-`gp_bank.py::_jacobi_anger_weights`: any positive common factor `α > 0` (such as `1e-100`
-overflow rescaling) cancels identically when dividing by `vals[0] + 2 * ∑_{k≥1} vals[k]`. -/
+/-- Rescaling invariance of the **ideal infinite** Miller normalization: any positive common
+factor `α > 0` (such as `1e-100` overflow rescaling) cancels identically when dividing
+`α * I_k(z)` by `α * (I_0(z) + 2 * ∑' j, I_{j+1}(z))`. (Python instead starts from finite
+`f_{top+1} = 0, f_top = 1` and normalizes by a finite sum; finite-horizon start-index truncation
+error is outside this theorem.) -/
 theorem besselWeight_miller_scale_invariant (z : ℝ) {α : ℝ} (hα : 0 < α) (k : ℕ) :
     let vals : ℕ → ℝ := fun j => α * besselI j z
     let norm := vals 0 + 2 * ∑' j : ℕ, vals (j + 1)

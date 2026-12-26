@@ -215,9 +215,26 @@ def placedEvents {cfg : PlacementConfig} (p : PrimaryPlacement cfg) (kReq : ℕ)
     else
       ⟨p.postStart, cfg.width, cfg.width_pos⟩
 
+/-- Python's exact extra-event offset formula `min(floor(u * (slack + 1)), slack)`. -/
+noncomputable def pythonExtraOffset (slack : ℕ) (u : ℝ) : ℕ :=
+  min (Nat.floor (u * ((slack + 1 : ℕ) : ℝ))) slack
+
+/-- For any sorted uniform draws `u : Fin k → ℝ` in `[0, 1]`, Python's `pythonExtraOffset`
+automatically satisfies monotonicity (`hmono`) and the slack upper bound (`hub`). -/
+theorem pythonExtraOffset_valid {k : ℕ} (slack : ℕ) (u : Fin k → ℝ)
+    (hmono : Monotone u) :
+    Monotone (fun j => pythonExtraOffset slack (u j)) ∧
+      ∀ j, pythonExtraOffset slack (u j) ≤ slack := by
+  refine ⟨fun i j hij => ?_, fun j => Nat.min_le_right _ _⟩
+  unfold pythonExtraOffset
+  have hf : Nat.floor (u i * ((slack + 1 : ℕ) : ℝ)) ≤
+      Nat.floor (u j * ((slack + 1 : ℕ) : ℝ)) :=
+    Nat.floor_mono (mul_le_mul_of_nonneg_right (hmono hij) (Nat.cast_nonneg _))
+  exact min_le_min_right slack hf
+
 /-- Every extra historical event ends at or before `primary_hist_start` (strictly before when
-`eff_tail ≥ 1`), so `primary_hist_start` is the unique nearest historical event before `origin`
-and `post_start - max_hist_start = primary_distance`. -/
+`eff_tail ≥ 1`), so `primary_hist_start` achieves the nearest historical event distance before
+`origin` and `post_start - primary_hist_start = primary_distance`. -/
 theorem placedEvents_nearest_precedent_distance {cfg : PlacementConfig} (p : PrimaryPlacement cfg)
     (kReq : ℕ) (sortedOffset : Fin (actualExtraCount p kReq) → ℕ)
     (hub : ∀ j, sortedOffset j ≤ extraSlack p kReq) (postFires : Bool) :

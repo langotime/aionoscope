@@ -882,9 +882,12 @@ theorem egarch_forcing_moments {A : Type*} [CommRing A] [Algebra ℝ A]
     ring
   exact ⟨hEshock, hvar_shock⟩
 
-/-- Exact unconditional mean `-σ_stat² / 2` and stationary variance `σ_stat²` of `log_var_t`
-for ALL `t : ℕ` (including `t = 0` at `history_len = 0`) in `stochastic.py::StochasticVolNode`,
-using the random pre-sample draw `z_prev0` (before post-scan clamping to `[-10, 10]`). -/
+/-- Exact **conditional** (fixed sampled parameters) mean `-σ_stat² / 2` and stationary variance
+`σ_stat²` of `log_var_t` for ALL `t : ℕ` (including `t = 0` at `history_len = 0`) in
+`stochastic.py::StochasticVolNode`, using the random pre-sample draw `z_prev0` (before post-scan
+clamping to `[-10, 10]`). Note: for `levOn = 1`, non-Gaussian skewness in `shock` induces drift in
+`E[exp(log_var_t)]` both at `t = 0` (e.g. `≈ 1.014` at `λ = -0.35`, `≈ 1.769` at `λ = -3` prior to
+clamping) and accumulating for `t > 0` (e.g. `≈ 1.26` at `φ = 0.98, λ = -0.35`). -/
 theorem egarch_logvar_moments {A : Type*} [CommRing A] [Algebra ℝ A]
     (M : ExpectationModel A) {φ sigmaEta lam levOn : ℝ} (hφ : |φ| < 1)
     (hlev : levOn = 0 ∨ levOn = 1)
@@ -993,7 +996,11 @@ theorem egarch_logvar_moments {A : Type*} [CommRing A] [Algebra ℝ A]
     exact hstep (logVar t) (t + 1) ih.1 ih.2 (hcov_lv_η t) (hcov_lv_shock t)
 
 /-- Exact Gaussian MGF identity for `μ = -v / 2` (`v ≥ 0`):
-`∫ x, exp(-v / 2 + √v * x) * (1 / √(2 π)) * exp(-x² / 2) = 1`. -/
+`∫ x, exp(-v / 2 + √v * x) * (1 / √(2 π)) * exp(-x² / 2) = 1`.
+This yields exact unit initial variance `E[exp(log_var_0)] = 1` when `log_var_0 ~ N(-v/2, v)`
+(i.e. `lev_on = 0` in `StochasticVolNode`, conditional on fixed sampled parameters and before the
+post-scan `[-10, 10]` clamp). It does not certify exact unit exponential moment when `lev_on = 1`,
+where `shock_t` introduces non-Gaussian skewness. -/
 theorem gaussian_mgf_unit_exp_var {v : ℝ} (hv : 0 ≤ v) :
     ∫ x : ℝ, Real.exp (-(v / 2) + Real.sqrt v * x) *
       ((1 / Real.sqrt (2 * Real.pi)) * Real.exp (-(x ^ 2 / 2))) = 1 := by
@@ -1021,25 +1028,13 @@ theorem gaussian_mgf_unit_exp_var {v : ℝ} (hv : 0 ≤ v) :
   have hpos : Real.sqrt (2 * Real.pi) ≠ 0 := ne_of_gt (Real.sqrt_pos.mpr (by positivity))
   field_simp [hpos]
 
-/-- Exact unit initial variance `E[exp(log_var_0)] = 1` for `StochasticVolNode` (even at
-`history_len = 0`) under the Gaussian MGF law `E[exp(log_var_0)] = exp(E[log_var_0] + Var(log_var_0)/2)`.
-Note: for `levOn = 0` (`y0` and `η_0` Gaussian), `log_var_0` is strictly Gaussian so
-`gaussian_mgf_unit_exp_var` discharges this unconditionally; for `levOn = 1`, the random
-pre-sample draw `z_prev0` preserves exact mean `-σ_stat²/2` and variance `σ_stat²` (matching
-`egarch_logvar_moments`), while mild non-Gaussian skewness in `shock_0` makes `E[exp(log_var_0)] ≈ 1`
-(and Python clamps `log_var` to `[-10, 10]`). -/
-theorem egarch_exp_logvar0_eq_one_of_mgf {v : ℝ} (hmgf : ℝ → ℝ → ℝ)
-    (hgauss : ∀ m s, hmgf m s = Real.exp (m + s / 2)) :
-    hmgf (-(v / 2)) v = 1 := by
-  rw [hgauss]
-  simp
-
 /-! ## 7. `CointegrationCouplingNode(preserve_residuals=True)` Residual-Preserving Projection -/
 
-/-- For orthonormal loadings `Λ` (`Λᵀ * Λ = 1`) and `P_⊥ = 1 - Λ * Λᵀ`, decomposing an input
-`x = Λ *ᵥ f + u` with stationary residual `u ∈ ker(Λᵀ)` recovers the exact common trend
-`Λ *ᵥ (Λᵀ *ᵥ x) = Λ *ᵥ f`, annihilates the common `I(1)` trend identically under `P_⊥`,
-and preserves `u` unchanged inside `ker(Λᵀ)`. -/
+/-- For orthonormal active loadings `Λ` (`Λᵀ * Λ = 1`; when `effective_rank < rank`, inactive
+columns are zeroed in Python, so `Λ` denotes the active column submatrix) and
+`P_⊥ = 1 - Λ * Λᵀ`, decomposing an **unscaled** input `x = Λ *ᵥ f + u` with stationary residual
+`u ∈ ker(Λᵀ)` recovers `Λ *ᵥ (Λᵀ *ᵥ x) = Λ *ᵥ f`, annihilates the common `I(1)` trend under
+`P_⊥`, and preserves `u` unchanged inside `ker(Λᵀ)`. -/
 theorem cointegration_preserve_residuals_decomp {C r : ℕ} (Λ : Matrix (Fin C) (Fin r) ℝ)
     (hΛ : Λᵀ * Λ = 1) (f : Fin r → ℝ) (u : Fin C → ℝ) (hu : Λᵀ *ᵥ u = 0) :
     let Pperp := (1 : Matrix (Fin C) (Fin C) ℝ) - Λ * Λᵀ
@@ -1060,9 +1055,10 @@ theorem cointegration_preserve_residuals_decomp {C r : ℕ} (Λ : Matrix (Fin C)
   have hker : Λᵀ *ᵥ (Pperp *ᵥ x) = 0 := by rwa [hres]
   exact ⟨htrend, hres, hker⟩
 
-/-- Taking causal first differences `dx_t = x_t - x_{t-1}` followed by `P_⊥` in
-`CointegrationCouplingNode(preserve_residuals=True)` annihilates common `I(1)` trend increments
-`Λ *ᵥ (f_t - f_{t-1})` identically while preserving stationary residual increments `u_t - u_{t-1}`. -/
+/-- For **unscaled** causal first differences `dx_t = x_t - x_{t-1}` (or equal per-channel scales;
+see `cointegration_preserve_residuals_scaled_diff` and
+`cointegration_preserve_residuals_scaled_leak_counterexample` for Python's per-channel `p_std`
+scaling before `P_⊥`), `P_⊥` annihilates `Λ *ᵥ (f_t - f_{t-1})` identically and leaves `u_t - u_{t-1}`. -/
 theorem cointegration_preserve_residuals_diff {C r : ℕ} (Λ : Matrix (Fin C) (Fin r) ℝ)
     (hΛ : Λᵀ * Λ = 1) (f₁ f₀ : Fin r → ℝ) (u₁ u₀ : Fin C → ℝ)
     (hu₁ : Λᵀ *ᵥ u₁ = 0) (hu₀ : Λᵀ *ᵥ u₀ = 0) :
@@ -1076,9 +1072,66 @@ theorem cointegration_preserve_residuals_diff {C r : ℕ} (Λ : Matrix (Fin C) (
   rw [hrew]
   exact (cointegration_preserve_residuals_decomp Λ hΛ (f₁ - f₀) (u₁ - u₀) hker).2.1
 
+/-- Modeling `CointegrationCouplingNode(preserve_residuals=True)`'s actual per-channel prefix-std
+scaling `D = Matrix.diagonal d` applied **before** `P_⊥`:
+1. In general, `P_⊥ (D (Λ Δf + Δu)) = P_⊥ (D Λ Δf) + P_⊥ (D Δu)` (still inside `ker(Λᵀ)`), and
+2. Under uniform scaling `∀ c, d c = d0`, the common trend increment is annihilated identically
+   and `P_⊥ (D (Λ Δf + Δu)) = d0 • Δu`. -/
+theorem cointegration_preserve_residuals_scaled_diff {C r : ℕ} (Λ : Matrix (Fin C) (Fin r) ℝ)
+    (hΛ : Λᵀ * Λ = 1) (d : Fin C → ℝ) (f₁ f₀ : Fin r → ℝ) (u₁ u₀ : Fin C → ℝ)
+    (hu₁ : Λᵀ *ᵥ u₁ = 0) (hu₀ : Λᵀ *ᵥ u₀ = 0) :
+    let Pperp := (1 : Matrix (Fin C) (Fin C) ℝ) - Λ * Λᵀ
+    let D := Matrix.diagonal d
+    Pperp *ᵥ (D *ᵥ ((Λ *ᵥ f₁ + u₁) - (Λ *ᵥ f₀ + u₀))) =
+      Pperp *ᵥ (D *ᵥ (Λ *ᵥ (f₁ - f₀))) + Pperp *ᵥ (D *ᵥ (u₁ - u₀)) ∧
+    (∀ d0 : ℝ, (∀ c, d c = d0) →
+      Pperp *ᵥ (D *ᵥ ((Λ *ᵥ f₁ + u₁) - (Λ *ᵥ f₀ + u₀))) = d0 • (u₁ - u₀)) := by
+  intro Pperp D
+  refine ⟨?_, fun d0 hd0 => ?_⟩
+  · have hrew : (Λ *ᵥ f₁ + u₁) - (Λ *ᵥ f₀ + u₀) = Λ *ᵥ (f₁ - f₀) + (u₁ - u₀) := by
+      rw [Matrix.mulVec_sub]; abel
+    rw [hrew, Matrix.mulVec_add, Matrix.mulVec_add]
+  · have hD : D = d0 • (1 : Matrix (Fin C) (Fin C) ℝ) := by
+      ext i j; simp [D, Matrix.diagonal_apply, hd0 i, Matrix.one_apply]
+    rw [hD, Matrix.smul_mulVec, Matrix.one_mulVec, Matrix.mulVec_smul,
+      cointegration_preserve_residuals_diff Λ hΛ f₁ f₀ u₁ u₀ hu₁ hu₀]
+
+/-- Counterexample showing that unequal per-channel scaling `D` before `P_⊥` does **not** commute
+with `P_⊥`: for `Λ = (3/5, 4/5)ᵀ` (`Λᵀ Λ = 1`) and `D = diag(5/3, 5/4)` (`D Λ = (1, 1)ᵀ`),
+a pure common-trend increment `Δf = 1, Δu = 0` leaks `(4/25, -3/25) ≠ 0` into `orth_innov`. -/
+theorem cointegration_preserve_residuals_scaled_leak_counterexample :
+    let Λ : Matrix (Fin 2) (Fin 1) ℝ := ![![3 / 5], ![4 / 5]]
+    let D : Matrix (Fin 2) (Fin 2) ℝ := Matrix.diagonal ![5 / 3, 5 / 4]
+    let Pperp : Matrix (Fin 2) (Fin 2) ℝ := 1 - Λ * Λᵀ
+    Λᵀ * Λ = 1 ∧
+      Pperp *ᵥ (D *ᵥ (Λ *ᵥ ![1])) = ![4 / 25, -(3 / 25)] ∧
+      Pperp *ᵥ (D *ᵥ (Λ *ᵥ ![1])) ≠ 0 := by
+  intro Λ D Pperp
+  have h1 : Λ *ᵥ ![1] = ![3 / 5, 4 / 5] := by
+    funext i; fin_cases i <;> simp [Λ, Matrix.mulVec, dotProduct]
+  have h2 : D *ᵥ ![3 / 5, 4 / 5] = ![1, 1] := by
+    funext i; fin_cases i <;> simp [D, Matrix.mulVec_diagonal]
+  have h3 : Λᵀ *ᵥ ![1, 1] = ![7 / 5] := by
+    funext i; fin_cases i
+    change ∑ k : Fin 2, Λ k 0 * ![1, 1] k = 7 / 5
+    simp [Λ, Fin.sum_univ_two]; norm_num
+  have h4 : Λ *ᵥ ![7 / 5] = ![21 / 25, 28 / 25] := by
+    funext i; fin_cases i <;> simp [Λ, Matrix.mulVec, dotProduct] <;> norm_num
+  have hvec : Pperp *ᵥ (D *ᵥ (Λ *ᵥ ![1])) = ![4 / 25, -(3 / 25)] := by
+    rw [h1, h2]
+    dsimp only [Pperp]
+    rw [Matrix.sub_mulVec, Matrix.one_mulVec, ← Matrix.mulVec_mulVec, h3, h4]
+    funext i; fin_cases i <;> norm_num
+  refine ⟨?_, hvec, ?_⟩
+  · ext i j; fin_cases i; fin_cases j
+    change ∑ k : Fin 2, Λ k 0 * Λ k 0 = 1
+    simp [Λ, Fin.sum_univ_two]; norm_num
+  · intro hz; rw [hvec] at hz; have h0 := congrFun hz 0; norm_num at h0
+
 /-- The residual-preserving Blelloch-OU spread recursion stays strictly in `ker(Λᵀ)` for all
-`t : ℕ`, so every cointegrating vector `β ∈ ker(Λᵀ)` annihilates the projected trend component
-identically and recovers `spreadRatio * (β ⬝ᵥ s_t)`. -/
+`t : ℕ` (here `dx` represents the **post-scaling** `dx_scaled` tensor passed into `P_⊥`), so every
+cointegrating vector `β ∈ ker(Λᵀ)` annihilates the projected trend component identically and
+recovers `spreadRatio * (β ⬝ᵥ s_t)`. -/
 theorem cointegration_preserve_residuals_ou_mem_ker {C r : ℕ} (Λ : Matrix (Fin C) (Fin r) ℝ)
     (hΛ : Λᵀ * Λ = 1) (φ g spreadRatio : ℝ) (dx : ℕ → Fin C → ℝ) (s : ℕ → Fin C → ℝ)
     (hs0 : s 0 = g • (((1 : Matrix (Fin C) (Fin C) ℝ) - Λ * Λᵀ) *ᵥ dx 0))

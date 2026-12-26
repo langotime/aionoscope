@@ -905,7 +905,9 @@ theorem weekdaysInRangeFormula_eq_card {startDay endDay : ℤ} (hle : startDay �
   rw [hq_cast]
   ring
 
-/-- Exact set-cardinality equality for `_business_days_in_range` using `yearHolidays_nodup`. -/
+/-- Exact set-cardinality equality for `_business_days_in_range` using `yearHolidays_nodup`.
+Note: subtracts only calendar year `y`'s 6 holidays, matching Python's single-year holiday list
+(exact non-holiday weekday count when `[startDay, endDay]` stays within year `y`, as in `ME`/`QE`). -/
 theorem businessDaysInRange_eq_card_sdiff (y : ℤ) {startDay endDay : ℤ} (hle : startDay ≤ endDay) :
     businessDaysInRange y startDay endDay =
       ((((Finset.Icc startDay endDay).filter (fun d => dayOfWeekMonday0 d < 5)) \
@@ -952,7 +954,9 @@ theorem businessDaysInRange_bounds (y : ℤ) {startDay endDay : ℤ} (hle : star
     omega
   exact le_trans (by exact_mod_cast hsub) (le_of_eq hcard)
 
-/-- 0-indexed ISO-8601 week of year (`0..52`, matching `aiono/processes/calendar.py::_iso_week_of_year0`). -/
+/-- 0-indexed ISO-8601 week of year (`0..52`, matching `aiono/processes/calendar.py::_iso_week_of_year0`).
+Lean certifies the `[0, 52]` range and 7-day Monday–Sunday constancy (not the full ISO-8601
+week-year rollover specification). -/
 def isoWeek0 (daysSinceEpoch : ℤ) : ℤ :=
   let dow := dayOfWeekMonday0 daysSinceEpoch
   let thuDays := daysSinceEpoch + (3 - dow)
