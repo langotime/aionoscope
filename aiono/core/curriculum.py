@@ -115,8 +115,12 @@ def curriculum_sample_stage_id(*, probs: torch.Tensor, rng: torch.Generator) -> 
 
     normalized = probs / probs.sum()  # [S]
     cdf = normalized.cumsum(dim=0)  # [S]
+    cdf[-1] = 1.0  # Force final CDF endpoint to absorb float32 rounding.
     u = torch.rand((), generator=rng, device=probs.device, dtype=torch.float32)  # []
-    index = torch.searchsorted(cdf, u)  # []
+    # Right-sided search (first index with cdf > u, equivalent to count of cdf <= u)
+    # matches Markov.lean so u == 0.0 never selects a zero-probability leading stage.
+    last_pos = int(torch.nonzero(normalized > 0, as_tuple=False)[-1].item())
+    index = torch.searchsorted(cdf, u, right=True).clamp(max=last_pos)  # []
     stage_id = int(index.item())
     if stage_id < 0 or stage_id >= int(probs.numel()):
         raise ValueError(

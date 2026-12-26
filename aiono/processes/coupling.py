@@ -2560,48 +2560,40 @@ class CointegrationCouplingNode(ProcessNode):
 
         state.data[self.out_key] = out
         if contract is not None and self.contract_key is not None:
+            active_weights = valid_src[:, :, None] & valid_src[:, None, :]  # [B, C, C]
             if self.preserve_residuals and dx_obs is not None:
-                active_weights = valid_src[:, :, None] & valid_src[:, None, :]  # [B, C, C]
                 mixed_contract = _propagate_contract_linear_mix(
                     contract, active_weights, obs_mask_source=dx_obs
                 )
-                assert contract.is_categorical is not None and mixed_contract.is_categorical is not None
-                state.data[self.contract_key] = ChannelContract._construct_unchecked(
-                    channel_mask=torch.where(coupled_row[:, None], mixed_contract.channel_mask, contract.channel_mask),
-                    target_mask=torch.where(coupled_row[:, None], mixed_contract.target_mask, contract.target_mask),
-                    known_future_mask=torch.where(
-                        coupled_row[:, None], mixed_contract.known_future_mask, contract.known_future_mask
-                    ),
-                    is_binary=torch.where(coupled_row[:, None], mixed_contract.is_binary, contract.is_binary),
-                    obs_mask=torch.where(coupled_row[:, None, None], mixed_contract.obs_mask, contract.obs_mask),
-                    origin=contract.origin,
-                    future_cutoff=torch.where(
-                        coupled_row[:, None], mixed_contract.future_cutoff, contract.future_cutoff
-                    ),
-                    is_categorical=torch.where(
-                        coupled_row[:, None], mixed_contract.is_categorical, contract.is_categorical
-                    ),
-                )
+                # Propagate missingness through the infinite-support OU spread scan
+                # (matching CausalKernelCouplingNode adstock semantics).
+                src_miss = (~mixed_contract.obs_mask & valid_src[:, :, None]).to(dtype=torch.int8)
+                miss_any_past = torch.cummax(src_miss, dim=-1).values > 0
+                out_obs_mixed = mixed_contract.obs_mask & ~miss_any_past
             else:
-                assert contract.is_categorical is not None
-                out_contract = contract.replace(
-                    is_binary=torch.where(
-                        coupled_row[:, None],
-                        torch.zeros_like(contract.is_binary),
-                        contract.is_binary,
-                    ),
-                    obs_mask=torch.where(
-                        coupled_row[:, None, None],
-                        torch.ones_like(contract.obs_mask) & valid_src[:, :, None],
-                        contract.obs_mask,
-                    ),
-                    is_categorical=torch.where(
-                        coupled_row[:, None],
-                        torch.zeros_like(contract.is_categorical),
-                        contract.is_categorical,
-                    ),
+                mixed_contract = _propagate_contract_linear_mix(
+                    contract,
+                    active_weights,
+                    obs_mask_source=torch.ones_like(contract.obs_mask),
                 )
-                state.data[self.contract_key] = out_contract
+                out_obs_mixed = mixed_contract.obs_mask
+            assert contract.is_categorical is not None and mixed_contract.is_categorical is not None
+            state.data[self.contract_key] = ChannelContract._construct_unchecked(
+                channel_mask=torch.where(coupled_row[:, None], mixed_contract.channel_mask, contract.channel_mask),
+                target_mask=torch.where(coupled_row[:, None], mixed_contract.target_mask, contract.target_mask),
+                known_future_mask=torch.where(
+                    coupled_row[:, None], mixed_contract.known_future_mask, contract.known_future_mask
+                ),
+                is_binary=torch.where(coupled_row[:, None], mixed_contract.is_binary, contract.is_binary),
+                obs_mask=torch.where(coupled_row[:, None, None], out_obs_mixed, contract.obs_mask),
+                origin=contract.origin,
+                future_cutoff=torch.where(
+                    coupled_row[:, None], mixed_contract.future_cutoff, contract.future_cutoff
+                ),
+                is_categorical=torch.where(
+                    coupled_row[:, None], mixed_contract.is_categorical, contract.is_categorical
+                ),
+            )
         state.meta["cointegration"] = {
             "loadings": loadings,
             "rank": rank,

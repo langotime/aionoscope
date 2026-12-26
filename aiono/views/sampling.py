@@ -1,11 +1,34 @@
 from __future__ import annotations
 
+import math
+from typing import Any
+
 import torch
 
 from ..core.types import LatentState, Observation
 from ..core.utils import utils_extract_process_meta
 from ._signal import views_propagate_firewall_meta
 from .base import View
+
+
+def _rescale_process_sample_rate(process_meta: dict[str, Any], factor: int) -> dict[str, Any]:
+    """Copy ``process_meta`` and divide ``sample_rate_hz`` by ``factor`` when present."""
+    updated = dict(process_meta)
+    if "sample_rate_hz" in updated:
+        raw_rate = updated["sample_rate_hz"]
+        if isinstance(raw_rate, bool) or not isinstance(raw_rate, (int, float)):
+            raise ValueError(
+                "SamplingAggregationView requires numeric process_meta['sample_rate_hz'], "
+                f"got {raw_rate!r}."
+            )
+        rate_f = float(raw_rate)
+        if not math.isfinite(rate_f) or rate_f <= 0.0:
+            raise ValueError(
+                f"SamplingAggregationView requires finite positive sample_rate_hz, got {raw_rate}."
+            )
+        if factor != 1:
+            updated["sample_rate_hz"] = rate_f / float(factor)
+    return updated
 
 
 class SamplingAggregationView(View):
@@ -90,7 +113,7 @@ class SamplingAggregationView(View):
                 "view": "SamplingAggregationView",
                 "mode": self.mode,
                 "stride": self.stride,
-                "process": process_meta,
+                "process": _rescale_process_sample_rate(process_meta, self.stride),
             }
             views_propagate_firewall_meta(input_state, meta)
             return input_state.with_updates(
@@ -155,7 +178,7 @@ class SamplingAggregationView(View):
             "view": "SamplingAggregationView",
             "mode": self.mode,
             "window": self.window,
-            "process": process_meta,
+            "process": _rescale_process_sample_rate(process_meta, self.window),
         }
         views_propagate_firewall_meta(input_state, meta)
         return input_state.with_updates(

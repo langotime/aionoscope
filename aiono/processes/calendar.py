@@ -540,8 +540,12 @@ class CalendarProfileNode(ProcessNode):
         validate_calendar_freq(freq)
         y_lo, y_hi = _validate_start_year_range(start_year_range)
         phi_lo, phi_hi = validate_range(ar_phi_range, name="ar_phi_range", positive=False)
-        if not (-1.0 < phi_lo <= phi_hi < 1.0):
-            raise ValueError(f"ar_phi_range must lie strictly inside (-1, 1), got {ar_phi_range!r}.")
+        phi_lo_f32 = float(torch.tensor(phi_lo, dtype=torch.float32).item())
+        phi_hi_f32 = float(torch.tensor(phi_hi, dtype=torch.float32).item())
+        if not (-1.0 < phi_lo <= phi_hi < 1.0) or not (-1.0 < phi_lo_f32 <= phi_hi_f32 < 1.0):
+            raise ValueError(
+                f"ar_phi_range must lie strictly inside (-1, 1) in float32, got {ar_phi_range!r}."
+            )
         sig_lo, sig_hi = validate_range(ar_sigma_range, name="ar_sigma_range", positive=False)
         if sig_lo < 0.0:
             raise ValueError(f"ar_sigma_range must be non-negative, got {ar_sigma_range!r}.")
@@ -705,7 +709,9 @@ class CalendarProfileNode(ProcessNode):
 
         phi = sample_uniform_range(self.ar_phi_range, (batch_size, channels, 1), rng=rng, device=device)
         sigma = sample_uniform_range(self.ar_sigma_range, (batch_size, channels, 1), rng=rng, device=device)
-        gain = torch.sqrt((1.0 - phi.square()).clamp(min=1e-4))
+        gain = torch.sqrt((1.0 - phi.to(dtype=torch.float64).square()).clamp(min=0.0)).to(
+            dtype=phi.dtype
+        )
         eps = torch.randn((batch_size, channels, total_len), generator=rng, device=device)
         y0 = sigma.squeeze(-1) * torch.randn((batch_size, channels), generator=rng, device=device)
         residual = blelloch_affine_scan(

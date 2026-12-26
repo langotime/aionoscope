@@ -480,6 +480,10 @@ def blelloch_clamped_affine_scan(
 
     seq_len = int(a.shape[-1])
     if seq_len == 0:
+        if y0 is not None and not bool(torch.isfinite(y0).all().item()):
+            raise ValueError(
+                "blelloch_clamped_affine_scan requires finite inputs for a, b, lo, hi, and y0."
+            )
         return torch.empty(a.shape, dtype=out_dtype, device=a.device)
 
     with torch.amp.autocast(device_type=_autocast_device_type(a.device), enabled=False):
