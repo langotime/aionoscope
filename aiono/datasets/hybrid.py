@@ -12,6 +12,8 @@ Execution model (zero CPU-prefetch vs. GPU-RNG deadlock):
     - Stage 3 (main rank GPU): ``SynthPipeline(..., preloaded_shards=...)`` and
       ``ShardPoolProcessNode`` validate digests/shapes/finiteness and mix
       offline shards online with Tier-1 GPU roots via ``PackedMixtureNode``.
+
+Lean: ``lean/Aiono/Sampling/Controls.lean``.
 """
 
 from __future__ import annotations

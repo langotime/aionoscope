@@ -18,7 +18,7 @@ Firewall invariant:
     the raw ``Observation`` using stored ``(row_batch_index, row_channel_index)``
     coordinates.
 
-Lean: ``lean/Aiono/Causal/Contract.lean``.
+Lean: ``lean/Aiono/Causal/{Contract,ContractPropagation}.lean``.
 """
 
 from __future__ import annotations

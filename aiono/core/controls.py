@@ -1,4 +1,7 @@
-"""Matched permutation null controls for multivariate and covariate observations."""
+"""Matched permutation null controls for multivariate and covariate observations.
+
+Lean: ``lean/Aiono/Sampling/Controls.lean``.
+"""
 
 from __future__ import annotations
 

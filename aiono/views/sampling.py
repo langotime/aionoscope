@@ -1,3 +1,8 @@
+"""Temporal downsampling and window aggregation views.
+
+Lean: ``lean/Aiono/Causal/ContractPropagation.lean``.
+"""
+
 from __future__ import annotations
 
 import math

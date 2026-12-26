@@ -15,7 +15,7 @@ Firewall invariant:
     ``ChannelContract`` or ``ModelInput``. ``consequence`` channels NEVER
     receive ``known_future_mask=True``.
 
-Lean: ``lean/Aiono/Causal/Interventions.lean``.
+Lean: ``lean/Aiono/Causal/{Interventions,Planner}.lean``.
 """
 
 from __future__ import annotations

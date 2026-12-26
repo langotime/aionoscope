@@ -1,3 +1,8 @@
+"""Composable process graph runtime, structural operators, and packed mixtures.
+
+Lean: ``lean/Aiono/Sampling/Controls.lean``.
+"""
+
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence

@@ -1,3 +1,8 @@
+"""Event-stream, impulse-train, and kernel-convolution views.
+
+Lean: ``lean/Aiono/Causal/ContractPropagation.lean``.
+"""
+
 from __future__ import annotations
 
 from typing import Literal
