@@ -76,6 +76,83 @@ def _days_from_civil_int(year: int, month: int, day: int) -> int:
     return era * 146_097 + doe - 719_468
 
 
+def _days_in_month_int(year: int, month: int) -> int:
+    """Return Gregorian month length using arbitrary-precision Python ints."""
+    is_leap = (year % 4 == 0 and year % 100 != 0) or (year % 400 == 0)
+    if month == 2 and is_leap:
+        return 29
+    return _MONTH_LENGTHS_COMMON[month - 1]
+
+
+def _month_end_day_int(month_index: int) -> int:
+    """Convert zero-based Gregorian month index ``year * 12 + (month - 1)`` to month-end day."""
+    year = month_index // 12
+    month = (month_index % 12) + 1
+    return _days_from_civil_int(year, month, _days_in_month_int(year, month))
+
+
+def _quarter_end_day_int(quarter_index: int) -> int:
+    """Convert zero-based Gregorian quarter index ``year * 4 + (q - 1)`` to quarter-end day."""
+    year = quarter_index // 4
+    month = (quarter_index % 4) * 3 + 3
+    return _days_from_civil_int(year, month, _days_in_month_int(year, month))
+
+
+def validate_calendar_timeline_bounds(
+    *,
+    freq: str,
+    history_len: int,
+    seq_len: int,
+    start_year_range: tuple[int, int],
+) -> tuple[int, int]:
+    """Validate joint ``(freq, history_len, seq_len, start_year_range)`` ``int64``-ns feasibility.
+
+    Computes exact worst-case earliest and latest generated days in
+    arbitrary-precision Python ints (including backward ``history_len`` burn-in
+    and forward ``seq_len - 1`` visible steps) and rejects any configuration
+    that could overflow ``int64`` nanoseconds (``1677-09-23..2262-04-10``).
+    """
+    validate_calendar_freq(freq)
+    validate_tier1_dims(seq_len=seq_len, history_len=history_len, channels=1)
+    y_lo, y_hi = _validate_start_year_range(start_year_range)
+
+    if freq in _SUBDAILY_STEP_SECONDS:
+        step_s = _SUBDAILY_STEP_SECONDS[freq]
+        steps_per_day = _SECONDS_PER_DAY // step_s
+        anchor_s_min = _days_from_civil_int(y_lo, 1, 1) * _SECONDS_PER_DAY
+        anchor_s_max = (
+            _days_from_civil_int(y_hi, 12, 31) * _SECONDS_PER_DAY
+            + (steps_per_day - 1) * step_s
+        )
+        min_day = (anchor_s_min - history_len * step_s) // _SECONDS_PER_DAY
+        max_day = (anchor_s_max + (seq_len - 1) * step_s) // _SECONDS_PER_DAY
+    elif freq == "D":
+        min_day = _days_from_civil_int(y_lo, 1, 1) - history_len
+        max_day = _days_from_civil_int(y_hi, 12, 31) + (seq_len - 1)
+    elif freq == "W":
+        raw_min = _days_from_civil_int(y_lo, 1, 1)
+        raw_max = _days_from_civil_int(y_hi, 12, 31)
+        anchor_min_mon = raw_min - ((raw_min + 3) % 7)
+        anchor_max_mon = raw_max - ((raw_max + 3) % 7)
+        min_day = anchor_min_mon - history_len * 7
+        max_day = anchor_max_mon + (seq_len - 1) * 7
+    elif freq == "ME":
+        min_day = _month_end_day_int(y_lo * 12 - history_len)
+        max_day = _month_end_day_int(y_hi * 12 + 11 + (seq_len - 1))
+    else:
+        min_day = _quarter_end_day_int(y_lo * 4 - history_len)
+        max_day = _quarter_end_day_int(y_hi * 4 + 3 + (seq_len - 1))
+
+    if min_day < _SAFE_NS_MIN_DAYS or max_day > _SAFE_NS_MAX_DAYS:
+        raise ValueError(
+            f"Calendar timeline (freq={freq!r}, history_len={history_len}, seq_len={seq_len}, "
+            f"start_year_range=({y_lo}, {y_hi})) spans days [{min_day}, {max_day}], exceeding "
+            f"safe int64 nanosecond bounds [{_SAFE_NS_MIN_DAYS}, {_SAFE_NS_MAX_DAYS}] "
+            "(1677-09-23..2262-04-10)."
+        )
+    return y_lo, y_hi
+
+
 def days_from_civil(
     year: torch.Tensor,
     month: torch.Tensor,
@@ -283,10 +360,10 @@ def calendar_channel_names(freq: str) -> tuple[str, ...]:
 def _validate_start_year_range(start_year_range: tuple[int, int]) -> tuple[int, int]:
     """Validate ``start_year_range`` in arbitrary-precision Python ints against ``[1677, 2262]``.
 
-    Boundary years ``1677`` and ``2262`` are only partially usable (safe
-    ``int64``-ns span is ``1677-09-23..2262-04-10``; full years are
-    ``1678..2261``), and sampled timestamps are still checked strictly by
-    ``days_seconds_to_timestamps_ns``.
+    Note: ``sample_calendar_timeline`` samples uniformly across each full year,
+    so ``validate_calendar_timeline_bounds`` enforces worst-case day safety
+    (``1677-09-23..2262-04-10``), effectively rejecting boundary years ``1677``
+    and ``2262`` in favor of ``[1678, 2261]`` or narrower feasible ranges.
     """
     if (
         len(start_year_range) != 2
@@ -325,7 +402,12 @@ def sample_calendar_timeline(
     """
     validate_calendar_freq(freq)
     total_len = validate_tier1_dims(seq_len=seq_len, history_len=history_len, channels=1)
-    y_lo, y_hi = _validate_start_year_range(start_year_range)
+    y_lo, y_hi = validate_calendar_timeline_bounds(
+        freq=freq,
+        history_len=history_len,
+        seq_len=seq_len,
+        start_year_range=start_year_range,
+    )
     start_y_min = _days_from_civil_int(y_lo, 1, 1)
     start_y_max = _days_from_civil_int(y_hi, 12, 31)
 
@@ -495,6 +577,133 @@ def build_calendar_features(
     return feats, is_bin, names
 
 
+def _emit_calendar_covariates(
+    state: ProcessState,
+    *,
+    days: torch.Tensor,
+    seconds: torch.Tensor,
+    freq: str,
+    pad_to_max_channels: bool,
+    total_len: int,
+    calendar_out_key: str,
+    calendar_contract_key: str,
+) -> None:
+    """Build and attach aligned discrete calendar covariates and their contract."""
+    batch_size = int(days.shape[0])
+    device = days.device
+    cal_feats, cal_is_bin, cal_names = build_calendar_features(days, seconds, freq)
+    native_c = int(cal_feats.shape[1])
+    if pad_to_max_channels and native_c < MAX_CALENDAR_CHANNELS:
+        pad_c = MAX_CALENDAR_CHANNELS - native_c
+        cal_feats = torch.cat(
+            [
+                cal_feats,
+                torch.zeros((batch_size, pad_c, total_len), dtype=torch.float32, device=device),
+            ],
+            dim=1,
+        )
+        cal_is_bin = torch.cat(
+            [cal_is_bin, torch.zeros((batch_size, pad_c), dtype=torch.bool, device=device)],
+            dim=1,
+        )
+        cal_ch_mask = torch.cat(
+            [
+                torch.ones((batch_size, native_c), dtype=torch.bool, device=device),
+                torch.zeros((batch_size, pad_c), dtype=torch.bool, device=device),
+            ],
+            dim=1,
+        )
+        cal_names_out = cal_names + tuple(f"calendar_pad_{i}" for i in range(pad_c))
+    else:
+        cal_ch_mask = torch.ones((batch_size, native_c), dtype=torch.bool, device=device)
+        cal_names_out = cal_names
+    out_c = int(cal_feats.shape[1])
+    cal_cutoff = torch.where(
+        cal_ch_mask,
+        torch.full((batch_size, out_c), total_len, dtype=torch.int64, device=device),
+        torch.zeros((batch_size, out_c), dtype=torch.int64, device=device),
+    )
+    cal_contract = ChannelContract._construct_unchecked(
+        channel_mask=cal_ch_mask,
+        target_mask=torch.zeros((batch_size, out_c), dtype=torch.bool, device=device),
+        known_future_mask=cal_ch_mask.clone(),
+        is_binary=cal_is_bin,
+        obs_mask=cal_ch_mask[:, :, None].expand(batch_size, out_c, total_len).clone(),
+        origin=torch.full((batch_size,), total_len, dtype=torch.int64, device=device),
+        future_cutoff=cal_cutoff,
+        is_categorical=torch.zeros((batch_size, out_c), dtype=torch.bool, device=device),
+    )
+    state.data[calendar_out_key] = cal_feats
+    state.data[calendar_contract_key] = cal_contract
+    state.meta["calendar_covariate_names"] = list(cal_names_out)
+
+
+class _CalendarCovariatesNode(ProcessNode):
+    """Emit aligned discrete calendar covariates without overwriting target ``latent``."""
+
+    def __init__(
+        self,
+        *,
+        seq_len: int,
+        history_len: int,
+        freq: str = "h",
+        start_year_range: tuple[int, int] = (2000, 2025),
+        pad_to_max_channels: bool = True,
+        calendar_out_key: str = "calendar_covariates",
+        calendar_contract_key: str = "calendar_contract",
+        node_name: str = "_CalendarCovariatesNode",
+    ) -> None:
+        super().__init__()
+        self.total_len = validate_tier1_dims(
+            seq_len=seq_len, history_len=history_len, channels=1
+        )
+        y_lo, y_hi = validate_calendar_timeline_bounds(
+            freq=freq,
+            history_len=history_len,
+            seq_len=seq_len,
+            start_year_range=start_year_range,
+        )
+        self.seq_len = seq_len
+        self.history_len = history_len
+        self.freq = freq
+        self.start_year_range = (y_lo, y_hi)
+        self.pad_to_max_channels = bool(pad_to_max_channels)
+        self.calendar_out_key = calendar_out_key
+        self.calendar_contract_key = calendar_contract_key
+        self.node_name = node_name
+
+    @_fp32_no_autocast
+    def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
+        """Sample a Gregorian timeline and emit aligned calendar covariates."""
+        self._record_seed(state, rng)
+        days, seconds, timestamps_ns, freq_id = sample_calendar_timeline(
+            state.batch_size,
+            seq_len=self.seq_len,
+            history_len=self.history_len,
+            freq=self.freq,
+            start_year_range=self.start_year_range,
+            rng=rng,
+            device=state.device,
+        )
+        state.meta["calendar_timeline"] = {
+            "days_since_epoch": days,
+            "seconds_of_day": seconds,
+            "timestamps_ns": timestamps_ns,
+            "freq_id": freq_id,
+        }
+        _emit_calendar_covariates(
+            state,
+            days=days,
+            seconds=seconds,
+            freq=self.freq,
+            pad_to_max_channels=self.pad_to_max_channels,
+            total_len=self.total_len,
+            calendar_out_key=self.calendar_out_key,
+            calendar_contract_key=self.calendar_contract_key,
+        )
+        return state
+
+
 class CalendarProfileNode(ProcessNode):
     """Tier-1 GPU root emitting calendar-coupled targets and synchronized calendar covariates.
 
@@ -540,7 +749,12 @@ class CalendarProfileNode(ProcessNode):
             seq_len=seq_len, history_len=history_len, channels=channels
         )
         validate_calendar_freq(freq)
-        y_lo, y_hi = _validate_start_year_range(start_year_range)
+        y_lo, y_hi = validate_calendar_timeline_bounds(
+            freq=freq,
+            history_len=history_len,
+            seq_len=seq_len,
+            start_year_range=start_year_range,
+        )
         phi_lo, phi_hi = validate_range(ar_phi_range, name="ar_phi_range", positive=False)
         phi_lo_f32 = float(torch.tensor(phi_lo, dtype=torch.float32).item())
         phi_hi_f32 = float(torch.tensor(phi_hi, dtype=torch.float32).item())
@@ -749,51 +963,16 @@ class CalendarProfileNode(ProcessNode):
         }
 
         if self.emit_calendar_covariates:
-            cal_feats, cal_is_bin, cal_names = build_calendar_features(days, seconds, self.freq)
-            native_c = int(cal_feats.shape[1])
-            if self.pad_to_max_channels and native_c < MAX_CALENDAR_CHANNELS:
-                pad_c = MAX_CALENDAR_CHANNELS - native_c
-                cal_feats = torch.cat(
-                    [
-                        cal_feats,
-                        torch.zeros((batch_size, pad_c, total_len), dtype=torch.float32, device=device),
-                    ],
-                    dim=1,
-                )
-                cal_is_bin = torch.cat(
-                    [cal_is_bin, torch.zeros((batch_size, pad_c), dtype=torch.bool, device=device)],
-                    dim=1,
-                )
-                cal_ch_mask = torch.cat(
-                    [
-                        torch.ones((batch_size, native_c), dtype=torch.bool, device=device),
-                        torch.zeros((batch_size, pad_c), dtype=torch.bool, device=device),
-                    ],
-                    dim=1,
-                )
-                cal_names_out = cal_names + tuple(f"calendar_pad_{i}" for i in range(pad_c))
-            else:
-                cal_ch_mask = torch.ones((batch_size, native_c), dtype=torch.bool, device=device)
-                cal_names_out = cal_names
-            out_c = int(cal_feats.shape[1])
-            cal_cutoff = torch.where(
-                cal_ch_mask,
-                torch.full((batch_size, out_c), total_len, dtype=torch.int64, device=device),
-                torch.zeros((batch_size, out_c), dtype=torch.int64, device=device),
+            _emit_calendar_covariates(
+                state,
+                days=days,
+                seconds=seconds,
+                freq=self.freq,
+                pad_to_max_channels=self.pad_to_max_channels,
+                total_len=total_len,
+                calendar_out_key=self.calendar_out_key,
+                calendar_contract_key=self.calendar_contract_key,
             )
-            cal_contract = ChannelContract._construct_unchecked(
-                channel_mask=cal_ch_mask,
-                target_mask=torch.zeros((batch_size, out_c), dtype=torch.bool, device=device),
-                known_future_mask=cal_ch_mask.clone(),
-                is_binary=cal_is_bin,
-                obs_mask=cal_ch_mask[:, :, None].expand(batch_size, out_c, total_len).clone(),
-                origin=torch.full((batch_size,), total_len, dtype=torch.int64, device=device),
-                future_cutoff=cal_cutoff,
-                is_categorical=torch.zeros((batch_size, out_c), dtype=torch.bool, device=device),
-            )
-            state.data[self.calendar_out_key] = cal_feats
-            state.data[self.calendar_contract_key] = cal_contract
-            state.meta["calendar_covariate_names"] = list(cal_names_out)
 
         return state
 

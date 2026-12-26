@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+import math
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -389,15 +390,25 @@ def build_hybrid_multivariate_pipeline(
     offline_node_path: str = "offline",
     offline_expected_manifest_sha256: str | None = None,
     offline_normalize_prefix_h: bool = True,
+    offline_banks: Sequence[Mapping[str, Any]] | None = None,
     online_weight: float = 0.5,
     offline_weight: float = 0.5,
     balanced_offline_count: int | None = None,
     balanced_offline_fraction: float | None = None,
     with_coupling: bool = True,
+    use_v2_roots: bool = False,
+    use_v2_couplings: bool = False,
     active_channels_range: tuple[int, int] | None = None,
     with_covariates: bool = False,
     covariate_roles: Sequence[str] | None = None,
     num_covariates: int = 4,
+    multi_effect_prob: float = 0.0,
+    target_forecast_proxy_prob: float = 0.0,
+    with_calendar: bool = False,
+    calendar_freq: str = "h",
+    calendar_start_year_range: tuple[int, int] = (2000, 2025),
+    calendar_pad_to_max_channels: bool = True,
+    permute_channels: bool = False,
     origin_frac_range: tuple[float, float] = (0.35, 0.75),
     p_future_cut: float = 0.0,
     family_key: str = "hybrid_source_id",
@@ -406,6 +417,8 @@ def build_hybrid_multivariate_pipeline(
     forbid_benchmark: bool = True,
     schedule_mode: Literal["multinomial", "deterministic_quota"] = "multinomial",
     validate_branch_isolation: bool = True,
+    validate_intermediate_contracts: bool = True,
+    compute_provenance_digest: bool = True,
     pack_kernels: bool = False,
     pack_distributions: bool = False,
     pack_families: bool = False,
@@ -414,18 +427,25 @@ def build_hybrid_multivariate_pipeline(
     """Build a Stage-3 hybrid ``SynthPipeline`` mixing Tier-1 GPU + offline shards online.
 
     Composes:
-      - ``online_weight > 0, offline_weight == 0``: Tier-1 GPU root mixture only.
-      - ``online_weight == 0, offline_weight > 0``: ``ShardPoolProcessNode`` only.
-      - both ``> 0``: ``PackedMixtureNode`` mixing ``"online"`` Tier-1 GPU roots
-        with ``offline_node_path`` ``ShardPoolProcessNode`` rows online.
-      - Optional Tier-1 causal coupling mixture, optional Phase 2 covariates &
-        ``CovariateForecastNode``, single-shot ``HistoryCropNode``, and
-        ``DenseLatentView`` (+ optional ``FutureCutoffView``).
+      - ``online_weight > 0, offline_weight == 0`` (and no ``offline_banks``):
+        Tier-1 GPU root mixture only.
+      - ``online_weight == 0`` with one offline bank: ``ShardPoolProcessNode`` only.
+      - Otherwise: ``PackedMixtureNode`` mixing optional ``"online"`` Tier-1 GPU
+        roots with one or more ``ShardPoolProcessNode`` offline banks (single-bank
+        legacy kwargs or multi-bank ``offline_banks`` specs).
+      - Optional v2 17-root mixture (``use_v2_roots=True``), optional v2
+        root-preserving 7-family coupling mixture (``use_v2_couplings=True``),
+        optional Phase 2 covariates + optional calendar merge
+        (``with_calendar=True``), single-shot ``HistoryCropNode``, and
+        ``DenseLatentView`` (+ optional ``FutureCutoffView`` and
+        ``VariatePermutationView``).
     """
+    from ..offline.manifest import SUPPORTED_SPLITS
     from ..core.pipeline import SynthPipeline
-    from ..views.artifacts import FutureCutoffView
+    from ..views.artifacts import FutureCutoffView, VariatePermutationView
     from ..views.base import ViewChain
     from ..views.dense import DenseLatentView
+    from .calendar import CalendarCovariateMergeNode, _CalendarCovariatesNode
     from .coupling import (
         CausalLaggedSCMNode,
         CointegrationCouplingNode,
@@ -435,47 +455,233 @@ def build_hybrid_multivariate_pipeline(
         LinearFactorCouplingNode,
         RegimeCouplingNode,
         VariableChannelCountNode,
+        _build_v2_coupling_mixture,
     )
     from .covariates import CovariateEffectsNode, CovariateForecastNode, LinkedDriversNode
     from .graph import PackedMixtureNode, ProcessGraph
-    from .stochastic import build_tier1_root_mixture
+    from .stochastic import _build_v2_root_mixture, build_tier1_root_mixture
 
-    if online_weight < 0.0 or offline_weight < 0.0 or (online_weight + offline_weight) <= 0.0:
-        raise ValueError(
-            f"online_weight ({online_weight}) and offline_weight ({offline_weight}) "
-            "must be non-negative with positive sum."
-        )
-    if p_future_cut < 0.0 or p_future_cut > 1.0:
+    def _validate_finite_nonneg_weight(value: Any, *, name: str) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise TypeError(f"{name} must be a real finite number, got {type(value).__name__}.")
+        out = float(value)
+        if not math.isfinite(out) or out < 0.0:
+            raise ValueError(f"{name} must be finite and non-negative, got {value!r}.")
+        return out
+
+    def _validate_bool_flag(value: Any, *, name: str) -> bool:
+        if not isinstance(value, bool):
+            raise TypeError(f"{name} must be a bool, got {type(value).__name__}.")
+        return value
+
+    def _validate_splits(value: Any, *, name: str) -> tuple[str, ...]:
+        if isinstance(value, (str, bytes)) or not isinstance(value, (tuple, list)):
+            raise TypeError(
+                f"{name} must be a tuple or list of split names, got {type(value).__name__}."
+            )
+        splits = tuple(value)
+        if not splits or any(not isinstance(s, str) or s not in SUPPORTED_SPLITS for s in splits):
+            raise ValueError(
+                f"{name} must be a non-empty subset of {SUPPORTED_SPLITS}, got {value!r}."
+            )
+        return splits
+
+    online_w = _validate_finite_nonneg_weight(online_weight, name="online_weight")
+    if isinstance(p_future_cut, bool) or not isinstance(p_future_cut, (int, float)):
+        raise TypeError(f"p_future_cut must be a float in [0, 1], got {type(p_future_cut).__name__}.")
+    if not math.isfinite(float(p_future_cut)) or p_future_cut < 0.0 or p_future_cut > 1.0:
         raise ValueError(f"p_future_cut must lie in [0, 1], got {p_future_cut}.")
+    if with_calendar and not with_covariates:
+        raise ValueError(
+            "with_calendar=True requires with_covariates=True in build_hybrid_multivariate_pipeline."
+        )
+    if (multi_effect_prob != 0.0 or target_forecast_proxy_prob != 0.0) and not with_covariates:
+        raise ValueError(
+            "multi_effect_prob / target_forecast_proxy_prob require with_covariates=True "
+            "in build_hybrid_multivariate_pipeline."
+        )
+    _validate_splits(allowed_splits, name="allowed_splits")
+    _validate_bool_flag(allow_saw_text, name="allow_saw_text")
+    _validate_bool_flag(forbid_benchmark, name="forbid_benchmark")
+    _validate_bool_flag(offline_normalize_prefix_h, name="offline_normalize_prefix_h")
 
-    ops: list[Any] = []
-    if offline_weight == 0.0:
-        ops.append(
-            build_tier1_root_mixture(
+    allowed_bank_keys = frozenset(
+        {
+            "node_path",
+            "weight",
+            "expected_manifest_sha256",
+            "normalize_prefix_h",
+            "allowed_splits",
+            "allow_saw_text",
+            "forbid_benchmark",
+        }
+    )
+    bank_specs: list[dict[str, Any]] = []
+    if offline_banks is not None:
+        if (
+            offline_node_path != "offline"
+            or offline_weight != 0.5
+            or offline_expected_manifest_sha256 is not None
+            or offline_normalize_prefix_h is not True
+        ):
+            raise ValueError(
+                "Do not pass legacy single-bank args (offline_node_path, offline_weight, "
+                "offline_expected_manifest_sha256, offline_normalize_prefix_h) together "
+                "with offline_banks."
+            )
+        seen_paths: set[str] = set()
+        for raw_spec in offline_banks:
+            if not isinstance(raw_spec, Mapping):
+                raise TypeError(
+                    f"offline_banks entries must be mappings, got {type(raw_spec).__name__}."
+                )
+            unknown_keys = set(raw_spec.keys()) - allowed_bank_keys
+            if unknown_keys:
+                raise ValueError(
+                    f"Unknown keys in offline_banks entry: {sorted(unknown_keys)}; "
+                    f"allowed={sorted(allowed_bank_keys)}."
+                )
+            node_path = raw_spec.get("node_path")
+            if not isinstance(node_path, str) or not node_path:
+                raise ValueError(
+                    f"offline_banks entry 'node_path' must be a non-empty str, got {node_path!r}."
+                )
+            if node_path == "online":
+                raise ValueError("offline_banks node_path 'online' is reserved.")
+            if node_path in seen_paths:
+                raise ValueError(f"Duplicate node_path {node_path!r} in offline_banks.")
+            seen_paths.add(node_path)
+            b_weight = _validate_finite_nonneg_weight(
+                raw_spec.get("weight", 1.0), name=f"offline_banks[{node_path!r}].weight"
+            )
+            exp_sha = raw_spec.get("expected_manifest_sha256")
+            if exp_sha is not None and not isinstance(exp_sha, str):
+                raise TypeError(
+                    f"offline_banks[{node_path!r}].expected_manifest_sha256 must be str or None, "
+                    f"got {type(exp_sha).__name__}."
+                )
+            norm_ph = _validate_bool_flag(
+                raw_spec.get("normalize_prefix_h", True),
+                name=f"offline_banks[{node_path!r}].normalize_prefix_h",
+            )
+            b_splits = _validate_splits(
+                raw_spec.get("allowed_splits", allowed_splits),
+                name=f"offline_banks[{node_path!r}].allowed_splits",
+            )
+            b_saw_text = _validate_bool_flag(
+                raw_spec.get("allow_saw_text", allow_saw_text),
+                name=f"offline_banks[{node_path!r}].allow_saw_text",
+            )
+            b_forbid_bench = _validate_bool_flag(
+                raw_spec.get("forbid_benchmark", forbid_benchmark),
+                name=f"offline_banks[{node_path!r}].forbid_benchmark",
+            )
+            if b_weight == 0.0:
+                continue
+            bank_specs.append(
+                {
+                    "node_path": node_path,
+                    "weight": b_weight,
+                    "expected_manifest_sha256": exp_sha,
+                    "normalize_prefix_h": norm_ph,
+                    "allowed_splits": b_splits,
+                    "allow_saw_text": b_saw_text,
+                    "forbid_benchmark": b_forbid_bench,
+                }
+            )
+    else:
+        offline_w = _validate_finite_nonneg_weight(offline_weight, name="offline_weight")
+        if offline_w > 0.0 and online_w > 0.0 and offline_node_path == "online":
+            raise ValueError(
+                "offline_node_path 'online' is reserved when online_weight > 0 and offline_weight > 0."
+            )
+        if offline_w > 0.0:
+            bank_specs.append(
+                {
+                    "node_path": offline_node_path,
+                    "weight": offline_w,
+                    "expected_manifest_sha256": offline_expected_manifest_sha256,
+                    "normalize_prefix_h": offline_normalize_prefix_h,
+                    "allowed_splits": allowed_splits,
+                    "allow_saw_text": allow_saw_text,
+                    "forbid_benchmark": forbid_benchmark,
+                }
+            )
+
+    total_offline_weight = sum(spec["weight"] for spec in bank_specs)
+    if not math.isfinite(online_w + total_offline_weight) or (online_w + total_offline_weight) <= 0.0:
+        raise ValueError(
+            f"online_weight ({online_w}) and offline bank weights ({total_offline_weight}) "
+            "must be finite, non-negative, and have positive sum."
+        )
+    has_balanced = balanced_offline_count is not None or balanced_offline_fraction is not None
+    if has_balanced:
+        if len(bank_specs) > 1:
+            raise ValueError(
+                "balanced_offline_count / balanced_offline_fraction cannot be combined with "
+                "multiple active offline banks."
+            )
+        if online_w == 0.0 and len(bank_specs) == 1:
+            if (
+                balanced_offline_fraction is not None
+                and float(balanced_offline_fraction) != 1.0
+            ) or (balanced_offline_count is not None and balanced_offline_count == 0):
+                raise ValueError(
+                    "online_weight=0 requires balanced_offline_fraction=1.0 when balancing."
+                )
+        elif not bank_specs:
+            if (
+                balanced_offline_fraction is not None
+                and float(balanced_offline_fraction) != 0.0
+            ) or (balanced_offline_count is not None and balanced_offline_count != 0):
+                raise ValueError(
+                    "Zero active offline banks require balanced_offline_count=0 or "
+                    "balanced_offline_fraction=0.0 when balancing."
+                )
+
+    def _make_online_root(root_family_key: str) -> ProcessOp:
+        if use_v2_roots:
+            return _build_v2_root_mixture(
                 seq_len=seq_len,
                 history_len=history_len,
                 channels=channels,
-                family_key="online_root_family_id",
+                family_key=root_family_key,
                 schedule_mode=schedule_mode,
                 validate_branch_isolation=validate_branch_isolation,
+                validate_intermediate_contracts=validate_intermediate_contracts,
                 pack_kernels=pack_kernels,
                 pack_distributions=pack_distributions,
             )
+        return build_tier1_root_mixture(
+            seq_len=seq_len,
+            history_len=history_len,
+            channels=channels,
+            family_key=root_family_key,
+            schedule_mode=schedule_mode,
+            validate_branch_isolation=validate_branch_isolation,
+            validate_intermediate_contracts=validate_intermediate_contracts,
+            pack_kernels=pack_kernels,
+            pack_distributions=pack_distributions,
         )
-    elif online_weight == 0.0:
-        ops.append(
-            ShardPoolProcessNode(
-                node_path=offline_node_path,
-                channels=channels,
-                seq_len=seq_len,
-                history_len=history_len,
-                expected_manifest_sha256=offline_expected_manifest_sha256,
-                normalize_prefix_h=offline_normalize_prefix_h,
-                allowed_splits=allowed_splits,
-                allow_saw_text=allow_saw_text,
-                forbid_benchmark=forbid_benchmark,
-            )
+
+    def _make_shard_node(spec: dict[str, Any]) -> ShardPoolProcessNode:
+        return ShardPoolProcessNode(
+            node_path=spec["node_path"],
+            channels=channels,
+            seq_len=seq_len,
+            history_len=history_len,
+            expected_manifest_sha256=spec["expected_manifest_sha256"],
+            normalize_prefix_h=spec["normalize_prefix_h"],
+            allowed_splits=spec["allowed_splits"],
+            allow_saw_text=spec["allow_saw_text"],
+            forbid_benchmark=spec["forbid_benchmark"],
         )
+
+    ops: list[Any] = []
+    if not bank_specs:
+        ops.append(_make_online_root("online_root_family_id"))
+    elif online_w == 0.0 and len(bank_specs) == 1:
+        ops.append(_make_shard_node(bank_specs[0]))
     else:
         if balanced_offline_count is not None or balanced_offline_fraction is not None:
             ops.append(
@@ -485,37 +691,24 @@ def build_hybrid_multivariate_pipeline(
                     family_key=family_key,
                 )
             )
+        mix_families: dict[str, Any] = {}
+        mix_weights: list[float] = []
+        if online_w > 0.0:
+            mix_families["online"] = _make_online_root("online_root_family_id")
+            mix_weights.append(online_w)
+        for spec in bank_specs:
+            mix_families[spec["node_path"]] = _make_shard_node(spec)
+            mix_weights.append(spec["weight"])
         ops.append(
             PackedMixtureNode(
-                families={
-                    "online": build_tier1_root_mixture(
-                        seq_len=seq_len,
-                        history_len=history_len,
-                        channels=channels,
-                        family_key="online_root_family_id",
-                        schedule_mode=schedule_mode,
-                        validate_branch_isolation=validate_branch_isolation,
-                        pack_kernels=pack_kernels,
-                        pack_distributions=pack_distributions,
-                    ),
-                    offline_node_path: ShardPoolProcessNode(
-                        node_path=offline_node_path,
-                        channels=channels,
-                        seq_len=seq_len,
-                        history_len=history_len,
-                        expected_manifest_sha256=offline_expected_manifest_sha256,
-                        normalize_prefix_h=offline_normalize_prefix_h,
-                        allowed_splits=allowed_splits,
-                        allow_saw_text=allow_saw_text,
-                        forbid_benchmark=forbid_benchmark,
-                    ),
-                },
-                weights=[online_weight, offline_weight],
+                families=mix_families,
+                weights=mix_weights,
                 output_keys={"latent", "channel_contract"},
                 family_key=family_key,
                 history_len=history_len,
                 schedule_mode=schedule_mode,
                 validate_branch_isolation=validate_branch_isolation,
+                validate_intermediate_contracts=validate_intermediate_contracts,
             )
         )
 
@@ -526,39 +719,74 @@ def build_hybrid_multivariate_pipeline(
         )
 
     if with_coupling and channels > 1:
-        ops.append(
-            PackedMixtureNode(
-                families={
-                    "identity": IdentityCouplingNode(),
-                    "linear": LinearFactorCouplingNode(mode="power_law"),
-                    "functional": FunctionalCouplingNode(),
-                    "scm": CausalLaggedSCMNode(
-                        history_len=history_len, num_hops=2, min_lag=1, max_lag=8
-                    ),
-                    "coint": CointegrationCouplingNode(),
-                    "regime": RegimeCouplingNode(lag=2),
-                },
-                output_keys={"latent", "channel_contract"},
-                family_key="coupling_family_id",
-                history_len=history_len,
-                schedule_mode=schedule_mode,
-                validate_branch_isolation=validate_branch_isolation,
+        if use_v2_couplings:
+            ops.append(
+                _build_v2_coupling_mixture(
+                    history_len=history_len,
+                    include_identity=True,
+                    family_key="coupling_family_id",
+                    schedule_mode=schedule_mode,
+                    validate_branch_isolation=validate_branch_isolation,
+                    validate_intermediate_contracts=validate_intermediate_contracts,
+                    compute_provenance_digest=compute_provenance_digest,
+                )
             )
-        )
+        else:
+            ops.append(
+                PackedMixtureNode(
+                    families={
+                        "identity": IdentityCouplingNode(),
+                        "linear": LinearFactorCouplingNode(mode="power_law"),
+                        "functional": FunctionalCouplingNode(),
+                        "scm": CausalLaggedSCMNode(
+                            history_len=history_len,
+                            num_hops=2,
+                            min_lag=1,
+                            max_lag=8,
+                            compute_provenance_digest=compute_provenance_digest,
+                        ),
+                        "coint": CointegrationCouplingNode(),
+                        "regime": RegimeCouplingNode(lag=2),
+                    },
+                    output_keys={"latent", "channel_contract"},
+                    family_key="coupling_family_id",
+                    history_len=history_len,
+                    schedule_mode=schedule_mode,
+                    validate_branch_isolation=validate_branch_isolation,
+                    validate_intermediate_contracts=validate_intermediate_contracts,
+                )
+            )
 
     if with_covariates:
+        ops.append(
+            LinkedDriversNode(
+                seq_len=seq_len,
+                history_len=history_len,
+                roles=covariate_roles,
+                num_covariates=num_covariates,
+                origin_frac_range=origin_frac_range,
+                pack_families=pack_families,
+            )
+        )
+        if with_calendar:
+            ops.extend(
+                [
+                    _CalendarCovariatesNode(
+                        seq_len=seq_len,
+                        history_len=history_len,
+                        freq=calendar_freq,
+                        start_year_range=calendar_start_year_range,
+                        pad_to_max_channels=calendar_pad_to_max_channels,
+                    ),
+                    CalendarCovariateMergeNode(),
+                ]
+            )
         ops.extend(
             [
-                LinkedDriversNode(
-                    seq_len=seq_len,
-                    history_len=history_len,
-                    roles=covariate_roles,
-                    num_covariates=num_covariates,
-                    origin_frac_range=origin_frac_range,
-                    pack_families=pack_families,
-                ),
                 CovariateEffectsNode(
                     history_len=history_len,
+                    multi_effect_prob=multi_effect_prob,
+                    target_forecast_proxy_prob=target_forecast_proxy_prob,
                     edge_chunk_size=edge_chunk_size,
                 ),
                 HistoryCropNode(history_len=history_len),
@@ -575,15 +803,35 @@ def build_hybrid_multivariate_pipeline(
             "seq_len": seq_len,
             "history_len": history_len,
             "channels": channels,
-            "online_weight": online_weight,
-            "offline_weight": offline_weight,
+            "online_weight": online_w,
+            "offline_weight": total_offline_weight,
+            "offline_banks": [spec["node_path"] for spec in bank_specs],
         },
         graph=ops,
+        validate_intermediate_contracts=validate_intermediate_contracts,
     )
-    views: dict[str, Any] = {"clean": DenseLatentView()}
+    if permute_channels:
+        clean_view: Any = ViewChain(
+            DenseLatentView(),
+            VariatePermutationView(share_across_views=True),
+            validate_intermediate_contracts=validate_intermediate_contracts,
+        )
+    else:
+        clean_view = DenseLatentView()
+    views: dict[str, Any] = {"clean": clean_view}
     if p_future_cut > 0.0:
-        views["cutoff"] = ViewChain(
+        cutoff_steps: list[Any] = [
             DenseLatentView(),
             FutureCutoffView(p_future_cut=p_future_cut),
+        ]
+        if permute_channels:
+            cutoff_steps.append(VariatePermutationView(share_across_views=True))
+        views["cutoff"] = ViewChain(
+            *cutoff_steps,
+            validate_intermediate_contracts=validate_intermediate_contracts,
         )
-    return SynthPipeline(process=process, views=views)
+    return SynthPipeline(
+        process=process,
+        views=views,
+        validate_intermediate_contracts=validate_intermediate_contracts,
+    )

@@ -4465,6 +4465,9 @@ class CovariateEffectsNode(ProcessNode):
 
                 if start_col >= 0 and isinstance(p_adj, torch.Tensor):
                     adj_b = p_adj.to(device=device) != 0.0
+                    p_lags = prior_dag_eff.get("lags")
+                    if isinstance(p_lags, torch.Tensor) and p_lags.shape == adj_b.shape:
+                        adj_b = adj_b | (p_lags.to(device=device) > 0)
                     p_gate = prior_dag_eff.get("gate_edge_mask")
                     p_mnames = prior_dag_eff.get("mechanism_names", [])
                     p_mids = prior_dag_eff.get("mechanism_ids")
@@ -4490,6 +4493,9 @@ class CovariateEffectsNode(ProcessNode):
                     p_lat = prior_dag_eff.get("latent_adjacency")
                     if isinstance(p_lat, torch.Tensor) and p_lat.ndim == 3 and p_lat.shape[:2] == (batch_size, map_w):
                         lat_bool = p_lat.to(device=device) != 0.0
+                        p_lat_lags = prior_dag_eff.get("latent_lags")
+                        if isinstance(p_lat_lags, torch.Tensor) and p_lat_lags.shape == lat_bool.shape:
+                            lat_bool = lat_bool | (p_lat_lags.to(device=device) > 0)
                         lat_reach = torch.bmm(anc_r.float(), lat_bool.float()) > 0.0  # [B, C, U]
                         hit_u = (lat_reach & updated_sub[:, :, None]).any(dim=1, keepdim=True)  # [B, 1, U]
                         updated_sub = updated_sub | (lat_reach & hit_u).any(dim=2)
@@ -4835,7 +4841,13 @@ class PostCouplingRolePlanner(ProcessNode):
             )
 
         assert contract.is_categorical is not None
-        from .graph import resolve_contract_with_fq_authority
+        from .graph import _has_disabled_dag_digest_meta, resolve_contract_with_fq_authority
+
+        if _has_disabled_dag_digest_meta(state.meta):
+            raise ValueError(
+                f"{self.node_name} requires CausalLaggedSCMNode(compute_provenance_digest=True) "
+                "so DAG provenance digests (_dag_row_sha256) can be verified."
+            )
 
         contract = resolve_contract_with_fq_authority(
             contract,
@@ -4921,6 +4933,11 @@ class PostCouplingRolePlanner(ProcessNode):
             and state.meta["causal_dag"].get("composed_over_prior_dag") is not True
         ):
             dag = state.meta["causal_dag"]
+            if dag.get("compute_provenance_digest") is False:
+                raise ValueError(
+                    f"{self.node_name} requires CausalLaggedSCMNode(compute_provenance_digest=True) "
+                    "so DAG provenance digests (_dag_row_sha256) can be verified."
+                )
             adj = dag.get("adjacency")
             dag_dig = dag.get("_dag_row_sha256")
             from .graph import compute_fq_row_sha256
@@ -4934,6 +4951,9 @@ class PostCouplingRolePlanner(ProcessNode):
                 and adj.shape == (batch_size, channels, channels)
             ):
                 adj_bool = adj.to(device=device) != 0.0
+                dag_lags = dag.get("lags")
+                if isinstance(dag_lags, torch.Tensor) and dag_lags.shape == adj_bool.shape:
+                    adj_bool = adj_bool | (dag_lags.to(device=device) > 0)
                 gate_e = dag.get("gate_edge_mask")
                 mech_names = dag.get("mechanism_names", [])
                 mech_ids = dag.get("mechanism_ids")
@@ -4958,6 +4978,9 @@ class PostCouplingRolePlanner(ProcessNode):
                 lat_adj = dag.get("latent_adjacency")
                 if isinstance(lat_adj, torch.Tensor) and lat_adj.ndim == 3 and lat_adj.shape[:2] == (batch_size, channels):
                     lat_bool = lat_adj.to(device=device) != 0.0  # [B, C, U]
+                    lat_lags = dag.get("latent_lags")
+                    if isinstance(lat_lags, torch.Tensor) and lat_lags.shape == lat_bool.shape:
+                        lat_bool = lat_bool | (lat_lags.to(device=device) > 0)
                     # Transitive latent reachability catches indirect U -> A -> cov or U -> A -> target.
                     lat_reach = torch.bmm(reach.float(), lat_bool.float()) > 0.0  # [B, C, U]
                     tgt_lat = (lat_reach & target_mask[:, :, None]).any(dim=1, keepdim=True)  # [B, 1, U]
@@ -5767,6 +5790,8 @@ def _build_v2_pipeline_impl(
     roles: Sequence[str],
     driver_families: Sequence[str],
     effect_modes: Sequence[str],
+    multi_effect_prob: float,
+    target_forecast_proxy_prob: float,
     origin_frac_range: tuple[float, float],
     enable_lead: bool,
     with_coupling: bool,
@@ -5775,6 +5800,8 @@ def _build_v2_pipeline_impl(
     p_future_cut: float,
     schedule_mode: Literal["multinomial", "deterministic_quota"],
     validate_branch_isolation: bool,
+    validate_intermediate_contracts: bool,
+    compute_provenance_digest: bool,
     pack_kernels: bool,
     pack_distributions: bool,
     pack_families: bool,
@@ -5811,6 +5838,7 @@ def _build_v2_pipeline_impl(
             channels=num_targets,
             schedule_mode=schedule_mode,
             validate_branch_isolation=validate_branch_isolation,
+            validate_intermediate_contracts=validate_intermediate_contracts,
             pack_kernels=pack_kernels,
             pack_distributions=pack_distributions,
         ),
@@ -5827,7 +5855,11 @@ def _build_v2_pipeline_impl(
                     "linear": LinearFactorCouplingNode(mode="power_law"),
                     "functional": FunctionalCouplingNode(max_lag=4, history_len=history_len),
                     "scm": CausalLaggedSCMNode(
-                        history_len=history_len, num_hops=2, min_lag=1, max_lag=8
+                        history_len=history_len,
+                        num_hops=2,
+                        min_lag=1,
+                        max_lag=8,
+                        compute_provenance_digest=compute_provenance_digest,
                     ),
                     "coint": CointegrationCouplingNode(
                         preserve_residuals=True, history_len=history_len
@@ -5839,6 +5871,7 @@ def _build_v2_pipeline_impl(
                 history_len=history_len,
                 schedule_mode=schedule_mode,
                 validate_branch_isolation=validate_branch_isolation,
+                validate_intermediate_contracts=validate_intermediate_contracts,
             )
         )
     ops.extend(
@@ -5855,6 +5888,8 @@ def _build_v2_pipeline_impl(
                 history_len=history_len,
                 modes=effect_modes,
                 enable_lead=enable_lead,
+                multi_effect_prob=multi_effect_prob,
+                target_forecast_proxy_prob=target_forecast_proxy_prob,
                 edge_chunk_size=edge_chunk_size,
             ),
             HistoryCropNode(history_len=history_len),
@@ -5874,6 +5909,8 @@ def _build_v2_pipeline_impl(
             {
                 "schedule_mode": schedule_mode,
                 "validate_branch_isolation": validate_branch_isolation,
+                "validate_intermediate_contracts": validate_intermediate_contracts,
+                "compute_provenance_digest": compute_provenance_digest,
                 "pack_kernels": pack_kernels,
                 "pack_distributions": pack_distributions,
                 "pack_families": pack_families,
@@ -5885,11 +5922,13 @@ def _build_v2_pipeline_impl(
         outputs={"latent", "channel_contract"},
         base_meta=base_meta,
         graph=ops,
+        validate_intermediate_contracts=validate_intermediate_contracts,
     )
     if permute_channels:
         clean_view: Any = ViewChain(
             DenseLatentView(),
             VariatePermutationView(share_across_views=True),
+            validate_intermediate_contracts=validate_intermediate_contracts,
         )
     else:
         clean_view = DenseLatentView()
@@ -5901,8 +5940,15 @@ def _build_v2_pipeline_impl(
         ]
         if permute_channels:
             cutoff_steps.append(VariatePermutationView(share_across_views=True))
-        views["cutoff"] = ViewChain(*cutoff_steps)
-    return SynthPipeline(process=process, views=views)
+        views["cutoff"] = ViewChain(
+            *cutoff_steps,
+            validate_intermediate_contracts=validate_intermediate_contracts,
+        )
+    return SynthPipeline(
+        process=process,
+        views=views,
+        validate_intermediate_contracts=validate_intermediate_contracts,
+    )
 
 
 def build_v2_covariate_pipeline(
@@ -5920,6 +5966,8 @@ def build_v2_covariate_pipeline(
     ),
     driver_families: Sequence[str] = DEFAULT_DRIVER_FAMILIES,
     effect_modes: Sequence[str] = SUPPORTED_EFFECT_MODES,
+    multi_effect_prob: float = 0.0,
+    target_forecast_proxy_prob: float = 0.0,
     origin_frac_range: tuple[float, float] = (0.35, 0.75),
     enable_lead: bool = True,
     with_coupling: bool = True,
@@ -5943,6 +5991,8 @@ def build_v2_covariate_pipeline(
         roles=roles,
         driver_families=driver_families,
         effect_modes=effect_modes,
+        multi_effect_prob=multi_effect_prob,
+        target_forecast_proxy_prob=target_forecast_proxy_prob,
         origin_frac_range=origin_frac_range,
         enable_lead=enable_lead,
         with_coupling=with_coupling,
@@ -5951,6 +6001,8 @@ def build_v2_covariate_pipeline(
         p_future_cut=p_future_cut,
         schedule_mode="multinomial",
         validate_branch_isolation=True,
+        validate_intermediate_contracts=True,
+        compute_provenance_digest=True,
         pack_kernels=False,
         pack_distributions=False,
         pack_families=False,
@@ -5974,6 +6026,8 @@ def build_v2_fast_pipeline(
     ),
     driver_families: Sequence[str] = DEFAULT_DRIVER_FAMILIES,
     effect_modes: Sequence[str] = SUPPORTED_EFFECT_MODES,
+    multi_effect_prob: float = 0.0,
+    target_forecast_proxy_prob: float = 0.0,
     origin_frac_range: tuple[float, float] = (0.35, 0.75),
     enable_lead: bool = True,
     with_coupling: bool = True,
@@ -5982,6 +6036,8 @@ def build_v2_fast_pipeline(
     p_future_cut: float = 0.0,
     schedule_mode: Literal["multinomial", "deterministic_quota"] = "deterministic_quota",
     validate_branch_isolation: bool = False,
+    validate_intermediate_contracts: bool = False,
+    compute_provenance_digest: bool = False,
     pack_kernels: bool = False,
     pack_distributions: bool = False,
     pack_families: bool = False,
@@ -6011,6 +6067,8 @@ def build_v2_fast_pipeline(
         roles=roles,
         driver_families=driver_families,
         effect_modes=effect_modes,
+        multi_effect_prob=multi_effect_prob,
+        target_forecast_proxy_prob=target_forecast_proxy_prob,
         origin_frac_range=origin_frac_range,
         enable_lead=enable_lead,
         with_coupling=with_coupling,
@@ -6019,6 +6077,8 @@ def build_v2_fast_pipeline(
         p_future_cut=p_future_cut,
         schedule_mode=schedule_mode,
         validate_branch_isolation=validate_branch_isolation,
+        validate_intermediate_contracts=validate_intermediate_contracts,
+        compute_provenance_digest=compute_provenance_digest,
         pack_kernels=pack_kernels,
         pack_distributions=pack_distributions,
         pack_families=pack_families,

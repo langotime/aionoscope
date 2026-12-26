@@ -2084,22 +2084,24 @@ class AnalyticMorphPulseNode(ProcessNode):
         return state
 
 
-def build_tier1_root_mixture(
+def _tier1_base_families(
     *,
     seq_len: int,
     history_len: int,
-    channels: int = 1,
-    weights: Sequence[float] | None = None,
-    family_key: str = "root_family_id",
-    out_key: str = "latent",
-    contract_out_key: str = "channel_contract",
-    schedule_mode: Literal["multinomial", "deterministic_quota"] = "multinomial",
-    validate_branch_isolation: bool = True,
-    pack_kernels: bool = False,
-    pack_distributions: bool = False,
-) -> PackedMixtureNode:
-    """Assemble all Tier-1 GPU root families inside a ``PackedMixtureNode``."""
-    families: dict[str, ProcessNode] = {
+    channels: int,
+    out_key: str,
+    contract_out_key: str,
+    pack_kernels: bool,
+    pack_distributions: bool,
+    gp_kernels: Sequence[str] | None = None,
+    gp_compositional_prob: float = 0.0,
+) -> dict[str, ProcessNode]:
+    """Construct the 14 legacy Tier-1 online root families in canonical order."""
+    gp_kwargs: dict[str, Any] = {}
+    if gp_kernels is not None:
+        gp_kwargs["kernels"] = gp_kernels
+        gp_kwargs["compositional_prob"] = gp_compositional_prob
+    return {
         "spectral_gp": SpectralGPNode(
             seq_len=seq_len,
             history_len=history_len,
@@ -2107,6 +2109,7 @@ def build_tier1_root_mixture(
             pack_kernels=pack_kernels,
             out_key=out_key,
             contract_out_key=contract_out_key,
+            **gp_kwargs,
         ),
         "fft_arma": FFTArmaNode(
             seq_len=seq_len,
@@ -2202,6 +2205,33 @@ def build_tier1_root_mixture(
             contract_out_key=contract_out_key,
         ),
     }
+
+
+def build_tier1_root_mixture(
+    *,
+    seq_len: int,
+    history_len: int,
+    channels: int = 1,
+    weights: Sequence[float] | None = None,
+    family_key: str = "root_family_id",
+    out_key: str = "latent",
+    contract_out_key: str = "channel_contract",
+    schedule_mode: Literal["multinomial", "deterministic_quota"] = "multinomial",
+    validate_branch_isolation: bool = True,
+    validate_intermediate_contracts: bool = True,
+    pack_kernels: bool = False,
+    pack_distributions: bool = False,
+) -> PackedMixtureNode:
+    """Assemble all Tier-1 GPU root families inside a ``PackedMixtureNode``."""
+    families = _tier1_base_families(
+        seq_len=seq_len,
+        history_len=history_len,
+        channels=channels,
+        out_key=out_key,
+        contract_out_key=contract_out_key,
+        pack_kernels=pack_kernels,
+        pack_distributions=pack_distributions,
+    )
     output_keys = {out_key, contract_out_key}
     return PackedMixtureNode(
         families=families,
@@ -2211,4 +2241,165 @@ def build_tier1_root_mixture(
         history_len=history_len,
         schedule_mode=schedule_mode,
         validate_branch_isolation=validate_branch_isolation,
+        validate_intermediate_contracts=validate_intermediate_contracts,
+    )
+
+
+def _build_v2_root_mixture(
+    *,
+    seq_len: int,
+    history_len: int,
+    channels: int = 1,
+    weights: Sequence[float] | None = None,
+    family_key: str = "root_family_id",
+    out_key: str = "latent",
+    contract_out_key: str = "channel_contract",
+    schedule_mode: Literal["multinomial", "deterministic_quota"] = "multinomial",
+    validate_branch_isolation: bool = True,
+    validate_intermediate_contracts: bool = True,
+    pack_kernels: bool = False,
+    pack_distributions: bool = False,
+    include_extended_gp: bool = True,
+    use_per_channel_mixture: bool = False,
+    emit_family_label: bool = False,
+    dirichlet_mixup_prob: float = 0.0,
+    dirichlet_mixup_max_components: int = 3,
+    dirichlet_mixup_alpha: float = 1.0,
+    dirichlet_mixup_crossfade_prob: float = 0.5,
+) -> Any:
+    """Build the shared v2 Tier-1 root mixture across all 17 online root families.
+
+    Includes all 14 legacy families from ``build_tier1_root_mixture`` plus
+    Phase 6C ``FluidQueueNode``, ``IntermittentDemandNode``, and
+    ``ForecastPFNNode``, with optional ``PerChannelRootMixtureNode`` and
+    ``RootDirichletMixupNode``. Leaves legacy ``build_tier1_root_mixture``
+    defaults untouched.
+    """
+    from .gp import EXTENDED_GP_KERNELS, SUPPORTED_GP_KERNELS
+    from .roots_v2 import (
+        FluidQueueNode,
+        ForecastPFNNode,
+        IntermittentDemandNode,
+        PerChannelRootMixtureNode,
+        RootDirichletMixupNode,
+    )
+
+    if not (0.0 <= float(dirichlet_mixup_prob) <= 1.0):
+        raise ValueError(
+            f"dirichlet_mixup_prob must lie in [0, 1], got {dirichlet_mixup_prob}."
+        )
+    if emit_family_label and not use_per_channel_mixture:
+        raise ValueError(
+            "emit_family_label=True requires use_per_channel_mixture=True in _build_v2_root_mixture."
+        )
+    if (
+        float(dirichlet_mixup_prob) > 0.0
+        and use_per_channel_mixture
+        and emit_family_label
+    ):
+        raise ValueError(
+            "dirichlet_mixup_prob > 0 cannot be combined with "
+            "PerChannelRootMixtureNode(emit_family_label=True) because "
+            "RootDirichletMixupNode rejects roots that emit y labels."
+        )
+
+    def _make_families(fam_channels: int) -> dict[str, ProcessNode]:
+        gp_kernels = EXTENDED_GP_KERNELS if include_extended_gp else SUPPORTED_GP_KERNELS
+        gp_comp_prob = 0.25 if include_extended_gp else 0.0
+        families = _tier1_base_families(
+            seq_len=seq_len,
+            history_len=history_len,
+            channels=fam_channels,
+            out_key=out_key,
+            contract_out_key=contract_out_key,
+            pack_kernels=pack_kernels,
+            pack_distributions=pack_distributions,
+            gp_kernels=gp_kernels,
+            gp_compositional_prob=gp_comp_prob,
+        )
+        families.update(
+            {
+                "fluid_queue": FluidQueueNode(
+                    seq_len=seq_len,
+                    history_len=history_len,
+                    channels=fam_channels,
+                    coupled_observables=False,
+                    out_key=out_key,
+                    contract_out_key=contract_out_key,
+                ),
+                "intermittent_demand": IntermittentDemandNode(
+                    seq_len=seq_len,
+                    history_len=history_len,
+                    channels=fam_channels,
+                    out_key=out_key,
+                    contract_out_key=contract_out_key,
+                ),
+                "forecast_pfn": ForecastPFNNode(
+                    seq_len=seq_len,
+                    history_len=history_len,
+                    channels=fam_channels,
+                    out_key=out_key,
+                    contract_out_key=contract_out_key,
+                ),
+            }
+        )
+        return families
+
+    output_keys = {out_key, contract_out_key}
+
+    def _make_base_root(sub_family_key: str) -> Any:
+        if use_per_channel_mixture:
+            return PerChannelRootMixtureNode(
+                families=_make_families(1),
+                channels=channels,
+                weights=weights,
+                schedule_mode=schedule_mode,
+                emit_family_label=emit_family_label,
+                out_key=out_key,
+                contract_out_key=contract_out_key,
+            )
+        return PackedMixtureNode(
+            families=_make_families(channels),
+            weights=weights,
+            output_keys=output_keys,
+            family_key=sub_family_key,
+            history_len=history_len,
+            schedule_mode=schedule_mode,
+            validate_branch_isolation=validate_branch_isolation,
+            validate_intermediate_contracts=validate_intermediate_contracts,
+        )
+
+    mixup_p = float(dirichlet_mixup_prob)
+    if mixup_p == 0.0:
+        return _make_base_root(family_key)
+    if mixup_p == 1.0:
+        return RootDirichletMixupNode(
+            base_root=_make_base_root(family_key),
+            max_components=dirichlet_mixup_max_components,
+            alpha=dirichlet_mixup_alpha,
+            crossfade_prob=dirichlet_mixup_crossfade_prob,
+            in_key=out_key,
+            out_key=out_key,
+            contract_key=contract_out_key,
+        )
+    return PackedMixtureNode(
+        families={
+            "base": _make_base_root(family_key),
+            "mixup": RootDirichletMixupNode(
+                base_root=_make_base_root(f"{family_key}_inner"),
+                max_components=dirichlet_mixup_max_components,
+                alpha=dirichlet_mixup_alpha,
+                crossfade_prob=dirichlet_mixup_crossfade_prob,
+                in_key=out_key,
+                out_key=out_key,
+                contract_key=contract_out_key,
+            ),
+        },
+        weights=[1.0 - mixup_p, mixup_p],
+        output_keys=output_keys,
+        family_key=f"{family_key}_mixup",
+        history_len=history_len,
+        schedule_mode=schedule_mode,
+        validate_branch_isolation=validate_branch_isolation,
+        validate_intermediate_contracts=validate_intermediate_contracts,
     )

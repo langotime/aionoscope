@@ -238,10 +238,10 @@ theorem boolReachIter_earlyStop {C : ℕ} (adj : Fin C → Fin C → Bool) {m k 
 /-- Augmented adjacency including gating parents on `gate` children, matching
 `PostCouplingRolePlanner.forward`.
 **Structural-completeness assumption:** Proofs below establish exclusion relative to the supplied
-`(adj, gateEdge, isGateChild)`. In Python, `PostCouplingRolePlanner.forward` reconstructs `adj`
-from `weights != 0.0`, while `CausalLaggedSCMNode.forward` (when `distinct_gating_parent=False`)
-computes `gate_drive` from structural `edge_mask` — so an active edge with exact weight `0.0`
-would omit a gating parent from `adj` unless structural adjacency is supplied. -/
+`(adj, gateEdge, isGateChild)`. In Python, `CausalLaggedSCMNode.forward` replaces exact `0.0`
+Gaussian weight draws with `1e-6` before masking, and both `PostCouplingRolePlanner.forward` and
+`CovariateEffectsNode.forward` OR `(lags > 0)` / `(latent_lags > 0)` alongside `adj != 0.0` /
+`gate_edge_mask`, keeping zero-weight active edges structurally reachable. -/
 def plannerAdjBool {C : ℕ} (adj gateEdge : Fin C → Fin C → Bool) (isGateChild : Fin C → Bool)
     (child parent : Fin C) : Bool :=
   adj child parent || (gateEdge child parent && isGateChild child)
