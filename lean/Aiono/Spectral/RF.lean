@@ -244,15 +244,18 @@ theorem cascadeCausalFIR_history_sufficient (stages : List ((ℕ → ℝ) × ℕ
     intro s hs_lo hs_hi
     exact causalFIR_agrees_on_interior h x₁ x₂ L a b s hag hs_lo hs_hi
 
-/-- Specialized post-crop boundary corollary (`H ≥ Σ(L_i - 1)` eliminates all left-pad dependence). -/
+/-- Non-vacuous post-crop boundary corollary: if `x₁` and `x₂` may differ arbitrarily
+on the pre-window prefix `[0, pad_start)` and agree on `[pad_start, total_len)`,
+then after cascading causal FIR stages with `sumHistoryReq stages ≤ H`, every
+sample `t ∈ [pad_start + H, total_len)` is identical (zero transient leakage). -/
 theorem cascadeCausalFIR_post_crop_invariant (stages : List ((ℕ → ℝ) × ℕ))
-    (x₁ x₂ : ℕ → ℝ) (H total_len : ℕ)
+    (x₁ x₂ : ℕ → ℝ) (pad_start H total_len : ℕ)
     (hH : sumHistoryReq stages ≤ H)
-    (hag : ∀ s, s < total_len → x₁ s = x₂ s)
-    {t : ℕ} (ht_lo : H ≤ t) (ht_hi : t < total_len) :
+    (hag : ∀ s, pad_start ≤ s → s < total_len → x₁ s = x₂ s)
+    {t : ℕ} (ht_lo : pad_start + H ≤ t) (ht_hi : t < total_len) :
     cascadeCausalFIR stages x₁ t = cascadeCausalFIR stages x₂ t :=
-  cascadeCausalFIR_history_sufficient stages x₁ x₂ 0 (total_len - 1)
-    (fun s _ hs => hag s (by omega))
+  cascadeCausalFIR_history_sufficient stages x₁ x₂ pad_start (total_len - 1)
+    (fun s hs_lo hs_hi => hag s hs_lo (by omega))
     t (by omega) (by omega)
 
 end Aiono.Spectral

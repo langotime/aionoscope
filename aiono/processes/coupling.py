@@ -2801,6 +2801,11 @@ class HistoryCropNode(ProcessNode):
         self.events_key = events_key
 
     def _crop_events(self, events: EventBatch, *, total_len: int) -> EventBatch:
+        if events.schema.time_unit != "samples":
+            raise ValueError(
+                f"HistoryCropNode requires events.schema.time_unit == 'samples', "
+                f"got {events.schema.time_unit!r}."
+            )
         hist = float(self.history_len)
         end_win = float(total_len)
         times = events.times  # [B, E]
@@ -2808,12 +2813,16 @@ class HistoryCropNode(ProcessNode):
         if "duration" in events.schema.param_names:
             dur_idx = events.schema.param_id("duration")
             duration = events.params[:, :, dur_idx]  # [B, E]
+            if bool(torch.any(mask & (duration < 0.0)).item()):
+                raise ValueError("HistoryCropNode requires non-negative event durations.")
             end_times = times + duration  # [B, E]
             keep = mask & (times < end_win) & torch.where(
                 duration > 0.0, end_times > hist, times >= hist
             )  # [B, E]
             clipped_start = torch.clamp(times, min=hist, max=end_win)  # [B, E]
-            clipped_end = torch.clamp(end_times, min=hist, max=end_win)  # [B, E]
+            clipped_end = torch.maximum(
+                torch.clamp(end_times, min=hist, max=end_win), clipped_start
+            )  # [B, E]
             new_times = torch.where(keep, clipped_start - hist, torch.zeros_like(times))  # [B, E]
             new_duration = torch.where(
                 keep, clipped_end - clipped_start, torch.zeros_like(duration)
@@ -2847,13 +2856,14 @@ class HistoryCropNode(ProcessNode):
             raise ValueError(
                 f"HistoryCropNode signal length {total_len} must exceed history_len={self.history_len}."
             )
-        spectral_req = state.meta.get("_spectral_required_history_len")
-        if isinstance(spectral_req, int) and not isinstance(spectral_req, bool):
-            if self.history_len < spectral_req:
-                raise ValueError(
-                    f"HistoryCropNode history_len={self.history_len} is insufficient for "
-                    f"cascaded spectral causal memory requirement H_req={spectral_req}."
-                )
+        from .graph import _collect_spectral_required_history_len
+
+        spectral_req = _collect_spectral_required_history_len(state.meta)
+        if self.history_len < spectral_req:
+            raise ValueError(
+                f"HistoryCropNode history_len={self.history_len} is insufficient for "
+                f"cascaded spectral causal memory requirement H_req={spectral_req}."
+            )
         cropped_len = total_len - self.history_len
         state.data[self.out_key] = signal[:, :, self.history_len :]  # [B, C, L]
         if self.events_key is not None and self.events_key in state.data:

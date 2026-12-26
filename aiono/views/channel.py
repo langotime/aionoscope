@@ -3,15 +3,18 @@
 Provides:
     - ``RFChannelView``: strictly memoryless post-crop RF impairments (CFO in
       ``float64``, Wiener phase noise, receiver I/Q gain/phase imbalance,
-      memoryless Rapp envelope PA, co-channel CW/chirp jammer, noise-floor-first
-      AWGN with retrospective realized-SNR logging).
-    - ``IQToPassbandView``: strictly causal ``[B, 2M, L] -> [B, M, L]`` upconversion
-      ``sqrt(2) * Re(z * exp(j 2π f_c t))`` with anti-aliasing validation and
-      contract collapse.
+      overflow-safe memoryless Rapp envelope PA, noise-floor-calibrated CW jammer,
+      noise-floor-first AWGN with separate retrospective ``realized_snr_db`` and
+      ``realized_sinr_db`` logging).
+    - ``IQToPassbandView``: causal ``[B, 2M, L] -> [B, M, L]`` upconversion
+      ``sqrt(2) * Re(z * exp(j 2π f_c t))`` enforcing anti-aliasing against BOTH
+      declared ``bandwidth`` and upstream occupied spectrum (incl. CFO), collapsing
+      ``ChannelContract`` ``2M -> M``, and minting a fresh ``alignment_token``.
     - ``ComplexPowerNormalizeView``: joint per-pair RMS normalization over
-      ``t < min(origin, future_cutoff)`` (no per-channel centering, equal I/Q
-      gain commuting with CFO, ``firewall_has_origin_fitted_transform = True``,
-      rejects upstream ``VariatePermutationView``).
+      ``t < min(origin, future_cutoff)`` (rotation-invariant validity criterion,
+      no per-channel centering, equal I/Q gain commuting with CFO when
+      ``sin(theta) != 0``, ``firewall_has_origin_fitted_transform = True``,
+      rejects upstream ``VariatePermutationView`` and ``passband`` inputs).
 
 Lean: ``lean/Aiono/Spectral/RF.lean``.
 """
@@ -28,61 +31,149 @@ from ..core.types import ChannelContract, LatentState, Observation
 from ..core.utils import utils_extract_process_meta
 from ..processes._scan import _autocast_device_type
 from ..processes._tier1_common import sample_uniform_range, validate_range
-from ._signal import views_invalidate_binary, views_propagate_firewall_meta
+from ..processes.spectral import validate_iq_pair_contract
+from ._signal import _iter_view_entries, views_invalidate_binary, views_propagate_firewall_meta
 from .artifacts import _check_input_firewall
 from .base import View
 
 _TWO_PI: float = 2.0 * math.pi
 
 
-def _validate_iq_pair_contract(contract: ChannelContract, *, name: str) -> None:
-    """Enforce pair-aligned masks across ``(2m, 2m + 1)`` for stacked I/Q contracts."""
-    channels = int(contract.channel_mask.shape[1])
-    if channels % 2 != 0:
+def _gather_rf_field(
+    process_meta: dict[str, Any],
+    field_name: str,
+    *,
+    batch_size: int,
+    device: torch.device,
+) -> tuple[torch.Tensor | None, bool]:
+    """Recursively assemble a per-row 1-D RF field from ``tier1_params`` / ``packed_mixtures``.
+
+    Returns ``(tensor_or_none, complete)``. Fails fast if a single row maps to
+    conflicting entries from multiple distinct RF nodes.
+    """
+    top_hits: list[torch.Tensor] = []
+    t1 = process_meta.get("tier1_params")
+    if isinstance(t1, dict):
+        for payload in t1.values():
+            if isinstance(payload, dict) and isinstance(payload.get(field_name), torch.Tensor):
+                val = payload[field_name].to(device=device, dtype=torch.float32)
+                if val.shape == (batch_size,):
+                    top_hits.append(val)
+    if len(top_hits) > 1:
         raise ValueError(
-            f"{name} requires even channel count C=2M for representation='iq', got C={channels}."
+            f"Multiple conflicting top-level tier1_params entries provide '{field_name}'."
         )
-    for field_name, tensor in (
-        ("channel_mask", contract.channel_mask),
-        ("target_mask", contract.target_mask),
-        ("known_future_mask", contract.known_future_mask),
-        ("future_cutoff", contract.future_cutoff),
-        ("obs_mask", contract.obs_mask),
-    ):
-        if bool(torch.any(tensor[:, 0::2, ...] != tensor[:, 1::2, ...]).item()):
+    if len(top_hits) == 1:
+        return top_hits[0], True
+
+    packed = process_meta.get("packed_mixtures")
+    if not isinstance(packed, dict):
+        return None, False
+
+    out: torch.Tensor | None = None
+    covered = torch.zeros((batch_size,), dtype=torch.bool, device=device)
+    for mix_entry in packed.values():
+        if not isinstance(mix_entry, dict):
+            continue
+        fm = mix_entry.get("family_meta")
+        if not isinstance(fm, dict):
+            continue
+        for fam_payload in fm.values():
+            if not isinstance(fam_payload, dict):
+                continue
+            raw_rows = fam_payload.get("row_indices")
+            if not isinstance(raw_rows, torch.Tensor) or raw_rows.ndim != 1:
+                continue
+            rows = raw_rows.to(device=device, dtype=torch.int64)
+            sub_b = int(rows.shape[0])
+            if sub_b == 0:
+                continue
+            sub_val, sub_complete = _gather_rf_field(
+                fam_payload, field_name, batch_size=sub_b, device=device
+            )
+            if sub_val is None or not sub_complete:
+                continue
+            if bool(torch.any(covered.index_select(0, rows)).item()):
+                raise ValueError(
+                    f"Overlapping packed_mixtures row coverage for RF field '{field_name}'."
+                )
+            if out is None:
+                out = torch.zeros((batch_size,), dtype=torch.float32, device=device)
+            out.index_copy_(0, rows, sub_val)
+            covered.index_fill_(0, rows, True)
+    if out is None:
+        return None, False
+    return out, bool(covered.all().item())
+
+
+def _resolve_upstream_representation(input_state: Observation) -> str | None:
+    """Resolve the most recent explicit signal representation (``'iq'`` or ``'passband'``)."""
+    entries = _iter_view_entries(input_state.meta)
+    for entry in reversed(entries):
+        rep = entry.get("representation")
+        if rep in ("iq", "passband"):
+            return str(rep)
+    process_meta = utils_extract_process_meta(input_state.meta)
+    if process_meta.get("_rf_representation") in ("iq", "passband"):
+        return str(process_meta["_rf_representation"])
+    t1 = process_meta.get("tier1_params")
+    if isinstance(t1, dict):
+        for payload in t1.values():
+            if isinstance(payload, dict) and payload.get("representation") in ("iq", "passband"):
+                return str(payload["representation"])
+    packed = process_meta.get("packed_mixtures")
+    if isinstance(packed, dict):
+        for mix_entry in packed.values():
+            if not isinstance(mix_entry, dict) or not isinstance(mix_entry.get("family_meta"), dict):
+                continue
+            for fam_payload in mix_entry["family_meta"].values():
+                if isinstance(fam_payload, dict) and fam_payload.get("_rf_representation") == "iq":
+                    return "iq"
+    return None
+
+
+def _check_upstream_iq_permutation(input_state: Observation, *, name: str, reject_all: bool) -> None:
+    """Reject upstream ``VariatePermutationView`` that breaks (or precedes) I/Q pairs."""
+    for entry in _iter_view_entries(input_state.meta):
+        if entry.get("view") != "VariatePermutationView":
+            continue
+        if reject_all:
             raise ValueError(
-                f"{name} requires pair-aligned {field_name} across I/Q channels (2m, 2m+1)."
+                f"{name} cannot follow VariatePermutationView "
+                f"(apply {name} before channel permutation)."
+            )
+        bs = entry.get("block_size", 1)
+        if isinstance(bs, bool) or not isinstance(bs, int) or bs % 2 != 0:
+            raise ValueError(
+                f"{name} cannot follow VariatePermutationView(block_size={bs!r}), "
+                "which breaks I/Q pairs (2m, 2m+1)."
             )
 
 
-def _extract_upstream_noise_floor_std(
+def _extract_upstream_max_freq(
+    input_state: Observation,
     process_meta: dict[str, Any],
     *,
     batch_size: int,
     device: torch.device,
-) -> torch.Tensor | None:
-    """Find ``rf_noise_floor_std`` emitted under ``tier1_params`` by ``RFModulationNode``."""
-    found: list[tuple[str, torch.Tensor]] = []
-    t1 = process_meta.get("tier1_params")
-    if isinstance(t1, dict):
-        for node_key, payload in t1.items():
-            if isinstance(payload, dict) and isinstance(payload.get("rf_noise_floor_std"), torch.Tensor):
-                found.append((node_key, payload["rf_noise_floor_std"]))
-    if not found:
-        return None
-    if len(found) > 1:
-        names = [name for name, _ in found]
-        raise ValueError(
-            f"RFChannelView found multiple upstream rf_noise_floor_std entries {names}; "
-            "pass noise_floor_std_range explicitly."
-        )
-    noise_std = found[0][1].to(device=device, dtype=torch.float32)
-    if noise_std.shape != (batch_size,):
-        raise ValueError(
-            f"Upstream rf_noise_floor_std shape {tuple(noise_std.shape)} does not match "
-            f"batch_size={batch_size}."
-        )
-    return noise_std
+) -> float | None:
+    """Compute conservative upper bound on baseband occupied frequency incl. upstream CFO."""
+    base_freq, _ = _gather_rf_field(
+        process_meta, "rf_max_occupied_freq", batch_size=batch_size, device=device
+    )
+    max_edge: float | None = float(base_freq.max().item()) if base_freq is not None else None
+    for entry in _iter_view_entries(input_state.meta):
+        if entry.get("view") != "RFChannelView":
+            continue
+        samples = entry.get("samples")
+        if isinstance(samples, dict) and isinstance(samples.get("cfo_cycles_per_sample"), torch.Tensor):
+            cfo_max = float(samples["cfo_cycles_per_sample"].abs().max().item())
+            if max_edge is not None:
+                max_edge += cfo_max
+        if isinstance(samples, dict) and isinstance(samples.get("jammer_active"), torch.Tensor):
+            if bool(samples["jammer_active"].any().item()):
+                max_edge = max(max_edge or 0.0, 0.35)
+    return max_edge
 
 
 class RFChannelView(View):
@@ -94,8 +185,11 @@ class RFChannelView(View):
     envelope PA) require ``representation="iq"`` and fail fast on
     ``representation="passband"`` (R6).
 
-    Realized finite-window SNR is computed strictly *after* adding noise and
-    logged retrospectively in ``meta["samples"]`` (never used to rescale AWGN).
+    The optional CW jammer is calibrated strictly to the independent noise floor
+    ``sigma`` (JNR; parameter named ``jammer_jsr_db_range`` for API stability).
+    Desired-signal ``realized_snr_db`` is measured strictly *before* adding the
+    jammer and AWGN; ``realized_sinr_db`` is logged separately. Neither feeds
+    back into noise variance.
 
     Lean: ``lean/Aiono/Spectral/RF.lean``.
     """
@@ -137,7 +231,11 @@ class RFChannelView(View):
             iq_phase_imbalance_rad_range, name="iq_phase_imbalance_rad_range"
         )
         if rapp_smoothness is not None:
-            if isinstance(rapp_smoothness, bool) or not math.isfinite(float(rapp_smoothness)) or float(rapp_smoothness) <= 0.0:
+            if (
+                isinstance(rapp_smoothness, bool)
+                or not math.isfinite(float(rapp_smoothness))
+                or float(rapp_smoothness) <= 0.0
+            ):
                 raise ValueError(
                     f"rapp_smoothness must be finite and > 0 (or None), got {rapp_smoothness!r}."
                 )
@@ -191,6 +289,15 @@ class RFChannelView(View):
             raise TypeError("RFChannelView expects an Observation, got LatentState.")
         process_meta = utils_extract_process_meta(input_state.meta)
         contract_dropped = _check_input_firewall(input_state.meta, name="RFChannelView")
+        upstream_rep = _resolve_upstream_representation(input_state)
+        if upstream_rep is not None and upstream_rep != self.representation:
+            raise ValueError(
+                f"RFChannelView(representation={self.representation!r}) received "
+                f"upstream representation={upstream_rep!r}."
+            )
+        if self.representation == "iq":
+            _check_upstream_iq_permutation(input_state, name="RFChannelView", reject_all=False)
+
         signal = input_state.x  # [B, C, L]
         if signal.ndim != 3:
             raise ValueError(
@@ -215,17 +322,18 @@ class RFChannelView(View):
                 rng=generator,
                 device=device,
                 dtype=torch.float32,
-            )  # [B]
-        else:
-            upstream_std = _extract_upstream_noise_floor_std(
-                process_meta, batch_size=batch_size, device=device
             )
-            if upstream_std is None:
+        else:
+            upstream_std, complete = _gather_rf_field(
+                process_meta, "rf_noise_floor_std", batch_size=batch_size, device=device
+            )
+            if upstream_std is None or not complete:
                 raise ValueError(
                     "RFChannelView requires noise_floor_std_range when upstream "
-                    "tier1_params does not provide rf_noise_floor_std."
+                    "tier1_params (including packed_mixtures) does not provide complete "
+                    "rf_noise_floor_std coverage."
                 )
-            noise_floor_std = upstream_std  # [B]
+            noise_floor_std = upstream_std
 
         samples_meta: dict[str, Any] = {
             "noise_floor_std": noise_floor_std,
@@ -238,12 +346,12 @@ class RFChannelView(View):
                         f"RFChannelView(representation='iq') requires even C=2M, got C={channels}."
                     )
                 if contract is not None:
-                    _validate_iq_pair_contract(contract, name="RFChannelView")
+                    validate_iq_pair_contract(contract, name="RFChannelView")
                 num_pairs = channels // 2
-                sig_re = signal[:, 0::2, :].to(dtype=torch.float64)  # [B, M, L]
-                sig_im = signal[:, 1::2, :].to(dtype=torch.float64)  # [B, M, L]
+                sig_re = signal[:, 0::2, :].to(dtype=torch.float64)
+                sig_im = signal[:, 1::2, :].to(dtype=torch.float64)
 
-                # 1. Memoryless Rapp envelope SSPA.
+                # 1. Overflow-safe memoryless Rapp envelope SSPA.
                 if self.rapp_smoothness is not None:
                     sat_amp = sample_uniform_range(
                         self.rapp_saturation_amp_range,
@@ -251,99 +359,113 @@ class RFChannelView(View):
                         rng=generator,
                         device=device,
                         dtype=torch.float64,
-                    )  # [B, M]
-                    env_mag = torch.sqrt(sig_re.square() + sig_im.square())  # [B, M, L]
+                    )
+                    env_mag = torch.sqrt(sig_re.square() + sig_im.square())
+                    ratio = env_mag / sat_amp[:, :, None]
                     p_exp = 2.0 * self.rapp_smoothness
-                    denom = torch.pow(
-                        1.0 + torch.pow(env_mag / sat_amp[:, :, None], p_exp),
-                        1.0 / p_exp,
-                    )  # [B, M, L]
-                    sig_re = sig_re / denom
-                    sig_im = sig_im / denom
+                    inv_p_exp = 1.0 / p_exp
+                    above = ratio > 1.0
+                    safe_lo = torch.where(above, torch.zeros_like(ratio), ratio)
+                    safe_hi = torch.where(above, 1.0 / ratio.clamp(min=1.0), torch.ones_like(ratio))
+                    gain_lo = torch.pow(1.0 + torch.pow(safe_lo, p_exp), -inv_p_exp)
+                    gain_hi = (1.0 / ratio.clamp(min=1.0)) * torch.pow(
+                        1.0 + torch.pow(safe_hi, p_exp), -inv_p_exp
+                    )
+                    gain = torch.where(above, gain_hi, gain_lo)
+                    sig_re = sig_re * gain
+                    sig_im = sig_im * gain
                     samples_meta["rapp_saturation_amp"] = sat_amp.to(dtype=torch.float32)
 
                 # 2. CFO + Wiener phase noise (float64 phase accumulator mod 2pi).
                 cfo = sample_uniform_range(
                     self.cfo_range, (batch_size, num_pairs), rng=generator, device=device, dtype=torch.float64
-                )  # [B, M]
+                )
                 pn_std = sample_uniform_range(
                     self.phase_noise_std_range,
                     (batch_size, num_pairs),
                     rng=generator,
                     device=device,
                     dtype=torch.float64,
-                )  # [B, M]
-                if self.initial_phase_random and (
-                    self.cfo_range != (0.0, 0.0) or self.phase_noise_std_range != (0.0, 0.0)
-                ):
-                    phi0 = sample_uniform_range(
-                        (0.0, _TWO_PI), (batch_size, num_pairs), rng=generator, device=device, dtype=torch.float64
-                    )  # [B, M]
-                else:
-                    phi0 = torch.zeros((batch_size, num_pairs), dtype=torch.float64, device=device)
-
+                )
                 if self.cfo_range != (0.0, 0.0) or self.phase_noise_std_range != (0.0, 0.0):
-                    t_idx = torch.arange(seq_len, dtype=torch.float64, device=device)[None, None, :]  # [1, 1, L]
-                    phase = phi0[:, :, None] + _TWO_PI * cfo[:, :, None] * t_idx  # [B, M, L]
-                    if self.phase_noise_std_range != (0.0, 0.0):
-                        pn_steps = torch.randn(
-                            (batch_size, num_pairs, seq_len),
-                            generator=generator,
+                    phi0 = (
+                        sample_uniform_range(
+                            (0.0, _TWO_PI),
+                            (batch_size, num_pairs),
+                            rng=generator,
                             device=device,
                             dtype=torch.float64,
-                        ) * pn_std[:, :, None]  # [B, M, L]
+                        )
+                        if self.initial_phase_random
+                        else torch.zeros((batch_size, num_pairs), dtype=torch.float64, device=device)
+                    )
+                    t_idx = torch.arange(seq_len, dtype=torch.float64, device=device)[None, None, :]
+                    phase = phi0[:, :, None] + _TWO_PI * cfo[:, :, None] * t_idx
+                    if self.phase_noise_std_range != (0.0, 0.0):
+                        pn_steps = (
+                            torch.randn(
+                                (batch_size, num_pairs, seq_len),
+                                generator=generator,
+                                device=device,
+                                dtype=torch.float64,
+                            )
+                            * pn_std[:, :, None]
+                        )
                         phase = phase + torch.cumsum(pn_steps, dim=-1)
-                    wrapped = torch.remainder(phase, _TWO_PI)  # [B, M, L]
+                    wrapped = torch.remainder(phase, _TWO_PI)
                     rot_cos = torch.cos(wrapped)
                     rot_sin = torch.sin(wrapped)
-                    next_re = sig_re * rot_cos - sig_im * rot_sin
-                    next_im = sig_re * rot_sin + sig_im * rot_cos
-                    sig_re, sig_im = next_re, next_im
+                    sig_re, sig_im = (
+                        sig_re * rot_cos - sig_im * rot_sin,
+                        sig_re * rot_sin + sig_im * rot_cos,
+                    )
                 samples_meta["cfo_cycles_per_sample"] = cfo.to(dtype=torch.float32)
                 samples_meta["phase_noise_std"] = pn_std.to(dtype=torch.float32)
 
-                # 3. Receiver I/Q gain and quadrature phase imbalance (memoryless).
+                # 3. Receiver I/Q gain and quadrature phase imbalance.
                 gain_db = sample_uniform_range(
                     self.iq_gain_imbalance_db_range,
                     (batch_size, num_pairs),
                     rng=generator,
                     device=device,
                     dtype=torch.float64,
-                )  # [B, M]
+                )
                 phase_imb = sample_uniform_range(
                     self.iq_phase_imbalance_rad_range,
                     (batch_size, num_pairs),
                     rng=generator,
                     device=device,
                     dtype=torch.float64,
-                )  # [B, M]
+                )
                 if self.iq_gain_imbalance_db_range != (0.0, 0.0) or self.iq_phase_imbalance_rad_range != (0.0, 0.0):
-                    g_i = torch.pow(10.0, gain_db / 40.0)[:, :, None]  # [B, M, 1]
-                    g_q = torch.pow(10.0, -gain_db / 40.0)[:, :, None]  # [B, M, 1]
+                    g_i = torch.pow(10.0, gain_db / 40.0)[:, :, None]
+                    g_q = torch.pow(10.0, -gain_db / 40.0)[:, :, None]
                     cos_p = torch.cos(phase_imb)[:, :, None]
                     sin_p = torch.sin(phase_imb)[:, :, None]
-                    imb_re = g_i * sig_re
-                    imb_im = g_q * (sig_im * cos_p + sig_re * sin_p)
-                    sig_re, sig_im = imb_re, imb_im
+                    sig_re, sig_im = g_i * sig_re, g_q * (sig_im * cos_p + sig_re * sin_p)
                 samples_meta["iq_gain_imbalance_db"] = gain_db.to(dtype=torch.float32)
                 samples_meta["iq_phase_imbalance_rad"] = phase_imb.to(dtype=torch.float32)
 
-                # 4. Optional co-channel CW/chirp jammer calibrated strictly to noise floor sigma^2.
+                desired_re, desired_im = sig_re, sig_im
+                jam_re = torch.zeros_like(sig_re)
+                jam_im = torch.zeros_like(sig_im)
+
+                # 4. Optional co-channel CW jammer calibrated to noise floor sigma^2 (JNR).
                 if self.jammer_prob > 0.0:
                     has_jammer = (
                         torch.rand((batch_size, num_pairs), generator=generator, device=device)
                         < self.jammer_prob
-                    )  # [B, M]
-                    jsr_db = sample_uniform_range(
+                    )
+                    jnr_db = sample_uniform_range(
                         self.jammer_jsr_db_range,
                         (batch_size, num_pairs),
                         rng=generator,
                         device=device,
                         dtype=torch.float64,
-                    )  # [B, M]
+                    )
                     j_amp = noise_floor_std.to(dtype=torch.float64)[:, None] * torch.pow(
-                        10.0, jsr_db / 20.0
-                    )  # [B, M]
+                        10.0, jnr_db / 20.0
+                    )
                     j_amp = torch.where(has_jammer, j_amp, torch.zeros_like(j_amp))
                     j_freq = sample_uniform_range(
                         (-0.35, 0.35), (batch_size, num_pairs), rng=generator, device=device, dtype=torch.float64
@@ -353,51 +475,60 @@ class RFChannelView(View):
                     )
                     t_idx = torch.arange(seq_len, dtype=torch.float64, device=device)[None, None, :]
                     j_phase = torch.remainder(j_phase0[:, :, None] + _TWO_PI * j_freq[:, :, None] * t_idx, _TWO_PI)
-                    sig_re = sig_re + j_amp[:, :, None] * torch.cos(j_phase)
-                    sig_im = sig_im + j_amp[:, :, None] * torch.sin(j_phase)
+                    jam_re = j_amp[:, :, None] * torch.cos(j_phase)
+                    jam_im = j_amp[:, :, None] * torch.sin(j_phase)
                     samples_meta["jammer_active"] = has_jammer
-                    samples_meta["jammer_jsr_db"] = jsr_db.to(dtype=torch.float32)
+                    samples_meta["jammer_jnr_db"] = jnr_db.to(dtype=torch.float32)
 
                 # 5. Noise-floor-first complex AWGN: E[n_I^2] = E[n_Q^2] = sigma^2 / 2.
                 if self.add_awgn:
                     per_comp_std = noise_floor_std.to(dtype=torch.float64)[:, None, None] / math.sqrt(2.0)
-                    noise_re = torch.randn(
-                        (batch_size, num_pairs, seq_len),
-                        generator=generator,
-                        device=device,
-                        dtype=torch.float64,
-                    ) * per_comp_std
-                    noise_im = torch.randn(
-                        (batch_size, num_pairs, seq_len),
-                        generator=generator,
-                        device=device,
-                        dtype=torch.float64,
-                    ) * per_comp_std
-                    out_re = sig_re + noise_re
-                    out_im = sig_im + noise_im
-                    # Strictly retrospective realized finite-window SNR logging.
+                    noise_re = (
+                        torch.randn(
+                            (batch_size, num_pairs, seq_len),
+                            generator=generator,
+                            device=device,
+                            dtype=torch.float64,
+                        )
+                        * per_comp_std
+                    )
+                    noise_im = (
+                        torch.randn(
+                            (batch_size, num_pairs, seq_len),
+                            generator=generator,
+                            device=device,
+                            dtype=torch.float64,
+                        )
+                        * per_comp_std
+                    )
+                    out_re = desired_re + jam_re + noise_re
+                    out_im = desired_im + jam_im + noise_im
                     if seq_len > 0:
-                        sig_pow = (sig_re.square() + sig_im.square()).mean(dim=-1)  # [B, M]
-                        noi_pow = (noise_re.square() + noise_im.square()).mean(dim=-1)  # [B, M]
-                        realized_snr_db = 10.0 * torch.log10(
-                            sig_pow.clamp(min=1e-24) / noi_pow.clamp(min=1e-24)
-                        )  # [B, M]
-                        samples_meta["realized_snr_db"] = realized_snr_db.to(dtype=torch.float32)
+                        sig_pow = (desired_re.square() + desired_im.square()).mean(dim=-1)
+                        noi_pow = (noise_re.square() + noise_im.square()).mean(dim=-1)
+                        int_noi_pow = ((jam_re + noise_re).square() + (jam_im + noise_im).square()).mean(dim=-1)
+                        samples_meta["realized_snr_db"] = (
+                            10.0 * torch.log10(sig_pow.clamp(min=1e-24) / noi_pow.clamp(min=1e-24))
+                        ).to(dtype=torch.float32)
+                        samples_meta["realized_sinr_db"] = (
+                            10.0 * torch.log10(sig_pow.clamp(min=1e-24) / int_noi_pow.clamp(min=1e-24))
+                        ).to(dtype=torch.float32)
                 else:
-                    out_re, out_im = sig_re, sig_im
+                    out_re = desired_re + jam_re
+                    out_im = desired_im + jam_im
 
-                out_x = torch.empty_like(signal)  # [B, 2M, L]
+                out_x = torch.empty_like(signal)
                 out_x[:, 0::2, :] = out_re.to(dtype=signal.dtype)
                 out_x[:, 1::2, :] = out_im.to(dtype=signal.dtype)
             else:
-                # representation == "passband" (strictly real impairments only)
-                sig_r = signal.to(dtype=torch.float64)  # [B, M, L]
+                desired_r = signal.to(dtype=torch.float64)
+                jam_r = torch.zeros_like(desired_r)
                 if self.jammer_prob > 0.0:
                     has_jammer = (
                         torch.rand((batch_size, channels), generator=generator, device=device)
                         < self.jammer_prob
-                    )  # [B, M]
-                    jsr_db = sample_uniform_range(
+                    )
+                    jnr_db = sample_uniform_range(
                         self.jammer_jsr_db_range,
                         (batch_size, channels),
                         rng=generator,
@@ -407,7 +538,7 @@ class RFChannelView(View):
                     j_amp = (
                         noise_floor_std.to(dtype=torch.float64)[:, None]
                         * math.sqrt(2.0)
-                        * torch.pow(10.0, jsr_db / 20.0)
+                        * torch.pow(10.0, jnr_db / 20.0)
                     )
                     j_amp = torch.where(has_jammer, j_amp, torch.zeros_like(j_amp))
                     j_freq = sample_uniform_range(
@@ -418,28 +549,34 @@ class RFChannelView(View):
                     )
                     t_idx = torch.arange(seq_len, dtype=torch.float64, device=device)[None, None, :]
                     j_phase = torch.remainder(j_phase0[:, :, None] + _TWO_PI * j_freq[:, :, None] * t_idx, _TWO_PI)
-                    sig_r = sig_r + j_amp[:, :, None] * torch.cos(j_phase)
+                    jam_r = j_amp[:, :, None] * torch.cos(j_phase)
                     samples_meta["jammer_active"] = has_jammer
-                    samples_meta["jammer_jsr_db"] = jsr_db.to(dtype=torch.float32)
+                    samples_meta["jammer_jnr_db"] = jnr_db.to(dtype=torch.float32)
 
                 if self.add_awgn:
-                    noise_r = torch.randn(
-                        (batch_size, channels, seq_len),
-                        generator=generator,
-                        device=device,
-                        dtype=torch.float64,
-                    ) * noise_floor_std.to(dtype=torch.float64)[:, None, None]
-                    out_r = sig_r + noise_r
-                    if seq_len > 0:
-                        sig_pow = sig_r.square().mean(dim=-1)  # [B, M]
-                        noi_pow = noise_r.square().mean(dim=-1)  # [B, M]
-                        realized_snr_db = 10.0 * torch.log10(
-                            sig_pow.clamp(min=1e-24) / noi_pow.clamp(min=1e-24)
+                    noise_r = (
+                        torch.randn(
+                            (batch_size, channels, seq_len),
+                            generator=generator,
+                            device=device,
+                            dtype=torch.float64,
                         )
-                        samples_meta["realized_snr_db"] = realized_snr_db.to(dtype=torch.float32)
+                        * noise_floor_std.to(dtype=torch.float64)[:, None, None]
+                    )
+                    out_r = desired_r + jam_r + noise_r
+                    if seq_len > 0:
+                        sig_pow = desired_r.square().mean(dim=-1)
+                        noi_pow = noise_r.square().mean(dim=-1)
+                        int_noi_pow = (jam_r + noise_r).square().mean(dim=-1)
+                        samples_meta["realized_snr_db"] = (
+                            10.0 * torch.log10(sig_pow.clamp(min=1e-24) / noi_pow.clamp(min=1e-24))
+                        ).to(dtype=torch.float32)
+                        samples_meta["realized_sinr_db"] = (
+                            10.0 * torch.log10(sig_pow.clamp(min=1e-24) / int_noi_pow.clamp(min=1e-24))
+                        ).to(dtype=torch.float32)
                 else:
-                    out_r = sig_r
-                out_x = out_r.to(dtype=signal.dtype)  # [B, M, L]
+                    out_r = desired_r + jam_r
+                out_x = out_r.to(dtype=signal.dtype)
 
         out_contract = views_invalidate_binary(contract, True)
         meta: dict[str, Any] = {
@@ -461,13 +598,15 @@ class RFChannelView(View):
 
 
 class IQToPassbandView(View):
-    """Strictly causal I/Q upconversion ``[B, 2M, L] -> [B, M, L]`` with anti-aliasing guard.
+    """Causal I/Q upconversion ``[B, 2M, L] -> [B, M, L]`` with anti-aliasing guard.
 
     Computes ``y_m[t] = sqrt(2) * (I_m[t] * cos(2π f_c t + phi_0) - Q_m[t] * sin(2π f_c t + phi_0))``
-    in ``float64`` (preserving average power) and collapses the pair-aligned
-    ``ChannelContract`` from ``2M`` channels to ``M``.
+    in ``float64`` (preserving average power), collapses the pair-aligned
+    ``ChannelContract`` from ``2M`` to ``M``, and mints a fresh ``alignment_token``
+    (``preserve_alignment=False``).
 
-    Enforces ``bandwidth / 2 < carrier_freq < 0.5 - bandwidth / 2`` (R6).
+    Enforces ``BW / 2 < f_c < 0.5 - BW / 2`` against BOTH declared ``bandwidth``
+    and upstream occupied spectrum (including any upstream CFO).
     """
 
     def __init__(
@@ -506,7 +645,12 @@ class IQToPassbandView(View):
             raise TypeError("IQToPassbandView expects an Observation, got LatentState.")
         process_meta = utils_extract_process_meta(input_state.meta)
         contract_dropped = _check_input_firewall(input_state.meta, name="IQToPassbandView")
-        signal = input_state.x  # [B, 2M, L]
+        upstream_rep = _resolve_upstream_representation(input_state)
+        if upstream_rep == "passband":
+            raise ValueError("IQToPassbandView requires I/Q input, got representation='passband'.")
+        _check_upstream_iq_permutation(input_state, name="IQToPassbandView", reject_all=False)
+
+        signal = input_state.x
         if signal.ndim != 3:
             raise ValueError(
                 f"IQToPassbandView expects x [B, 2M, L], got {tuple(signal.shape)}."
@@ -523,23 +667,32 @@ class IQToPassbandView(View):
         contract = input_state.contract
         if contract is not None:
             contract.validate_for_signal(signal, name="IQToPassbandView")
-            _validate_iq_pair_contract(contract, name="IQToPassbandView")
+            validate_iq_pair_contract(contract, name="IQToPassbandView")
+
+        upstream_max_edge = _extract_upstream_max_freq(
+            input_state, process_meta, batch_size=batch_size, device=signal.device
+        )
+        max_allow = min(self.carrier_freq, 0.5 - self.carrier_freq)
+        if upstream_max_edge is not None and upstream_max_edge >= max_allow:
+            raise ValueError(
+                f"IQToPassbandView anti-aliasing violation against upstream spectrum: "
+                f"max_occupied_freq={upstream_max_edge:.4f} >= min(f_c, 0.5 - f_c)={max_allow:.4f}."
+            )
 
         with torch.amp.autocast(device_type=_autocast_device_type(signal.device), enabled=False):
-            sig_re = signal[:, 0::2, :].to(dtype=torch.float64)  # [B, M, L]
-            sig_im = signal[:, 1::2, :].to(dtype=torch.float64)  # [B, M, L]
-            t_idx = torch.arange(seq_len, dtype=torch.float64, device=signal.device)[None, None, :]  # [1, 1, L]
+            sig_re = signal[:, 0::2, :].to(dtype=torch.float64)
+            sig_im = signal[:, 1::2, :].to(dtype=torch.float64)
+            t_idx = torch.arange(seq_len, dtype=torch.float64, device=signal.device)[None, None, :]
             phase = torch.remainder(
                 self.initial_phase + _TWO_PI * self.carrier_freq * t_idx, _TWO_PI
-            )  # [1, 1, L]
+            )
             passband = math.sqrt(2.0) * (
                 sig_re * torch.cos(phase) - sig_im * torch.sin(phase)
-            )  # [B, M, L]
+            )
             out_x = passband.to(dtype=signal.dtype)
 
         out_contract: ChannelContract | None = None
         if contract is not None:
-            assert contract.is_categorical is not None
             out_contract = ChannelContract(
                 channel_mask=contract.channel_mask[:, 0::2],
                 target_mask=contract.target_mask[:, 0::2],
@@ -562,11 +715,12 @@ class IQToPassbandView(View):
         if contract_dropped:
             meta["contract_dropped"] = True
         views_propagate_firewall_meta(input_state, meta)
+        # Channel collapse 2M -> M breaks row/channel alignment with the input observation.
         return input_state.with_updates(
             x=out_x,
             meta=meta,
             contract=out_contract,
-            preserve_alignment=True,
+            preserve_alignment=False,
         )
 
 
@@ -574,12 +728,14 @@ class ComplexPowerNormalizeView(View):
     """Joint per-pair RMS normalization over ``t < min(origin, future_cutoff)`` (R6).
 
     Applies identical real gain to ``I`` and ``Q`` without per-channel centering
-    so complex constellation symmetry and CFO phase-rotation equivariance are
-    preserved. Marks ``firewall_has_origin_fitted_transform = True`` and rejects
-    any upstream ``VariatePermutationView``.
+    using a rotation-invariant magnitude validity criterion in ``float64`` so
+    complex constellation symmetry and CFO phase-rotation equivariance hold even
+    for sparse/high-PAPR ``bfloat16`` and ``float16`` inputs. Marks
+    ``firewall_has_origin_fitted_transform = True`` and rejects any upstream
+    ``VariatePermutationView`` or ``passband`` representation.
 
     Lean: ``lean/Aiono/Spectral/RF.lean`` (CFO power invariance and equal-gain
-    commutativity iff ``g_I == g_Q``).
+    commutativity iff ``g_I == g_Q`` when ``sin(theta) != 0``).
     """
 
     def __init__(self, *, return_stats_in_meta: bool = True) -> None:
@@ -603,21 +759,16 @@ class ComplexPowerNormalizeView(View):
         contract_dropped = _check_input_firewall(
             input_state.meta, name="ComplexPowerNormalizeView"
         )
-        prior_views = input_state.meta.get("views")
-        has_upstream_perm = input_state.meta.get("view") == "VariatePermutationView" or (
-            isinstance(prior_views, list)
-            and any(
-                isinstance(entry, dict) and entry.get("view") == "VariatePermutationView"
-                for entry in prior_views
-            )
-        )
-        if has_upstream_perm:
+        upstream_rep = _resolve_upstream_representation(input_state)
+        if upstream_rep == "passband":
             raise ValueError(
-                "ComplexPowerNormalizeView cannot follow VariatePermutationView "
-                "(apply ComplexPowerNormalizeView before channel permutation)."
+                "ComplexPowerNormalizeView requires I/Q input, got representation='passband'."
             )
+        _check_upstream_iq_permutation(
+            input_state, name="ComplexPowerNormalizeView", reject_all=True
+        )
 
-        signal = input_state.x  # [B, 2M, L]
+        signal = input_state.x
         if signal.ndim != 3:
             raise ValueError(
                 f"ComplexPowerNormalizeView expects x [B, 2M, L], got {tuple(signal.shape)}."
@@ -635,52 +786,74 @@ class ComplexPowerNormalizeView(View):
         contract = input_state.contract
         if contract is not None:
             contract.validate_for_signal(signal, name="ComplexPowerNormalizeView")
-            _validate_iq_pair_contract(contract, name="ComplexPowerNormalizeView")
+            validate_iq_pair_contract(contract, name="ComplexPowerNormalizeView")
+
+        num_pairs = channels // 2
+        if seq_len == 0:
+            meta_empty: dict[str, Any] = {
+                "view": "ComplexPowerNormalizeView",
+                "representation": "iq",
+                "firewall_has_origin_fitted_transform": True,
+                "process": process_meta,
+            }
+            if self.return_stats_in_meta:
+                meta_empty["samples"] = {
+                    "scale": torch.ones((batch_size, num_pairs), dtype=torch.float64, device=signal.device)
+                }
+            if contract_dropped:
+                meta_empty["contract_dropped"] = True
+            views_propagate_firewall_meta(input_state, meta_empty)
+            return input_state.with_updates(
+                x=signal.clone(),
+                meta=meta_empty,
+                contract=views_invalidate_binary(contract, True),
+                preserve_alignment=True,
+            )
 
         with torch.amp.autocast(device_type=_autocast_device_type(signal.device), enabled=False):
-            sig_re = signal[:, 0::2, :].to(dtype=torch.float64)  # [B, M, L]
-            sig_im = signal[:, 1::2, :].to(dtype=torch.float64)  # [B, M, L]
+            sig_re = signal[:, 0::2, :].to(dtype=torch.float64)
+            sig_im = signal[:, 1::2, :].to(dtype=torch.float64)
             if contract is not None:
-                t_idx = torch.arange(seq_len, device=signal.device)[None, None, :]  # [1, 1, L]
-                pair_cutoff = torch.minimum(
-                    contract.origin[:, None], contract.future_cutoff[:, 0::2]
-                )  # [B, M]
-                pair_obs = contract.obs_mask[:, 0::2, :] & contract.obs_mask[:, 1::2, :]  # [B, M, L]
-                pair_active = contract.channel_mask[:, 0::2]  # [B, M]
+                t_idx = torch.arange(seq_len, device=signal.device)[None, None, :]
+                pair_cutoff = torch.minimum(contract.origin[:, None], contract.future_cutoff[:, 0::2])
+                pair_obs = contract.obs_mask[:, 0::2, :] & contract.obs_mask[:, 1::2, :]
+                pair_active = contract.channel_mask[:, 0::2]
                 stats_mask = (
                     pair_obs
                     & pair_active[:, :, None]
                     & (t_idx < pair_cutoff[:, :, None])
                     & torch.isfinite(sig_re)
                     & torch.isfinite(sig_im)
-                )  # [B, M, L]
-            else:
-                stats_mask = torch.isfinite(sig_re) & torch.isfinite(sig_im)  # [B, M, L]
-                pair_active = torch.ones(
-                    (batch_size, channels // 2), dtype=torch.bool, device=signal.device
                 )
+            else:
+                pair_obs = torch.ones((batch_size, num_pairs, seq_len), dtype=torch.bool, device=signal.device)
+                stats_mask = torch.isfinite(sig_re) & torch.isfinite(sig_im)
+                pair_active = torch.ones((batch_size, num_pairs), dtype=torch.bool, device=signal.device)
 
             safe_re = torch.where(stats_mask, sig_re, torch.zeros_like(sig_re))
             safe_im = torch.where(stats_mask, sig_im, torch.zeros_like(sig_im))
-            max_abs = torch.maximum(safe_re.abs(), safe_im.abs()).amax(dim=-1, keepdim=True)  # [B, M, 1]
-            safe_pre = torch.where(max_abs > 0.0, max_abs, torch.ones_like(max_abs))
+            # Rotation-invariant magnitude pre-scaling and float64 validity threshold.
+            mag = torch.sqrt(safe_re.square() + safe_im.square())
+            max_mag = mag.amax(dim=-1, keepdim=True)
+            safe_pre = torch.where(max_mag > 0.0, max_mag, torch.ones_like(max_mag))
             scaled_re = safe_re / safe_pre
             scaled_im = safe_im / safe_pre
-            count = stats_mask.sum(dim=-1, keepdim=True)  # [B, M, 1]
+            count = stats_mask.sum(dim=-1, keepdim=True)
             safe_count = count.clamp(min=1).to(dtype=torch.float64)
             mean_sq_scaled = (scaled_re.square() + scaled_im.square()).sum(
                 dim=-1, keepdim=True
-            ) / safe_count  # [B, M, 1]
+            ) / safe_count
             rms_scaled = torch.sqrt(mean_sq_scaled)
-            rms = rms_scaled * safe_pre  # [B, M, 1]
-            min_rms = 16.0 * torch.finfo(signal.dtype).eps * max_abs
-            valid = pair_active[:, :, None] & (count > 0) & (rms > min_rms)  # [B, M, 1]
-            scale_f64 = torch.where(valid, rms, torch.ones_like(rms))  # [B, M, 1]
+            rms = rms_scaled * safe_pre
+            min_rms = 16.0 * torch.finfo(torch.float64).eps * max_mag
+            valid = pair_active[:, :, None] & (count > 0) & (rms > min_rms)
+            scale_f64 = torch.where(valid, rms, torch.ones_like(rms))
 
             norm_re_unscaled = sig_re / scale_f64
             norm_im_unscaled = sig_im / scale_f64
-            norm_re_scaled = (sig_re / safe_pre) / torch.where(valid, rms_scaled, torch.ones_like(rms_scaled))
-            norm_im_scaled = (sig_im / safe_pre) / torch.where(valid, rms_scaled, torch.ones_like(rms_scaled))
+            safe_rms_scaled = torch.where(valid, rms_scaled, torch.ones_like(rms_scaled))
+            norm_re_scaled = (sig_re / safe_pre) / safe_rms_scaled
+            norm_im_scaled = (sig_im / safe_pre) / safe_rms_scaled
             use_scaled = valid & (safe_pre > 1e150)
             norm_re = torch.where(use_scaled, norm_re_scaled, norm_re_unscaled)
             norm_im = torch.where(use_scaled, norm_im_scaled, norm_im_unscaled)
@@ -688,25 +861,25 @@ class ComplexPowerNormalizeView(View):
             norm_re = torch.where(apply_mask, norm_re, sig_re)
             norm_im = torch.where(apply_mask, norm_im, sig_im)
 
-            out_x = torch.empty_like(signal)  # [B, 2M, L]
+            out_x = torch.empty_like(signal)
             out_x[:, 0::2, :] = norm_re.to(dtype=signal.dtype)
             out_x[:, 1::2, :] = norm_im.to(dtype=signal.dtype)
 
+        out_contract = views_invalidate_binary(contract, True)
         meta: dict[str, Any] = {
             "view": "ComplexPowerNormalizeView",
+            "representation": "iq",
             "firewall_has_origin_fitted_transform": True,
             "process": process_meta,
         }
         if self.return_stats_in_meta:
-            meta["samples"] = {
-                "scale": scale_f64.squeeze(-1),
-            }
+            meta["samples"] = {"scale": scale_f64.squeeze(-1)}
         if contract_dropped:
             meta["contract_dropped"] = True
         views_propagate_firewall_meta(input_state, meta)
         return input_state.with_updates(
             x=out_x,
             meta=meta,
-            contract=contract,
+            contract=out_contract,
             preserve_alignment=True,
         )

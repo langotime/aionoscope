@@ -639,6 +639,25 @@ def _propagate_role_firewall_meta(
     if src_req > parent_req:
         _record_required_history_len(dst_meta, src_req)
 
+    # Propagate cumulative spectral FIR history budget across PackedMixtureNode/Parallel/Scope/Switch (R3).
+    src_spec_req = _collect_spectral_required_history_len(src_meta)
+    parent_spec_req = (
+        _collect_spectral_required_history_len(parent_meta) if parent_meta is not None else 0
+    )
+    if src_spec_req > parent_spec_req:
+        dst_spec_raw = dst_meta.get("_spectral_required_history_len", 0)
+        dst_spec_int = (
+            dst_spec_raw if (isinstance(dst_spec_raw, int) and not isinstance(dst_spec_raw, bool)) else 0
+        )
+        if src_spec_req > dst_spec_int:
+            dst_meta["_spectral_required_history_len"] = src_spec_req
+
+    # Propagate raw I/Q representation marker so PostCouplingRolePlanner never splits I/Q pairs.
+    if _has_iq_representation_meta(src_meta) and (
+        parent_meta is None or not _has_iq_representation_meta(parent_meta)
+    ):
+        dst_meta["_rf_representation"] = "iq"
+
     # Propagate source-identity counter, per-key token sets, and single-source IDs (M33, L31, Seat 1 M1).
     src_next = src_meta.get("_next_signal_source_id")
     if isinstance(src_next, int) and not isinstance(src_next, bool):
@@ -939,6 +958,47 @@ def _record_required_history_len(meta: dict[str, Any], history_len: int) -> None
     prev_int = prev if (isinstance(prev, int) and not isinstance(prev, bool)) else 0
     if history_len > prev_int:
         meta["_required_history_len"] = history_len
+
+
+def _collect_spectral_required_history_len(meta: dict[str, Any]) -> int:
+    """Recursively collect the maximum upstream cascaded spectral FIR history requirement."""
+    req = 0
+    raw_req = meta.get("_spectral_required_history_len")
+    if isinstance(raw_req, int) and not isinstance(raw_req, bool):
+        req = max(req, raw_req)
+    packed = meta.get("packed_mixtures")
+    if isinstance(packed, dict):
+        for entry in packed.values():
+            if not isinstance(entry, dict):
+                continue
+            fm = entry.get("family_meta")
+            if isinstance(fm, dict):
+                for payload in fm.values():
+                    if isinstance(payload, dict):
+                        req = max(req, _collect_spectral_required_history_len(payload))
+    return req
+
+
+def _has_iq_representation_meta(meta: dict[str, Any]) -> bool:
+    """Recursively detect raw stacked I/Q representation metadata."""
+    if meta.get("_rf_representation") == "iq":
+        return True
+    t1 = meta.get("tier1_params")
+    if isinstance(t1, dict):
+        for payload in t1.values():
+            if isinstance(payload, dict) and payload.get("representation") == "iq":
+                return True
+    packed = meta.get("packed_mixtures")
+    if isinstance(packed, dict):
+        for entry in packed.values():
+            if not isinstance(entry, dict):
+                continue
+            fm = entry.get("family_meta")
+            if isinstance(fm, dict):
+                for payload in fm.values():
+                    if isinstance(payload, dict) and _has_iq_representation_meta(payload):
+                        return True
+    return False
 
 
 def _collect_required_history_len(meta: dict[str, Any]) -> int:

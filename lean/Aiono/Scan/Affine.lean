@@ -985,6 +985,78 @@ theorem resonator_imag_allpole_div_eq (r ω : ℝ) (x : ℕ → ℝ)
     _ = ((1 - r) * x (t + 1)) * (r * Real.sin ω) / (r * Real.sin ω) := by ring
     _ = (1 - r) * x (t + 1) := mul_div_cancel_right₀ _ hden
 
+/-- Absorbing complex initial state `z0` into index `0`, matching `blelloch_complex_affine_scan`. -/
+def absorbComplexAffineInit (a b : ℕ → ℝ × ℝ) (z0 : ℝ × ℝ) : ℕ → ComplexAffineOp
+  | 0 =>
+    ⟨(a 0).1, (a 0).2,
+     (b 0).1 + ((a 0).1 * z0.1 - (a 0).2 * z0.2),
+     (b 0).2 + ((a 0).1 * z0.2 + (a 0).2 * z0.1)⟩
+  | t + 1 => ⟨(a (t + 1)).1, (a (t + 1)).2, (b (t + 1)).1, (b (t + 1)).2⟩
+
+theorem hillisSteele_absorbComplexAffineInit_eq_seq (a b : ℕ → ℝ × ℝ) (z0 : ℝ × ℝ)
+    {T t : ℕ} (ht : t < T) :
+    let op := hillisSteele (absorbComplexAffineInit a b z0) (Nat.clog 2 T) t
+    (op.b_re, op.b_im) = seqComplexAffine a b z0 t := by
+  dsimp only
+  have h1 : (hillisSteele (absorbComplexAffineInit a b z0) (Nat.clog 2 T) t).eval (0, 0) =
+      ((hillisSteele (absorbComplexAffineInit a b z0) (Nat.clog 2 T) t).b_re,
+       (hillisSteele (absorbComplexAffineInit a b z0) (Nat.clog 2 T) t).b_im) := by
+    ext <;> simp [ComplexAffineOp.eval]
+  rw [← h1, act_hillisSteele_clog_eq_seqRec ComplexAffineOp.eval ComplexAffineOp.eval_mul _ (0, 0) ht]
+  clear ht h1
+  induction t with
+  | zero =>
+    ext <;> simp [seqRec, absorbComplexAffineInit, seqComplexAffine, ComplexAffineOp.eval] <;> ring
+  | succ t ih =>
+    ext <;> simp [seqRec, absorbComplexAffineInit, seqComplexAffine, ComplexAffineOp.eval, ih]
+
+/-- Divided `imag_allpole` output bound: when `|r_t sin ω_t| ≥ δ > 0`,
+`|Im(z_t) / (r_t sin ω_t)| ≤ U / δ` (state bound alone does not bound division by small `δ`). -/
+theorem resonator_imag_allpole_bibo_bound (r ω x : ℕ → ℝ) {U δ : ℝ}
+    (hU_nn : 0 ≤ U) (hδ_pos : 0 < δ)
+    (hr_nn : ∀ t, 0 ≤ r t) (hr_lt : ∀ t, r t < 1)
+    (hx : ∀ t, |x t| ≤ U) (hden : ∀ t, δ ≤ |r t * Real.sin (ω t)|) (t : ℕ) :
+    |(seqComplexAffine
+      (fun s => (r s * Real.cos (ω s), r s * Real.sin (ω s)))
+      (fun s => ((1 - r s) * x s, 0)) (0, 0) t).2 / (r t * Real.sin (ω t))| ≤ U / δ := by
+  have ha : ∀ s, cNorm (r s * Real.cos (ω s), r s * Real.sin (ω s)) ≤ r s := by
+    intro s
+    unfold cNorm cNormSq
+    have htrig : Real.cos (ω s) ^ 2 + Real.sin (ω s) ^ 2 = 1 := Real.cos_sq_add_sin_sq (ω s)
+    have hsq : (r s * Real.cos (ω s)) ^ 2 + (r s * Real.sin (ω s)) ^ 2 = r s ^ 2 := by
+      nlinarith [htrig]
+    rw [hsq, Real.sqrt_sq (hr_nn s)]
+  have hb : ∀ s, cNorm ((1 - r s) * x s, 0) ≤ (1 - r s) * U := by
+    intro s
+    unfold cNorm cNormSq
+    have h1r : 0 ≤ 1 - r s := by linarith [hr_lt s]
+    have hsq : ((1 - r s) * x s) ^ 2 + (0 : ℝ) ^ 2 = ((1 - r s) * |x s|) ^ 2 := by
+      simp [mul_pow, sq_abs]
+    rw [hsq, Real.sqrt_sq (mul_nonneg h1r (abs_nonneg _))]
+    exact mul_le_mul_of_nonneg_left (hx s) h1r
+  have hstate : cNorm (seqComplexAffine
+      (fun s => (r s * Real.cos (ω s), r s * Real.sin (ω s)))
+      (fun s => ((1 - r s) * x s, 0)) (0, 0) t) ≤ U :=
+    resonator_bibo_unit_bound _ _ r hU_nn hr_nn hr_lt ha hb t
+  have him_le : |(seqComplexAffine
+      (fun s => (r s * Real.cos (ω s), r s * Real.sin (ω s)))
+      (fun s => ((1 - r s) * x s, 0)) (0, 0) t).2| ≤ U := by
+    set z := seqComplexAffine
+      (fun s => (r s * Real.cos (ω s), r s * Real.sin (ω s)))
+      (fun s => ((1 - r s) * x s, 0)) (0, 0) t
+    have hle : |z.2| ≤ cNorm z := by
+      unfold cNorm cNormSq
+      rw [← Real.sqrt_sq_eq_abs]
+      exact Real.sqrt_le_sqrt (by nlinarith [sq_nonneg z.1])
+    exact le_trans hle hstate
+  rw [abs_div]
+  calc
+    |(seqComplexAffine
+      (fun s => (r s * Real.cos (ω s), r s * Real.sin (ω s)))
+      (fun s => ((1 - r s) * x s, 0)) (0, 0) t).2| / |r t * Real.sin (ω t)|
+      ≤ U / |r t * Real.sin (ω t)| := div_le_div_of_nonneg_right him_le (abs_nonneg _)
+    _ ≤ U / δ := div_le_div_of_nonneg_left hU_nn hδ_pos (hden t)
+
 /-- Time-varying 2-pole companion matrix `[[1.8, -0.81], [1, 0]]` (frozen double pole at `+0.9`). -/
 noncomputable def companionPos : Matrix (Fin 2) (Fin 2) ℝ :=
   Matrix.of fun i j =>

@@ -4,19 +4,23 @@ Layer 1 primitives (domain-agnostic):
     - ``PhaseModulatorOp``: ``float64`` phase integrator (``cumsum`` +
       ``remainder(_, 2π)``) with single-carrier, harmonic-stack, and
       orthogonal-carrier-grid modes.
-    - ``CausalLinearMemoryOp``: strictly causal left-padded FIR filter
+    - ``CausalLinearMemoryOp``: causal direct-feedthrough left-padded FIR filter
       (chunked ``unfold + einsum``) with cumulative summed history tracking
       ``H_req = sum(L_i - 1)``.
 
 Layer 3 pre-crop RF facades (strictly ``saw_text=False``, clean-room DSP):
     - ``RFModulationNode``: noise-floor-first multi-emitter complex baseband
-      generator supporting ``ook``, ``ask4``, ``gfsk``, ``msk``, ``bpsk``,
-      ``qpsk``, ``qam16``, ``fhss``, ``lora_css``, and ``ofdm`` with causal
-      ``float64`` RRC / Gaussian pulse shaping, ``EventBatch`` burst support,
-      and ``do(emitter)`` via ``InterventionSpec`` (modes ``"zero"`` and
-      ``"scale"`` in Phase S1).
-    - ``RFMultipathNode``: pre-crop Rayleigh / Rician unit-gain complex
-      multipath FIR validating summed history sufficiency ``H >= sum(L_i - 1)``.
+      generator supporting ``ook``, ``ask4``, ``gfsk``, ``msk`` (1REC),
+      ``bpsk``, ``qpsk``, ``qam16`` (causal ``float64`` RRC with analytical
+      removable singularities and analytic OOK moment correction), ``fhss``,
+      ``lora_css`` (orthogonal ``BT = 2^SF`` with integer ``osr = 4``), and
+      ``ofdm`` (batched ``ifft`` + CP + guard subcarriers), neutral
+      ``EventBatch`` (``type_names=["rf_burst"]``, ``emitter_id`` in params),
+      and ``do(emitter)`` via ``InterventionSpec`` (explicit ``node_name``,
+      modes ``"zero"`` and ``"scale"`` in Phase S1).
+    - ``RFMultipathNode``: pre-crop Rayleigh / Rician (channel-level K-factor
+      over total scattered power) unit-gain complex multipath FIR enforcing
+      pair-aligned I/Q contracts and summed history ``H >= sum(L_i - 1)``.
 
 Lean: ``lean/Aiono/Spectral/RF.lean``.
 """
@@ -44,7 +48,13 @@ from ._tier1_common import (
     validate_tier1_dims,
     validate_unique_names,
 )
-from .graph import ProcessNode, ProcessState, _record_required_history_len
+from .graph import (
+    ProcessNode,
+    ProcessState,
+    _collect_spectral_required_history_len,
+    _derive_host_seed_from_rng,
+    _record_required_history_len,
+)
 
 SUPPORTED_RF_MODULATIONS: tuple[str, ...] = (
     "ook",
@@ -61,20 +71,52 @@ SUPPORTED_RF_MODULATIONS: tuple[str, ...] = (
 _SUPPORTED_S1_INTERVENTION_MODES: tuple[str, ...] = ("zero", "scale")
 _TWO_PI: float = 2.0 * math.pi
 _SPECTRAL_HISTORY_META_KEY: str = "_spectral_required_history_len"
+# Semantic-neutral event schema so EventStreamView never exposes modulation labels (R5).
 _RF_EVENT_SCHEMA = EventSchema(
-    type_names=list(SUPPORTED_RF_MODULATIONS),
-    param_names=["emitter_id", "duration", "snr_db", "carrier_freq", "bandwidth", "active"],
+    type_names=["rf_burst"],
+    param_names=["emitter_id", "duration", "active"],
     time_unit="samples",
 )
 _MAX_UNFOLD_ELEMENTS: int = 16_000_000
+_LORA_BW: float = 0.25  # exact integer OSR = 4 samples/chip so BT = 2^SF (orthogonal tones)
+_LORA_OSR: int = 4
+
+
+def validate_iq_pair_contract(contract: ChannelContract, *, name: str) -> None:
+    """Enforce even ``C = 2M`` and pair-aligned masks/cutoffs across ``(2m, 2m + 1)``."""
+    channels = int(contract.channel_mask.shape[1])
+    if channels % 2 != 0:
+        raise ValueError(
+            f"{name} requires even channel count C=2M for stacked I/Q contracts, got C={channels}."
+        )
+    assert contract.is_categorical is not None
+    checks = []
+    fields = (
+        ("channel_mask", contract.channel_mask),
+        ("target_mask", contract.target_mask),
+        ("known_future_mask", contract.known_future_mask),
+        ("is_binary", contract.is_binary),
+        ("is_categorical", contract.is_categorical),
+        ("future_cutoff", contract.future_cutoff),
+        ("obs_mask", contract.obs_mask),
+    )
+    for _, tensor in fields:
+        checks.append(torch.any(tensor[:, 0::2, ...] != tensor[:, 1::2, ...]))
+    flags = torch.stack(checks)
+    if bool(torch.any(flags).item()):
+        flag_list = flags.tolist()
+        for idx, (field_name, _) in enumerate(fields):
+            if flag_list[idx]:
+                raise ValueError(
+                    f"{name} requires pair-aligned {field_name} across I/Q channels (2m, 2m+1)."
+                )
 
 
 def record_causal_memory_history(meta: dict[str, Any], kernel_len: int) -> int:
     """Cumulatively accumulate ``H_req = sum(L_i - 1)`` across cascaded causal FIRs."""
     if isinstance(kernel_len, bool) or not isinstance(kernel_len, int) or kernel_len < 1:
         raise ValueError(f"kernel_len must be an int >= 1, got {kernel_len!r}.")
-    prev_raw = meta.get(_SPECTRAL_HISTORY_META_KEY, 0)
-    prev = prev_raw if (isinstance(prev_raw, int) and not isinstance(prev_raw, bool)) else 0
+    prev = _collect_spectral_required_history_len(meta)
     total = prev + (kernel_len - 1)
     meta[_SPECTRAL_HISTORY_META_KEY] = total
     _record_required_history_len(meta, total)
@@ -82,11 +124,8 @@ def record_causal_memory_history(meta: dict[str, Any], kernel_len: int) -> int:
 
 
 def collect_causal_memory_history(meta: dict[str, Any]) -> int:
-    """Return the cumulative causal FIR history requirement recorded in ``meta``."""
-    raw = meta.get(_SPECTRAL_HISTORY_META_KEY, 0)
-    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
-        return raw
-    return 0
+    """Recursively return the cumulative causal FIR history requirement in ``meta``."""
+    return _collect_spectral_required_history_len(meta)
 
 
 def design_rrc_fir_fp64(
@@ -96,14 +135,11 @@ def design_rrc_fir_fp64(
     *,
     device: torch.device | None = None,
 ) -> torch.Tensor:
-    """Construct strictly causal unit-energy ``float64`` root-raised-cosine FIR taps.
+    """Construct causal unit-energy ``float64`` root-raised-cosine FIR taps.
 
     Handles both removable singularities analytically (``u = 0`` and
     ``|4 * beta * u| = 1``) and normalizes each filter strictly by its own
     L2 norm so ``sum(|h|^2) == 1.0`` (independent of any input signal).
-
-    Returns shape ``[L_rrc]`` for scalar ``beta`` or ``[*beta.shape, L_rrc]``
-    where ``L_rrc = span_symbols * samples_per_symbol + 1``.
     """
     if isinstance(samples_per_symbol, bool) or not isinstance(samples_per_symbol, int) or samples_per_symbol < 2:
         raise ValueError(
@@ -113,12 +149,13 @@ def design_rrc_fir_fp64(
         raise ValueError(f"span_symbols must be an int >= 2, got {span_symbols!r}.")
 
     is_scalar = not isinstance(beta, torch.Tensor)
-    if is_scalar:
-        beta_t = torch.tensor(float(beta), dtype=torch.float64, device=device)
-    else:
-        beta_t = beta.to(dtype=torch.float64)
-        if device is not None and beta_t.device != device:
-            beta_t = beta_t.to(device=device)
+    beta_t = (
+        torch.tensor(float(beta), dtype=torch.float64, device=device)
+        if is_scalar
+        else beta.to(dtype=torch.float64)
+    )
+    if device is not None and beta_t.device != device:
+        beta_t = beta_t.to(device=device)
     if not bool(torch.isfinite(beta_t).all().item()) or bool(
         ((beta_t <= 0.0) | (beta_t > 1.0)).any().item()
     ):
@@ -133,8 +170,8 @@ def design_rrc_fir_fp64(
     u_exp = u.reshape(*([1] * beta_t.ndim), num_taps)  # [1..., L]
 
     four_beta_u = 4.0 * beta_exp * u_exp  # [..., L]
-    is_zero = u_exp.abs() < 1e-12  # [1..., L]
-    is_sing = (four_beta_u.abs() - 1.0).abs() < 1e-9  # [..., L]
+    is_zero = u_exp.abs() < 1e-12
+    is_sing = (four_beta_u.abs() - 1.0).abs() < 1e-9
 
     safe_u = torch.where(is_zero, torch.ones_like(u_exp), u_exp)
     safe_den_factor = torch.where(
@@ -144,14 +181,14 @@ def design_rrc_fir_fp64(
         math.pi * safe_u * (1.0 + beta_exp)
     )
     denominator = math.pi * safe_u * safe_den_factor
-    general_val = numerator / denominator  # [..., L]
+    general_val = numerator / denominator
 
-    zero_val = 1.0 - beta_exp + (4.0 * beta_exp / math.pi)  # [..., 1]
+    zero_val = 1.0 - beta_exp + (4.0 * beta_exp / math.pi)
     sing_angle = math.pi / (4.0 * beta_exp)
     sing_val = (beta_exp / math.sqrt(2.0)) * (
         (1.0 + 2.0 / math.pi) * torch.sin(sing_angle)
         + (1.0 - 2.0 / math.pi) * torch.cos(sing_angle)
-    )  # [..., 1]
+    )
 
     taps = torch.where(is_zero, zero_val.expand_as(general_val), general_val)
     taps = torch.where(is_sing, sing_val.expand_as(general_val), taps)
@@ -166,7 +203,11 @@ def design_causal_gaussian_pulse_fp64(
     *,
     device: torch.device | None = None,
 ) -> torch.Tensor:
-    """Construct strictly causal unit-area ``float64`` Gaussian frequency pulse taps."""
+    """Construct causal unit-area ``float64`` Gaussian 1REC frequency pulse taps.
+
+    Returns ``rect_T * h_Gauss`` normalized so ``sum(g) == 1.0``; drive with a
+    symbol-spaced impulse train scaled by ``samples_per_symbol`` (NOT held NRZ).
+    """
     if isinstance(samples_per_symbol, bool) or not isinstance(samples_per_symbol, int) or samples_per_symbol < 2:
         raise ValueError(
             f"samples_per_symbol must be an int >= 2, got {samples_per_symbol!r}."
@@ -201,12 +242,7 @@ class PhaseModulatorOp(nn.Module):
 
     Integrates instantaneous frequency (in cycles/sample) in ``float64`` via
     ``cumsum`` followed by ``remainder(_, 2π)`` with ``torch.amp.autocast``
-    disabled. Supports:
-        - ``"single"``: single carrier or FM/PM/AM oscillator.
-        - ``"harmonic_stack"``: phase-locked harmonics ``omega_k = k * omega_0``.
-        - ``"carrier_grid"``: orthogonal carrier bank at explicit frequencies.
-
-    Returns ``(re, im)`` tensors without using PyTorch complex CUDA kernels.
+    disabled. Returns ``(re, im)`` tensors without complex CUDA kernels.
 
     Lean: ``lean/Aiono/Spectral/RF.lean`` (mod-``2π`` phase-wrap invariance and
     step continuity bound ``|phi_t - phi_{t-1}| <= 2π f_max``).
@@ -255,6 +291,11 @@ class PhaseModulatorOp(nn.Module):
         """Modulate in ``float64`` and return ``(re, im)`` of shape ``[..., T]``."""
         if isinstance(time_offset, bool) or not isinstance(time_offset, int) or time_offset < 0:
             raise ValueError(f"time_offset must be a non-negative int, got {time_offset!r}.")
+        if time_offset != 0 and self.mode != "carrier_grid":
+            raise ValueError(
+                f"PhaseModulatorOp time_offset={time_offset} is only supported in "
+                "mode='carrier_grid'."
+            )
 
         if self.mode == "carrier_grid":
             if carrier_freqs is None or not isinstance(carrier_freqs, torch.Tensor) or carrier_freqs.ndim != 1:
@@ -279,7 +320,14 @@ class PhaseModulatorOp(nn.Module):
                         "PhaseModulatorOp(mode='carrier_grid') requires seq_len or [..., K, T] amp/phase_offset."
                     )
             if seq_len == 0:
-                lead = amp.shape[:-2] if (amp is not None and amp.ndim >= 2) else ()
+                if amp is not None and amp.ndim >= 2:
+                    lead = amp.shape[:-2]
+                elif phase_offset is not None and phase_offset.ndim >= 2:
+                    lead = phase_offset.shape[:-2]
+                elif phase0 is not None and phase0.ndim >= 1:
+                    lead = phase0.shape[:-1] if phase0.shape[-1] == num_carriers else phase0.shape
+                else:
+                    lead = ()
                 empty = torch.empty((*lead, 0), dtype=out_dtype, device=device)
                 return empty, empty.clone()
             with torch.amp.autocast(device_type=_autocast_device_type(device), enabled=False):
@@ -325,14 +373,21 @@ class PhaseModulatorOp(nn.Module):
             freq_f64 = inst_freq.to(dtype=torch.float64)  # [..., T]
             cum_cycles = torch.cumsum(freq_f64, dim=-1)  # [..., T]
             base_phase = _TWO_PI * cum_cycles  # [..., T]
-            if phase0 is not None:
-                p0_f64 = phase0.to(dtype=torch.float64)
-                if p0_f64.ndim == freq_f64.ndim - 1:
-                    base_phase = base_phase + p0_f64[..., None]
-                elif self.mode != "harmonic_stack":
-                    base_phase = base_phase + p0_f64
 
             if self.mode == "single":
+                if phase0 is not None:
+                    p0_f64 = phase0.to(dtype=torch.float64)
+                    if p0_f64.ndim == 0:
+                        base_phase = base_phase + p0_f64
+                    elif p0_f64.shape == freq_f64.shape[:-1]:
+                        base_phase = base_phase + p0_f64[..., None]
+                    elif p0_f64.shape == freq_f64.shape:
+                        base_phase = base_phase + p0_f64
+                    else:
+                        raise ValueError(
+                            f"phase0 shape {tuple(p0_f64.shape)} is incompatible with "
+                            f"inst_freq shape {tuple(freq_f64.shape)}."
+                        )
                 if phase_offset is not None:
                     base_phase = base_phase + phase_offset.to(dtype=torch.float64)
                 wrapped = torch.remainder(base_phase, _TWO_PI)  # [..., T]
@@ -349,14 +404,28 @@ class PhaseModulatorOp(nn.Module):
             harm_idx = torch.arange(
                 1, self.num_harmonics + 1, dtype=torch.float64, device=device
             )  # [H]
-            harm_phase = base_phase[..., None, :] * harm_idx[:, None]  # [..., H, T]
-            if phase0 is not None and phase0.ndim == freq_f64.ndim:
-                if phase0.shape[-1] != self.num_harmonics:
+            if phase0 is not None:
+                p0_f64 = phase0.to(dtype=torch.float64)
+                if p0_f64.ndim == 0:
+                    base_phase = base_phase + p0_f64
+                    harm_phase = base_phase[..., None, :] * harm_idx[:, None]  # [..., H, T]
+                elif p0_f64.shape == freq_f64.shape[:-1]:
+                    base_phase = base_phase + p0_f64[..., None]
+                    harm_phase = base_phase[..., None, :] * harm_idx[:, None]  # [..., H, T]
+                elif p0_f64.shape == (*freq_f64.shape[:-1], self.num_harmonics):
+                    harm_phase = (
+                        base_phase[..., None, :] * harm_idx[:, None]
+                        + p0_f64[..., :, None]
+                    )  # [..., H, T]
+                else:
                     raise ValueError(
-                        f"Per-harmonic phase0 last dim {phase0.shape[-1]} must match "
-                        f"num_harmonics={self.num_harmonics}."
+                        f"Harmonic-stack phase0 shape {tuple(p0_f64.shape)} must be scalar, "
+                        f"{tuple(freq_f64.shape[:-1])}, or "
+                        f"{(*freq_f64.shape[:-1], self.num_harmonics)}."
                     )
-                harm_phase = harm_phase + phase0.to(dtype=torch.float64)[..., :, None]
+            else:
+                harm_phase = base_phase[..., None, :] * harm_idx[:, None]  # [..., H, T]
+
             if phase_offset is not None:
                 harm_phase = harm_phase + phase_offset.to(dtype=torch.float64)
             wrapped = torch.remainder(harm_phase, _TWO_PI)  # [..., H, T]
@@ -366,19 +435,17 @@ class PhaseModulatorOp(nn.Module):
                         f"harmonic_weights shape {tuple(harmonic_weights.shape)} must match "
                         f"({self.num_harmonics},)."
                     )
-                weights = harmonic_weights.to(dtype=torch.float64, device=device)  # [H]
+                weights = harmonic_weights.to(dtype=torch.float64, device=device)
             else:
                 weights = torch.full(
                     (self.num_harmonics,),
                     1.0 / math.sqrt(float(self.num_harmonics)),
                     dtype=torch.float64,
                     device=device,
-                )  # [H]
+                )
             w_shape = (*([1] * (wrapped.ndim - 2)), self.num_harmonics, 1)
-            re_h = torch.cos(wrapped) * weights.reshape(w_shape)
-            im_h = torch.sin(wrapped) * weights.reshape(w_shape)
-            re_sum = re_h.sum(dim=-2)  # [..., T]
-            im_sum = im_h.sum(dim=-2)  # [..., T]
+            re_sum = (torch.cos(wrapped) * weights.reshape(w_shape)).sum(dim=-2)  # [..., T]
+            im_sum = (torch.sin(wrapped) * weights.reshape(w_shape)).sum(dim=-2)  # [..., T]
             if amp is not None:
                 amp_w = amp.to(dtype=torch.float64)
                 re_sum = re_sum * amp_w
@@ -387,7 +454,7 @@ class PhaseModulatorOp(nn.Module):
 
 
 class CausalLinearMemoryOp(nn.Module):
-    """Strictly causal left-padded FIR filter via chunked ``unfold + einsum``.
+    """Causal left-padded FIR filter (direct feedthrough ``d = 0..L-1``) via chunked ``unfold + einsum``.
 
     Computes ``y[..., t] = sum_{d=0}^{L-1} h[..., d] * x[..., t - d]`` with
     left-only zero padding (zero symmetric advance, zero circular wrap-around).
@@ -420,15 +487,6 @@ class CausalLinearMemoryOp(nn.Module):
     ) -> torch.Tensor:
         batch_size, channels, seq_len = signal.shape
         kernel_len = int(kernel.shape[-1])
-        if seq_len == 0:
-            return torch.empty_like(signal)
-        if kernel_len == 1:
-            if kernel.ndim == 1:
-                return signal * kernel[0]
-            if kernel.ndim == 2:
-                return signal * kernel[None, :, 0]
-            return signal * kernel[:, :, :1]
-
         if kernel.ndim == 1:
             k_rev = kernel.flip(-1).reshape(1, 1, kernel_len).expand(batch_size, channels, kernel_len)
         elif kernel.ndim == 2:
@@ -448,6 +506,11 @@ class CausalLinearMemoryOp(nn.Module):
                 f"CausalLinearMemoryOp kernel must have shape [L], [C, L], or [B, C, L], "
                 f"got {tuple(kernel.shape)}."
             )
+
+        if seq_len == 0:
+            return torch.empty_like(signal)
+        if kernel_len == 1:
+            return signal * k_rev[:, :, :1]
 
         left_pad = kernel_len - 1
         padded = F.pad(signal, (left_pad, 0))  # [B, C, T + L - 1]
@@ -474,28 +537,41 @@ class CausalLinearMemoryOp(nn.Module):
         *,
         use_float64: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        """Apply strictly causal real or complex FIR filtering."""
+        """Apply causal direct-feedthrough real or complex FIR filtering."""
         if x_re.ndim != 3:
             raise ValueError(
                 f"CausalLinearMemoryOp expects x_re [B, C, T], got {tuple(x_re.shape)}."
             )
-        if x_re.is_complex() or not x_re.is_floating_point():
-            raise TypeError(f"x_re must be real floating-point, got {x_re.dtype}.")
-        if h_re.is_complex() or not h_re.is_floating_point():
-            raise TypeError(f"h_re must be real floating-point, got {h_re.dtype}.")
+        for name, tensor in (("x_re", x_re), ("h_re", h_re)):
+            if tensor.is_complex() or not tensor.is_floating_point():
+                raise TypeError(f"{name} must be real floating-point, got {tensor.dtype}.")
         if h_re.ndim not in (1, 2, 3) or int(h_re.shape[-1]) < 1:
             raise ValueError(
                 f"h_re must have shape [L], [C, L], or [B, C, L] with L >= 1, got {tuple(h_re.shape)}."
             )
         is_complex = (x_im is not None) or (h_im is not None)
-        if x_im is not None and x_im.shape != x_re.shape:
-            raise ValueError(
-                f"x_im shape {tuple(x_im.shape)} must match x_re shape {tuple(x_re.shape)}."
-            )
-        if h_im is not None and h_im.shape != h_re.shape:
-            raise ValueError(
-                f"h_im shape {tuple(h_im.shape)} must match h_re shape {tuple(h_re.shape)}."
-            )
+        if x_im is not None:
+            if x_im.is_complex() or not x_im.is_floating_point():
+                raise TypeError(f"x_im must be real floating-point, got {x_im.dtype}.")
+            if x_im.shape != x_re.shape:
+                raise ValueError(
+                    f"x_im shape {tuple(x_im.shape)} must match x_re shape {tuple(x_re.shape)}."
+                )
+            if x_im.device != x_re.device:
+                raise ValueError(
+                    f"x_im device {x_im.device} does not match x_re device {x_re.device}."
+                )
+        if h_im is not None:
+            if h_im.is_complex() or not h_im.is_floating_point():
+                raise TypeError(f"h_im must be real floating-point, got {h_im.dtype}.")
+            if h_im.shape != h_re.shape:
+                raise ValueError(
+                    f"h_im shape {tuple(h_im.shape)} must match h_re shape {tuple(h_re.shape)}."
+                )
+            if h_im.device != h_re.device:
+                raise ValueError(
+                    f"h_im device {h_im.device} does not match h_re device {h_re.device}."
+                )
 
         out_dtype = torch.result_type(x_re, h_re)
         if x_im is not None:
@@ -510,16 +586,14 @@ class CausalLinearMemoryOp(nn.Module):
             if not is_complex:
                 return self._apply_real_fir(xr, hr).to(dtype=out_dtype)
 
-            xi = (
-                torch.zeros_like(xr) if x_im is None else x_im.to(dtype=work_dtype)
-            )  # [B, C, T]
+            xi = torch.zeros_like(xr) if x_im is None else x_im.to(dtype=work_dtype)
             hi = (
                 torch.zeros_like(hr)
                 if h_im is None
                 else h_im.to(dtype=work_dtype, device=x_re.device)
-            )  # [..., L]
-            y_re = self._apply_real_fir(xr, hr) - self._apply_real_fir(xi, hi)  # [B, C, T]
-            y_im = self._apply_real_fir(xr, hi) + self._apply_real_fir(xi, hr)  # [B, C, T]
+            )
+            y_re = self._apply_real_fir(xr, hr) - self._apply_real_fir(xi, hi)
+            y_im = self._apply_real_fir(xr, hi) + self._apply_real_fir(xi, hr)
             return y_re.to(dtype=out_dtype), y_im.to(dtype=out_dtype)
 
 
@@ -534,6 +608,22 @@ def _sample_int_in_range(
         return low
     val = torch.randint(low, high + 1, (1,), generator=rng, device=device, dtype=torch.int64)
     return int(val.item())
+
+
+def _ook_rrc_power_factor_fp64(rrc_taps: torch.Tensor, sps: int) -> torch.Tensor:
+    """Exact steady-state mean power for unit-power OOK shaped by ``sqrt(sps) * rrc_taps``.
+
+    For OOK symbols in ``{0, sqrt(2)}`` (``Var(a) = 1/2``, ``|E[a]|^2 = 1/2``):
+    ``P = Var(a) * sum(h_n^2) + |E[a]|^2 * sum_{r=0}^{S-1} (sum_j h_{r + jS})^2``.
+    Purely a function of the static filter taps (zero signal leakage).
+    """
+    batch_size, num_taps = rrc_taps.shape
+    num_poly = math.ceil(num_taps / sps)
+    pad_len = num_poly * sps - num_taps
+    padded = F.pad(rrc_taps, (0, pad_len)) if pad_len > 0 else rrc_taps  # [B, num_poly * sps]
+    poly = padded.reshape(batch_size, num_poly, sps)  # [B, P, S]
+    poly_energy = poly.sum(dim=1).square().sum(dim=-1)  # [B]
+    return 0.5 * rrc_taps.square().sum(dim=-1) + 0.5 * poly_energy  # [B]
 
 
 def _sample_rrc_waveform(
@@ -551,7 +641,7 @@ def _sample_rrc_waveform(
     mod_op: PhaseModulatorOp,
     rng: torch.Generator,
     device: torch.device,
-) -> tuple[torch.Tensor, torch.Tensor, int]:
+) -> tuple[torch.Tensor, torch.Tensor, int, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Generate unit-nominal-power pulse-shaped linear modulation (causal ``fp64`` RRC)."""
     num_taps = rrc_span_symbols * sps + 1
     num_syms = math.ceil((total_len + sps) / sps)
@@ -568,11 +658,11 @@ def _sample_rrc_waveform(
     elif mod_name == "ask4":
         levels = torch.tensor([-3.0, -1.0, 1.0, 3.0], device=device) / math.sqrt(5.0)
         idx = torch.randint(0, 4, (batch_size, num_syms), generator=rng, device=device)
-        sym_re = levels[idx]  # E[|s|^2] = 1
+        sym_re = levels[idx]
         sym_im = torch.zeros_like(sym_re)
     elif mod_name == "bpsk":
         bits = torch.randint(0, 2, (batch_size, num_syms), generator=rng, device=device)
-        sym_re = bits.to(dtype=torch.float32) * 2.0 - 1.0  # E[|s|^2] = 1
+        sym_re = bits.to(dtype=torch.float32) * 2.0 - 1.0
         sym_im = torch.zeros_like(sym_re)
     elif mod_name == "qpsk":
         inv_sqrt2 = 1.0 / math.sqrt(2.0)
@@ -581,7 +671,6 @@ def _sample_rrc_waveform(
         sym_re = (bits_i.to(dtype=torch.float32) * 2.0 - 1.0) * inv_sqrt2
         sym_im = (bits_q.to(dtype=torch.float32) * 2.0 - 1.0) * inv_sqrt2
     else:
-        # qam16
         levels = torch.tensor([-3.0, -1.0, 1.0, 3.0], device=device) / math.sqrt(10.0)
         idx_i = torch.randint(0, 4, (batch_size, num_syms), generator=rng, device=device)
         idx_q = torch.randint(0, 4, (batch_size, num_syms), generator=rng, device=device)
@@ -591,20 +680,16 @@ def _sample_rrc_waveform(
     ext_len = num_syms * sps
     imp_re = torch.zeros((batch_size, ext_len), dtype=torch.float32, device=device)
     imp_im = torch.zeros((batch_size, ext_len), dtype=torch.float32, device=device)
-    # Zero-stuffed impulse train scaled by sqrt(sps) keeps analytic average power == 1.0.
     scale_sps = math.sqrt(float(sps))
     imp_re[:, ::sps] = sym_re * scale_sps
     imp_im[:, ::sps] = sym_im * scale_sps
 
     t_grid = torch.arange(total_len, device=device, dtype=torch.int64)[None, :]  # [1, T]
     gather_idx = t_grid + sym_offset[:, None]  # [B, T]
-    base_re = torch.gather(imp_re, dim=1, index=gather_idx)  # [B, T]
-    base_im = torch.gather(imp_im, dim=1, index=gather_idx)  # [B, T]
+    base_re = torch.gather(imp_re, dim=1, index=gather_idx)
+    base_im = torch.gather(imp_im, dim=1, index=gather_idx)
 
-    # Apply burst envelope before pulse shaping so EventBatch support aligns with filtered tail.
-    env = (t_grid >= burst_start[:, None]) & (
-        t_grid < (burst_start + burst_dur)[:, None]
-    )  # [B, T]
+    env = (t_grid >= burst_start[:, None]) & (t_grid < (burst_start + burst_dur)[:, None])
     env_f = env.to(dtype=torch.float32)
     base_re = base_re * env_f
     base_im = base_im * env_f
@@ -620,17 +705,25 @@ def _sample_rrc_waveform(
         None,
         use_float64=True,
     )
-    y_re_2d = y_re.squeeze(1).to(dtype=torch.float32)  # [B, T]
-    y_im_2d = y_im.squeeze(1).to(dtype=torch.float32)  # [B, T]
+    y_re_2d = y_re.squeeze(1).to(dtype=torch.float64)
+    y_im_2d = y_im.squeeze(1).to(dtype=torch.float64)
+    if mod_name == "ook":
+        p_ook = _ook_rrc_power_factor_fp64(rrc_taps, sps).clamp(min=1e-12)  # [B]
+        inv_rms = torch.rsqrt(p_ook)[:, None]
+        y_re_2d = y_re_2d * inv_rms
+        y_im_2d = y_im_2d * inv_rms
+    y_re_f32 = y_re_2d.to(dtype=torch.float32)
+    y_im_f32 = y_im_2d.to(dtype=torch.float32)
 
     phase0 = sample_uniform_range(
         (0.0, _TWO_PI), (batch_size,), rng=rng, device=device, dtype=torch.float64
-    )  # [B]
-    inst_freq = carrier_freq[:, None].expand(batch_size, total_len)  # [B, T]
-    c_re, c_im = mod_op(inst_freq, phase0=phase0, out_dtype=torch.float32)  # [B, T]
-    out_re = y_re_2d * c_re - y_im_2d * c_im
-    out_im = y_re_2d * c_im + y_im_2d * c_re
-    return out_re, out_im, num_taps - 1
+    )
+    inst_freq = carrier_freq[:, None].expand(batch_size, total_len)
+    c_re, c_im = mod_op(inst_freq, phase0=phase0, out_dtype=torch.float32)
+    out_re = y_re_f32 * c_re - y_im_f32 * c_im
+    out_im = y_re_f32 * c_im + y_im_f32 * c_re
+    actual_bw = ((1.0 + beta) / float(sps)).to(dtype=torch.float32)  # [B]
+    return out_re, out_im, num_taps - 1, carrier_freq, actual_bw, beta.to(dtype=torch.float32)
 
 
 def _sample_cpm_waveform(
@@ -648,53 +741,56 @@ def _sample_cpm_waveform(
     mod_op: PhaseModulatorOp,
     rng: torch.Generator,
     device: torch.device,
-) -> tuple[torch.Tensor, torch.Tensor, int]:
-    """Generate unit-modulus continuous-phase ``gfsk`` or ``msk`` waveform."""
+) -> tuple[torch.Tensor, torch.Tensor, int, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Generate unit-modulus continuous-phase 1REC ``msk`` or Gaussian-filtered ``gfsk``."""
     num_syms = math.ceil((total_len + sps) / sps)
     sym_offset = torch.randint(
         0, sps, (batch_size,), generator=rng, device=device, dtype=torch.int64
     )  # [B]
     bits = torch.randint(0, 2, (batch_size, num_syms), generator=rng, device=device)
     nrz = bits.to(dtype=torch.float32) * 2.0 - 1.0  # [B, num_syms]
-    held = nrz.repeat_interleave(sps, dim=1)  # [B, num_syms * sps]
     t_grid = torch.arange(total_len, device=device, dtype=torch.int64)[None, :]  # [1, T]
-    base_nrz = torch.gather(held, dim=1, index=t_grid + sym_offset[:, None])  # [B, T]
-    env_pre = (t_grid >= burst_start[:, None]) & (
-        t_grid < (burst_start + burst_dur)[:, None]
-    )  # [B, T]
-    base_nrz = base_nrz * env_pre.to(dtype=torch.float32)
+    env_pre = (t_grid >= burst_start[:, None]) & (t_grid < (burst_start + burst_dur)[:, None])
 
     if mod_name == "msk":
-        taps = torch.full(
-            (batch_size, 1, sps),
-            1.0 / float(sps),
-            dtype=torch.float64,
-            device=device,
-        )  # [B, 1, sps]
-        filter_tail = sps - 1
+        # True 1REC MSK: rectangular frequency plateau directly (+/- 0.25 / sps cycles/sample).
+        held = nrz.repeat_interleave(sps, dim=1)  # [B, num_syms * sps]
+        shaped = torch.gather(held, dim=1, index=t_grid + sym_offset[:, None]) * env_pre.to(
+            dtype=torch.float32
+        )  # [B, T]
+        filter_tail = 0
+        bt_out = torch.full((batch_size,), float("nan"), dtype=torch.float32, device=device)
+        actual_bw = torch.full((batch_size,), 1.5 / float(sps), dtype=torch.float32, device=device)
     else:
+        # True GFSK: design_causal_gaussian_pulse_fp64 already integrates rect_T * h_Gauss;
+        # drive it with an sps-scaled symbol-spaced impulse train (zero double-rectangle filtering).
+        ext_len = num_syms * sps
+        imp = torch.zeros((batch_size, ext_len), dtype=torch.float32, device=device)
+        imp[:, ::sps] = nrz * float(sps)
+        base_imp = torch.gather(imp, dim=1, index=t_grid + sym_offset[:, None]) * env_pre.to(
+            dtype=torch.float32
+        )
         bt = sample_uniform_range(
             gfsk_bt_range, (batch_size,), rng=rng, device=device, dtype=torch.float64
-        )  # [B]
-        taps = design_causal_gaussian_pulse_fp64(
-            bt, sps, g_span_symbols, device=device
-        )[:, None, :]  # [B, 1, L_g]
+        )
+        taps = design_causal_gaussian_pulse_fp64(bt, sps, g_span_symbols, device=device)[:, None, :]
         filter_tail = int(taps.shape[-1]) - 1
+        shaped = fir_op(base_imp[:, None, :], taps, use_float64=True).squeeze(1)
+        bt_out = bt.to(dtype=torch.float32)
+        actual_bw = torch.full((batch_size,), 1.2 / float(sps), dtype=torch.float32, device=device)
 
-    shaped = fir_op(base_nrz[:, None, :], taps, use_float64=True).squeeze(1)  # [B, T]
-    # Modulation index h = 0.5 cycles / 2 = +/- 0.25 / sps cycles/sample.
     inst_freq = carrier_freq[:, None].to(dtype=torch.float64) + (
         0.25 / float(sps)
-    ) * shaped.to(dtype=torch.float64)  # [B, T]
+    ) * shaped.to(dtype=torch.float64)  # h = 0.5 -> +/- pi/2 rad per symbol
     phase0 = sample_uniform_range(
         (0.0, _TWO_PI), (batch_size,), rng=rng, device=device, dtype=torch.float64
-    )  # [B]
-    out_re, out_im = mod_op(inst_freq, phase0=phase0, out_dtype=torch.float32)  # [B, T]
+    )
+    out_re, out_im = mod_op(inst_freq, phase0=phase0, out_dtype=torch.float32)
     env_post = (t_grid >= burst_start[:, None]) & (
         t_grid < (burst_start + burst_dur + filter_tail)[:, None]
-    )  # [B, T]
+    )
     env_post_f = env_post.to(dtype=torch.float32)
-    return out_re * env_post_f, out_im * env_post_f, filter_tail
+    return out_re * env_post_f, out_im * env_post_f, filter_tail, carrier_freq, actual_bw, bt_out
 
 
 def _sample_fhss_waveform(
@@ -709,28 +805,30 @@ def _sample_fhss_waveform(
     mod_op: PhaseModulatorOp,
     rng: torch.Generator,
     device: torch.device,
-) -> tuple[torch.Tensor, torch.Tensor, float]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Generate phase-continuous frequency-hopping spread-spectrum waveform."""
     hop_len = max(sps, total_len // max(1, num_hops))
     n_slots = math.ceil((total_len + hop_len) / hop_len)
     hop_grid = torch.linspace(-0.2, 0.2, steps=max(2, num_hops), device=device, dtype=torch.float64)
     hop_idx = torch.randint(
         0, hop_grid.shape[0], (batch_size, n_slots), generator=rng, device=device
-    )  # [B, n_slots]
-    hop_freqs = hop_grid[hop_idx].repeat_interleave(hop_len, dim=1)  # [B, n_slots * hop_len]
+    )
+    hop_freqs = hop_grid[hop_idx].repeat_interleave(hop_len, dim=1)
     sym_offset = torch.randint(
         0, hop_len, (batch_size,), generator=rng, device=device, dtype=torch.int64
-    )  # [B]
-    t_grid = torch.arange(total_len, device=device, dtype=torch.int64)[None, :]  # [1, T]
-    freq_offset = torch.gather(hop_freqs, dim=1, index=t_grid + sym_offset[:, None])  # [B, T]
-    inst_freq = (carrier_freq[:, None].to(dtype=torch.float64) * 0.5) + freq_offset  # bounded in [-0.325, 0.325]
+    )
+    t_grid = torch.arange(total_len, device=device, dtype=torch.int64)[None, :]
+    freq_offset = torch.gather(hop_freqs, dim=1, index=t_grid + sym_offset[:, None])
+    eff_fc = carrier_freq * 0.5  # [B], keeps hop band safely inside (-0.5, 0.5)
+    inst_freq = eff_fc[:, None].to(dtype=torch.float64) + freq_offset
     phase0 = sample_uniform_range(
         (0.0, _TWO_PI), (batch_size,), rng=rng, device=device, dtype=torch.float64
     )
     out_re, out_im = mod_op(inst_freq, phase0=phase0, out_dtype=torch.float32)
     env = (t_grid >= burst_start[:, None]) & (t_grid < (burst_start + burst_dur)[:, None])
     env_f = env.to(dtype=torch.float32)
-    return out_re * env_f, out_im * env_f, 0.4
+    eff_bw = torch.full((batch_size,), 0.4, dtype=torch.float32, device=device)
+    return out_re * env_f, out_im * env_f, eff_fc, eff_bw
 
 
 def _sample_lora_css_waveform(
@@ -744,33 +842,35 @@ def _sample_lora_css_waveform(
     mod_op: PhaseModulatorOp,
     rng: torch.Generator,
     device: torch.device,
-) -> tuple[torch.Tensor, torch.Tensor, float]:
-    """Generate phase-continuous LoRa-style chirp spread-spectrum waveform."""
-    chirp_len = 1 << sf
-    bw = 0.35  # cycles/sample, keeping carrier + chirp strictly inside (-0.5, 0.5)
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Generate orthogonal phase-continuous LoRa CSS waveform (``BT = 2^SF``, ``osr = 4``)."""
+    num_chips = 1 << sf
+    chirp_len = num_chips * _LORA_OSR  # BW * T_sym = 0.25 * 4 * 2^SF == 2^SF
     num_syms = math.ceil((total_len + chirp_len) / chirp_len)
     sym_vals = torch.randint(
-        0, chirp_len, (batch_size, num_syms), generator=rng, device=device, dtype=torch.int64
-    )  # [B, num_syms]
+        0, num_chips, (batch_size, num_syms), generator=rng, device=device, dtype=torch.int64
+    )
     sym_offset = torch.randint(
         0, chirp_len, (batch_size,), generator=rng, device=device, dtype=torch.int64
-    )  # [B]
-    t_grid = torch.arange(total_len, device=device, dtype=torch.int64)[None, :]  # [1, T]
-    shifted = t_grid + sym_offset[:, None]  # [B, T]
-    sym_pos = torch.div(shifted, chirp_len, rounding_mode="floor")  # [B, T]
-    sample_in_chirp = torch.remainder(shifted, chirp_len)  # [B, T]
-    cur_sym = torch.gather(sym_vals, dim=1, index=sym_pos)  # [B, T]
-    frac = torch.remainder(sample_in_chirp + cur_sym, chirp_len).to(dtype=torch.float64) / float(
-        chirp_len
-    )  # [B, T] in [0, 1)
-    inst_freq = (carrier_freq[:, None].to(dtype=torch.float64) * 0.4) + bw * (frac - 0.5)  # [B, T]
+    )
+    t_grid = torch.arange(total_len, device=device, dtype=torch.int64)[None, :]
+    shifted = t_grid + sym_offset[:, None]
+    sym_pos = torch.div(shifted, chirp_len, rounding_mode="floor")
+    sample_in_chirp = torch.remainder(shifted, chirp_len)
+    cur_sym = torch.gather(sym_vals, dim=1, index=sym_pos)
+    frac = torch.remainder(
+        sample_in_chirp + cur_sym * _LORA_OSR, chirp_len
+    ).to(dtype=torch.float64) / float(chirp_len)
+    eff_fc = carrier_freq * 0.4
+    inst_freq = eff_fc[:, None].to(dtype=torch.float64) + _LORA_BW * (frac - 0.5)
     phase0 = sample_uniform_range(
         (0.0, _TWO_PI), (batch_size,), rng=rng, device=device, dtype=torch.float64
     )
     out_re, out_im = mod_op(inst_freq, phase0=phase0, out_dtype=torch.float32)
     env = (t_grid >= burst_start[:, None]) & (t_grid < (burst_start + burst_dur)[:, None])
     env_f = env.to(dtype=torch.float32)
-    return out_re * env_f, out_im * env_f, bw
+    eff_bw = torch.full((batch_size,), _LORA_BW, dtype=torch.float32, device=device)
+    return out_re * env_f, out_im * env_f, eff_fc, eff_bw
 
 
 def _sample_ofdm_waveform(
@@ -786,7 +886,7 @@ def _sample_ofdm_waveform(
     mod_op: PhaseModulatorOp,
     rng: torch.Generator,
     device: torch.device,
-) -> tuple[torch.Tensor, torch.Tensor, float]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Generate unit-nominal-power OFDM waveform via batched ``ifft`` with CP and guard bands."""
     sym_len = n_fft + cp_len
     num_syms = math.ceil((total_len + sym_len) / sym_len)
@@ -795,7 +895,7 @@ def _sample_ofdm_waveform(
     neg_bins = torch.arange(
         n_fft - half + 1 + guard_subcarriers, n_fft, device=device, dtype=torch.int64
     )
-    active_bins = torch.cat([pos_bins, neg_bins], dim=0)  # [N_active]
+    active_bins = torch.cat([pos_bins, neg_bins], dim=0)
     num_active = int(active_bins.shape[0])
     if num_active < 2:
         raise ValueError(
@@ -804,76 +904,62 @@ def _sample_ofdm_waveform(
         )
 
     inv_sqrt2 = 1.0 / math.sqrt(2.0)
-    bits_i = torch.randint(
-        0, 2, (batch_size, num_syms, num_active), generator=rng, device=device
-    )
-    bits_q = torch.randint(
-        0, 2, (batch_size, num_syms, num_active), generator=rng, device=device
-    )
+    bits_i = torch.randint(0, 2, (batch_size, num_syms, num_active), generator=rng, device=device)
+    bits_q = torch.randint(0, 2, (batch_size, num_syms, num_active), generator=rng, device=device)
     qpsk_re = (bits_i.to(dtype=torch.float32) * 2.0 - 1.0) * inv_sqrt2
     qpsk_im = (bits_q.to(dtype=torch.float32) * 2.0 - 1.0) * inv_sqrt2
 
-    spec = torch.zeros(
-        (batch_size, num_syms, n_fft), dtype=torch.complex64, device=device
-    )  # [B, num_syms, N_fft]
+    spec = torch.zeros((batch_size, num_syms, n_fft), dtype=torch.complex64, device=device)
     spec[:, :, active_bins] = torch.complex(qpsk_re, qpsk_im)
-    time_sym = torch.fft.ifft(spec, n=n_fft, dim=-1, norm="ortho")  # [B, num_syms, N_fft]
-    # Ortho-normalized IFFT distributes N_active unit-power bins over N_fft samples.
-    power_scale = math.sqrt(float(n_fft) / float(num_active))
-    time_sym = time_sym * power_scale
-    if cp_len > 0:
-        cp = time_sym[:, :, -cp_len:]  # [B, num_syms, cp_len]
-        with_cp = torch.cat([cp, time_sym], dim=-1)  # [B, num_syms, N_fft + cp_len]
-    else:
-        with_cp = time_sym
-    stream_re = with_cp.real.reshape(batch_size, num_syms * sym_len)  # [B, num_syms * sym_len]
-    stream_im = with_cp.imag.reshape(batch_size, num_syms * sym_len)  # [B, num_syms * sym_len]
+    time_sym = torch.fft.ifft(spec, n=n_fft, dim=-1, norm="ortho") * math.sqrt(
+        float(n_fft) / float(num_active)
+    )
+    with_cp = torch.cat([time_sym[:, :, -cp_len:], time_sym], dim=-1) if cp_len > 0 else time_sym
+    stream_re = with_cp.real.reshape(batch_size, num_syms * sym_len)
+    stream_im = with_cp.imag.reshape(batch_size, num_syms * sym_len)
 
     sym_offset = torch.randint(
         0, sym_len, (batch_size,), generator=rng, device=device, dtype=torch.int64
-    )  # [B]
-    t_grid = torch.arange(total_len, device=device, dtype=torch.int64)[None, :]  # [1, T]
-    gather_idx = t_grid + sym_offset[:, None]  # [B, T]
-    base_re = torch.gather(stream_re, dim=1, index=gather_idx)  # [B, T]
-    base_im = torch.gather(stream_im, dim=1, index=gather_idx)  # [B, T]
+    )
+    t_grid = torch.arange(total_len, device=device, dtype=torch.int64)[None, :]
+    gather_idx = t_grid + sym_offset[:, None]
+    base_re = torch.gather(stream_re, dim=1, index=gather_idx)
+    base_im = torch.gather(stream_im, dim=1, index=gather_idx)
 
-    # Small carrier offset keeping guard-band OFDM safely inside (-0.5, 0.5).
     max_fc = max(0.0, float(guard_subcarriers) / float(n_fft) * 0.5)
-    cfo_shift = carrier_freq[:, None].to(dtype=torch.float64) * (max_fc / 0.25 if max_fc > 0.0 else 0.0)
+    fc_scale = (max_fc / 0.25) if max_fc > 0.0 else 0.0
+    eff_fc = carrier_freq * fc_scale  # [B]
     phase0 = sample_uniform_range(
         (0.0, _TWO_PI), (batch_size,), rng=rng, device=device, dtype=torch.float64
     )
-    c_re, c_im = mod_op(cfo_shift.expand(batch_size, total_len), phase0=phase0, out_dtype=torch.float32)
+    c_re, c_im = mod_op(
+        eff_fc[:, None].to(dtype=torch.float64).expand(batch_size, total_len),
+        phase0=phase0,
+        out_dtype=torch.float32,
+    )
     out_re = base_re * c_re - base_im * c_im
     out_im = base_re * c_im + base_im * c_re
 
     env = (t_grid >= burst_start[:, None]) & (t_grid < (burst_start + burst_dur)[:, None])
     env_f = env.to(dtype=torch.float32)
-    bw = float(num_active) / float(n_fft)
-    return out_re * env_f, out_im * env_f, bw
+    eff_bw = torch.full(
+        (batch_size,), float(n_fft - 2 * guard_subcarriers) / float(n_fft), dtype=torch.float32, device=device
+    )
+    return out_re * env_f, out_im * env_f, eff_fc, eff_bw
 
 
 class RFModulationNode(ProcessNode):
     """Pre-crop noise-floor-first multi-emitter complex baseband RF generator.
 
     Emits ``latent: float32[B, 2, H + L]`` (channel 0 = ``I``, channel 1 = ``Q``),
-    paired ``ChannelContract`` (with ``is_binary=False``), optional ``EventBatch``
-    with ``emitter_id`` and burst support aligned with filtered waveforms, and
-    per-sample metadata in ``tier1_params[node_name]`` (``SuperBatchPool``-sliceable).
+    paired ``ChannelContract``, semantic-neutral ``EventBatch``
+    (``type_names=["rf_burst"]``, ``emitter_id`` in params), and per-sample
+    metadata in ``tier1_params[node_name]`` (``SuperBatchPool``-sliceable).
+    Strictly ``saw_text = False`` and clean-room PyTorch.
 
-    Invariants:
-        - **Noise-floor-first causal nominal power (R1):** draws noise floor
-          ``sigma`` independently before any emitter waveform, sets nominal emitter
-          power analytically (``P_k = sigma^2 * 10^(SNR_k / 10)``), and never
-          computes whole-window empirical ``std``/``RMS``/``max``.
-        - **``do(emitter)`` isolation (R7):** matches ``InterventionSpec`` strictly
-          when ``spec.node_name == self.node_name``, supports modes ``"zero"`` and
-          ``"scale"`` (rejecting others including ``"permute_batch"`` inside packed
-          sub-batches), draws all ``K_max`` emitters unconditionally from independent
-          streams, and masks inactive slots with ``emitter_mask``.
-        - **I/Q contract hygiene (R6):** sets ``_has_disqualifying_role_meta = True``
-          and keeps ``emit_labels = False`` by default (``PackedMixtureNode``-safe).
-        - Strictly ``saw_text = False`` and clean-room PyTorch.
+    Note: ``sps`` and ``sf`` are drawn once per emitter slot per forward batch
+    (shared across rows of that call, including one ``SuperBatchPool`` super-batch)
+    and logged in ``tier1_params``.
 
     Lean: ``lean/Aiono/Spectral/RF.lean``.
     """
@@ -907,6 +993,8 @@ class RFModulationNode(ProcessNode):
         node_name: str = "RFModulationNode",
     ) -> None:
         super().__init__()
+        if not isinstance(node_name, str) or not node_name:
+            raise ValueError(f"node_name must be a non-empty string, got {node_name!r}.")
         self.total_len = validate_tier1_dims(seq_len=seq_len, history_len=history_len, channels=2)
         self.seq_len = seq_len
         self.history_len = history_len
@@ -998,8 +1086,15 @@ class RFModulationNode(ProcessNode):
 
         if isinstance(ofdm_n_fft, bool) or not isinstance(ofdm_n_fft, int) or ofdm_n_fft < 8:
             raise ValueError(f"ofdm_n_fft must be an int >= 8, got {ofdm_n_fft!r}.")
-        if isinstance(ofdm_cp_len, bool) or not isinstance(ofdm_cp_len, int) or ofdm_cp_len < 0:
-            raise ValueError(f"ofdm_cp_len must be an int >= 0, got {ofdm_cp_len!r}.")
+        if (
+            isinstance(ofdm_cp_len, bool)
+            or not isinstance(ofdm_cp_len, int)
+            or ofdm_cp_len < 0
+            or ofdm_cp_len > ofdm_n_fft
+        ):
+            raise ValueError(
+                f"ofdm_cp_len must be an int in [0, ofdm_n_fft={ofdm_n_fft}], got {ofdm_cp_len!r}."
+            )
         if (
             isinstance(ofdm_guard_subcarriers, bool)
             or not isinstance(ofdm_guard_subcarriers, int)
@@ -1008,7 +1103,10 @@ class RFModulationNode(ProcessNode):
             raise ValueError(
                 f"ofdm_guard_subcarriers must be an int >= 0, got {ofdm_guard_subcarriers!r}."
             )
-        if ofdm_n_fft - 2 * ofdm_guard_subcarriers - 2 < 2:
+        half = ofdm_n_fft // 2
+        num_pos = max(0, (half - ofdm_guard_subcarriers) - 1)
+        num_neg = max(0, ofdm_n_fft - (ofdm_n_fft - half + 1 + ofdm_guard_subcarriers))
+        if num_pos + num_neg < 2:
             raise ValueError(
                 f"ofdm_n_fft={ofdm_n_fft} with guard_subcarriers={ofdm_guard_subcarriers} "
                 "must leave at least 2 active subcarriers."
@@ -1027,6 +1125,20 @@ class RFModulationNode(ProcessNode):
         self._fir_op = CausalLinearMemoryOp()
         self._mod_op = PhaseModulatorOp(mode="single")
 
+        req_h = self._required_filter_len() - 1
+        if self.history_len < req_h:
+            raise ValueError(
+                f"{self.node_name} history_len={self.history_len} is insufficient for "
+                f"pulse-shaping FIR requirement {req_h} "
+                f"(max filter length {req_h + 1})."
+            )
+
+    def _required_filter_len(self) -> int:
+        uses_fir = any(m in ("ook", "ask4", "bpsk", "qpsk", "qam16", "gfsk") for m in self.modulations)
+        if uses_fir:
+            return self.rrc_span_symbols * self.samples_per_symbol_range[1] + 1
+        return 1
+
     def _matched_interventions(
         self,
         state: ProcessState,
@@ -1036,6 +1148,12 @@ class RFModulationNode(ProcessNode):
             return by_emitter
         matched = False
         for spec in state.interventions:
+            if spec.node_name is None:
+                raise ValueError(
+                    f"{self.node_name} requires explicit InterventionSpec.node_name "
+                    f"(got node_name=None for target_channel={spec.target_channel}); "
+                    f"set node_name={self.node_name!r} to avoid silent no-op interventions."
+                )
             if spec.node_name != self.node_name:
                 continue
             matched = True
@@ -1072,14 +1190,6 @@ class RFModulationNode(ProcessNode):
                 tracked.append(self.node_name)
         return by_emitter
 
-    def _required_filter_len(self) -> int:
-        uses_rrc = any(m in ("ook", "ask4", "bpsk", "qpsk", "qam16", "gfsk") for m in self.modulations)
-        if uses_rrc:
-            return self.rrc_span_symbols * self.samples_per_symbol_range[1] + 1
-        if "msk" in self.modulations:
-            return self.samples_per_symbol_range[1]
-        return 1
-
     @_fp32_no_autocast
     def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
         """Sample multi-emitter IQ baseband signal with noise-floor-first causal power."""
@@ -1087,7 +1197,8 @@ class RFModulationNode(ProcessNode):
         batch_size = state.batch_size
         device = state.device
         total_len = self.total_len
-        base_seed = int(rng.initial_seed())
+        # Advance cleanly when a caller reuses rng outside graph-owned fresh splits.
+        base_seed = _derive_host_seed_from_rng(rng, state, salt=71001, device=device)
 
         # Step 1 (R1): draw noise floor FIRST and independently of all emitters.
         rng_noise = torch.Generator(device=device).manual_seed(rng_derive_seed(base_seed, 1001))
@@ -1105,13 +1216,13 @@ class RFModulationNode(ProcessNode):
         else:
             num_emitters = torch.randint(
                 self.k_min, self.k_max + 1, (batch_size,), generator=rng_count, device=device, dtype=torch.int64
-            )  # [B]
-        emitter_idx_grid = torch.arange(self.k_max, device=device, dtype=torch.int64)[None, :]  # [1, K_max]
+            )
+        emitter_idx_grid = torch.arange(self.k_max, device=device, dtype=torch.int64)[None, :]
         emitter_mask = emitter_idx_grid < num_emitters[:, None]  # [B, K_max]
 
-        total_re = torch.zeros((batch_size, total_len), dtype=torch.float32, device=device)  # [B, T]
-        total_im = torch.zeros((batch_size, total_len), dtype=torch.float32, device=device)  # [B, T]
-        t_grid = torch.arange(total_len, device=device, dtype=torch.int64)[None, :]  # [1, T]
+        total_re = torch.zeros((batch_size, total_len), dtype=torch.float32, device=device)
+        total_im = torch.zeros((batch_size, total_len), dtype=torch.float32, device=device)
+        t_grid = torch.arange(total_len, device=device, dtype=torch.int64)[None, :]
 
         mod_global_ids = torch.tensor(
             [SUPPORTED_RF_MODULATIONS.index(m) for m in self.modulations],
@@ -1124,9 +1235,16 @@ class RFModulationNode(ProcessNode):
         all_snr_db = torch.zeros((batch_size, self.k_max), dtype=torch.float32, device=device)
         all_carrier_freq = torch.zeros((batch_size, self.k_max), dtype=torch.float32, device=device)
         all_bandwidth = torch.zeros((batch_size, self.k_max), dtype=torch.float32, device=device)
+        all_rrc_beta = torch.full((batch_size, self.k_max), float("nan"), dtype=torch.float32, device=device)
+        all_gfsk_bt = torch.full((batch_size, self.k_max), float("nan"), dtype=torch.float32, device=device)
+        all_intervened = torch.zeros((batch_size, self.k_max), dtype=torch.bool, device=device)
+        all_sps: list[int] = []
+        all_sf: list[int] = []
+
         event_times = torch.zeros((batch_size, self.k_max), dtype=torch.float32, device=device)
         event_type_ids = torch.zeros((batch_size, self.k_max), dtype=torch.int64, device=device)
-        event_params = torch.zeros((batch_size, self.k_max, 6), dtype=torch.float32, device=device)
+        event_params = torch.zeros((batch_size, self.k_max, 3), dtype=torch.float32, device=device)
+        event_mask = emitter_mask.clone()
 
         max_filter_tail_seen = 0
 
@@ -1138,55 +1256,55 @@ class RFModulationNode(ProcessNode):
             em_active = emitter_mask[:, em_idx]  # [B]
             sps = _sample_int_in_range(self.samples_per_symbol_range, rng=rng_em, device=device)
             sf = _sample_int_in_range(self.lora_sf_range, rng=rng_em, device=device)
+            all_sps.append(sps)
+            all_sf.append(sf)
 
             local_mod_choice = torch.multinomial(
                 probs.expand(batch_size, -1), num_samples=1, replacement=True, generator=rng_em
-            ).squeeze(1)  # [B]
-            global_mod_id = mod_global_ids[local_mod_choice]  # [B]
+            ).squeeze(1)
+            global_mod_id = mod_global_ids[local_mod_choice]
             snr_db = sample_uniform_range(
                 self.snr_db_range, (batch_size,), rng=rng_em, device=device, dtype=torch.float32
-            )  # [B]
+            )
             carrier_freq = sample_uniform_range(
                 self.carrier_freq_range, (batch_size,), rng=rng_em, device=device, dtype=torch.float32
-            )  # [B]
+            )
             is_bursty = (
                 torch.rand((batch_size,), generator=rng_em, device=device, dtype=torch.float32)
                 < self.burst_prob
-            )  # [B]
+            )
             duty = sample_uniform_range(
                 self.burst_duty_range, (batch_size,), rng=rng_em, device=device, dtype=torch.float32
-            )  # [B]
+            )
             burst_dur_raw = (duty * float(total_len)).to(dtype=torch.int64).clamp(min=1, max=total_len)
-            burst_dur = torch.where(
-                is_bursty, burst_dur_raw, torch.full_like(burst_dur_raw, total_len)
-            )  # [B]
-            max_start = (total_len - burst_dur).clamp(min=0)  # [B]
+            burst_dur = torch.where(is_bursty, burst_dur_raw, torch.full_like(burst_dur_raw, total_len))
+            max_start = (total_len - burst_dur).clamp(min=0)
             u_start = torch.rand((batch_size,), generator=rng_em, device=device, dtype=torch.float32)
             burst_start = torch.floor(u_start * (max_start.to(dtype=torch.float32) + 1.0)).to(
                 dtype=torch.int64
             ).clamp(max=total_len - 1)
-            burst_start = torch.where(is_bursty, burst_start, torch.zeros_like(burst_start))  # [B]
+            burst_start = torch.where(is_bursty, burst_start, torch.zeros_like(burst_start))
 
             em_re = torch.zeros((batch_size, total_len), dtype=torch.float32, device=device)
             em_im = torch.zeros((batch_size, total_len), dtype=torch.float32, device=device)
-            em_bw = torch.full((batch_size,), 1.0 / float(sps), dtype=torch.float32, device=device)
+            em_eff_fc = carrier_freq.clone()
+            em_eff_bw = torch.full((batch_size,), 1.0 / float(sps), dtype=torch.float32, device=device)
             em_tail = torch.zeros((batch_size,), dtype=torch.int64, device=device)
 
-            # Dispatch strictly by unique modulation names present in this emitter slot.
             for local_idx, mod_name in enumerate(self.modulations):
                 rng_mod = torch.Generator(device=device).manual_seed(
                     rng_derive_seed(base_seed, 3000 + em_idx * 32 + local_idx)
                 )
-                row_sel = local_mod_choice == local_idx  # [B]
+                row_sel = local_mod_choice == local_idx
                 if not bool(row_sel.any().item()):
                     continue
-                row_idx = torch.nonzero(row_sel, as_tuple=False).squeeze(1)  # [B_m]
+                row_idx = torch.nonzero(row_sel, as_tuple=False).squeeze(1)
                 sub_b = int(row_idx.shape[0])
                 sub_fc = carrier_freq.index_select(0, row_idx)
                 sub_bs = burst_start.index_select(0, row_idx)
                 sub_bd = burst_dur.index_select(0, row_idx)
                 if mod_name in ("ook", "ask4", "bpsk", "qpsk", "qam16"):
-                    sub_re, sub_im, tail = _sample_rrc_waveform(
+                    sub_re, sub_im, tail, eff_fc, eff_bw, beta_sub = _sample_rrc_waveform(
                         mod_name,
                         sub_b,
                         total_len,
@@ -1201,11 +1319,11 @@ class RFModulationNode(ProcessNode):
                         rng=rng_mod,
                         device=device,
                     )
-                    sub_bw = (1.35 / float(sps))
                     max_filter_tail_seen = max(max_filter_tail_seen, tail)
                     em_tail[row_idx] = tail
+                    all_rrc_beta[row_idx, em_idx] = beta_sub
                 elif mod_name in ("gfsk", "msk"):
-                    sub_re, sub_im, tail = _sample_cpm_waveform(
+                    sub_re, sub_im, tail, eff_fc, eff_bw, bt_sub = _sample_cpm_waveform(
                         mod_name,
                         sub_b,
                         total_len,
@@ -1220,11 +1338,11 @@ class RFModulationNode(ProcessNode):
                         rng=rng_mod,
                         device=device,
                     )
-                    sub_bw = 1.0 / float(sps)
                     max_filter_tail_seen = max(max_filter_tail_seen, tail)
                     em_tail[row_idx] = tail
+                    all_gfsk_bt[row_idx, em_idx] = bt_sub
                 elif mod_name == "fhss":
-                    sub_re, sub_im, sub_bw = _sample_fhss_waveform(
+                    sub_re, sub_im, eff_fc, eff_bw = _sample_fhss_waveform(
                         sub_b,
                         total_len,
                         sps=sps,
@@ -1237,7 +1355,7 @@ class RFModulationNode(ProcessNode):
                         device=device,
                     )
                 elif mod_name == "lora_css":
-                    sub_re, sub_im, sub_bw = _sample_lora_css_waveform(
+                    sub_re, sub_im, eff_fc, eff_bw = _sample_lora_css_waveform(
                         sub_b,
                         total_len,
                         sf=sf,
@@ -1249,7 +1367,7 @@ class RFModulationNode(ProcessNode):
                         device=device,
                     )
                 else:
-                    sub_re, sub_im, sub_bw = _sample_ofdm_waveform(
+                    sub_re, sub_im, eff_fc, eff_bw = _sample_ofdm_waveform(
                         sub_b,
                         total_len,
                         n_fft=self.ofdm_n_fft,
@@ -1264,26 +1382,29 @@ class RFModulationNode(ProcessNode):
                     )
                 em_re[row_idx] = sub_re
                 em_im[row_idx] = sub_im
-                em_bw[row_idx] = float(sub_bw)
+                em_eff_fc[row_idx] = eff_fc
+                em_eff_bw[row_idx] = eff_bw
 
             # Analytic noise-floor-first amplitude: P_k = sigma^2 * 10^(SNR_k / 10).
-            amp_scale = noise_floor_std * torch.pow(10.0, snr_db / 20.0)  # [B]
-            active_scale = torch.where(em_active, amp_scale, torch.zeros_like(amp_scale))  # [B]
-            em_re = em_re * active_scale[:, None]  # [B, T]
-            em_im = em_im * active_scale[:, None]  # [B, T]
+            amp_scale = noise_floor_std * torch.pow(10.0, snr_db / 20.0)
+            active_scale = torch.where(em_active, amp_scale, torch.zeros_like(amp_scale))
+            em_re = em_re * active_scale[:, None]
+            em_im = em_im * active_scale[:, None]
 
-            # Apply do(emitter) interventions cleanly on [t_start, t_end) before superposition.
+            full_zeroed = False
             for spec in interventions_by_emitter.get(em_idx, ()):
                 t_start = 0 if spec.t_start is None else spec.t_start
                 t_end = total_len if spec.t_end is None else spec.t_end
                 if t_start >= t_end:
                     continue
-                t_active = (t_grid >= t_start) & (t_grid < t_end)  # [1, T]
+                all_intervened[:, em_idx] = em_active
+                t_active = (t_grid >= t_start) & (t_grid < t_end)
                 if spec.mode == "zero":
                     em_re = torch.where(t_active, torch.zeros_like(em_re), em_re)
                     em_im = torch.where(t_active, torch.zeros_like(em_im), em_im)
+                    if t_start == 0 and t_end == total_len:
+                        full_zeroed = True
                 else:
-                    # mode == "scale"
                     em_re = torch.where(t_active, em_re * spec.value, em_re)
                     em_im = torch.where(t_active, em_im * spec.value, em_im)
 
@@ -1294,24 +1415,22 @@ class RFModulationNode(ProcessNode):
                 em_active, global_mod_id, torch.full_like(global_mod_id, -1)
             )
             all_snr_db[:, em_idx] = snr_db
-            all_carrier_freq[:, em_idx] = carrier_freq
-            all_bandwidth[:, em_idx] = em_bw
+            all_carrier_freq[:, em_idx] = em_eff_fc
+            all_bandwidth[:, em_idx] = em_eff_bw
 
             eff_dur = torch.minimum(
                 burst_dur + em_tail,
                 (total_len - burst_start).clamp(min=0),
-            ).to(dtype=torch.float32)  # [B]
+            ).to(dtype=torch.float32)
+            eff_em_active = torch.zeros_like(em_active) if full_zeroed else em_active
+            event_mask[:, em_idx] = eff_em_active
             event_times[:, em_idx] = burst_start.to(dtype=torch.float32)
-            event_type_ids[:, em_idx] = global_mod_id
             event_params[:, em_idx, 0] = float(em_idx)
             event_params[:, em_idx, 1] = eff_dur
-            event_params[:, em_idx, 2] = snr_db
-            event_params[:, em_idx, 3] = carrier_freq
-            event_params[:, em_idx, 4] = em_bw
-            event_params[:, em_idx, 5] = em_active.to(dtype=torch.float32)
+            event_params[:, em_idx, 2] = eff_em_active.to(dtype=torch.float32)
 
         latent = torch.stack([total_re, total_im], dim=1)  # [B, 2, H + L]
-        is_binary = torch.zeros((batch_size, 2), dtype=torch.bool, device=device)  # [B, 2]
+        is_binary = torch.zeros((batch_size, 2), dtype=torch.bool, device=device)
         emit_root_outputs(
             state,
             latent=latent,
@@ -1320,8 +1439,13 @@ class RFModulationNode(ProcessNode):
             is_binary=is_binary,
         )
 
-        # R6: disqualify structural covariate-role planning on raw I/Q roots.
+        # Conservative per-row max occupied baseband frequency |f_k| + BW_k / 2 across active emitters.
+        em_edge = all_carrier_freq.abs() + 0.5 * all_bandwidth  # [B, K_max]
+        em_edge_active = torch.where(emitter_mask, em_edge, torch.zeros_like(em_edge))
+        rf_max_occupied_freq = em_edge_active.amax(dim=1)  # [B]
+
         state.meta["_has_disqualifying_role_meta"] = True
+        state.meta["_rf_representation"] = "iq"
         req_kernel_len = max(self._required_filter_len(), max_filter_tail_seen + 1)
         req_history = record_causal_memory_history(state.meta, req_kernel_len)
 
@@ -1330,7 +1454,7 @@ class RFModulationNode(ProcessNode):
                 times=event_times,
                 type_ids=event_type_ids,
                 params=event_params,
-                mask=emitter_mask,
+                mask=event_mask,
                 schema=_RF_EVENT_SCHEMA,
                 meta={"node_name": self.node_name, "time_unit": "samples"},
             )
@@ -1342,12 +1466,18 @@ class RFModulationNode(ProcessNode):
                 "representation": "iq",
                 "num_iq_pairs": 1,
                 "rf_noise_floor_std": noise_floor_std,
+                "rf_max_occupied_freq": rf_max_occupied_freq,
                 "num_emitters": num_emitters,
                 "emitter_mask": emitter_mask,
+                "intervened_mask": all_intervened,
                 "modulation_ids": all_mod_ids,
                 "snr_db": all_snr_db,
                 "carrier_freq": all_carrier_freq,
                 "bandwidth": all_bandwidth,
+                "rrc_beta": all_rrc_beta,
+                "gfsk_bt": all_gfsk_bt,
+                "samples_per_symbol": all_sps,
+                "lora_sf": all_sf,
                 "required_history_len": req_history,
                 "saw_text": False,
             },
@@ -1368,9 +1498,13 @@ class RFModulationNode(ProcessNode):
 class RFMultipathNode(ProcessNode):
     """Pre-crop unit-gain Rayleigh / Rician complex multipath FIR channel (R2, R3).
 
-    Validates summed causal history budget ``H >= H_upstream + (num_taps - 1)``
-    before running strictly causal left-padded complex FIR filtering with
-    ``||h||_2^2 == 1.0`` per batch sample and I/Q pair.
+    Validates pre-crop ordering (``_history_cropped`` not set), pair-aligned
+    I/Q ``ChannelContract`` (preventing unavailable-channel cross-talk), and
+    summed causal history budget ``H >= H_upstream + (num_taps - 1)``.
+
+    For Rician fading, ``k_factor_db`` specifies LOS power on tap 0 relative to
+    the **total** scattered PDP energy across all taps before per-realization
+    normalization ``||h||_2^2 == 1.0``.
 
     Lean: ``lean/Aiono/Spectral/RF.lean`` (cascaded FIR history sufficiency).
     """
@@ -1385,6 +1519,7 @@ class RFMultipathNode(ProcessNode):
         in_key: str = "latent",
         out_key: str = "latent",
         contract_key: str | None = "channel_contract",
+        events_key: str | None = "events",
         node_name: str = "RFMultipathNode",
     ) -> None:
         super().__init__()
@@ -1401,13 +1536,19 @@ class RFMultipathNode(ProcessNode):
         self.in_key = in_key
         self.out_key = out_key
         self.contract_key = contract_key
+        self.events_key = events_key
         self.node_name = node_name
         self._fir_op = CausalLinearMemoryOp()
 
     @_fp32_no_autocast
     def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
-        """Apply strictly causal complex Rayleigh/Rician multipath FIR pre-crop."""
+        """Apply causal complex Rayleigh/Rician multipath FIR strictly pre-crop."""
         self._record_seed(state, rng)
+        if state.meta.get("_history_cropped") is True:
+            raise ValueError(
+                f"{self.node_name} cannot run after HistoryCropNode; place memoryful "
+                "multipath channels strictly pre-crop (R2)."
+            )
         if self.in_key not in state.data:
             raise ValueError(f"{self.node_name} requires '{self.in_key}' in state.data.")
         signal = state.data[self.in_key]
@@ -1429,6 +1570,20 @@ class RFMultipathNode(ProcessNode):
             raise ValueError(
                 f"{self.node_name} signal length {total_len} must exceed history_len={self.history_len}."
             )
+
+        raw_contract: ChannelContract | None = None
+        if self.contract_key is not None and self.contract_key in state.data:
+            cand = state.data[self.contract_key]
+            if not isinstance(cand, ChannelContract):
+                raise TypeError(
+                    f"{self.node_name} expects '{self.contract_key}' to be a ChannelContract, "
+                    f"got {type(cand).__name__}."
+                )
+            cand.validate_for_signal(signal, name=self.node_name)
+            # C1: reject unaligned pair roles/cutoffs/masks before mixing I and Q.
+            validate_iq_pair_contract(cand, name=self.node_name)
+            raw_contract = cand
+
         upstream_req = collect_causal_memory_history(state.meta)
         summed_req = upstream_req + (self.num_taps - 1)
         if self.history_len < summed_req:
@@ -1442,17 +1597,18 @@ class RFMultipathNode(ProcessNode):
         num_pairs = channels // 2
         decay = sample_uniform_range(
             self.decay_rate_range, (batch_size, num_pairs), rng=rng, device=device, dtype=torch.float64
-        )  # [B, M]
-        tap_idx = torch.arange(self.num_taps, dtype=torch.float64, device=device)[None, None, :]  # [1, 1, L]
-        pdp = torch.exp(-decay[:, :, None] * tap_idx)  # [B, M, L]
+        )
+        tap_idx = torch.arange(self.num_taps, dtype=torch.float64, device=device)[None, None, :]
+        pdp = torch.exp(-decay[:, :, None] * tap_idx)
+        pdp = pdp / pdp.sum(dim=-1, keepdim=True).clamp(min=1e-24)  # total scattered energy = 1
         inv_sqrt2 = 1.0 / math.sqrt(2.0)
         raw_re = torch.randn(
             (batch_size, num_pairs, self.num_taps), generator=rng, device=device, dtype=torch.float64
-        ) * inv_sqrt2  # [B, M, L]
+        ) * inv_sqrt2
         raw_im = torch.randn(
             (batch_size, num_pairs, self.num_taps), generator=rng, device=device, dtype=torch.float64
-        ) * inv_sqrt2  # [B, M, L]
-        sqrt_pdp = torch.sqrt(pdp)  # [B, M, L]
+        ) * inv_sqrt2
+        sqrt_pdp = torch.sqrt(pdp)
         h_re = raw_re * sqrt_pdp
         h_im = raw_im * sqrt_pdp
 
@@ -1460,42 +1616,36 @@ class RFMultipathNode(ProcessNode):
         if self.k_factor_db_range is not None:
             k_factor_db = sample_uniform_range(
                 self.k_factor_db_range, (batch_size, num_pairs), rng=rng, device=device, dtype=torch.float64
-            )  # [B, M]
-            k_lin = torch.pow(10.0, k_factor_db / 10.0)  # [B, M]
+            )
+            k_lin = torch.pow(10.0, k_factor_db / 10.0)
             los_phase = sample_uniform_range(
                 (0.0, _TWO_PI), (batch_size, num_pairs), rng=rng, device=device, dtype=torch.float64
-            )  # [B, M]
-            w0 = sqrt_pdp[:, :, 0]  # [B, M]
-            los_amp = w0 * torch.sqrt(k_lin / (k_lin + 1.0))  # [B, M]
-            scat_scale = torch.sqrt(1.0 / (k_lin + 1.0))  # [B, M]
-            h_re[:, :, 0] = los_amp * torch.cos(los_phase) + h_re[:, :, 0] * scat_scale
-            h_im[:, :, 0] = los_amp * torch.sin(los_phase) + h_im[:, :, 0] * scat_scale
+            )
+            # Channel-level K-factor: LOS power = K/(K+1), total scattered power = 1/(K+1).
+            los_amp = torch.sqrt(k_lin / (k_lin + 1.0))
+            scat_scale = torch.sqrt(1.0 / (k_lin + 1.0))
+            h_re = h_re * scat_scale[:, :, None]
+            h_im = h_im * scat_scale[:, :, None]
+            h_re[:, :, 0] = h_re[:, :, 0] + los_amp * torch.cos(los_phase)
+            h_im[:, :, 0] = h_im[:, :, 0] + los_amp * torch.sin(los_phase)
 
-        # Normalize filter taps strictly to unit L2 energy ||h||_2^2 = 1.0 (signal-independent).
         tap_energy = (h_re.square() + h_im.square()).sum(dim=-1, keepdim=True).clamp(min=1e-24)
         inv_norm = torch.rsqrt(tap_energy)
-        h_re = h_re * inv_norm  # [B, M, L]
-        h_im = h_im * inv_norm  # [B, M, L]
+        h_re = h_re * inv_norm
+        h_im = h_im * inv_norm
 
-        x_re = signal[:, 0::2, :]  # [B, M, T]
-        x_im = signal[:, 1::2, :]  # [B, M, T]
-        y_re, y_im = self._fir_op(x_re, h_re, x_im, h_im, use_float64=True)  # [B, M, T]
-        out = torch.empty_like(signal)  # [B, 2M, T]
+        x_re = signal[:, 0::2, :]
+        x_im = signal[:, 1::2, :]
+        y_re, y_im = self._fir_op(x_re, h_re, x_im, h_im, use_float64=True)
+        out = torch.empty_like(signal)
         out[:, 0::2, :] = y_re.to(dtype=signal.dtype)
         out[:, 1::2, :] = y_im.to(dtype=signal.dtype)
         state.data[self.out_key] = out
 
-        if self.contract_key is not None and self.contract_key in state.data:
-            raw_contract = state.data[self.contract_key]
-            if not isinstance(raw_contract, ChannelContract):
-                raise TypeError(
-                    f"{self.node_name} expects '{self.contract_key}' to be a ChannelContract, "
-                    f"got {type(raw_contract).__name__}."
-                )
-            raw_contract.validate_for_signal(signal, name=self.node_name)
+        if raw_contract is not None and self.contract_key is not None:
             padded_obs = F.pad(raw_contract.obs_mask, (self.num_taps - 1, 0), value=True)
             win_obs = padded_obs.unfold(dimension=-1, size=self.num_taps, step=1).all(dim=-1)
-            pair_obs = win_obs[:, 0::2, :] & win_obs[:, 1::2, :]  # [B, M, T]
+            pair_obs = win_obs[:, 0::2, :] & win_obs[:, 1::2, :]
             new_obs = torch.empty_like(raw_contract.obs_mask)
             new_obs[:, 0::2, :] = pair_obs
             new_obs[:, 1::2, :] = pair_obs
@@ -1505,7 +1655,33 @@ class RFMultipathNode(ProcessNode):
                 is_categorical=torch.zeros_like(raw_contract.is_categorical),  # type: ignore[arg-type]
             )
 
+        # Expand received burst duration by multipath tail when events are present.
+        if (
+            self.num_taps > 1
+            and self.events_key is not None
+            and self.events_key in state.data
+            and isinstance(state.data[self.events_key], EventBatch)
+        ):
+            ev = state.data[self.events_key]
+            if ev.schema.time_unit == "samples" and "duration" in ev.schema.param_names:
+                dur_idx = ev.schema.param_id("duration")
+                new_params = ev.params.clone()
+                max_dur = (float(total_len) - ev.times).clamp(min=0.0)
+                new_params[:, :, dur_idx] = torch.minimum(
+                    new_params[:, :, dur_idx] + float(self.num_taps - 1),
+                    max_dur,
+                )
+                state.data[self.events_key] = EventBatch(
+                    times=ev.times,
+                    type_ids=ev.type_ids,
+                    params=new_params,
+                    mask=ev.mask,
+                    schema=ev.schema,
+                    meta=dict(ev.meta),
+                )
+
         state.meta["_has_disqualifying_role_meta"] = True
+        state.meta["_rf_representation"] = "iq"
         total_req = record_causal_memory_history(state.meta, self.num_taps)
         utils_invalidate_oracle_meta(state.meta, reason=self.node_name)
 

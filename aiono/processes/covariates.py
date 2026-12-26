@@ -4801,6 +4801,13 @@ class PostCouplingRolePlanner(ProcessNode):
             raise ValueError(
                 f"{self.node_name} cannot run after HistoryCropNode; place it before HistoryCropNode."
             )
+        from .graph import _has_iq_representation_meta
+
+        if _has_iq_representation_meta(state.meta):
+            raise ValueError(
+                f"{self.node_name} does not support raw stacked I/Q signals "
+                "(pair-level role planning is not yet implemented)."
+            )
         if total_len != self.total_len:
             raise ValueError(
                 f"{self.node_name} expects uncropped length {self.total_len} "

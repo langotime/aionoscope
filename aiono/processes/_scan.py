@@ -734,18 +734,21 @@ def resonator_pole_scan(
     *,
     output_mode: Literal["imag_allpole", "real", "complex"] = "imag_allpole",
     use_float64: bool = True,
+    min_denom: float = 1e-12,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Run a time-varying 1-pole complex resonator ``z_t = r_t e^{j ω_t} z_{t-1} + (1 - r_t) x_t``.
 
     Uses ``blelloch_complex_affine_scan`` (default ``use_float64=True``) rather than
-    a real 2-pole companion matrix so time-varying ``(r_t, ω_t)`` with ``0 <= r_t < 1``
-    remains BIBO stable (see ``lean/Aiono/Scan/Affine.lean`` for the BIBO bound and
-    the companion-matrix instability counterexample).
+    a real 2-pole companion matrix so the complex *state* ``z_t`` remains BIBO
+    stable (``||z_t|| <= U`` for ``||x_t|| <= U`` and ``0 <= r_t < 1``; see
+    ``lean/Aiono/Scan/Affine.lean``).
 
     Output modes:
         - ``"imag_allpole"`` (default): returns ``Im(z_t) / (r_t sin ω_t)``, matching
           the pure 2-pole Klatt all-pole resonator (delayed by 1 sample) for constant
-          ``(r, ω)`` with ``r sin ω != 0``.
+          ``(r, ω)`` with ``r sin ω != 0``. Satisfies ``|y_t| <= U / δ`` whenever
+          ``|r_t sin ω_t| >= δ > 0`` (enforced by ``min_denom``; small ``δ`` can
+          overflow low-precision outputs such as ``float16``, which fails fast).
         - ``"real"``: returns ``Re(z_t)`` (pole-zero response for constant ``(r, ω)``).
         - ``"complex"``: returns ``(Re(z_t), Im(z_t))``.
 
@@ -755,6 +758,8 @@ def resonator_pole_scan(
         x: Real-valued forcing signal ``[..., T]``.
         output_mode: One of ``"imag_allpole"``, ``"real"``, ``"complex"``.
         use_float64: Execute scan internally in ``float64`` (default True).
+        min_denom: Strictly positive lower bound on ``|r * sin(omega)|`` for
+            ``output_mode="imag_allpole"`` (default ``1e-12``).
 
     Returns:
         Real tensor ``[..., T]`` for ``"imag_allpole"`` / ``"real"``, or
@@ -765,6 +770,14 @@ def resonator_pole_scan(
             "resonator_pole_scan output_mode must be 'imag_allpole', 'real', or 'complex', "
             f"got {output_mode!r}."
         )
+    if (
+        isinstance(min_denom, bool)
+        or not isinstance(min_denom, (int, float))
+        or not math.isfinite(float(min_denom))
+        or float(min_denom) <= 0.0
+    ):
+        raise ValueError(f"min_denom must be finite and > 0, got {min_denom!r}.")
+    min_denom_f = float(min_denom)
     for name, value in (("radius", radius), ("omega", omega), ("x", x)):
         if not isinstance(value, torch.Tensor):
             raise TypeError(
@@ -816,7 +829,7 @@ def resonator_pole_scan(
         radius_ok = ((rad_w >= 0.0) & (rad_w < 1.0)).all()
         denom_w = rad_w * torch.sin(om_w)  # [..., T]
         if output_mode == "imag_allpole":
-            denom_ok = (denom_w.abs() > 1e-12).all()
+            denom_ok = (denom_w.abs() > min_denom_f).all()
             checks = torch.stack([finite_ok, radius_ok, denom_ok])
             if not bool(checks.all().item()):
                 flags = checks.tolist()
@@ -829,8 +842,8 @@ def resonator_pole_scan(
                         "resonator_pole_scan requires pole radius strictly in [0, 1)."
                     )
                 raise ValueError(
-                    "resonator_pole_scan(output_mode='imag_allpole') requires "
-                    "|r * sin(omega)| > 1e-12 everywhere to avoid dividing by zero."
+                    f"resonator_pole_scan(output_mode='imag_allpole') requires "
+                    f"|r * sin(omega)| > {min_denom_f:g} everywhere to avoid dividing by zero."
                 )
         else:
             checks = torch.stack([finite_ok, radius_ok])
@@ -856,4 +869,10 @@ def resonator_pole_scan(
             return z_re.to(dtype=out_dtype), z_im.to(dtype=out_dtype)
         if output_mode == "real":
             return z_re.to(dtype=out_dtype)
-        return (z_im / denom_w).to(dtype=out_dtype)
+        out = (z_im / denom_w).to(dtype=out_dtype)
+        if not bool(torch.isfinite(out).all().item()):
+            raise ValueError(
+                f"resonator_pole_scan(output_mode='imag_allpole') overflowed {out_dtype} "
+                "after dividing by r * sin(omega); pass a larger min_denom or wider dtype."
+            )
+        return out

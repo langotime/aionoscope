@@ -73,14 +73,18 @@ def _measure_unpooled(
     warmup: int,
     device: torch.device,
 ) -> dict[str, Any]:
+    if steps <= 0:
+        raise ValueError(f"steps must be positive, got {steps}.")
     for idx in range(warmup):
-        _ = pipe(batch_size=batch_size, device=device, batch_seed=100 + idx)
+        obs = pipe(batch_size=batch_size, device=device, batch_seed=100 + idx)
+        del obs
     _sync(device)
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
     t0 = time.perf_counter()
     for idx in range(steps):
-        _ = pipe(batch_size=batch_size, device=device, batch_seed=1000 + idx)
+        obs = pipe(batch_size=batch_size, device=device, batch_seed=2000 + idx)
+        del obs
     _sync(device)
     elapsed = time.perf_counter() - t0
     peak_mib = (
@@ -109,6 +113,8 @@ def _measure_pooled(
     warmup: int,
     device: torch.device,
 ) -> dict[str, Any]:
+    if steps <= 0:
+        raise ValueError(f"steps must be positive, got {steps}.")
     warmup_pool = SuperBatchPool(
         pipeline=pipe,
         batch_size=batch_size,
@@ -118,8 +124,9 @@ def _measure_pooled(
         max_batches=warmup,
         clone_slices=False,
     )
-    for _ in warmup_pool:
-        pass
+    for obs in warmup_pool:
+        del obs
+    del warmup_pool
     _sync(device)
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
@@ -134,7 +141,8 @@ def _measure_pooled(
     )
     t0 = time.perf_counter()
     count = 0
-    for _ in pool:
+    for obs in pool:
+        del obs
         count += 1
     _sync(device)
     elapsed = time.perf_counter() - t0
