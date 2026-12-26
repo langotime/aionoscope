@@ -110,6 +110,7 @@ Recommended reading order:
 *   `examples/19_v2_roots_coupling_and_views.py`: Phase 6C (Wave P1-C) extended Tier-1 roots, `CausalKernelCouplingNode`, `PostCouplingRolePlanner`, and Phase 6C observation/augmentation views.
 *   `examples/20_v2_offline_banks_and_varx_oracle.py`: Phase 7A (Wave P2-A) structured exact GP bank, 30-family skew-coupled ODE bank, and verified `VARXTruth` conditional-mean oracle evaluation.
 *   `examples/21_v2_long_range_precedent_and_summary.py`: Phase 7B (Wave P2-B) `O(L)` 3D sparse `LongRangePrecedentNode` (`L = 64k..1M`), causal `do(distractor)` vs `do(genuine)` checks, matched shuffle control, and `norm_scope="none"` grouped adapter + supervision.
+*   `examples/22_v2_presets_and_probe_suite.py`: Phase P2 unified preset ladder (`aiono/presets.py`), JSON-safe `PresetConfig` fingerprinting, external `MultiStreamBatchSchedule`, and diagnostic `build_probe_suite()` / `evaluate_probe()` battery (`synthetic_in_distribution_only=True`).
 
 ### Component selection examples (06–08)
 
@@ -750,3 +751,10 @@ See `examples/21_v2_long_range_precedent_and_summary.py` (and Jupyter-safe match
     *   `RFChannelView` fails fast when `representation="passband"` receives complex impairment parameters or upstream `iq` inputs, calibrates its optional CW jammer to the noise floor (JNR), and logs desired-signal `realized_snr_db` separately from jammer-inclusive `realized_sinr_db` strictly retrospectively in `meta["samples"]`.
     *   `IQToPassbandView` checks `BW/2 < f_c < 0.5 - BW/2` against both declared `bandwidth` and upstream occupied spectrum (incl. CFO), collapses `ChannelContract` `2M -> M`, and mints a fresh `alignment_token`.
     *   `ComplexPowerNormalizeView` scales I/Q pairs equally with zero centering and a rotation-invariant `float64` magnitude validity criterion (full-window when no forecast origin is supplied), marks `firewall_has_origin_fitted_transform = True`, clears `is_binary`/`is_categorical`, and rejects upstream `VariatePermutationView` and `passband`. Use `norm_scope="none"` when passing raw stacked `iq` tensors into `GroupedForecastBatch`.
+
+## Phase P2 Usage: Unified Preset Ladder & Diagnostic `probe_suite()`
+
+See `examples/22_v2_presets_and_probe_suite.py` (and matching `.ipynb`):
+
+*   **Presets (`aiono.presets`, exported from `aiono`):** Discover with `list_presets(category=None)`, inspect/hash configs with `get_preset_config(name, **overrides)` (`.to_dict()`, `.from_dict()`, `.fingerprint()`), build validated pipelines with `get_preset(name, **overrides)` or `build_preset(config)`, schedule homogeneous multi-length/multi-freq batches outside `SuperBatchPool` with `MultiStreamBatchSchedule` (`HYBRID_FORECAST_STAGES` / `HYBRID_STREAMING_STAGES`), and register Track B / custom presets cleanly via `register_preset(...)`.
+*   **Diagnostic probes (`aiono.benchmarks.probe_suite`, exported from `aiono` & `aiono.benchmarks`):** Build lazily with `build_probe_suite(probes=..., include_grouped=..., include_long_range=...)`, score strictly on sanitized `ModelInput` / `GroupedForecastBatch` arms via `evaluate_probe(case, predict_fn)`, and evaluate verified `VARXTruth` shard banks via `eval_varx_oracle_probe(shard_dir, ...)`. All returned metadata and summaries set `"synthetic_in_distribution_only": True`.

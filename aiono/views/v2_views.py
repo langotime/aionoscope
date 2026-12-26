@@ -456,6 +456,10 @@ class ObservationLinkView(View):
     Gamma overdispersion for Negative Binomial, guaranteeing 100% bit-exact
     causality across multiple rows and channels on both CPU and CUDA.
     Skips ``is_binary | is_categorical`` channels and preserves ``~obs_mask``.
+
+    Lean: ``lean/Aiono/Causal/ContractPropagation.lean`` (``boxCoxInv_pos``,
+    ``boxCoxInv_strictMonoOn``, ``boxCoxInv_boxCoxFwd``, ``boxCoxFwd_boxCoxInv``,
+    ``boxCoxInv_tendsto_exp``, ``boxCoxInvClamped_monotone``).
     """
 
     def __init__(
