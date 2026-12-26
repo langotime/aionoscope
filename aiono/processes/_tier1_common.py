@@ -1,4 +1,7 @@
-"""Shared internal helpers for Tier-1 GPU process nodes."""
+"""Shared internal helpers for Tier-1 GPU process nodes.
+
+Lean: ``lean/Aiono/GP/Sampling.lean``.
+"""
 
 from __future__ import annotations
 

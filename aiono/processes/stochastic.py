@@ -15,7 +15,7 @@ Design notes:
       and ``AnalyticMorphPulseNode`` targets general multiphasic pulse
       morphology with zero real-ECG leakage.
 
-Lean: ``lean/Aiono/Stochastic/Variance.lean``, ``lean/Aiono/GP/Circulant.lean``.
+Lean: ``lean/Aiono/Stochastic/Variance.lean``, ``lean/Aiono/GP/{Circulant,Sampling}.lean``.
 """
 
 from __future__ import annotations

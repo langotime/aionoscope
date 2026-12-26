@@ -17,7 +17,7 @@ Visible-coordinate contract:
     coordinates. Note: AR(1) ``innovation_scales`` clamps ``1 - phi^2`` below at
     ``1e-12`` (reachable within validated inputs, e.g. ``phi = 1 - 2^-42``).
 
-Lean: ``lean/Aiono/Causal/Interventions.lean``, ``lean/Aiono/Stochastic/Variance.lean``.
+Lean: ``lean/Aiono/Causal/{Interventions,Placement}.lean``, ``lean/Aiono/Stochastic/Variance.lean``.
 """
 
 from __future__ import annotations
