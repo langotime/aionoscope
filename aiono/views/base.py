@@ -121,7 +121,7 @@ class ViewChain(View):
                 output = view(output, rng=child_rng)
                 if not isinstance(output, Observation):
                     raise TypeError("ViewChain must end with an Observation.")
-                if self.validate_intermediate_contracts and output.contract is not None:
+                if output.contract is not None:
                     output.contract.validate_for_signal(
                         output.x,
                         name=f"ViewChain({view.__class__.__name__})",

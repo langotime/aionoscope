@@ -360,10 +360,10 @@ def calendar_channel_names(freq: str) -> tuple[str, ...]:
 def _validate_start_year_range(start_year_range: tuple[int, int]) -> tuple[int, int]:
     """Validate ``start_year_range`` in arbitrary-precision Python ints against ``[1677, 2262]``.
 
-    Boundary years ``1677`` and ``2262`` are only partially usable (safe
-    ``int64``-ns span is ``1677-09-23..2262-04-10``; full years are
-    ``1678..2261``), and sampled timestamps are still checked strictly by
-    ``days_seconds_to_timestamps_ns``.
+    Note: ``sample_calendar_timeline`` samples uniformly across each full year,
+    so ``validate_calendar_timeline_bounds`` enforces worst-case day safety
+    (``1677-09-23..2262-04-10``), effectively rejecting boundary years ``1677``
+    and ``2262`` in favor of ``[1678, 2261]`` or narrower feasible ranges.
     """
     if (
         len(start_year_range) != 2

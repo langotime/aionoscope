@@ -2236,6 +2236,7 @@ class CausalLaggedSCMNode(ProcessNode):
             dag_meta["_dag_row_sha256"] = compute_fq_row_sha256(state.data[self.out_key])
         else:
             dag_meta["compute_provenance_digest"] = False
+            state.meta["_has_disabled_dag_digest"] = True
         state.meta["causal_dag"] = dag_meta
         _record_required_history_len(state.meta, self.history_len)
         utils_invalidate_oracle_meta(state.meta, reason=self.node_name)
@@ -2967,12 +2968,23 @@ def _build_v2_coupling_mixture(
     scm_distinct_gating_parent: bool = False,
     kernel_max_lag: int | None = None,
     kernel_scale_margin: int = 8,
-):
+) -> Any:
     """Build the shared v2 causal coupling mixture (all 6 non-identity couplings + optional identity)."""
     from .graph import PackedMixtureNode
 
+    if history_len < scm_num_hops * scm_max_lag:
+        raise ValueError(
+            f"_build_v2_coupling_mixture requires history_len ({history_len}) >= "
+            f"scm_num_hops * scm_max_lag ({scm_num_hops * scm_max_lag}); "
+            "pass a smaller scm_max_lag / scm_num_hops or larger history_len."
+        )
+
     if kernel_max_lag is not None:
-        eff_kernel_max_lag = int(kernel_max_lag)
+        if isinstance(kernel_max_lag, bool) or not isinstance(kernel_max_lag, int):
+            raise TypeError(
+                f"kernel_max_lag must be an int or None, got {type(kernel_max_lag).__name__}."
+            )
+        eff_kernel_max_lag = kernel_max_lag
         eff_kernel_modes: tuple[str, ...] = ("arbitrary_lag", "adstock", "shared_event_impulse")
         validate_kernel_budget = True
     elif history_len >= kernel_scale_margin + 1:

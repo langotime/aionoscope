@@ -2084,23 +2084,24 @@ class AnalyticMorphPulseNode(ProcessNode):
         return state
 
 
-def build_tier1_root_mixture(
+def _tier1_base_families(
     *,
     seq_len: int,
     history_len: int,
-    channels: int = 1,
-    weights: Sequence[float] | None = None,
-    family_key: str = "root_family_id",
-    out_key: str = "latent",
-    contract_out_key: str = "channel_contract",
-    schedule_mode: Literal["multinomial", "deterministic_quota"] = "multinomial",
-    validate_branch_isolation: bool = True,
-    validate_intermediate_contracts: bool = True,
-    pack_kernels: bool = False,
-    pack_distributions: bool = False,
-) -> PackedMixtureNode:
-    """Assemble all Tier-1 GPU root families inside a ``PackedMixtureNode``."""
-    families: dict[str, ProcessNode] = {
+    channels: int,
+    out_key: str,
+    contract_out_key: str,
+    pack_kernels: bool,
+    pack_distributions: bool,
+    gp_kernels: Sequence[str] | None = None,
+    gp_compositional_prob: float = 0.0,
+) -> dict[str, ProcessNode]:
+    """Construct the 14 legacy Tier-1 online root families in canonical order."""
+    gp_kwargs: dict[str, Any] = {}
+    if gp_kernels is not None:
+        gp_kwargs["kernels"] = gp_kernels
+        gp_kwargs["compositional_prob"] = gp_compositional_prob
+    return {
         "spectral_gp": SpectralGPNode(
             seq_len=seq_len,
             history_len=history_len,
@@ -2108,6 +2109,7 @@ def build_tier1_root_mixture(
             pack_kernels=pack_kernels,
             out_key=out_key,
             contract_out_key=contract_out_key,
+            **gp_kwargs,
         ),
         "fft_arma": FFTArmaNode(
             seq_len=seq_len,
@@ -2203,6 +2205,33 @@ def build_tier1_root_mixture(
             contract_out_key=contract_out_key,
         ),
     }
+
+
+def build_tier1_root_mixture(
+    *,
+    seq_len: int,
+    history_len: int,
+    channels: int = 1,
+    weights: Sequence[float] | None = None,
+    family_key: str = "root_family_id",
+    out_key: str = "latent",
+    contract_out_key: str = "channel_contract",
+    schedule_mode: Literal["multinomial", "deterministic_quota"] = "multinomial",
+    validate_branch_isolation: bool = True,
+    validate_intermediate_contracts: bool = True,
+    pack_kernels: bool = False,
+    pack_distributions: bool = False,
+) -> PackedMixtureNode:
+    """Assemble all Tier-1 GPU root families inside a ``PackedMixtureNode``."""
+    families = _tier1_base_families(
+        seq_len=seq_len,
+        history_len=history_len,
+        channels=channels,
+        out_key=out_key,
+        contract_out_key=contract_out_key,
+        pack_kernels=pack_kernels,
+        pack_distributions=pack_distributions,
+    )
     output_keys = {out_key, contract_out_key}
     return PackedMixtureNode(
         families=families,
@@ -2259,6 +2288,10 @@ def _build_v2_root_mixture(
         raise ValueError(
             f"dirichlet_mixup_prob must lie in [0, 1], got {dirichlet_mixup_prob}."
         )
+    if emit_family_label and not use_per_channel_mixture:
+        raise ValueError(
+            "emit_family_label=True requires use_per_channel_mixture=True in _build_v2_root_mixture."
+        )
     if (
         float(dirichlet_mixup_prob) > 0.0
         and use_per_channel_mixture
@@ -2273,133 +2306,44 @@ def _build_v2_root_mixture(
     def _make_families(fam_channels: int) -> dict[str, ProcessNode]:
         gp_kernels = EXTENDED_GP_KERNELS if include_extended_gp else SUPPORTED_GP_KERNELS
         gp_comp_prob = 0.25 if include_extended_gp else 0.0
-        return {
-            "spectral_gp": SpectralGPNode(
-                seq_len=seq_len,
-                history_len=history_len,
-                channels=fam_channels,
-                kernels=gp_kernels,
-                compositional_prob=gp_comp_prob,
-                pack_kernels=pack_kernels,
-                out_key=out_key,
-                contract_out_key=contract_out_key,
-            ),
-            "fft_arma": FFTArmaNode(
-                seq_len=seq_len,
-                history_len=history_len,
-                channels=fam_channels,
-                diff_prob=0.2,
-                out_key=out_key,
-                contract_out_key=contract_out_key,
-            ),
-            "tsi": TSINode(
-                seq_len=seq_len,
-                history_len=history_len,
-                channels=fam_channels,
-                out_key=out_key,
-                contract_out_key=contract_out_key,
-            ),
-            "regime_ou": RegimeOUNode(
-                seq_len=seq_len,
-                history_len=history_len,
-                channels=fam_channels,
-                out_key=out_key,
-                contract_out_key=contract_out_key,
-            ),
-            "garch": GarchNode(
-                seq_len=seq_len,
-                history_len=history_len,
-                channels=fam_channels,
-                out_key=out_key,
-                contract_out_key=contract_out_key,
-            ),
-            "stoch_vol": StochasticVolNode(
-                seq_len=seq_len,
-                history_len=history_len,
-                channels=fam_channels,
-                out_key=out_key,
-                contract_out_key=contract_out_key,
-            ),
-            "ets": AdditiveETSNode(
-                seq_len=seq_len,
-                history_len=history_len,
-                channels=fam_channels,
-                out_key=out_key,
-                contract_out_key=contract_out_key,
-            ),
-            "jump_diff": JumpDiffusionNode(
-                seq_len=seq_len,
-                history_len=history_len,
-                channels=fam_channels,
-                out_key=out_key,
-                contract_out_key=contract_out_key,
-            ),
-            "heavy_tail": HeavyTailNode(
-                seq_len=seq_len,
-                history_len=history_len,
-                channels=fam_channels,
-                pack_distributions=pack_distributions,
-                out_key=out_key,
-                contract_out_key=contract_out_key,
-            ),
-            "step_cp": StepChangepointNode(
-                seq_len=seq_len,
-                history_len=history_len,
-                channels=fam_channels,
-                out_key=out_key,
-                contract_out_key=contract_out_key,
-            ),
-            "spike_event": SpikeEventNode(
-                seq_len=seq_len,
-                history_len=history_len,
-                channels=fam_channels,
-                out_key=out_key,
-                contract_out_key=contract_out_key,
-            ),
-            "nonsin_wave": NonSinusoidalWaveNode(
-                seq_len=seq_len,
-                history_len=history_len,
-                channels=fam_channels,
-                out_key=out_key,
-                contract_out_key=contract_out_key,
-            ),
-            "counter_reset": CounterResetNode(
-                seq_len=seq_len,
-                history_len=history_len,
-                channels=fam_channels,
-                out_key=out_key,
-                contract_out_key=contract_out_key,
-            ),
-            "morph_pulse": AnalyticMorphPulseNode(
-                seq_len=seq_len,
-                history_len=history_len,
-                channels=fam_channels,
-                out_key=out_key,
-                contract_out_key=contract_out_key,
-            ),
-            "fluid_queue": FluidQueueNode(
-                seq_len=seq_len,
-                history_len=history_len,
-                channels=fam_channels,
-                coupled_observables=False,
-                out_key=out_key,
-                contract_out_key=contract_out_key,
-            ),
-            "intermittent_demand": IntermittentDemandNode(
-                seq_len=seq_len,
-                history_len=history_len,
-                channels=fam_channels,
-                out_key=out_key,
-                contract_out_key=contract_out_key,
-            ),
-            "forecast_pfn": ForecastPFNNode(
-                seq_len=seq_len,
-                history_len=history_len,
-                channels=fam_channels,
-                out_key=out_key,
-                contract_out_key=contract_out_key,
-            ),
-        }
+        families = _tier1_base_families(
+            seq_len=seq_len,
+            history_len=history_len,
+            channels=fam_channels,
+            out_key=out_key,
+            contract_out_key=contract_out_key,
+            pack_kernels=pack_kernels,
+            pack_distributions=pack_distributions,
+            gp_kernels=gp_kernels,
+            gp_compositional_prob=gp_comp_prob,
+        )
+        families.update(
+            {
+                "fluid_queue": FluidQueueNode(
+                    seq_len=seq_len,
+                    history_len=history_len,
+                    channels=fam_channels,
+                    coupled_observables=False,
+                    out_key=out_key,
+                    contract_out_key=contract_out_key,
+                ),
+                "intermittent_demand": IntermittentDemandNode(
+                    seq_len=seq_len,
+                    history_len=history_len,
+                    channels=fam_channels,
+                    out_key=out_key,
+                    contract_out_key=contract_out_key,
+                ),
+                "forecast_pfn": ForecastPFNNode(
+                    seq_len=seq_len,
+                    history_len=history_len,
+                    channels=fam_channels,
+                    out_key=out_key,
+                    contract_out_key=contract_out_key,
+                ),
+            }
+        )
+        return families
 
     output_keys = {out_key, contract_out_key}
 

@@ -1039,8 +1039,8 @@ class RootDirichletMixupNode(ProcessNode):
     Design reference: ``automl/TempoPFN`` (``5969ec6``, Apache-2.0),
     ``src/data/augmentations.py::MixUpAugmenter``.
 
-    Wraps a root ``ProcessNode`` (rejecting roots that emit ``y`` labels or
-    consume ``preloaded_shards``), generates ``K_max`` independent internal
+    Wraps a root ``ProcessOp`` (including ``PackedMixtureNode``; rejecting roots
+    that emit ``y`` labels or consume ``preloaded_shards``), generates ``K_max`` independent internal
     components per row (zero cross-row mixing), draws per-row ``k_b`` and
     Dirichlet(``alpha``) weights, optionally applies a smooth causal cross-fade,
     and normalizes by ``1 / sqrt(sum_j w_{t,j}^2)`` at every step so marginal

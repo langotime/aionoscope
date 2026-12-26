@@ -307,7 +307,7 @@ def test_structured_gp_edge_cases_and_sealed_expressions(tmp_path: Path) -> None
         min_history_len=16,
         master_seed=101,
     )
-    assert manifest.generator_version == "0.3.0"
+    assert manifest.generator_version == "0.4.0"
     extra = manifest.extra_dict()
     assert extra["is_exact_bank"] is True
     assert extra["num_cholesky_fallback"] == 0

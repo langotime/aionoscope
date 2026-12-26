@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import math
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -439,6 +440,7 @@ def build_hybrid_multivariate_pipeline(
         ``DenseLatentView`` (+ optional ``FutureCutoffView`` and
         ``VariatePermutationView``).
     """
+    from ..offline.manifest import SUPPORTED_SPLITS
     from ..core.pipeline import SynthPipeline
     from ..views.artifacts import FutureCutoffView, VariatePermutationView
     from ..views.base import ViewChain
@@ -459,14 +461,49 @@ def build_hybrid_multivariate_pipeline(
     from .graph import PackedMixtureNode, ProcessGraph
     from .stochastic import _build_v2_root_mixture, build_tier1_root_mixture
 
-    if online_weight < 0.0:
-        raise ValueError(f"online_weight must be non-negative, got {online_weight}.")
-    if p_future_cut < 0.0 or p_future_cut > 1.0:
+    def _validate_finite_nonneg_weight(value: Any, *, name: str) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise TypeError(f"{name} must be a real finite number, got {type(value).__name__}.")
+        out = float(value)
+        if not math.isfinite(out) or out < 0.0:
+            raise ValueError(f"{name} must be finite and non-negative, got {value!r}.")
+        return out
+
+    def _validate_bool_flag(value: Any, *, name: str) -> bool:
+        if not isinstance(value, bool):
+            raise TypeError(f"{name} must be a bool, got {type(value).__name__}.")
+        return value
+
+    def _validate_splits(value: Any, *, name: str) -> tuple[str, ...]:
+        if isinstance(value, (str, bytes)) or not isinstance(value, (tuple, list)):
+            raise TypeError(
+                f"{name} must be a tuple or list of split names, got {type(value).__name__}."
+            )
+        splits = tuple(value)
+        if not splits or any(not isinstance(s, str) or s not in SUPPORTED_SPLITS for s in splits):
+            raise ValueError(
+                f"{name} must be a non-empty subset of {SUPPORTED_SPLITS}, got {value!r}."
+            )
+        return splits
+
+    online_w = _validate_finite_nonneg_weight(online_weight, name="online_weight")
+    if isinstance(p_future_cut, bool) or not isinstance(p_future_cut, (int, float)):
+        raise TypeError(f"p_future_cut must be a float in [0, 1], got {type(p_future_cut).__name__}.")
+    if not math.isfinite(float(p_future_cut)) or p_future_cut < 0.0 or p_future_cut > 1.0:
         raise ValueError(f"p_future_cut must lie in [0, 1], got {p_future_cut}.")
     if with_calendar and not with_covariates:
         raise ValueError(
             "with_calendar=True requires with_covariates=True in build_hybrid_multivariate_pipeline."
         )
+    if (multi_effect_prob != 0.0 or target_forecast_proxy_prob != 0.0) and not with_covariates:
+        raise ValueError(
+            "multi_effect_prob / target_forecast_proxy_prob require with_covariates=True "
+            "in build_hybrid_multivariate_pipeline."
+        )
+    _validate_splits(allowed_splits, name="allowed_splits")
+    _validate_bool_flag(allow_saw_text, name="allow_saw_text")
+    _validate_bool_flag(forbid_benchmark, name="forbid_benchmark")
+    _validate_bool_flag(offline_normalize_prefix_h, name="offline_normalize_prefix_h")
 
     allowed_bank_keys = frozenset(
         {
@@ -481,6 +518,17 @@ def build_hybrid_multivariate_pipeline(
     )
     bank_specs: list[dict[str, Any]] = []
     if offline_banks is not None:
+        if (
+            offline_node_path != "offline"
+            or offline_weight != 0.5
+            or offline_expected_manifest_sha256 is not None
+            or offline_normalize_prefix_h is not True
+        ):
+            raise ValueError(
+                "Do not pass legacy single-bank args (offline_node_path, offline_weight, "
+                "offline_expected_manifest_sha256, offline_normalize_prefix_h) together "
+                "with offline_banks."
+            )
         seen_paths: set[str] = set()
         for raw_spec in offline_banks:
             if not isinstance(raw_spec, Mapping):
@@ -503,32 +551,55 @@ def build_hybrid_multivariate_pipeline(
             if node_path in seen_paths:
                 raise ValueError(f"Duplicate node_path {node_path!r} in offline_banks.")
             seen_paths.add(node_path)
-            b_weight = float(raw_spec.get("weight", 1.0))
-            if b_weight < 0.0:
-                raise ValueError(
-                    f"offline_banks[{node_path!r}] weight must be non-negative, got {b_weight}."
+            b_weight = _validate_finite_nonneg_weight(
+                raw_spec.get("weight", 1.0), name=f"offline_banks[{node_path!r}].weight"
+            )
+            exp_sha = raw_spec.get("expected_manifest_sha256")
+            if exp_sha is not None and not isinstance(exp_sha, str):
+                raise TypeError(
+                    f"offline_banks[{node_path!r}].expected_manifest_sha256 must be str or None, "
+                    f"got {type(exp_sha).__name__}."
                 )
+            norm_ph = _validate_bool_flag(
+                raw_spec.get("normalize_prefix_h", True),
+                name=f"offline_banks[{node_path!r}].normalize_prefix_h",
+            )
+            b_splits = _validate_splits(
+                raw_spec.get("allowed_splits", allowed_splits),
+                name=f"offline_banks[{node_path!r}].allowed_splits",
+            )
+            b_saw_text = _validate_bool_flag(
+                raw_spec.get("allow_saw_text", allow_saw_text),
+                name=f"offline_banks[{node_path!r}].allow_saw_text",
+            )
+            b_forbid_bench = _validate_bool_flag(
+                raw_spec.get("forbid_benchmark", forbid_benchmark),
+                name=f"offline_banks[{node_path!r}].forbid_benchmark",
+            )
             if b_weight == 0.0:
                 continue
             bank_specs.append(
                 {
                     "node_path": node_path,
                     "weight": b_weight,
-                    "expected_manifest_sha256": raw_spec.get("expected_manifest_sha256"),
-                    "normalize_prefix_h": bool(raw_spec.get("normalize_prefix_h", True)),
-                    "allowed_splits": tuple(raw_spec.get("allowed_splits", allowed_splits)),
-                    "allow_saw_text": bool(raw_spec.get("allow_saw_text", allow_saw_text)),
-                    "forbid_benchmark": bool(raw_spec.get("forbid_benchmark", forbid_benchmark)),
+                    "expected_manifest_sha256": exp_sha,
+                    "normalize_prefix_h": norm_ph,
+                    "allowed_splits": b_splits,
+                    "allow_saw_text": b_saw_text,
+                    "forbid_benchmark": b_forbid_bench,
                 }
             )
     else:
-        if offline_weight < 0.0:
-            raise ValueError(f"offline_weight must be non-negative, got {offline_weight}.")
-        if offline_weight > 0.0:
+        offline_w = _validate_finite_nonneg_weight(offline_weight, name="offline_weight")
+        if offline_w > 0.0 and online_w > 0.0 and offline_node_path == "online":
+            raise ValueError(
+                "offline_node_path 'online' is reserved when online_weight > 0 and offline_weight > 0."
+            )
+        if offline_w > 0.0:
             bank_specs.append(
                 {
                     "node_path": offline_node_path,
-                    "weight": float(offline_weight),
+                    "weight": offline_w,
                     "expected_manifest_sha256": offline_expected_manifest_sha256,
                     "normalize_prefix_h": offline_normalize_prefix_h,
                     "allowed_splits": allowed_splits,
@@ -538,19 +609,35 @@ def build_hybrid_multivariate_pipeline(
             )
 
     total_offline_weight = sum(spec["weight"] for spec in bank_specs)
-    if (online_weight + total_offline_weight) <= 0.0:
+    if not math.isfinite(online_w + total_offline_weight) or (online_w + total_offline_weight) <= 0.0:
         raise ValueError(
-            f"online_weight ({online_weight}) and offline bank weights ({total_offline_weight}) "
-            "must be non-negative with positive sum."
+            f"online_weight ({online_w}) and offline bank weights ({total_offline_weight}) "
+            "must be finite, non-negative, and have positive sum."
         )
-    if (
-        (balanced_offline_count is not None or balanced_offline_fraction is not None)
-        and (online_weight <= 0.0 or len(bank_specs) != 1)
-    ):
-        raise ValueError(
-            "balanced_offline_count / balanced_offline_fraction requires online_weight > 0 "
-            "and exactly one active offline bank."
-        )
+    has_balanced = balanced_offline_count is not None or balanced_offline_fraction is not None
+    if has_balanced:
+        if len(bank_specs) > 1:
+            raise ValueError(
+                "balanced_offline_count / balanced_offline_fraction cannot be combined with "
+                "multiple active offline banks."
+            )
+        if online_w == 0.0 and len(bank_specs) == 1:
+            if (
+                balanced_offline_fraction is not None
+                and float(balanced_offline_fraction) != 1.0
+            ) or (balanced_offline_count is not None and balanced_offline_count == 0):
+                raise ValueError(
+                    "online_weight=0 requires balanced_offline_fraction=1.0 when balancing."
+                )
+        elif not bank_specs:
+            if (
+                balanced_offline_fraction is not None
+                and float(balanced_offline_fraction) != 0.0
+            ) or (balanced_offline_count is not None and balanced_offline_count != 0):
+                raise ValueError(
+                    "Zero active offline banks require balanced_offline_count=0 or "
+                    "balanced_offline_fraction=0.0 when balancing."
+                )
 
     def _make_online_root(root_family_key: str) -> ProcessOp:
         if use_v2_roots:
@@ -593,7 +680,7 @@ def build_hybrid_multivariate_pipeline(
     ops: list[Any] = []
     if not bank_specs:
         ops.append(_make_online_root("online_root_family_id"))
-    elif online_weight == 0.0 and len(bank_specs) == 1:
+    elif online_w == 0.0 and len(bank_specs) == 1:
         ops.append(_make_shard_node(bank_specs[0]))
     else:
         if balanced_offline_count is not None or balanced_offline_fraction is not None:
@@ -606,9 +693,9 @@ def build_hybrid_multivariate_pipeline(
             )
         mix_families: dict[str, Any] = {}
         mix_weights: list[float] = []
-        if online_weight > 0.0:
+        if online_w > 0.0:
             mix_families["online"] = _make_online_root("online_root_family_id")
-            mix_weights.append(float(online_weight))
+            mix_weights.append(online_w)
         for spec in bank_specs:
             mix_families[spec["node_path"]] = _make_shard_node(spec)
             mix_weights.append(spec["weight"])
@@ -716,7 +803,7 @@ def build_hybrid_multivariate_pipeline(
             "seq_len": seq_len,
             "history_len": history_len,
             "channels": channels,
-            "online_weight": online_weight,
+            "online_weight": online_w,
             "offline_weight": total_offline_weight,
             "offline_banks": [spec["node_path"] for spec in bank_specs],
         },

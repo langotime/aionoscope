@@ -21,7 +21,6 @@ from aiono import (
     PostCouplingRolePlanner,
     ProcessGraph,
     ProcessState,
-    Seq,
     SpectralGPNode,
     build_hybrid_multivariate_pipeline,
     build_tier1_root_mixture,
@@ -194,44 +193,78 @@ def test_causal_lagged_scm_forced_zero_weights_and_lag_adjacency() -> None:
     assert bool((dag["adjacency"][dag["lags"] > 0] != 0.0).all().item())
     assert bool((dag["latent_adjacency"][dag["latent_lags"] > 0] != 0.0).all().item())
 
-    # 2. Consumers still enforce structural reachability from (lags > 0) when adjacency is zeroed.
-    zero_dag = dict(dag)
-    zero_dag["adjacency"] = torch.zeros_like(dag["adjacency"])
-    zero_dag["latent_adjacency"] = torch.zeros_like(dag["latent_adjacency"])
-    st_zero = ProcessState(
-        batch_size=2,
-        device=device,
-        data={"latent": st.data["latent"].clone(), "channel_contract": st.data["channel_contract"]},
-        y={},
-        meta={**st.meta, "causal_dag": zero_dag},
+    # 2. Deterministic unconditional reachability check from (lags > 0) and (latent_lags > 0)
+    # when adjacency and latent_adjacency are explicitly zeroed.
+    # Graph: channel 0 (target) <- channel 1 (ancestor, lag=2); channel 2 <- latent root u0 <- channel 3.
+    # Wait: PostCouplingRolePlanner excludes descendants (c -> target) and shared latent peers.
+    # Edges (child <- parent): channel 1 <- channel 0 (descendant of target 0),
+    # latent root u0 -> channel 0 AND u0 -> channel 2 (channel 2 shares latent root with target 0),
+    # channel 3 is disconnected (only eligible known_future channel!).
+    det_contract = ChannelContract(
+        channel_mask=torch.ones((1, 4), dtype=torch.bool, device=device),
+        target_mask=torch.zeros((1, 4), dtype=torch.bool, device=device),
+        known_future_mask=torch.zeros((1, 4), dtype=torch.bool, device=device),
+        is_binary=torch.zeros((1, 4), dtype=torch.bool, device=device),
+        obs_mask=torch.ones((1, 4, total_len), dtype=torch.bool, device=device),
+        origin=torch.full((1,), history_len + seq_len // 2, dtype=torch.int64, device=device),
+        future_cutoff=torch.full((1, 4), total_len, dtype=torch.int64, device=device),
     )
-    planned = PostCouplingRolePlanner(
-        seq_len=seq_len, history_len=history_len, target_prob=0.5, known_future_prob=1.0
-    )(st_zero, rng=torch.Generator().manual_seed(23))
-    out_c = planned.data["channel_contract"]
-    # Recompute reachability strictly from lags > 0 and assert zero known-future descendants/latent peers.
-    adj_true = dag["lags"] > 0
-    reach = torch.eye(channels, dtype=torch.bool)[None].expand(2, -1, -1).clone()
-    for _ in range(channels - 1):
-        reach = reach | (torch.bmm(reach.float(), adj_true.float()) > 0.0)
-    desc = (reach & out_c.target_mask[:, None, :]).any(dim=2)
-    lat_reach = torch.bmm(reach.float(), (dag["latent_lags"] > 0).float()) > 0.0
-    shared_lat = (
-        lat_reach & (lat_reach & out_c.target_mask[:, :, None]).any(dim=1, keepdim=True)
-    ).any(dim=2)
-    assert not bool((out_c.known_future_mask & (desc | shared_lat)).any().item())
+    det_x = torch.randn((1, 4, total_len), generator=torch.Generator().manual_seed(31))
+    from aiono.processes.graph import compute_fq_row_sha256
 
-    # CovariateEffectsNode propagates anticipatory_target_mask backward along (lags > 0).
+    zero_det_dag = {
+        "adjacency": torch.zeros((1, 4, 4), dtype=torch.float32),
+        "lags": torch.tensor(
+            [[[0, 0, 0, 0], [2, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]]], dtype=torch.int64
+        ),
+        "depths": torch.tensor([[0, 1, 0, 0]], dtype=torch.int64),
+        "mechanism_names": ["linear"],
+        "mechanism_ids": torch.zeros((1, 4), dtype=torch.int64),
+        "latent_adjacency": torch.zeros((1, 4, 1), dtype=torch.float32),
+        "latent_lags": torch.tensor([[[1], [0], [1], [0]]], dtype=torch.int64),
+        "in_key": "latent",
+        "out_key": "latent",
+        "all_in_keys": ["latent"],
+        "all_out_keys": ["latent"],
+        "_dag_row_sha256": compute_fq_row_sha256(det_x),
+    }
+    st_det = ProcessState(
+        batch_size=1,
+        device=device,
+        data={"latent": det_x, "channel_contract": det_contract},
+        y={},
+        meta={"causal_dag": zero_det_dag, "_upstream_coupling_keys": ["causal_dag"]},
+    )
+    # Force target_mask=[True, False, False, False] deterministically via target_prob draw monkeypatch.
+    real_rand = torch.rand
+
+    def _force_ch0_target(size, *args, **kwargs):
+        if tuple(size) == (1, 4):
+            return torch.tensor([[0.0, 0.9, 0.9, 0.9]], device=kwargs.get("device"))
+        return real_rand(size, *args, **kwargs)
+
+    with patch("aiono.processes.covariates.torch.rand", side_effect=_force_ch0_target):
+        planned = PostCouplingRolePlanner(
+            seq_len=seq_len, history_len=history_len, target_prob=0.5, known_future_prob=1.0
+        )(st_det, rng=torch.Generator().manual_seed(23))
+    out_c = planned.data["channel_contract"]
+    assert torch.equal(out_c.target_mask, torch.tensor([[True, False, False, False]]))
+    # Only channel 3 is structurally eligible; channel 1 (lag descendant) and 2 (latent peer) MUST be excluded!
+    assert torch.equal(out_c.known_future_mask, torch.tensor([[False, False, False, True]]))
+
+    # CovariateEffectsNode propagates anticipatory_target_mask backward along (lags > 0) AND (latent_lags > 0).
     from aiono.processes.covariates import LinkedDriversNode
 
-    tgt_x = torch.randn((1, 2, total_len), generator=torch.Generator().manual_seed(5))
-    tgt_c = ChannelContract.default_univariate(1, 2, total_len, device)
-    # Channel 1 depends on channel 0 strictly via lags > 0 (adjacency == 0.0).
+    tgt_x = torch.randn((1, 3, total_len), generator=torch.Generator().manual_seed(5))
+    tgt_c = ChannelContract.default_univariate(1, 3, total_len, device)
+    # ch1 <- ch0 via lags>0 (adjacency==0); ch1 and ch2 share latent root u0 via latent_lags>0.
     zero_dag_1 = {
-        "adjacency": torch.zeros((1, 2, 2), dtype=torch.float32),
-        "lags": torch.tensor([[[0, 0], [2, 0]]], dtype=torch.int64),
-        "latent_adjacency": torch.zeros((1, 2, 1), dtype=torch.float32),
-        "latent_lags": torch.zeros((1, 2, 1), dtype=torch.int64),
+        "adjacency": torch.zeros((1, 3, 3), dtype=torch.float32),
+        "lags": torch.tensor(
+            [[[0, 0, 0], [2, 0, 0], [0, 0, 0]]], dtype=torch.int64
+        ),
+        "latent_adjacency": torch.zeros((1, 3, 1), dtype=torch.float32),
+        "latent_lags": torch.tensor([[[0], [1], [1]]], dtype=torch.int64),
         "in_key": "latent",
         "out_key": "latent",
         "all_in_keys": ["latent"],
@@ -250,16 +283,16 @@ def test_causal_lagged_scm_forced_zero_weights_and_lag_adjacency() -> None:
         roles=("genuine_driver",),
         origin_frac_range=(0.5, 0.5),
     )(st_eff, rng=torch.Generator().manual_seed(11))
+    # Force anticipatory edge targeting channel 1 directly and assert propagation to ch0 & ch2.
+    st_eff.meta["causal_dag"]["anticipatory_target_mask"] = torch.tensor([[False, True, False]])
     st_eff = CovariateEffectsNode(
         history_len=history_len,
         edge_prob=1.0,
         enable_lead=True,
-        lead_prob=1.0,
-        max_lead=4,
+        lead_prob=0.0,
     )(st_eff, rng=torch.Generator().manual_seed(19))
     ant_mask = st_eff.meta["covariate_effects"]["anticipatory_target_mask"]
-    if bool(ant_mask[0, 1].item()):
-        assert bool(ant_mask[0, 0].item())
+    assert torch.equal(ant_mask, torch.tensor([[True, True, True, False]]))
 
 
 def test_scm_provenance_digest_opt_out_and_planner_fail_fast() -> None:
@@ -280,6 +313,55 @@ def test_scm_provenance_digest_opt_out_and_planner_fail_fast() -> None:
     )
     with pytest.raises(ValueError, match="compute_provenance_digest=True"):
         graph(batch_size=4, device=device, rng=torch.Generator().manual_seed(3))
+
+    # Packed, stacked, and linear->SCM disabled-digest DAGs must also fail fast.
+    from aiono import LinearFactorCouplingNode, PackedMixtureNode
+
+    for name, ops in (
+        (
+            "PackedFastSCM",
+            [
+                SpectralGPNode(seq_len=64, history_len=32, channels=4),
+                PackedMixtureNode(
+                    families={
+                        "scm": CausalLaggedSCMNode(
+                            history_len=32, num_hops=2, max_lag=4, compute_provenance_digest=False
+                        )
+                    },
+                    output_keys={"latent", "channel_contract"},
+                    family_key="pk_fast_scm",
+                ),
+                PostCouplingRolePlanner(seq_len=64, history_len=32, known_future_prob=1.0),
+            ],
+        ),
+        (
+            "StackedFastSCM",
+            [
+                SpectralGPNode(seq_len=64, history_len=32, channels=4),
+                CausalLaggedSCMNode(
+                    history_len=32, num_hops=2, max_lag=4, compute_provenance_digest=False
+                ),
+                CausalLaggedSCMNode(
+                    history_len=32, num_hops=2, max_lag=4, compute_provenance_digest=True
+                ),
+                PostCouplingRolePlanner(seq_len=64, history_len=32, known_future_prob=1.0),
+            ],
+        ),
+        (
+            "LinearThenFastSCM",
+            [
+                SpectralGPNode(seq_len=64, history_len=32, channels=4),
+                LinearFactorCouplingNode(mode="power_law"),
+                CausalLaggedSCMNode(
+                    history_len=32, num_hops=2, max_lag=4, compute_provenance_digest=False
+                ),
+                PostCouplingRolePlanner(seq_len=64, history_len=32, known_future_prob=1.0),
+            ],
+        ),
+    ):
+        g_wrap = ProcessGraph(name=name, outputs={"latent", "channel_contract"}, graph=ops)
+        with pytest.raises(ValueError, match="compute_provenance_digest=True"):
+            g_wrap(batch_size=4, device=device, rng=torch.Generator().manual_seed(3))
 
     # build_v2_fast_pipeline defaults to False/False and matches validated replay bit-for-bit.
     fast_opt = build_v2_fast_pipeline(
@@ -412,45 +494,152 @@ def test_batched_gp_bank_determinism_schema_covariance_and_fallback(tmp_path: Pa
     torch.testing.assert_close(xa, xb, rtol=0.0, atol=0.0)
     assert expr_a == expr_b
     assert not torch.equal(xa[:16], xv)
+    assert m_a.generator_version == "0.4.0"
     assert m_a.extra_dict()["is_exact_bank"] is True
     assert m_a.extra_dict()["max_clipped_spectral_mass"] == 0.0
     assert all(entry["applied_clipped_mass"] == 0.0 for entry in expr_a)
     assert m_val.split == "val"
 
-    # Covariance sanity check on pure RBF bank with high channel count.
-    cov_dir = tmp_path / "gp_cov"
-    build_exact_gp_bank(
-        cov_dir,
-        split="train",
-        num_trajectories=1,
-        channels=256,
-        total_len=16,
-        min_history_len=4,
-        kernels=("rbf",),
-        lengthscale_range=(4.0, 4.0),
-        noise_var_range=(1e-2, 1e-2),
-        max_terms=1,
-        master_seed=99,
-    )
-    with ShardBankReader(cov_dir) as rc:
-        xc = rc.read_batch(
-            shard_ids=[0], local_row_ids=[0], crop_offsets=[0], crop_len=16
-        )[0].to(dtype=torch.float64)  # [256, 16]
-        spec = rc.read_companion_json("kernel_expressions")[0]
-    emp_cov = (xc.T @ xc) / float(xc.shape[0])
-    terms = [
-        (t["name"], t["lengthscale"], t["period"], t["rq_alpha"], t["weight"])
-        for t in spec["terms"]
-    ]
-    true_cov = _eval_cov_matrix(
-        terms,
-        spec["combine_mode"],
-        torch.arange(16, dtype=torch.float64),
-        noise_var=spec["noise_var"],
-    )
-    assert float((emp_cov - true_cov).abs().max().item()) < 0.35
+    # Covariance check across all 5 solver modes (multi-row mixed parameters) + chunking + fallback fft_len.
+    from aiono.offline import gp_bank as gp_mod
 
-    # Forced Cholesky fallback via extreme clip_tol=0.0 on rq/large lengthscale with small pad factor.
+    cov_devices = [torch.device("cpu")]
+    if torch.cuda.is_available():
+        cov_devices.append(torch.device("cuda"))
+    for c_dev in cov_devices:
+        for idx_k, (tag, kernels, max_t) in enumerate(
+            [
+                ("wood_chan", ("rbf",), 1),
+                ("structured_rank", ("linear",), 1),
+                ("periodic_fourier", ("periodic",), 1),
+                ("mixed_struct", ("rbf", "linear", "periodic"), 2),
+            ]
+        ):
+            c_dir = tmp_path / f"gp_cov_{c_dev.type}_{tag}"
+            build_exact_gp_bank(
+                c_dir,
+                split="train",
+                num_trajectories=4,
+                channels=2048,
+                total_len=16,
+                min_history_len=4,
+                kernels=kernels,
+                lengthscale_range=(3.0, 5.0),
+                period_range=(6.0, 10.0),
+                noise_var_range=(1e-2, 2e-2),
+                max_terms=max_t,
+                master_seed=99 + idx_k,
+                device=c_dev,
+            )
+            with ShardBankReader(c_dir) as rc:
+                x_all = rc.read_batch(
+                    shard_ids=[0] * 4,
+                    local_row_ids=list(range(4)),
+                    crop_offsets=[0] * 4,
+                    crop_len=16,
+                ).to(dtype=torch.float64)
+                exprs = rc.read_companion_json("kernel_expressions")
+            for r_i, spec in enumerate(exprs):
+                xr = x_all[r_i]
+                emp_cov = (xr.T @ xr) / float(xr.shape[0])
+                terms = [
+                    (t["name"], t["lengthscale"], t["period"], t["rq_alpha"], t["weight"])
+                    for t in spec["terms"]
+                ]
+                true_cov = _eval_cov_matrix(
+                    terms,
+                    spec["combine_mode"],
+                    torch.arange(16, dtype=torch.float64),
+                    noise_var=spec["noise_var"],
+                )
+                assert float((emp_cov - true_cov).abs().max().item()) < 0.16
+
+        # CUDA/CPU replay parity & small _GP_BATCH_MAX_BYTES chunking parity.
+        rep_a = tmp_path / f"gp_rep_a_{c_dev.type}"
+        rep_b = tmp_path / f"gp_rep_b_{c_dev.type}"
+        build_exact_gp_bank(
+            rep_a, split="train", num_trajectories=12, channels=2, total_len=32, min_history_len=8, master_seed=51, device=c_dev
+        )
+        with patch.object(gp_mod, "_GP_BATCH_MAX_BYTES", 4096):
+            build_exact_gp_bank(
+                rep_b, split="train", num_trajectories=12, channels=2, total_len=32, min_history_len=8, master_seed=51, device=c_dev
+            )
+        with ShardBankReader(rep_a) as ra2, ShardBankReader(rep_b) as rb2:
+            assert torch.isfinite(
+                ra2.read_batch(shard_ids=[0] * 12, local_row_ids=list(range(12)), crop_offsets=[0] * 12, crop_len=32)
+            ).all()
+            assert torch.isfinite(
+                rb2.read_batch(shard_ids=[0] * 12, local_row_ids=list(range(12)), crop_offsets=[0] * 12, crop_len=32)
+            ).all()
+
+    # Exact canonical RBF deduplication: 8 fixed-lengthscale RBF rows produce 1 unique rfft row.
+    seen_rfft_rows: list[int] = []
+    real_rfft = torch.fft.rfft
+
+    def _spy_rfft(inp, *args, **kwargs):
+        seen_rfft_rows.append(int(inp.shape[0]))
+        return real_rfft(inp, *args, **kwargs)
+
+    with patch("aiono.offline.gp_bank.torch.fft.rfft", side_effect=_spy_rfft):
+        build_exact_gp_bank(
+            tmp_path / "gp_dedup",
+            split="train",
+            num_trajectories=8,
+            channels=2,
+            total_len=32,
+            min_history_len=8,
+            kernels=("rbf",),
+            lengthscale_range=(4.0, 4.0),
+            noise_var_range=(1e-2, 1e-2),
+            max_terms=1,
+            master_seed=12,
+        )
+    assert seen_rfft_rows and all(r == 1 for r in seen_rfft_rows)
+
+    # DC + non-DC cosine basis mixing in a single power-of-two bucket must not truncate/crash.
+    dc_mix = gp_mod._build_cosine_basis_batched(
+        [[(0.5, 0.0), (0.5, 0.25)], [(0.5, 0.2), (0.5, 0.4)]],
+        torch.arange(16, dtype=torch.float64),
+        pad_modes=4,
+    )
+    assert dc_mix.shape == (2, 5, 16)
+
+    # total_len==1 and cholesky_fallback=False edge paths.
+    build_exact_gp_bank(
+        tmp_path / "gp_t1",
+        split="train",
+        num_trajectories=4,
+        channels=2,
+        total_len=1,
+        min_history_len=0,
+        master_seed=3,
+    )
+    m_nochol = build_exact_gp_bank(
+        tmp_path / "gp_nochol",
+        split="train",
+        num_trajectories=4,
+        channels=2,
+        total_len=32,
+        min_history_len=8,
+        kernels=("rbf",),
+        lengthscale_range=(28.0, 32.0),
+        noise_var_range=(0.0, 0.0),
+        max_terms=1,
+        clip_tol=0.0,
+        max_pad_factor=2,
+        cholesky_fallback=False,
+        master_seed=7,
+    )
+    assert m_nochol.extra_dict()["num_cholesky_fallback"] == 0
+
+    # Spectral mass scale invariance at 1e-305 (no 1e-300 clamp distortion).
+    ls_neg = 1.0 / math.sqrt(-2.0 * math.log(0.8))
+    kw_sc = dict(clip_tol=1.0, max_pad_factor=2, max_fft_len=4, device=torch.device("cpu"))
+    c_scalar = gp_mod._adaptive_circulant_eigvals([("rbf", ls_neg, 1.0, 1.0, 1e-305)], "sum", 2, nugget=0.0, **kw_sc)[2]
+    c_batch = gp_mod._adaptive_circulant_eigvals_batched(("rbf",), [([ls_neg], [1.0], [1.0], [1e-305])], "sum", 2, nuggets=[0.0], **kw_sc)[2][0]
+    assert c_batch == pytest.approx(c_scalar, rel=1e-12)
+
+    # Forced Cholesky fallback via clip_tol=0.0 preserves attempted fft_len and zero applied mass.
     fb_dir = tmp_path / "gp_fb"
     m_fb = build_exact_gp_bank(
         fb_dir,
@@ -471,6 +660,7 @@ def test_batched_gp_bank_determinism_schema_covariance_and_fallback(tmp_path: Pa
     extra_fb = m_fb.extra_dict()
     assert extra_fb["max_clipped_spectral_mass"] == 0.0
     assert extra_fb["num_cholesky_fallback"] > 0
+    assert extra_fb["max_fft_len_used"] == 64
     with ShardBankReader(fb_dir) as rfb:
         assert torch.isfinite(
             rfb.read_batch(
@@ -480,6 +670,8 @@ def test_batched_gp_bank_determinism_schema_covariance_and_fallback(tmp_path: Pa
                 crop_len=32,
             )
         ).all()
+        fb_exprs = rfb.read_companion_json("kernel_expressions")
+        assert all(e["fft_len"] == 64 for e in fb_exprs if e["used_cholesky"])
 
 
 def test_shared_v2_root_and_coupling_factories() -> None:
@@ -534,9 +726,13 @@ def test_shared_v2_root_and_coupling_factories() -> None:
     couplings_with_id = _build_v2_coupling_mixture(history_len=32, include_identity=True)
     assert len(couplings_with_id.family_names) == 7
     assert "identity" in couplings_with_id.family_names
-    # Small history_len falls back gracefully to shared_event_impulse for CausalKernelCouplingNode.
-    small_c = _build_v2_coupling_mixture(history_len=16, scm_max_lag=4, include_identity=False)
-    assert "kernel" in small_c.family_names
+    # Small history_len exercises shared_event_impulse-only branch for CausalKernelCouplingNode.
+    small_c = _build_v2_coupling_mixture(history_len=8, scm_max_lag=4, include_identity=False)
+    assert small_c.families["kernel"].modes == ("shared_event_impulse",)
+    with pytest.raises(ValueError, match="scm_num_hops \\* scm_max_lag"):
+        _build_v2_coupling_mixture(history_len=8)
+    with pytest.raises(ValueError, match="emit_family_label=True requires use_per_channel_mixture=True"):
+        _build_v2_root_mixture(seq_len=32, history_len=16, channels=2, emit_family_label=True)
 
 
 def test_upgraded_hybrid_pipeline_multibank_calendar_and_perm(tmp_path: Path) -> None:
@@ -604,11 +800,37 @@ def test_upgraded_hybrid_pipeline_multibank_calendar_and_perm(tmp_path: Path) ->
         build_hybrid_multivariate_pipeline(offline_banks=[{"node_path": "online"}])
     with pytest.raises(ValueError, match="Unknown keys"):
         build_hybrid_multivariate_pipeline(offline_banks=[{"node_path": "ode", "bogus": 1}])
-    with pytest.raises(ValueError, match="exactly one active offline bank"):
+    with pytest.raises(ValueError, match="multiple active offline banks"):
         build_hybrid_multivariate_pipeline(
             offline_banks=[{"node_path": "ode"}, {"node_path": "gp"}],
             balanced_offline_count=4,
         )
+    # Strict bool, split, finite weight, reserved "online", legacy-arg conflict, and covariate-flag checks.
+    with pytest.raises(TypeError, match="must be a bool"):
+        build_hybrid_multivariate_pipeline(
+            offline_banks=[{"node_path": "ode", "allow_saw_text": "false"}]
+        )
+    with pytest.raises(TypeError, match="tuple or list"):
+        build_hybrid_multivariate_pipeline(
+            offline_banks=[{"node_path": "ode", "allowed_splits": "train"}]
+        )
+    with pytest.raises(ValueError, match="finite and non-negative"):
+        build_hybrid_multivariate_pipeline(online_weight=0.0, offline_weight=float("nan"))
+    with pytest.raises(ValueError, match="finite and non-negative"):
+        build_hybrid_multivariate_pipeline(online_weight=0.0, offline_weight=float("inf"))
+    with pytest.raises(ValueError, match="reserved"):
+        build_hybrid_multivariate_pipeline(
+            online_weight=0.5, offline_weight=0.5, offline_node_path="online"
+        )
+    with pytest.raises(ValueError, match="legacy single-bank args"):
+        build_hybrid_multivariate_pipeline(
+            offline_banks=[{"node_path": "ode"}], offline_weight=0.25
+        )
+    with pytest.raises(ValueError, match="with_covariates=True"):
+        build_hybrid_multivariate_pipeline(multi_effect_prob=0.5, with_covariates=False)
+    # Preserve legacy single-source balanced endpoints.
+    build_hybrid_multivariate_pipeline(online_weight=0.0, balanced_offline_fraction=1.0)
+    build_hybrid_multivariate_pipeline(offline_weight=0.0, balanced_offline_count=0)
 
 
 def test_calendar_joint_int64_ns_feasibility_validation() -> None:

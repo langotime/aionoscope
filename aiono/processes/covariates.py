@@ -4841,7 +4841,13 @@ class PostCouplingRolePlanner(ProcessNode):
             )
 
         assert contract.is_categorical is not None
-        from .graph import resolve_contract_with_fq_authority
+        from .graph import _has_disabled_dag_digest_meta, resolve_contract_with_fq_authority
+
+        if _has_disabled_dag_digest_meta(state.meta):
+            raise ValueError(
+                f"{self.node_name} requires CausalLaggedSCMNode(compute_provenance_digest=True) "
+                "so DAG provenance digests (_dag_row_sha256) can be verified."
+            )
 
         contract = resolve_contract_with_fq_authority(
             contract,

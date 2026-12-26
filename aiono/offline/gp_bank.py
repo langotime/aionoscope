@@ -456,6 +456,20 @@ def _next_pow2(value: int) -> int:
     return 1 << max(0, value - 1).bit_length()
 
 
+def _canonical_term_key(term: tuple[str, float, float, float, float]) -> tuple[Any, ...]:
+    """Return canonical deduplication key containing only parameters used by each kernel."""
+    name, ls, period, rq_alpha, weight = term
+    if name in ("rbf", "matern15", "matern25"):
+        return (name, ls, weight)
+    if name == "rq":
+        return (name, ls, rq_alpha, weight)
+    if name == "periodic":
+        return (name, ls, period, weight)
+    if name == "linear":
+        return (name, weight)
+    return term
+
+
 def _eval_kernel_from_dist_batched(
     name: str,
     dist: torch.Tensor,  # [1, L] or [1, T, T]
@@ -524,50 +538,56 @@ def _adaptive_circulant_eigvals_batched(
     while active_pos:
         pad_len = m_len // 2
         lags = torch.arange(pad_len + 1, dtype=torch.float64, device=device)[None, :]  # [1, pad + 1]
-        idx_t = torch.tensor(active_pos, dtype=torch.int64, device=device)
-        use_idx = len(active_pos) != num_rows
-        r_acc: torch.Tensor | None = None
-        for t_i, k_name in enumerate(term_names):
-            ls_sub = ls_t[t_i][idx_t] if use_idx else ls_t[t_i]
-            per_sub = per_t[t_i][idx_t] if use_idx else per_t[t_i]
-            rq_sub = rq_t[t_i][idx_t] if use_idx else rq_t[t_i]
-            wt_sub = wt_t[t_i][idx_t] if use_idx else wt_t[t_i]
-            r_term = _eval_kernel_from_dist_batched(
-                k_name, lags, lengthscale=ls_sub, period=per_sub, rq_alpha=rq_sub
-            ) * wt_sub
-            if r_acc is None:
-                r_acc = r_term
-            elif combine_mode == "sum":
-                r_acc = r_acc + r_term
-            else:
-                r_acc = r_acc * r_term
-        assert r_acc is not None
-        r_acc = r_acc.clone()
-        r_acc[:, 0] = r_acc[:, 0] + (nug_t[idx_t] if use_idx else nug_t)
-
-        first_row = torch.cat([r_acc, r_acc[:, 1:-1].flip(dims=(1,))], dim=1)  # [A, m_len]
-        eigvals = torch.fft.rfft(first_row, dim=-1).real  # [A, pad + 1]
-
         weights = torch.full((pad_len + 1,), 2.0, dtype=torch.float64, device=device)
         weights[0] = 1.0
         if m_len % 2 == 0:
             weights[-1] = 1.0
-        neg_mass = ((-eigvals.clamp(max=0.0)) * weights[None, :]).sum(dim=-1)  # [A]
-        tot_mass = (eigvals.abs() * weights[None, :]).sum(dim=-1)  # [A]
-        clipped_vec = torch.where(
-            tot_mass == 0.0, torch.zeros_like(neg_mass), neg_mass / tot_mass.clamp(min=1e-300)
-        )
-        clipped_list = clipped_vec.tolist()
-
+        # Bound per-launch rfft memory and clone retained rows so complex FFT buffers free immediately.
+        chunk_rows = max(1, _GP_BATCH_MAX_BYTES // max(1, m_len * 32))
         next_active: list[int] = []
-        for local_i, orig_i in enumerate(active_pos):
-            c_frac = float(clipped_list[local_i])
-            if c_frac < best_clip[orig_i]:
-                best_eigvals[orig_i] = eigvals[local_i]
-                best_m[orig_i] = m_len
-                best_clip[orig_i] = c_frac
-            if c_frac > clip_tol and m_len * 2 <= cap_m:
-                next_active.append(orig_i)
+        for c_start in range(0, len(active_pos), chunk_rows):
+            sub_pos = active_pos[c_start : c_start + chunk_rows]
+            idx_t = torch.tensor(sub_pos, dtype=torch.int64, device=device)
+            use_idx = len(sub_pos) != num_rows
+            r_acc: torch.Tensor | None = None
+            for t_i, k_name in enumerate(term_names):
+                ls_sub = ls_t[t_i][idx_t] if use_idx else ls_t[t_i]
+                per_sub = per_t[t_i][idx_t] if use_idx else per_t[t_i]
+                rq_sub = rq_t[t_i][idx_t] if use_idx else rq_t[t_i]
+                wt_sub = wt_t[t_i][idx_t] if use_idx else wt_t[t_i]
+                r_term = _eval_kernel_from_dist_batched(
+                    k_name, lags, lengthscale=ls_sub, period=per_sub, rq_alpha=rq_sub
+                ) * wt_sub
+                if r_acc is None:
+                    r_acc = r_term
+                elif combine_mode == "sum":
+                    r_acc = r_acc + r_term
+                else:
+                    r_acc = r_acc * r_term
+            assert r_acc is not None
+            r_acc = r_acc.clone()
+            r_acc[:, 0] = r_acc[:, 0] + (nug_t[idx_t] if use_idx else nug_t)
+
+            first_row = torch.cat([r_acc, r_acc[:, 1:-1].flip(dims=(1,))], dim=1)  # [A, m_len]
+            eigvals = torch.fft.rfft(first_row, dim=-1).real  # [A, pad + 1]
+
+            neg_mass = ((-eigvals.clamp(max=0.0)) * weights[None, :]).sum(dim=-1)  # [A]
+            tot_mass = (eigvals.abs() * weights[None, :]).sum(dim=-1)  # [A]
+            safe_tot = torch.where(tot_mass == 0.0, torch.ones_like(tot_mass), tot_mass)
+            clipped_vec = torch.where(
+                tot_mass == 0.0, torch.zeros_like(neg_mass), neg_mass / safe_tot
+            )
+            clipped_list = clipped_vec.tolist()
+
+            for local_i, orig_i in enumerate(sub_pos):
+                c_frac = float(clipped_list[local_i])
+                if c_frac < best_clip[orig_i]:
+                    best_eigvals[orig_i] = eigvals[local_i].clone()
+                    best_m[orig_i] = m_len
+                    best_clip[orig_i] = c_frac
+                if c_frac > clip_tol and m_len * 2 <= cap_m:
+                    next_active.append(orig_i)
+            del eigvals, first_row, r_acc
         if not next_active or m_len * 2 > cap_m:
             break
         active_pos = next_active
@@ -593,23 +613,19 @@ def _draw_from_circulant_eigvals_batched(
     scale = torch.sqrt(eig_pos)  # [G, num_freq]
     bytes_per_group = max(1, draws_per_row * m_len * 32)
     chunk_g = max(1, _GP_BATCH_MAX_BYTES // bytes_per_group)
-    chunks: list[torch.Tensor] = []
+    out = torch.empty((num_groups, draws_per_row, total_len), dtype=torch.float64, device=device)
     for start in range(0, num_groups, chunk_g):
         end = min(num_groups, start + chunk_g)
         cur_g = end - start
         if cur_g * draws_per_row * m_len * 32 > _GP_BATCH_MAX_BYTES and cur_g == 1:
             # Split draws_per_row when a single trajectory exceeds the scratch budget.
             sub_d = max(1, _GP_BATCH_MAX_BYTES // max(1, m_len * 32))
-            sub_parts: list[torch.Tensor] = []
             for d_start in range(0, draws_per_row, sub_d):
                 d_end = min(draws_per_row, d_start + sub_d)
                 cur_d = d_end - d_start
-                sub_parts.append(
-                    _draw_from_circulant_eigvals(
-                        eigvals[start], m_len, total_len, cur_d, rng=rng, device=device
-                    )
+                out[start, d_start:d_end] = _draw_from_circulant_eigvals(
+                    eigvals[start], m_len, total_len, cur_d, rng=rng, device=device
                 )
-            chunks.append(torch.cat(sub_parts, dim=0)[None, :, :])
             continue
         re = torch.randn((cur_g, draws_per_row, num_freq), generator=rng, device=device, dtype=torch.float64)
         im = torch.randn((cur_g, draws_per_row, num_freq), generator=rng, device=device, dtype=torch.float64)
@@ -624,8 +640,10 @@ def _draw_from_circulant_eigvals_batched(
         full = torch.fft.irfft(
             z_freq * scale[start:end, None, :], n=m_len, norm="ortho", dim=-1
         )  # [cur_g, draws_per_row, m_len]
-        chunks.append(full[:, :, :total_len])
-    return torch.cat(chunks, dim=0)  # [G, draws_per_row, total_len]
+        # Copy into preallocated output so the full m_len buffer is freed immediately.
+        out[start:end].copy_(full[:, :, :total_len])
+        del full, z_freq, re_s, im_s, re, im
+    return out  # [G, draws_per_row, total_len]
 
 
 def _build_cosine_basis_batched(
@@ -638,14 +656,11 @@ def _build_cosine_basis_batched(
     num_rows = len(cos_terms_list)
     total_len = int(t_idx.shape[0])
     device = t_idx.device
-    has_dc = [any(omega == 0.0 for _, omega in ct) for ct in cos_terms_list]
+    has_dc = any(any(omega == 0.0 for _, omega in ct) for ct in cos_terms_list)
     max_osc = max(
         (sum(1 for _, omega in ct if omega != 0.0) for ct in cos_terms_list),
         default=0,
     )
-    amp_dc = torch.zeros((num_rows, 1), dtype=torch.float64, device=device)
-    amp_osc = torch.zeros((num_rows, max_osc), dtype=torch.float64, device=device)
-    omega_osc = torch.zeros((num_rows, max_osc), dtype=torch.float64, device=device)
     amp_dc_cpu = [0.0] * num_rows
     amp_osc_rows: list[list[float]] = []
     omega_osc_rows: list[list[float]] = []
@@ -664,12 +679,12 @@ def _build_cosine_basis_batched(
         amp_osc_rows.append(a_row)
         omega_osc_rows.append(w_row)
 
-    basis = torch.zeros((num_rows, pad_modes, total_len), dtype=torch.float64, device=device)
-    col = 0
-    if any(has_dc):
+    col = 1 if has_dc else 0
+    out_modes = max(pad_modes, col + 2 * max_osc)
+    basis = torch.zeros((num_rows, out_modes, total_len), dtype=torch.float64, device=device)
+    if has_dc:
         amp_dc = torch.tensor(amp_dc_cpu, dtype=torch.float64, device=device)[:, None]  # [G, 1]
         basis[:, 0, :] = amp_dc.expand(num_rows, total_len)
-        col = 1
     if max_osc > 0:
         amp_osc = torch.tensor(amp_osc_rows, dtype=torch.float64, device=device)[:, :, None]  # [G, O, 1]
         omega_osc = torch.tensor(omega_osc_rows, dtype=torch.float64, device=device)[:, :, None]  # [G, O, 1]
@@ -691,13 +706,13 @@ def _cholesky_sample_batched(
 ) -> tuple[torch.Tensor, list[float]]:
     """Sample ``[G, C, T]`` via batched ``float64`` ``cholesky_ex`` across a homogeneous signature bucket."""
     num_rows = len(terms_list)
+    t_idx = t_idx.to(device=device)
     seq_len = int(t_idx.shape[0])
     dist = (t_idx[:, None] - t_idx[None, :])[None, :, :]  # [1, T, T]
     t_norm = (t_idx - 0.5 * float(seq_len - 1)) / max(1.0, 0.5 * float(seq_len - 1))
     lin_base = (t_norm[:, None] * t_norm[None, :] + 0.25)[None, :, :]  # [1, T, T]
     eye = torch.eye(seq_len, dtype=torch.float64, device=device)[None, :, :]  # [1, T, T]
 
-    n_terms = len(terms_list[0])
     term_names = [t[0] for t in terms_list[0]]
     mat_bytes = max(1, seq_len * seq_len * 8 * 3)
     chunk_g = max(1, _GP_BATCH_MAX_BYTES // mat_bytes)
@@ -771,10 +786,12 @@ def _cholesky_sample_batched(
 
 
 def _sample_basis_modulated_batched(
-    rows: list[int],
-    basis_list: list[torch.Tensor],  # each [R_pad, T]
-    stat_terms_list: list[list[tuple[str, float, float, float, float]]],
-    noise_vars: list[float],
+    entries: list[
+        tuple[int, int, list[tuple[float, float]] | None, list[tuple[str, float, float, float, float]], float, int]
+    ],
+    noise_vars_by_row: list[float],
+    build_basis_fn: Any,
+    store_batch_fn: Any,
     total_len: int,
     channels: int,
     *,
@@ -784,106 +801,133 @@ def _sample_basis_modulated_batched(
     max_fft_len: int,
     rng: torch.Generator,
     device: torch.device,
-) -> tuple[dict[int, tuple[torch.Tensor, int, float]], list[tuple[int, float]]]:
-    """Sample basis-modulated ``linear^m * prod(periodic) * prod(smooth)`` rows batched by kernel signature."""
-    results: dict[int, tuple[torch.Tensor, int, float]] = {}
-    fallback: list[tuple[int, float]] = []
-    if not rows:
-        return results, fallback
+) -> list[tuple[int, float, int]]:
+    """Sample basis-modulated ``linear^m * prod(periodic) * prod(smooth)`` rows in bounded chunks."""
+    fallback: list[tuple[int, float, int]] = []
+    if not entries:
+        return fallback
 
     # Group by (smooth_kernel_names, pad_modes) so rfft/irfft and basis matmuls are homogeneous.
     sig_groups: dict[tuple[tuple[str, ...], int], list[int]] = {}
-    for pos in range(len(rows)):
-        k_names = tuple(t[0] for t in stat_terms_list[pos])
-        pad_r = int(basis_list[pos].shape[0])
+    for pos, (_, _, _, stat_terms, _, pad_r) in enumerate(entries):
+        k_names = tuple(t[0] for t in stat_terms)
         sig_groups.setdefault((k_names, pad_r), []).append(pos)
 
     for (k_names, pad_r), pos_list in sorted(sig_groups.items()):
-        basis_stack = torch.stack([basis_list[p] for p in pos_list], dim=0)  # [G, R, T]
-        q_diag = basis_stack.square().sum(dim=1)  # [G, T]
-        q_max_list = q_diag.amax(dim=-1).tolist()
-        deltas = [
-            (0.5 * noise_vars[p] / float(q_max_list[i]))
-            if (noise_vars[p] > 0.0 and float(q_max_list[i]) > 0.0)
-            else 0.0
-            for i, p in enumerate(pos_list)
-        ]
+        # Bound per-chunk basis + draw scratch memory to _GP_BATCH_MAX_BYTES.
+        row_bytes = max(1, (pad_r + channels) * total_len * 16)
+        chunk_rows = max(1, _GP_BATCH_MAX_BYTES // row_bytes)
+        for c_start in range(0, len(pos_list), chunk_rows):
+            sub_pos = pos_list[c_start : c_start + chunk_rows]
+            basis_list: list[torch.Tensor] = []
+            for p in sub_pos:
+                _, deg, ct, _, pw, _ = entries[p]
+                raw_b = build_basis_fn(deg, ct, pw)
+                if int(raw_b.shape[0]) == pad_r:
+                    basis_list.append(raw_b)
+                else:
+                    padded = torch.zeros((pad_r, total_len), dtype=torch.float64, device=device)
+                    padded[: int(raw_b.shape[0]), :] = raw_b
+                    basis_list.append(padded)
+            basis_stack = torch.stack(basis_list, dim=0)  # [G, R, T]
+            del basis_list
+            q_diag = basis_stack.square().sum(dim=1)  # [G, T]
+            q_max_list = q_diag.amax(dim=-1).tolist()
+            deltas = [
+                (0.5 * noise_vars_by_row[entries[p][0]] / float(q_max_list[i]))
+                if (noise_vars_by_row[entries[p][0]] > 0.0 and float(q_max_list[i]) > 0.0)
+                else 0.0
+                for i, p in enumerate(sub_pos)
+            ]
 
-        # Deduplicate exact stationary signatures + nuggets before running rfft escalation.
-        uniq_map: dict[tuple[Any, ...], int] = {}
-        uniq_params: list[tuple[list[float], list[float], list[float], list[float]]] = [
-            ([], [], [], []) for _ in k_names
-        ]
-        uniq_nuggets: list[float] = []
-        inv_map: list[int] = []
-        for i, p in enumerate(pos_list):
-            sig_key = (tuple(stat_terms_list[p]), deltas[i])
-            u_idx = uniq_map.get(sig_key)
-            if u_idx is None:
-                u_idx = len(uniq_nuggets)
-                uniq_map[sig_key] = u_idx
-                uniq_nuggets.append(deltas[i])
-                for t_i, (_, ls, per, rq, wt) in enumerate(stat_terms_list[p]):
-                    uniq_params[t_i][0].append(ls)
-                    uniq_params[t_i][1].append(per)
-                    uniq_params[t_i][2].append(rq)
-                    uniq_params[t_i][3].append(wt)
-            inv_map.append(u_idx)
+            # Deduplicate exact canonical stationary signatures + nuggets before rfft escalation.
+            uniq_map: dict[tuple[Any, ...], int] = {}
+            uniq_params: list[tuple[list[float], list[float], list[float], list[float]]] = [
+                ([], [], [], []) for _ in k_names
+            ]
+            uniq_nuggets: list[float] = []
+            inv_map: list[int] = []
+            for i, p in enumerate(sub_pos):
+                stat_terms = entries[p][3]
+                sig_key = (tuple(_canonical_term_key(t) for t in stat_terms), deltas[i])
+                u_idx = uniq_map.get(sig_key)
+                if u_idx is None:
+                    u_idx = len(uniq_nuggets)
+                    uniq_map[sig_key] = u_idx
+                    uniq_nuggets.append(deltas[i])
+                    for t_i, (_, ls, per, rq, wt) in enumerate(stat_terms):
+                        uniq_params[t_i][0].append(ls)
+                        uniq_params[t_i][1].append(per)
+                        uniq_params[t_i][2].append(rq)
+                        uniq_params[t_i][3].append(wt)
+                inv_map.append(u_idx)
 
-        u_eigs, u_m, u_clip = _adaptive_circulant_eigvals_batched(
-            k_names,
-            uniq_params,
-            "product",
-            total_len,
-            nuggets=uniq_nuggets,
-            clip_tol=clip_tol,
-            max_pad_factor=max_pad_factor,
-            max_fft_len=max_fft_len,
-            device=device,
-        )
+            u_eigs, u_m, u_clip = _adaptive_circulant_eigvals_batched(
+                k_names,
+                uniq_params,
+                "product",
+                total_len,
+                nuggets=uniq_nuggets,
+                clip_tol=clip_tol,
+                max_pad_factor=max_pad_factor,
+                max_fft_len=max_fft_len,
+                device=device,
+            )
 
-        by_m: dict[int, list[int]] = {}
-        for i, p in enumerate(pos_list):
-            u_idx = inv_map[i]
-            c_frac = u_clip[u_idx]
-            if c_frac > clip_tol and cholesky_fallback:
-                fallback.append((rows[p], c_frac))
-                continue
-            by_m.setdefault(u_m[u_idx], []).append(i)
+            by_m: dict[int, list[int]] = {}
+            for i, p in enumerate(sub_pos):
+                u_idx = inv_map[i]
+                c_frac = u_clip[u_idx]
+                m_val = u_m[u_idx]
+                if c_frac > clip_tol and cholesky_fallback:
+                    fallback.append((entries[p][0], c_frac, m_val))
+                    continue
+                by_m.setdefault(m_val, []).append(i)
 
-        for m_len, local_indices in sorted(by_m.items()):
-            eig_stack = torch.stack([u_eigs[inv_map[i]] for i in local_indices], dim=0)  # [M, freq]
-            b_sub = basis_stack[local_indices]  # [M, R, T]
-            q_sub = q_diag[local_indices]  # [M, T]
-            nv_sub = torch.tensor(
-                [noise_vars[pos_list[i]] for i in local_indices], dtype=torch.float64, device=device
-            )[:, None]
-            dl_sub = torch.tensor(
-                [deltas[i] for i in local_indices], dtype=torch.float64, device=device
-            )[:, None]
-            num_m = len(local_indices)
-            acc = torch.zeros((num_m, channels, total_len), dtype=torch.float64, device=device)
-            chunk_modes = max(1, _GP_BATCH_MAX_BYTES // max(1, num_m * channels * m_len * 32))
-            chunk_modes = min(pad_r, chunk_modes)
-            for r_start in range(0, pad_r, chunk_modes):
-                r_end = min(pad_r, r_start + chunk_modes)
-                cur_r = r_end - r_start
-                raw_u = _draw_from_circulant_eigvals_batched(
-                    eig_stack, m_len, total_len, cur_r * channels, rng=rng, device=device
-                )  # [M, cur_r * C, T]
-                u_chunk = raw_u.reshape(num_m, cur_r, channels, total_len)
-                acc = acc + (u_chunk * b_sub[:, r_start:r_end, None, :]).sum(dim=1)
-            resid_var = (nv_sub - dl_sub * q_sub).clamp(min=0.0)  # [M, T]
-            if any(noise_vars[pos_list[i]] > 0.0 for i in local_indices):
-                eps = torch.randn(
-                    (num_m, channels, total_len), generator=rng, device=device, dtype=torch.float64
+            for m_len, local_indices in sorted(by_m.items()):
+                eig_stack = torch.stack([u_eigs[inv_map[i]] for i in local_indices], dim=0)  # [M, freq]
+                b_sub = basis_stack[local_indices]  # [M, R, T]
+                q_sub = q_diag[local_indices]  # [M, T]
+                sub_rows = [entries[sub_pos[i]][0] for i in local_indices]
+                nv_sub = torch.tensor(
+                    [noise_vars_by_row[r] for r in sub_rows], dtype=torch.float64, device=device
+                )[:, None]
+                dl_sub = torch.tensor(
+                    [deltas[i] for i in local_indices], dtype=torch.float64, device=device
+                )[:, None]
+                num_m = len(local_indices)
+                acc = torch.zeros((num_m, channels, total_len), dtype=torch.float64, device=device)
+                chunk_modes = max(1, _GP_BATCH_MAX_BYTES // max(1, num_m * channels * m_len * 32))
+                chunk_modes = min(pad_r, chunk_modes)
+                for r_start in range(0, pad_r, chunk_modes):
+                    r_end = min(pad_r, r_start + chunk_modes)
+                    cur_r = r_end - r_start
+                    raw_u = _draw_from_circulant_eigvals_batched(
+                        eig_stack, m_len, total_len, cur_r * channels, rng=rng, device=device
+                    )  # [M, cur_r * C, T]
+                    u_chunk = raw_u.reshape(num_m, cur_r, channels, total_len)
+                    acc = acc + (u_chunk * b_sub[:, r_start:r_end, None, :]).sum(dim=1)
+                    del raw_u, u_chunk
+                resid_var = (nv_sub - dl_sub * q_sub).clamp(min=0.0)  # [M, T]
+                if any(noise_vars_by_row[r] > 0.0 for r in sub_rows):
+                    eps = torch.randn(
+                        (num_m, channels, total_len), generator=rng, device=device, dtype=torch.float64
+                    )
+                    acc = acc + eps * torch.sqrt(resid_var)[:, None, :]
+                clips = [u_clip[inv_map[i]] for i in local_indices]
+                store_batch_fn(
+                    sub_rows,
+                    acc,
+                    applied_list=clips,
+                    pre_fallback_list=clips,
+                    used_cholesky=False,
+                    jitter_list=[0.0] * num_m,
+                    solver_modes=["structured_wood_chan"] * num_m,
+                    fft_lens=[m_len] * num_m,
                 )
-                acc = acc + eps * torch.sqrt(resid_var)[:, None, :]
-            for k_i, local_i in enumerate(local_indices):
-                orig_p = pos_list[local_i]
-                u_idx = inv_map[local_i]
-                results[rows[orig_p]] = (acc[k_i], m_len, u_clip[u_idx])
-    return results, fallback
+                del acc, b_sub, q_sub, eig_stack
+            del basis_stack, q_diag, u_eigs
+    return fallback
 
 
 def _sample_basis_modulated(
@@ -1462,11 +1506,13 @@ def build_exact_gp_bank(
     gen = torch.Generator(device=target_device).manual_seed(split_seed)
     cpu_gen = torch.Generator(device="cpu").manual_seed(meta_seed)
 
-    out_data = torch.empty((num_trajectories, channels, total_len), dtype=torch.float32)  # [N, C, T]
-    clipped_masses = torch.zeros((num_trajectories,), dtype=torch.float64)  # [N]
-    pre_fallback_masses = torch.zeros((num_trajectories,), dtype=torch.float64)  # [N]
-    eq_ids = torch.zeros((num_trajectories,), dtype=torch.int64)  # [N]
-    parent_ids = torch.arange(num_trajectories, dtype=torch.int64)  # [N]
+    out_data = torch.empty(
+        (num_trajectories, channels, total_len), dtype=torch.float32, device="cpu"
+    )  # [N, C, T]
+    clipped_masses = torch.zeros((num_trajectories,), dtype=torch.float64, device="cpu")  # [N]
+    pre_fallback_masses = torch.zeros((num_trajectories,), dtype=torch.float64, device="cpu")  # [N]
+    eq_ids = torch.zeros((num_trajectories,), dtype=torch.int64, device="cpu")  # [N]
+    parent_ids = torch.arange(num_trajectories, dtype=torch.int64, device="cpu")  # [N]
     kernel_expressions: list[dict[str, Any]] = []
 
     solver_counts = {
@@ -1489,35 +1535,46 @@ def build_exact_gp_bank(
     nv_hi = 0.0 if fixed_zero_noise else math.log(noise_var_range[1])
 
     for _ in range(num_trajectories):
-        n_terms = int(torch.randint(1, max_terms + 1, (1,), generator=cpu_gen).item())
+        n_terms = int(
+            torch.randint(1, max_terms + 1, (1,), generator=cpu_gen, device="cpu").item()
+        )
         combine_mode = (
             "sum"
-            if int(torch.randint(0, 2, (1,), generator=cpu_gen).item()) == 0
+            if int(torch.randint(0, 2, (1,), generator=cpu_gen, device="cpu").item()) == 0
             else "product"
         )
         terms: list[tuple[str, float, float, float, float]] = []
         primary_fam_idx = 0
         for t_i in range(n_terms):
-            k_idx = int(torch.randint(0, len(fam_tuple), (1,), generator=cpu_gen).item())
+            k_idx = int(
+                torch.randint(0, len(fam_tuple), (1,), generator=cpu_gen, device="cpu").item()
+            )
             if t_i == 0:
                 primary_fam_idx = k_idx
             k_name = fam_tuple[k_idx]
-            ls = math.exp(ls_lo + (ls_hi - ls_lo) * float(torch.rand((), generator=cpu_gen).item()))
+            ls = math.exp(
+                ls_lo + (ls_hi - ls_lo) * float(torch.rand((), generator=cpu_gen, device="cpu").item())
+            )
             if k_name == "periodic":
-                ls = 0.5 + 1.5 * float(torch.rand((), generator=cpu_gen).item())
+                ls = 0.5 + 1.5 * float(torch.rand((), generator=cpu_gen, device="cpu").item())
             period = math.exp(
-                per_lo + (per_hi - per_lo) * float(torch.rand((), generator=cpu_gen).item())
+                per_lo
+                + (per_hi - per_lo) * float(torch.rand((), generator=cpu_gen, device="cpu").item())
             )
             rq_alpha = math.exp(
                 math.log(0.5)
-                + (math.log(4.0) - math.log(0.5)) * float(torch.rand((), generator=cpu_gen).item())
+                + (math.log(4.0) - math.log(0.5))
+                * float(torch.rand((), generator=cpu_gen, device="cpu").item())
             )
             weight = 1.0 / float(n_terms) if combine_mode == "sum" else 1.0
             terms.append((k_name, ls, period, rq_alpha, weight))
         noise_var = (
             0.0
             if fixed_zero_noise
-            else math.exp(nv_lo + (nv_hi - nv_lo) * float(torch.rand((), generator=cpu_gen).item()))
+            else math.exp(
+                nv_lo
+                + (nv_hi - nv_lo) * float(torch.rand((), generator=cpu_gen, device="cpu").item())
+            )
         )
         specs.append((terms, combine_mode, noise_var, primary_fam_idx))
 
@@ -1568,11 +1625,11 @@ def build_exact_gp_bank(
         solver_modes: list[str],
         fft_lens: list[int],
     ) -> None:
-        idx_t = torch.tensor(row_indices, dtype=torch.int64, device=target_device)
         if gpu_out is not None:
+            idx_t = torch.tensor(row_indices, dtype=torch.int64, device=target_device)
             gpu_out[idx_t] = samples_f64.to(dtype=torch.float32)
         else:
-            out_data[torch.tensor(row_indices, dtype=torch.int64)] = samples_f64.to(
+            out_data[torch.tensor(row_indices, dtype=torch.int64, device="cpu")] = samples_f64.to(
                 device="cpu", dtype=torch.float32
             )
         for i, row_idx in enumerate(row_indices):
@@ -1593,9 +1650,11 @@ def build_exact_gp_bank(
     sum_smooth_buckets: dict[tuple[str, ...], list[int]] = {}
     sum_no_smooth_rows: list[int] = []
     prod_smooth_buckets: dict[tuple[str, ...], list[int]] = {}
-    prod_mod_rows: list[tuple[int, int, list[tuple[float, float]] | None, list[tuple[str, float, float, float, float]], float]] = []
-    prod_no_smooth_rows: list[tuple[int, int, list[tuple[float, float]] | None, float]] = []
-    cholesky_rows: list[tuple[int, float]] = []
+    prod_mod_entries: list[
+        tuple[int, int, list[tuple[float, float]] | None, list[tuple[str, float, float, float, float]], float, int]
+    ] = []
+    prod_no_smooth_entries: list[tuple[int, int, list[tuple[float, float]] | None, float, int]] = []
+    cholesky_rows: list[tuple[int, float, int]] = []
 
     sum_periodic_cache: dict[int, list[tuple[float, list[tuple[float, float]]]]] = {}
 
@@ -1620,7 +1679,7 @@ def build_exact_gp_bank(
                 cos_list.append((weight, ct))
             if overflow:
                 if cholesky_fallback:
-                    cholesky_rows.append((idx, 0.0))
+                    cholesky_rows.append((idx, 0.0, 0))
                 else:
                     serial_rows.append(idx)
                 continue
@@ -1645,6 +1704,7 @@ def build_exact_gp_bank(
                 continue
             mode_cap = _MAX_FOURIER_MODES if smooth_terms else _MAX_PURE_FOURIER_MODES
             cos_terms: list[tuple[float, float]] | None = None
+            n_per = 1
             if periodic_terms:
                 cos_terms = _periodic_product_cosine_terms(periodic_terms, max_modes=mode_cap)
                 if cos_terms is not None:
@@ -1653,18 +1713,22 @@ def build_exact_gp_bank(
                         cos_terms = None
                 if cos_terms is None:
                     if cholesky_fallback:
-                        cholesky_rows.append((idx, 0.0))
+                        cholesky_rows.append((idx, 0.0, 0))
                     else:
                         serial_rows.append(idx)
                     continue
+            raw_modes = (linear_degree + 1) * n_per
+            pad_r = _next_pow2(raw_modes)
             if smooth_terms:
                 unit_smooth = [
                     (name, ls, period, rq_alpha, 1.0)
                     for name, ls, period, rq_alpha, _ in smooth_terms
                 ]
-                prod_mod_rows.append((idx, linear_degree, cos_terms, unit_smooth, prod_weight))
+                prod_mod_entries.append(
+                    (idx, linear_degree, cos_terms, unit_smooth, prod_weight, pad_r)
+                )
             else:
-                prod_no_smooth_rows.append((idx, linear_degree, cos_terms, prod_weight))
+                prod_no_smooth_entries.append((idx, linear_degree, cos_terms, prod_weight, pad_r))
 
     # 1. Exact fallback for rare serial edge cases (total_len==1, zero weight, cholesky_fallback=False overflow).
     for idx in serial_rows:
@@ -1728,19 +1792,30 @@ def build_exact_gp_bank(
                         n_r = sum(1 if omega == 0.0 else 2 for _, omega in ct)
                         slot_buckets.setdefault(_next_pow2(n_r), []).append((i, wt, ct))
             for pad_r, items in sorted(slot_buckets.items()):
-                p_basis = _build_cosine_basis_batched([ct for _, _, ct in items], t_idx, pad_modes=pad_r)
-                z_per = torch.randn(
-                    (len(items), channels, pad_r),
-                    generator=gen,
-                    device=target_device,
-                    dtype=torch.float64,
-                )
-                contrib = torch.bmm(z_per, p_basis)
-                w_sc = torch.tensor(
-                    [math.sqrt(wt) for _, wt, _ in items], dtype=torch.float64, device=target_device
-                )[:, None, None]
-                dest_idx = torch.tensor([i for i, _, _ in items], dtype=torch.int64, device=target_device)
-                acc[dest_idx] = acc[dest_idx] + w_sc * contrib
+                chunk_p = max(1, _GP_BATCH_MAX_BYTES // max(1, (pad_r + channels) * total_len * 16))
+                for p_start in range(0, len(items), chunk_p):
+                    sub_items = items[p_start : p_start + chunk_p]
+                    p_basis = _build_cosine_basis_batched(
+                        [ct for _, _, ct in sub_items], t_idx, pad_modes=pad_r
+                    )
+                    actual_modes = int(p_basis.shape[1])
+                    z_per = torch.randn(
+                        (len(sub_items), channels, actual_modes),
+                        generator=gen,
+                        device=target_device,
+                        dtype=torch.float64,
+                    )
+                    contrib = torch.bmm(z_per, p_basis)
+                    w_sc = torch.tensor(
+                        [math.sqrt(wt) for _, wt, _ in sub_items],
+                        dtype=torch.float64,
+                        device=target_device,
+                    )[:, None, None]
+                    dest_idx = torch.tensor(
+                        [i for i, _, _ in sub_items], dtype=torch.int64, device=target_device
+                    )
+                    acc[dest_idx] = acc[dest_idx] + w_sc * contrib
+                    del p_basis, z_per, contrib
 
     # 2. Pure smooth sum and smooth + linear/periodic sum buckets (batched rfft/irfft).
     for mode_kind, bucket_map in (("sum", sum_smooth_buckets), ("product", prod_smooth_buckets)):
@@ -1758,7 +1833,7 @@ def build_exact_gp_bank(
                     if mode_kind == "sum"
                     else tuple(terms)
                 )
-                sig_key = (smooth_terms, noise_var)
+                sig_key = (tuple(_canonical_term_key(t) for t in smooth_terms), noise_var)
                 u_idx = uniq_map.get(sig_key)
                 if u_idx is None:
                     u_idx = len(uniq_nuggets)
@@ -1786,80 +1861,90 @@ def build_exact_gp_bank(
             for i, r in enumerate(row_list):
                 u_idx = inv_map[i]
                 c_frac = u_clip[u_idx]
+                m_val = u_m[u_idx]
                 if c_frac > clip_tol and cholesky_fallback:
-                    cholesky_rows.append((r, c_frac))
+                    cholesky_rows.append((r, c_frac, m_val))
                     continue
-                by_m.setdefault(u_m[u_idx], []).append(i)
+                by_m.setdefault(m_val, []).append(i)
 
             for m_len, local_indices in sorted(by_m.items()):
-                sub_rows = [row_list[i] for i in local_indices]
-                eig_stack = torch.stack([u_eigs[inv_map[i]] for i in local_indices], dim=0)
-                draws = _draw_from_circulant_eigvals_batched(
-                    eig_stack, m_len, total_len, channels, rng=gen, device=target_device
-                )
-                if mode_kind == "sum":
-                    _add_sum_non_smooth(sub_rows, draws)
-                solver_modes = [
-                    "wood_chan"
-                    if (
-                        mode_kind == "product"
-                        or (
-                            not any(n == "linear" for n, *_ in specs[r][0])
-                            and r not in sum_periodic_cache
-                        )
+                chunk_g = max(1, _GP_BATCH_MAX_BYTES // max(1, channels * m_len * 32))
+                for c_start in range(0, len(local_indices), chunk_g):
+                    sub_local = local_indices[c_start : c_start + chunk_g]
+                    sub_rows = [row_list[i] for i in sub_local]
+                    eig_stack = torch.stack([u_eigs[inv_map[i]] for i in sub_local], dim=0)
+                    draws = _draw_from_circulant_eigvals_batched(
+                        eig_stack, m_len, total_len, channels, rng=gen, device=target_device
                     )
-                    else "structured_wood_chan"
-                    for r in sub_rows
-                ]
-                clips = [u_clip[inv_map[i]] for i in local_indices]
-                _store_batch(
-                    sub_rows,
-                    draws,
-                    applied_list=clips,
-                    pre_fallback_list=clips,
-                    used_cholesky=False,
-                    jitter_list=[0.0] * len(sub_rows),
-                    solver_modes=solver_modes,
-                    fft_lens=[m_len] * len(sub_rows),
-                )
+                    if mode_kind == "sum":
+                        _add_sum_non_smooth(sub_rows, draws)
+                    solver_modes = [
+                        "wood_chan"
+                        if (
+                            mode_kind == "product"
+                            or (
+                                not any(n == "linear" for n, *_ in specs[r][0])
+                                and r not in sum_periodic_cache
+                            )
+                        )
+                        else "structured_wood_chan"
+                        for r in sub_rows
+                    ]
+                    clips = [u_clip[inv_map[i]] for i in sub_local]
+                    _store_batch(
+                        sub_rows,
+                        draws,
+                        applied_list=clips,
+                        pre_fallback_list=clips,
+                        used_cholesky=False,
+                        jitter_list=[0.0] * len(sub_rows),
+                        solver_modes=solver_modes,
+                        fft_lens=[m_len] * len(sub_rows),
+                    )
+                    del draws, eig_stack
+            del u_eigs
 
     # 3. Sum mode without smooth terms (linear / periodic_fourier).
     if sum_no_smooth_rows:
-        acc_ns = torch.zeros(
-            (len(sum_no_smooth_rows), channels, total_len), dtype=torch.float64, device=target_device
-        )
-        _add_sum_non_smooth(sum_no_smooth_rows, acc_ns)
-        nv_ns = torch.tensor(
-            [specs[r][2] for r in sum_no_smooth_rows], dtype=torch.float64, device=target_device
-        )[:, None, None]
-        if any(specs[r][2] > 0.0 for r in sum_no_smooth_rows):
-            eps_ns = torch.randn(
-                (len(sum_no_smooth_rows), channels, total_len),
-                generator=gen,
-                device=target_device,
-                dtype=torch.float64,
+        chunk_ns = max(1, _GP_BATCH_MAX_BYTES // max(1, channels * total_len * 16))
+        for c_start in range(0, len(sum_no_smooth_rows), chunk_ns):
+            sub_ns = sum_no_smooth_rows[c_start : c_start + chunk_ns]
+            acc_ns = torch.zeros(
+                (len(sub_ns), channels, total_len), dtype=torch.float64, device=target_device
             )
-            acc_ns = acc_ns + torch.sqrt(nv_ns) * eps_ns
-        modes_ns = [
-            "periodic_fourier"
-            if (
-                r in sum_periodic_cache
-                and not any(name == "linear" for name, *_ in specs[r][0])
+            _add_sum_non_smooth(sub_ns, acc_ns)
+            nv_ns = torch.tensor(
+                [specs[r][2] for r in sub_ns], dtype=torch.float64, device=target_device
+            )[:, None, None]
+            if any(specs[r][2] > 0.0 for r in sub_ns):
+                eps_ns = torch.randn(
+                    (len(sub_ns), channels, total_len),
+                    generator=gen,
+                    device=target_device,
+                    dtype=torch.float64,
+                )
+                acc_ns = acc_ns + torch.sqrt(nv_ns) * eps_ns
+            modes_ns = [
+                "periodic_fourier"
+                if (
+                    r in sum_periodic_cache
+                    and not any(name == "linear" for name, *_ in specs[r][0])
+                )
+                else "structured_rank"
+                for r in sub_ns
+            ]
+            zeros_ns = [0.0] * len(sub_ns)
+            _store_batch(
+                sub_ns,
+                acc_ns,
+                applied_list=zeros_ns,
+                pre_fallback_list=zeros_ns,
+                used_cholesky=False,
+                jitter_list=zeros_ns,
+                solver_modes=modes_ns,
+                fft_lens=[0] * len(sub_ns),
             )
-            else "structured_rank"
-            for r in sum_no_smooth_rows
-        ]
-        zeros_ns = [0.0] * len(sum_no_smooth_rows)
-        _store_batch(
-            sum_no_smooth_rows,
-            acc_ns,
-            applied_list=zeros_ns,
-            pre_fallback_list=zeros_ns,
-            used_cholesky=False,
-            jitter_list=zeros_ns,
-            solver_modes=modes_ns,
-            fft_lens=[0] * len(sum_no_smooth_rows),
-        )
+            del acc_ns
 
     # Helper building combined linear^m * prod(periodic) basis tensor.
     lin_basis_cache: dict[int, torch.Tensor] = {}
@@ -1877,80 +1962,65 @@ def build_exact_gp_bank(
             basis = (basis[:, None, :] * p_basis[None, :, :]).reshape(-1, total_len)
         return basis
 
-    # 4. Product mode pure rank / periodic_fourier (no smooth terms).
-    if prod_no_smooth_rows:
-        pns_buckets: dict[int, list[tuple[int, int, list[tuple[float, float]] | None, float, torch.Tensor]]] = {}
-        for r, deg, ct, pw in prod_no_smooth_rows:
-            b = _build_prod_basis(deg, ct, pw)
-            pns_buckets.setdefault(_next_pow2(int(b.shape[0])), []).append((r, deg, ct, pw, b))
+    # 4. Product mode pure rank / periodic_fourier (no smooth terms), bounded chunks.
+    if prod_no_smooth_entries:
+        pns_buckets: dict[int, list[tuple[int, int, list[tuple[float, float]] | None, float]]] = {}
+        for r, deg, ct, pw, pad_r in prod_no_smooth_entries:
+            pns_buckets.setdefault(pad_r, []).append((r, deg, ct, pw))
         for pad_r, items in sorted(pns_buckets.items()):
-            b_stack = torch.zeros(
-                (len(items), pad_r, total_len), dtype=torch.float64, device=target_device
-            )
-            for i, (*_, b) in enumerate(items):
-                b_stack[i, : int(b.shape[0]), :] = b
-            z_b = torch.randn(
-                (len(items), channels, pad_r),
-                generator=gen,
-                device=target_device,
-                dtype=torch.float64,
-            )
-            samples = torch.bmm(z_b, b_stack)
-            sub_rows = [it[0] for it in items]
-            nv_b = torch.tensor(
-                [specs[r][2] for r in sub_rows], dtype=torch.float64, device=target_device
-            )[:, None, None]
-            if any(specs[r][2] > 0.0 for r in sub_rows):
-                eps_b = torch.randn(
-                    (len(items), channels, total_len),
+            chunk_b = max(1, _GP_BATCH_MAX_BYTES // max(1, (pad_r + channels) * total_len * 16))
+            for c_start in range(0, len(items), chunk_b):
+                sub_items = items[c_start : c_start + chunk_b]
+                b_stack = torch.zeros(
+                    (len(sub_items), pad_r, total_len), dtype=torch.float64, device=target_device
+                )
+                for i, (_, deg, ct, pw) in enumerate(sub_items):
+                    b = _build_prod_basis(deg, ct, pw)
+                    b_stack[i, : int(b.shape[0]), :] = b
+                z_b = torch.randn(
+                    (len(sub_items), channels, pad_r),
                     generator=gen,
                     device=target_device,
                     dtype=torch.float64,
                 )
-                samples = samples + torch.sqrt(nv_b) * eps_b
-            modes_b = [
-                "periodic_fourier" if (deg == 0 and ct is not None) else "structured_rank"
-                for _, deg, ct, _, _ in items
-            ]
-            zeros_b = [0.0] * len(items)
-            _store_batch(
-                sub_rows,
-                samples,
-                applied_list=zeros_b,
-                pre_fallback_list=zeros_b,
-                used_cholesky=False,
-                jitter_list=zeros_b,
-                solver_modes=modes_b,
-                fft_lens=[0] * len(items),
-            )
+                samples = torch.bmm(z_b, b_stack)
+                sub_rows = [it[0] for it in sub_items]
+                nv_b = torch.tensor(
+                    [specs[r][2] for r in sub_rows], dtype=torch.float64, device=target_device
+                )[:, None, None]
+                if any(specs[r][2] > 0.0 for r in sub_rows):
+                    eps_b = torch.randn(
+                        (len(sub_items), channels, total_len),
+                        generator=gen,
+                        device=target_device,
+                        dtype=torch.float64,
+                    )
+                    samples = samples + torch.sqrt(nv_b) * eps_b
+                modes_b = [
+                    "periodic_fourier" if (deg == 0 and ct is not None) else "structured_rank"
+                    for _, deg, ct, _ in sub_items
+                ]
+                zeros_b = [0.0] * len(sub_items)
+                _store_batch(
+                    sub_rows,
+                    samples,
+                    applied_list=zeros_b,
+                    pre_fallback_list=zeros_b,
+                    used_cholesky=False,
+                    jitter_list=zeros_b,
+                    solver_modes=modes_b,
+                    fft_lens=[0] * len(sub_items),
+                )
+                del b_stack, z_b, samples
 
-    # 5. Product mode basis-modulated smooth terms (structured_wood_chan).
-    if prod_mod_rows:
-        pm_rows_i = [it[0] for it in prod_mod_rows]
-        pm_bases_raw = [_build_prod_basis(deg, ct, pw) for _, deg, ct, _, pw in prod_mod_rows]
-        # Pad within each (smooth_names, pow2_modes) bucket cleanly.
-        pad_by_group: dict[tuple[tuple[str, ...], int], int] = {}
-        raw_keys: list[tuple[tuple[str, ...], int]] = []
-        for it, b in zip(prod_mod_rows, pm_bases_raw, strict=True):
-            s_names = tuple(t[0] for t in it[3])
-            p2 = _next_pow2(int(b.shape[0]))
-            k = (s_names, p2)
-            raw_keys.append(k)
-            pad_by_group[k] = p2
-        pm_bases_padded: list[torch.Tensor] = []
-        for k, b in zip(raw_keys, pm_bases_raw, strict=True):
-            p2 = pad_by_group[k]
-            if int(b.shape[0]) == p2:
-                pm_bases_padded.append(b)
-            else:
-                padded = torch.zeros((p2, total_len), dtype=torch.float64, device=target_device)
-                padded[: int(b.shape[0]), :] = b
-                pm_bases_padded.append(padded)
-        pm_res, pm_fb = _sample_basis_modulated_batched(
-            pm_rows_i,
-            pm_bases_padded,
-            [it[3] for it in prod_mod_rows],
-            [specs[r][2] for r in pm_rows_i],
+    # 5. Product mode basis-modulated smooth terms (structured_wood_chan), streamed in bounded chunks.
+    if prod_mod_entries:
+        noise_vars_by_row = [spec[2] for spec in specs]
+        pm_fb = _sample_basis_modulated_batched(
+            prod_mod_entries,
+            noise_vars_by_row,
+            _build_prod_basis,
+            _store_batch,
             total_len,
             channels,
             clip_tol=clip_tol,
@@ -1960,30 +2030,20 @@ def build_exact_gp_bank(
             rng=gen,
             device=target_device,
         )
-        for r, (sample_f64, m_len, c_frac) in sorted(pm_res.items()):
-            _store_result(
-                r,
-                sample_f64,
-                applied_clipped_mass=c_frac,
-                pre_fallback_neg_mass=c_frac,
-                used_cholesky=False,
-                used_jitter=0.0,
-                solver_mode="structured_wood_chan",
-                fft_len=m_len,
-            )
         cholesky_rows.extend(pm_fb)
 
     # 6. Batched float64 Cholesky fallback grouped by homogeneous expression signature.
     if cholesky_rows:
-        chol_buckets: dict[tuple[str, tuple[str, ...]], list[tuple[int, float]]] = {}
-        for r, pre_clip in sorted(cholesky_rows):
+        chol_buckets: dict[tuple[str, tuple[str, ...]], list[tuple[int, float, int]]] = {}
+        for r, pre_clip, attempted_m in sorted(cholesky_rows):
             terms, combine_mode, _, _ = specs[r]
             chol_buckets.setdefault((combine_mode, tuple(t[0] for t in terms)), []).append(
-                (r, pre_clip)
+                (r, pre_clip, attempted_m)
             )
         for (combine_mode, _), items in sorted(chol_buckets.items()):
-            sub_rows = [r for r, _ in items]
-            pre_clips = [pc for _, pc in items]
+            sub_rows = [r for r, _, _ in items]
+            pre_clips = [pc for _, pc, _ in items]
+            fft_lens_fb = [am for _, _, am in items]
             samples_c, jitters_c = _cholesky_sample_batched(
                 [specs[r][0] for r in sub_rows],
                 combine_mode,
@@ -2001,8 +2061,9 @@ def build_exact_gp_bank(
                 used_cholesky=True,
                 jitter_list=jitters_c,
                 solver_modes=["cholesky_fallback"] * len(sub_rows),
-                fft_lens=[0] * len(sub_rows),
+                fft_lens=fft_lens_fb,
             )
+            del samples_c
 
     if gpu_out is not None:
         out_data.copy_(gpu_out)
@@ -2065,7 +2126,7 @@ def build_exact_gp_bank(
         output_dir,
         data=out_data,
         generator_name="aiono.offline.gp_bank",
-        generator_version="0.3.0",
+        generator_version="0.4.0",
         commit_sha=commit_sha,
         master_seed=master_seed,
         split=split,

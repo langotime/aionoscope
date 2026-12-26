@@ -125,6 +125,26 @@ def _has_anticipatory_effects_meta(meta: dict[str, Any]) -> bool:
     return False
 
 
+def _has_disabled_dag_digest_meta(meta: dict[str, Any]) -> bool:
+    """Return True if any upstream ``CausalLaggedSCMNode`` disabled provenance digests."""
+    if meta.get("_has_disabled_dag_digest") is True:
+        return True
+    cd = meta.get("causal_dag")
+    if isinstance(cd, dict) and cd.get("compute_provenance_digest") is False:
+        return True
+    packed = meta.get("packed_mixtures")
+    if isinstance(packed, dict):
+        for entry in packed.values():
+            if not isinstance(entry, dict):
+                continue
+            fm = entry.get("family_meta")
+            if isinstance(fm, dict):
+                for payload in fm.values():
+                    if isinstance(payload, dict) and _has_disabled_dag_digest_meta(payload):
+                        return True
+    return False
+
+
 _INTERNAL_MASK_OWNER_KEYS: dict[str, str] = {
     "_covariate_exact_mask": "_covariate_exact_mask_out_key",
     "_covariate_exempt_always_mask": "_covariate_exempt_always_mask_out_key",
@@ -828,6 +848,8 @@ def _propagate_role_firewall_meta(
             dst_meta["_has_disqualifying_role_meta"] = True
         if _has_anticipatory_effects_meta(src_meta):
             dst_meta["_has_anticipatory_effects"] = True
+        if _has_disabled_dag_digest_meta(src_meta):
+            dst_meta["_has_disabled_dag_digest"] = True
         return
 
     disq_keys = (
@@ -887,6 +909,8 @@ def _propagate_role_firewall_meta(
                 added_disq = True
     if added_disq:
         dst_meta["_has_disqualifying_role_meta"] = True
+    if _has_disabled_dag_digest_meta(src_meta):
+        dst_meta["_has_disabled_dag_digest"] = True
 
     added_ant = (
         src_meta.get("_has_anticipatory_effects") is True
