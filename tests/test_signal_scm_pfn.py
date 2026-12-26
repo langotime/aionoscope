@@ -1134,6 +1134,8 @@ def test_round1_review_regressions() -> None:
     with pytest.raises(ValueError, match="key mismatch"):
         SignalSCMRecipe.from_dict(bad_missing)
     # Nested from_dict rejects unknown keys and non-Mapping payloads.
+    with pytest.raises(TypeError, match="SignalRootSpec.from_dict expects a Mapping"):
+        SignalRootSpec.from_dict("not_a_mapping")  # type: ignore[arg-type]
     bad_root_dict = r_valid.to_dict()
     bad_root_dict["roots"][0]["extra"] = 1
     with pytest.raises(ValueError, match="SignalRootSpec.from_dict key mismatch"):
@@ -1147,7 +1149,106 @@ def test_round1_review_regressions() -> None:
     # Float param canonicalization gives int-vs-float fingerprint parity (e.g. change_prob=0 vs 0.0).
     pw_int = SignalRootSpec(kind="piecewise_step", params=(("change_prob", 0),))
     pw_flt = SignalRootSpec(kind="piecewise_step", params=(("change_prob", 0.0),))
-    assert pw_int == pw_flt
+    assert type(pw_int.params[0][1]) is float
+    rec_pw_int = SignalSCMRecipe(
+        recipe_seed=0,
+        depth=1,
+        channels=1,
+        num_exogenous_covariates=0,
+        roots=(pw_int,),
+        nodes=(),
+        readout_nodes=(0,),
+        readout_snr_db=(0.0,),
+        readout_signs=(1.0,),
+        exogenous_nodes=(),
+        max_causal_memory_history=0,
+        max_resonator_stages=0,
+    )
+    rec_pw_flt = SignalSCMRecipe(
+        recipe_seed=0,
+        depth=1,
+        channels=1,
+        num_exogenous_covariates=0,
+        roots=(pw_flt,),
+        nodes=(),
+        readout_nodes=(0,),
+        readout_snr_db=(0.0,),
+        readout_signs=(1.0,),
+        exogenous_nodes=(),
+        max_causal_memory_history=0,
+        max_resonator_stages=0,
+    )
+    assert rec_pw_int.fingerprint() == rec_pw_flt.fingerprint()
+    # Boundary ARMA(1,1) (phi=0.9999999, theta=-1.001) and large-lengthscale RBF stay unit-scale.
+    arma_edge_rec = SignalSCMRecipe(
+        recipe_seed=0,
+        depth=1,
+        channels=1,
+        num_exogenous_covariates=0,
+        roots=(
+            SignalRootSpec.from_dict(
+                {
+                    "kind": "arma_sde",
+                    "params": {
+                        "ar_phi": 0.9999999,
+                        "ar_phi_alt": 0.0,
+                        "ma_theta": -1.001,
+                        "regime_switch_prob": 0.0,
+                    },
+                }
+            ),
+        ),
+        nodes=(),
+        readout_nodes=(0,),
+        readout_snr_db=(0.0,),
+        readout_signs=(1.0,),
+        exogenous_nodes=(),
+        max_causal_memory_history=0,
+        max_resonator_stages=0,
+    )
+    arma_edge_x = SignalSCMNode(seq_len=64, history_len=64, channels=1, depth=1).forward_from_recipe(
+        arma_edge_rec,
+        batch_size=1024,
+        device=torch.device("cpu"),
+        rng=torch.Generator().manual_seed(42),
+        noise_floor_std=1.0,
+    ).latent[:, :, 64:]
+    assert 0.85 < float(arma_edge_x.to(torch.float64).var().item()) < 1.15
+    rbf_large_rec = SignalSCMRecipe(
+        recipe_seed=0,
+        depth=1,
+        channels=1,
+        num_exogenous_covariates=0,
+        roots=(
+            SignalRootSpec.from_dict(
+                {
+                    "kind": "smooth_gp",
+                    "params": {
+                        "kernel": "rbf",
+                        "lengthscale_frac": 5.0,
+                        "period_frac": 0.1,
+                        "num_harmonics": 1,
+                    },
+                }
+            ),
+        ),
+        nodes=(),
+        readout_nodes=(0,),
+        readout_snr_db=(0.0,),
+        readout_signs=(1.0,),
+        exogenous_nodes=(),
+        max_causal_memory_history=0,
+        max_resonator_stages=0,
+    )
+    rbf_large_x = SignalSCMNode(seq_len=64, history_len=64, channels=1, depth=1).forward_from_recipe(
+        rbf_large_rec,
+        batch_size=256,
+        device=torch.device("cpu"),
+        rng=torch.Generator().manual_seed(42),
+        noise_floor_std=1.0,
+    ).latent[:, :, 64:]
+    assert bool(torch.isfinite(rbf_large_x).all().item())
+    assert 0.75 < float(rbf_large_x.to(torch.float64).var().item()) < 1.25
     r_int = SignalSCMRecipe(
         recipe_seed=per_rec.recipe_seed,
         depth=per_rec.depth,

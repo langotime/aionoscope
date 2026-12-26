@@ -662,7 +662,8 @@ class RFChannelView(View):
 
         if bool((torch.isfinite(signal) & ~torch.isfinite(out_x)).any().item()):
             raise ValueError(
-                "RFChannelView produced non-finite output from finite input; "
+                "RFChannelView produced non-finite output from finite input "
+                "(or one-sided NaN in an I/Q pair); "
                 "check noise_floor_std, jammer_jsr_db_range, and input magnitude."
             )
 

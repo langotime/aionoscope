@@ -1028,22 +1028,31 @@ def _sample_root_gp(
 
     fft_len = next_7_smooth(max(2 * total_len, 64))
     num_freqs = fft_len // 2 + 1
-    freqs = torch.arange(num_freqs, device=device, dtype=torch.float32) / float(fft_len)  # [F]
+    freqs = torch.arange(num_freqs, device=device, dtype=torch.float64) / float(fft_len)  # [F]
     two_pi_f = _TWO_PI * freqs
+    # Shift log-PSD in float64 so peak nonzero bin = 1.0 before float32 Parseval normalization;
+    # prevents large lengthscale_frac from underflowing the entire non-DC spectrum to zero.
     if kernel == "rbf":
-        psd = torch.exp(-0.5 * (two_pi_f * lengthscale).square())
+        log_psd = -0.5 * (two_pi_f * lengthscale).square()
     elif kernel == "matern12":
-        psd = 1.0 / (1.0 + (two_pi_f * lengthscale).square())
+        log_psd = -torch.log1p((two_pi_f * lengthscale).square())
     elif kernel == "matern32":
         scale = math.sqrt(3.0)
-        psd = 1.0 / (1.0 + (two_pi_f * lengthscale / scale).square()).pow(2)
+        log_psd = -2.0 * torch.log1p((two_pi_f * lengthscale / scale).square())
     elif kernel == "matern52":
         scale = math.sqrt(5.0)
-        psd = 1.0 / (1.0 + (two_pi_f * lengthscale / scale).square()).pow(3)
+        log_psd = -3.0 * torch.log1p((two_pi_f * lengthscale / scale).square())
     else:
         raise ValueError(f"Unsupported smooth_gp kernel {kernel!r}; allowed={_GP_KERNELS}.")
-    psd = psd.clone()
-    psd[0] = 0.0
+    log_rest = log_psd[1:]
+    max_log = float(log_rest.max().item())
+    if math.isfinite(max_log):
+        psd = torch.zeros(num_freqs, device=device, dtype=torch.float64)
+        psd[1:] = torch.exp(log_rest - max_log)
+    else:
+        psd = torch.zeros(num_freqs, device=device, dtype=torch.float64)
+        if num_freqs > 1:
+            psd[1] = 1.0
     full = parseval_unit_variance_irfft(
         psd[None, :].expand(batch_size, num_freqs),
         fft_len,
@@ -1061,7 +1070,7 @@ def _sample_root_signal(
     rng: torch.Generator,
     device: torch.device,
 ) -> torch.Tensor:
-    """Draw one analytic unit-variance layer-0 root ``float32[B, H + L]``."""
+    """Draw one layer-0 root ``float32[B, H + L]`` (analytic unit variance under uniform occupancy for ``markov_discrete`` and ``event_prob > 0`` for ``impulse_events``)."""
     kind = spec.kind
     params = spec.params
 
@@ -1086,28 +1095,28 @@ def _sample_root_signal(
             regimes = parallel_markov_chain(trans, init_s, total_len, rng=rng)  # [B, T]
             phi_t = torch.where(
                 regimes == 0,
-                torch.full((batch_size, total_len), ar_phi, device=device, dtype=torch.float32),
-                torch.full((batch_size, total_len), ar_phi_alt, device=device, dtype=torch.float32),
+                torch.full((batch_size, total_len), ar_phi, device=device, dtype=torch.float64),
+                torch.full((batch_size, total_len), ar_phi_alt, device=device, dtype=torch.float64),
             )
         else:
-            phi_t = torch.full((batch_size, total_len), ar_phi, device=device, dtype=torch.float32)
-        eps = torch.randn((batch_size, total_len), generator=rng, device=device, dtype=torch.float32)
-        y_m1 = torch.randn((batch_size,), generator=rng, device=device, dtype=torch.float32)
-        b_t = torch.sqrt((1.0 - phi_t.square()).clamp(min=1e-6)) * eps
+            phi_t = torch.full((batch_size, total_len), ar_phi, device=device, dtype=torch.float64)
+        eps = torch.randn((batch_size, total_len), generator=rng, device=device, dtype=torch.float64)
+        y_m1 = torch.randn((batch_size,), generator=rng, device=device, dtype=torch.float64)
+        # Cancellation-free (1 - phi^2) = (1 - phi)(1 + phi) in float64 with no distorting variance clamp.
+        one_minus_phi2 = ((1.0 - phi_t) * (1.0 + phi_t)).clamp(min=0.0)
+        b_t = torch.sqrt(one_minus_phi2) * eps
         # Exact unit-variance AR(1) state for all t >= 0 (including under switching phi_t).
-        y_ar = blelloch_affine_scan(phi_t, b_t, y0=y_m1, use_float64=False)
+        y_ar = blelloch_affine_scan(phi_t, b_t, y0=y_m1, use_float64=True)
         if ma_theta == 0.0:
-            return y_ar
-        # Since eps_t ⊥ y_{t-1}, Cov(y_t, y_{t-1}) = phi_t, giving exact Var(y_t + theta * y_{t-1}) = 1 + theta^2 + 2*theta*phi_t.
-        # Factor out max(1, |ma_theta|) so arbitrarily large finite ma_theta cannot overflow float32.
+            return y_ar.to(dtype=torch.float32)
+        # Exact Var(y_t + theta * y_{t-1}) = (1 + theta*phi_t)^2 + theta^2*(1 - phi_t^2).
+        # Factor out max(1, |ma_theta|) and use hypot in float64 for exact unit variance across all finite theta and |phi| < 1.
         y_prev = torch.cat([y_m1[:, None], y_ar[:, :-1]], dim=-1)
         scale_ma = max(1.0, abs(ma_theta))
         inv_s = 1.0 / scale_ma
         t_s = ma_theta * inv_s
-        ma_norm_s = torch.sqrt(
-            (inv_s * inv_s + t_s * t_s + 2.0 * inv_s * t_s * phi_t).clamp(min=1e-6)
-        )
-        return (inv_s * y_ar + t_s * y_prev) / ma_norm_s
+        ma_norm_s = torch.hypot(inv_s + t_s * phi_t, t_s * torch.sqrt(one_minus_phi2))
+        return ((inv_s * y_ar + t_s * y_prev) / ma_norm_s).to(dtype=torch.float32)
 
     if kind == "jumps":
         ar_phi = float(_get_param(params, "ar_phi"))
