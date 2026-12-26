@@ -6,6 +6,8 @@ public import Mathlib.Analysis.Calculus.FDeriv.Linear
 public import Mathlib.Analysis.Calculus.FDeriv.Mul
 public import Mathlib.Analysis.Calculus.FDeriv.Pi
 public import Mathlib.Analysis.Real.Sqrt
+public import Mathlib.Analysis.SpecialFunctions.Pow.Deriv
+public import Mathlib.Analysis.SpecialFunctions.Trigonometric.Deriv
 public import Mathlib.Data.Matrix.Basic
 public import Mathlib.Data.Matrix.Mul
 public import Mathlib.LinearAlgebra.Dimension.Constructions
@@ -28,14 +30,17 @@ non-conjugacy obstructions, and fixed-run skew-product RK4 driver independence m
 and `_simulate_group_with_retries`).
 
 Scope caveats:
-- Non-conjugacy results certify **nominal-parameter affine** inequivalence (`AffineConjugacy`)
-  for **all 76 cross-split pairs of the 19 autonomous 3D polynomial systems** (`14` train, `3` val,
-  `2` test), which is distinct from jittered-family equivalence or nonlinear diffeomorphisms.
-- The 5 two-dimensional polynomial families (`van_der_pol` and forced `vanderpol_forced`,
-  `duffing_forced`, `brusselator_forced`, `fitzhugh_forced`) differ from the 19 3D autonomous
-  families by ambient dimension, while the cross-split 2D pairs (`fitzhugh_forced` vs the 4 train
-  2D families) and the non-polynomial 3D pair (`thomas` vs `sir_epidemic`) are outside these
-  nominal 3D polynomial certificates.
+- Non-conjugacy results certify **nominal-parameter affine** inequivalence (`AffineConjugacy`,
+  parametric over full jitter boxes where applicable) for **all 111/111 cross-split equal-dimension
+  pairs in `ODE_SYSTEM_SPECS`**: all **98/98** 3D pairs (`76` autonomous 3D polynomial + `22`
+  involving non-polynomial `thomas` and `sir_epidemic`) and all **13/13** 2D pairs (`6` train ×
+  `fitzhugh_forced` incl. 4D harmonic-clock augmented versions for forced polynomial families,
+  `6` train × `hydro_reservoir`, and `fitzhugh_forced` × `hydro_reservoir`). This is distinct from
+  jittered-family equivalence or nonlinear diffeomorphisms.
+- For clamped non-polynomial Python RHS (`sir_epidemic` clamp `[0, 1.5]` and `hydro_reservoir`
+  clamp `min = 0.05`), global `ℝⁿ` non-conjugacy uses differentiability preservation, and smooth
+  unclamped interior/positive-domain counterparts (`sirEpidemicUnclamped`, `hydroReservoirPos`)
+  additionally certify divergence and 4th-finite-difference degree obstructions.
 - For the 4 forced systems, `ode_bank.py::_simulate_sparse_monomial_batch` projects the harmonic clock `(U, V)` back onto
   the unit circle after every RK4 substep; that nonlinear projection is not modeled by `rk4Iter`.
 - Skew-product driver independence holds for a **single fixed run with fixed `(dt, substeps, f, x₀)`**.
@@ -1831,5 +1836,992 @@ theorem skew_rk4_driver_independent {m k : ℕ}
   have hd2 : driverPart (Fin.append x₀ y₂) = x₀ := by
     funext i; simp [driverPart, Fin.append_left]
   rw [hd1, hd2]
+
+/-! ## Additional Obstructions: Differentiability, Trace Sign & Degree ≤ 3 -/
+
+/-- Invertible affine state-time conjugacy preserves Fréchet differentiability everywhere. -/
+theorem not_conj_of_diff_vs_nondiff {n : ℕ} {F G : VecField n}
+    (hF : ∀ x, DifferentiableAt ℝ F x)
+    {y : Fin n → ℝ} (hG : ¬ DifferentiableAt ℝ G y) :
+    ¬ AffineConjugacy F G := by
+  rintro ⟨h⟩
+  let L_inv : (Fin n → ℝ) →L[ℝ] (Fin n → ℝ) := matCLM h.A_inv
+  let L_A : (Fin n → ℝ) →L[ℝ] (Fin n → ℝ) := matCLM h.A
+  have hG_eq : G = fun z => h.c⁻¹ • (L_A (F (L_inv z + -(h.A_inv *ᵥ h.b)))) := by
+    funext z
+    have hsym := h.symm.conj z
+    have hinv_eq : h.symm.A *ᵥ z + h.symm.b = L_inv z + -(h.A_inv *ᵥ h.b) := rfl
+    have hfwd := h.conj (L_inv z + -(h.A_inv *ᵥ h.b))
+    have harg : h.A *ᵥ (L_inv z + -(h.A_inv *ᵥ h.b)) + h.b = z := by
+      change h.A *ᵥ (h.A_inv *ᵥ z + -(h.A_inv *ᵥ h.b)) + h.b = z
+      rw [Matrix.mulVec_add, Matrix.mulVec_neg, Matrix.mulVec_mulVec, Matrix.mulVec_mulVec,
+        h.mul_inv, Matrix.one_mulVec, Matrix.one_mulVec]
+      abel
+    rw [harg] at hfwd
+    exact hfwd
+  apply hG
+  rw [hG_eq]
+  have haff : DifferentiableAt ℝ (fun z => L_inv z + -(h.A_inv *ᵥ h.b)) y :=
+    L_inv.differentiableAt.add (differentiableAt_const _)
+  have hcomp : DifferentiableAt ℝ (fun z => F (L_inv z + -(h.A_inv *ᵥ h.b))) y :=
+    (hF _).comp y haff
+  exact (L_A.differentiableAt.comp y hcomp).const_smul h.c⁻¹
+
+/-- Trace sign obstruction: if `tr(DF(x)) < 0` everywhere while `tr(DG(y)) ≥ 0` at some `y`,
+then `¬ AffineConjugacy F G` (since `c > 0`). -/
+theorem not_conj_of_neg_trace_vs_nonneg {n : ℕ} {F G : VecField n}
+    {JF JG : (Fin n → ℝ) → Matrix (Fin n) (Fin n) ℝ}
+    (hJF : HasJacobian F JF) (hJG : HasJacobian G JG)
+    (hF : ∀ x, Matrix.trace (JF x) < 0)
+    {y : Fin n → ℝ} (hG : 0 ≤ Matrix.trace (JG y)) :
+    ¬ AffineConjugacy F G := by
+  rintro ⟨h⟩
+  have h1 := h.trace_conj hJF hJG (h.A_inv *ᵥ (y - h.b))
+  have ha : h.A *ᵥ (h.A_inv *ᵥ (y - h.b)) + h.b = y := by
+    rw [Matrix.mulVec_mulVec, h.mul_inv, Matrix.one_mulVec]; abel
+  rw [ha] at h1
+  have hc_pos : 0 < h.c⁻¹ := inv_pos.mpr h.c_pos
+  have hneg : h.c⁻¹ * Matrix.trace (JF (h.A_inv *ᵥ (y - h.b))) < 0 :=
+    mul_neg_of_pos_of_neg hc_pos (hF _)
+  linarith
+
+/-- Determinant sign obstruction: if `det(DG(y)) > 0` everywhere while `det(DF(x)) ≤ 0` at some `x`,
+then `¬ AffineConjugacy F G` (since `c⁻ⁿ > 0`). -/
+theorem not_conj_of_det_nonpos_vs_pos {n : ℕ} {F G : VecField n}
+    {JF JG : (Fin n → ℝ) → Matrix (Fin n) (Fin n) ℝ}
+    (hJF : HasJacobian F JF) (hJG : HasJacobian G JG)
+    {x : Fin n → ℝ} (hF : Matrix.det (JF x) ≤ 0)
+    (hG : ∀ y, 0 < Matrix.det (JG y)) :
+    ¬ AffineConjugacy F G := by
+  rintro ⟨h⟩
+  have hiff := h.det_pos_iff hJF hJG x
+  have hpos := hG (h.A *ᵥ x + h.b)
+  linarith [hiff.mp hpos]
+
+/-- 4th forward finite difference along `v` starting at `x0`. -/
+def fourthDiff {n : ℕ} (F : VecField n) (x0 v : Fin n → ℝ) : Fin n → ℝ :=
+  F (x0 + (4 : ℝ) • v) - (4 : ℝ) • F (x0 + (3 : ℝ) • v) +
+    (6 : ℝ) • F (x0 + (2 : ℝ) • v) - (4 : ℝ) • F (x0 + v) + F x0
+
+/-- Pure-algebra degree-`≤ 3` obstruction: if `fourthDiff F = 0` everywhere while
+`fourthDiff G ≠ 0` at some `(y0, w)`, then `¬ AffineConjugacy F G`. -/
+theorem not_conj_of_deg3_vs_fourthDiff_ne {n : ℕ} {F G : VecField n}
+    (hF : ∀ x0 v, fourthDiff F x0 v = 0)
+    {y0 w : Fin n → ℝ} (hG : fourthDiff G y0 w ≠ 0) :
+    ¬ AffineConjugacy F G := by
+  rintro ⟨h⟩
+  let x0 := h.A_inv *ᵥ (y0 - h.b)
+  let u := h.A_inv *ᵥ w
+  have hGval : ∀ t : ℝ, G (y0 + t • w) = h.c⁻¹ • (h.A *ᵥ F (x0 + t • u)) := by
+    intro t
+    have harg : h.A *ᵥ (x0 + t • u) + h.b = y0 + t • w := by
+      dsimp only [x0, u]
+      rw [Matrix.mulVec_add, Matrix.mulVec_smul, Matrix.mulVec_mulVec, Matrix.mulVec_mulVec,
+        h.mul_inv, Matrix.one_mulVec, Matrix.one_mulVec]
+      abel
+    rw [← harg, h.conj]
+  apply hG
+  unfold fourthDiff
+  have h4 := hGval 4
+  have h3 := hGval 3
+  have h2 := hGval 2
+  have h1 : G (y0 + w) = h.c⁻¹ • (h.A *ᵥ F (x0 + u)) := by simpa using hGval 1
+  have h0 : G y0 = h.c⁻¹ • (h.A *ᵥ F x0) := by simpa using hGval 0
+  rw [h4, h3, h2, h1, h0]
+  have hz := congrArg (fun z => h.c⁻¹ • (h.A *ᵥ z)) (hF x0 u)
+  simpa [fourthDiff, Matrix.mulVec_add, Matrix.mulVec_sub, Matrix.mulVec_smul,
+    smul_add, smul_sub, smul_comm (4 : ℝ) h.c⁻¹, smul_comm (6 : ℝ) h.c⁻¹] using hz
+
+/-! ## Helper Fréchet-Derivative Builders for 2D and 4D Fields -/
+
+private def coordP2 (i : Fin 2) : (Fin 2 → ℝ) →L[ℝ] ℝ :=
+  ContinuousLinearMap.proj (R := ℝ) i
+
+private theorem hfd_coord2 (i : Fin 2) (x : Fin 2 → ℝ) :
+    HasFDerivAt (fun y : Fin 2 → ℝ => y i) (coordP2 i) x :=
+  (coordP2 i).hasFDerivAt
+
+private theorem hfd_mul2 (i j : Fin 2) (x : Fin 2 → ℝ) :
+    HasFDerivAt (fun y : Fin 2 → ℝ => y i * y j)
+      (x j • coordP2 i + x i • coordP2 j) x := by
+  convert (hfd_coord2 i x).mul (hfd_coord2 j x) using 1
+  ext v; simp [coordP2]; ring
+
+private theorem hfd_cube2 (i : Fin 2) (x : Fin 2 → ℝ) :
+    HasFDerivAt (fun y : Fin 2 → ℝ => y i * y i * y i)
+      ((3 * x i ^ 2) • coordP2 i) x := by
+  convert ((hfd_mul2 i i x).mul (hfd_coord2 i x)) using 1
+  ext v; simp [coordP2]; ring
+
+private theorem hasJacobian_two {F : VecField 2} {J : (Fin 2 → ℝ) → Matrix (Fin 2) (Fin 2) ℝ}
+    (h0 : ∀ x, HasFDerivAt (fun y : Fin 2 → ℝ => F y 0)
+      ((J x 0 0) • coordP2 0 + (J x 0 1) • coordP2 1) x)
+    (h1 : ∀ x, HasFDerivAt (fun y : Fin 2 → ℝ => F y 1)
+      ((J x 1 0) • coordP2 0 + (J x 1 1) • coordP2 1) x) :
+    HasJacobian F J := by
+  intro x
+  have hpi : HasFDerivAt F
+      (ContinuousLinearMap.pi fun i => (ContinuousLinearMap.proj (R := ℝ) i).comp (matCLM (J x))) x := by
+    rw [hasFDerivAt_pi]
+    intro i
+    have hcoord :
+        (ContinuousLinearMap.proj (R := ℝ) i).comp (matCLM (J x)) =
+          (J x i 0) • coordP2 0 + (J x i 1) • coordP2 1 := by
+      ext v; simp [matCLM, coordP2, Matrix.mulVec, dotProduct, Fin.sum_univ_two]
+    rw [hcoord]
+    fin_cases i
+    · exact h0 x
+    · exact h1 x
+  refine hpi.congr_fderiv ?_
+  ext v i; simp
+
+private def coordP4 (i : Fin 4) : (Fin 4 → ℝ) →L[ℝ] ℝ :=
+  ContinuousLinearMap.proj (R := ℝ) i
+
+private theorem hfd_coord4 (i : Fin 4) (x : Fin 4 → ℝ) :
+    HasFDerivAt (fun y : Fin 4 → ℝ => y i) (coordP4 i) x :=
+  (coordP4 i).hasFDerivAt
+
+private theorem hfd_mul4 (i j : Fin 4) (x : Fin 4 → ℝ) :
+    HasFDerivAt (fun y : Fin 4 → ℝ => y i * y j)
+      (x j • coordP4 i + x i • coordP4 j) x := by
+  convert (hfd_coord4 i x).mul (hfd_coord4 j x) using 1
+  ext v; simp [coordP4]; ring
+
+private theorem hfd_cube4 (i : Fin 4) (x : Fin 4 → ℝ) :
+    HasFDerivAt (fun y : Fin 4 → ℝ => y i * y i * y i)
+      ((3 * x i ^ 2) • coordP4 i) x := by
+  convert ((hfd_mul4 i i x).mul (hfd_coord4 i x)) using 1
+  ext v; simp [coordP4]; ring
+
+private theorem hasJacobian_four {F : VecField 4} {J : (Fin 4 → ℝ) → Matrix (Fin 4) (Fin 4) ℝ}
+    (h0 : ∀ x, HasFDerivAt (fun y : Fin 4 → ℝ => F y 0)
+      ((J x 0 0) • coordP4 0 + (J x 0 1) • coordP4 1 + (J x 0 2) • coordP4 2 + (J x 0 3) • coordP4 3) x)
+    (h1 : ∀ x, HasFDerivAt (fun y : Fin 4 → ℝ => F y 1)
+      ((J x 1 0) • coordP4 0 + (J x 1 1) • coordP4 1 + (J x 1 2) • coordP4 2 + (J x 1 3) • coordP4 3) x)
+    (h2 : ∀ x, HasFDerivAt (fun y : Fin 4 → ℝ => F y 2)
+      ((J x 2 0) • coordP4 0 + (J x 2 1) • coordP4 1 + (J x 2 2) • coordP4 2 + (J x 2 3) • coordP4 3) x)
+    (h3 : ∀ x, HasFDerivAt (fun y : Fin 4 → ℝ => F y 3)
+      ((J x 3 0) • coordP4 0 + (J x 3 1) • coordP4 1 + (J x 3 2) • coordP4 2 + (J x 3 3) • coordP4 3) x) :
+    HasJacobian F J := by
+  intro x
+  have hpi : HasFDerivAt F
+      (ContinuousLinearMap.pi fun i => (ContinuousLinearMap.proj (R := ℝ) i).comp (matCLM (J x))) x := by
+    rw [hasFDerivAt_pi]
+    intro i
+    have hcoord :
+        (ContinuousLinearMap.proj (R := ℝ) i).comp (matCLM (J x)) =
+          (J x i 0) • coordP4 0 + (J x i 1) • coordP4 1 + (J x i 2) • coordP4 2 + (J x i 3) • coordP4 3 := by
+      ext v; simp [matCLM, coordP4, Matrix.mulVec, dotProduct, Fin.sum_univ_four]
+    rw [hcoord]
+    fin_cases i
+    · exact h0 x
+    · exact h1 x
+    · exact h2 x
+    · exact h3 x
+  refine hpi.congr_fderiv ?_
+  ext v i; simp
+
+private theorem hasFDerivAt_sin_coord (i : Fin 3) (x : Fin 3 → ℝ) :
+    HasFDerivAt (fun y : Fin 3 → ℝ => Real.sin (y i)) (Real.cos (x i) • coordP i) x := by
+  simpa [Function.comp_def] using (Real.hasDerivAt_sin (x i)).comp_hasFDerivAt x (hfd_coord i x)
+
+private theorem hasFDerivAt_exp_coord2 (i : Fin 2) (x : Fin 2 → ℝ) :
+    HasFDerivAt (fun y : Fin 2 → ℝ => Real.exp (y i)) (Real.exp (x i) • coordP2 i) x := by
+  simpa [Function.comp_def] using (Real.hasDerivAt_exp (x i)).comp_hasFDerivAt x (hfd_coord2 i x)
+
+/-! ## Remaining 2D Cross-Split Systems & 13/13 Certificates (`ODE_SYSTEM_SPECS`) -/
+
+/-- `van_der_pol` family (`ode_bank.py::ODE_SYSTEM_SPECS`; nominal `μ = 2`, sampled `μ ∈ [0.8, 3.5]`). -/
+def vanDerPolFamily (μ : ℝ) : VecField 2 := fun x =>
+  ![x 1, μ * x 1 - μ * (x 0 * x 0 * x 1) - x 0]
+
+def vanDerPolJ (μ : ℝ) (x : Fin 2 → ℝ) : Matrix (Fin 2) (Fin 2) ℝ :=
+  !![0, 1; -2 * μ * x 0 * x 1 - 1, μ - μ * x 0 ^ 2]
+
+/-- Unforced 2D slice (`u = 0`) of `vanderpol_forced`. -/
+def vanderpolForced2D : VecField 2 := vanDerPolFamily 2
+
+/-- Unforced 2D slice (`u = 0`) of `duffing_forced`. -/
+def duffingForced2D : VecField 2 := fun x =>
+  ![x 1, -(3 / 10) * x 1 + x 0 - x 0 * x 0 * x 0]
+
+def duffingForced2DJ (x : Fin 2 → ℝ) : Matrix (Fin 2) (Fin 2) ℝ :=
+  !![0, 1; 1 - 3 * x 0 ^ 2, -(3 / 10)]
+
+/-- Unforced 2D slice (`u = 0`) of `brusselator_forced`. -/
+def brusselatorForced2D : VecField 2 := fun x =>
+  ![(2 / 5) - (11 / 5) * x 0 + x 0 * x 0 * x 1, (6 / 5) * x 0 - x 0 * x 0 * x 1]
+
+def brusselatorForced2DJ (x : Fin 2 → ℝ) : Matrix (Fin 2) (Fin 2) ℝ :=
+  !![-(11 / 5) + 2 * x 0 * x 1, x 0 ^ 2; (6 / 5) - 2 * x 0 * x 1, -x 0 ^ 2]
+
+/-- Unclamped log-coordinate `lotka_volterra` matching `ode_bank.py` on `[-8, 8]²`. -/
+def lotkaVolterraLog (α β γ δ : ℝ) : VecField 2 := fun x =>
+  ![α - β * Real.exp (x 1), δ * Real.exp (x 0) - γ]
+
+def lotkaVolterraLogJ (β δ : ℝ) (x : Fin 2 → ℝ) : Matrix (Fin 2) (Fin 2) ℝ :=
+  !![0, -β * Real.exp (x 1); δ * Real.exp (x 0), 0]
+
+/-- Fixed-`t` affine slice of `thermal_rc` (`ode_bank.py`). -/
+def thermalRCFixed (invC1 invC2 g12 g1a tAmb qIn : ℝ) : VecField 2 := fun x =>
+  ![invC1 * (g1a * (tAmb - x 0) + g12 * (x 1 - x 0) + qIn), invC2 * (g12 * (x 0 - x 1))]
+
+def thermalRCFixedJ (invC1 invC2 g12 g1a : ℝ) (_x : Fin 2 → ℝ) : Matrix (Fin 2) (Fin 2) ℝ :=
+  !![-invC1 * (g1a + g12), invC1 * g12; invC2 * g12, -invC2 * g12]
+
+/-- Unforced 2D slice (`u = 0`) of `fitzhugh_forced` (`ode_bank.py::ODE_SYSTEM_SPECS`). -/
+def fitzhughForced2D : VecField 2 := fun x =>
+  ![x 0 - (1 / 3) * (x 0 * x 0 * x 0) - x 1 + 1 / 2,
+    (7 / 125) + (2 / 25) * x 0 - (8 / 125) * x 1]
+
+def fitzhughForced2DJ (x : Fin 2 → ℝ) : Matrix (Fin 2) (Fin 2) ℝ :=
+  !![1 - x 0 ^ 2, -1; 2 / 25, -(8 / 125)]
+
+/-- Exact fixed-`t` clamped Python RHS of `hydro_reservoir` (`ode_bank.py`). -/
+def hydroReservoirClamped (k1 k2 inflow : ℝ) : VecField 2 := fun x =>
+  let s1 := max (1 / 20 : ℝ) (x 0)
+  let s2 := max (1 / 20 : ℝ) (x 1)
+  ![inflow - k1 * s1 ^ (3 / 2 : ℝ), k1 * s1 ^ (3 / 2 : ℝ) - k2 * s2]
+
+/-- Smooth unclamped positive-domain counterpart of `hydro_reservoir` (`s₁ > 0`). -/
+def hydroReservoirPos (k1 k2 inflow : ℝ) : VecField 2 := fun x =>
+  ![inflow - k1 * x 0 ^ (3 / 2 : ℝ), k1 * x 0 ^ (3 / 2 : ℝ) - k2 * x 1]
+
+-- 4D autonomous harmonic-clock augmented systems (`U' = -ω V, V' = ω U`).
+
+def vanderpolForced4D : VecField 4 := fun x =>
+  ![x 1, 2 * x 1 - 2 * (x 0 * x 0 * x 1) - x 0 + x 2, -(11 / 10) * x 3, (11 / 10) * x 2]
+
+def vanderpolForced4DJ (x : Fin 4 → ℝ) : Matrix (Fin 4) (Fin 4) ℝ :=
+  !![0, 1, 0, 0;
+     -4 * x 0 * x 1 - 1, 2 - 2 * x 0 ^ 2, 1, 0;
+     0, 0, 0, -(11 / 10);
+     0, 0, 11 / 10, 0]
+
+def duffingForced4D : VecField 4 := fun x =>
+  ![x 1, -(3 / 10) * x 1 + x 0 - x 0 * x 0 * x 0 + (1 / 2) * x 2, -(6 / 5) * x 3, (6 / 5) * x 2]
+
+def duffingForced4DJ (x : Fin 4 → ℝ) : Matrix (Fin 4) (Fin 4) ℝ :=
+  !![0, 1, 0, 0;
+     1 - 3 * x 0 ^ 2, -(3 / 10), 1 / 2, 0;
+     0, 0, 0, -(6 / 5);
+     0, 0, 6 / 5, 0]
+
+def brusselatorForced4D : VecField 4 := fun x =>
+  ![(2 / 5) - (11 / 5) * x 0 + x 0 * x 0 * x 1 + (1 / 20) * x 2,
+    (6 / 5) * x 0 - x 0 * x 0 * x 1,
+    -(81 / 100) * x 3,
+    (81 / 100) * x 2]
+
+def brusselatorForced4DJ (x : Fin 4 → ℝ) : Matrix (Fin 4) (Fin 4) ℝ :=
+  !![-(11 / 5) + 2 * x 0 * x 1, x 0 ^ 2, 1 / 20, 0;
+     (6 / 5) - 2 * x 0 * x 1, -x 0 ^ 2, 0, 0;
+     0, 0, 0, -(81 / 100);
+     0, 0, 81 / 100, 0]
+
+def fitzhughForced4D : VecField 4 := fun x =>
+  ![x 0 - (1 / 3) * (x 0 * x 0 * x 0) - x 1 + (1 / 2) + (3 / 10) * x 2,
+    (7 / 125) + (2 / 25) * x 0 - (8 / 125) * x 1,
+    -(1 / 5) * x 3,
+    (1 / 5) * x 2]
+
+def fitzhughForced4DJ (x : Fin 4 → ℝ) : Matrix (Fin 4) (Fin 4) ℝ :=
+  !![1 - x 0 ^ 2, -1, 3 / 10, 0;
+     2 / 25, -(8 / 125), 0, 0;
+     0, 0, 0, -(1 / 5);
+     0, 0, 1 / 5, 0]
+
+-- Jacobians for 2D & 4D families
+
+private theorem hasJac_vanDerPolFamily (μ : ℝ) : HasJacobian (vanDerPolFamily μ) (vanDerPolJ μ) := by
+  refine hasJacobian_two ?_ ?_ <;> intro x
+  · refine (hfd_coord2 1 x).congr_fderiv ?_
+    ext v; simp [vanDerPolJ, coordP2]
+  · have h := (((hfd_coord2 1 x).const_mul μ).sub
+      (((hfd_mul2 0 0 x).mul (hfd_coord2 1 x)).const_mul μ)).sub (hfd_coord2 0 x)
+    refine (h.congr_fderiv ?_).congr_of_eventuallyEq
+      (Filter.Eventually.of_forall fun y => by simp [vanDerPolFamily])
+    ext v; simp [vanDerPolJ, coordP2]; ring
+
+private theorem hasJac_duffingForced2D : HasJacobian duffingForced2D duffingForced2DJ := by
+  refine hasJacobian_two ?_ ?_ <;> intro x
+  · refine (hfd_coord2 1 x).congr_fderiv ?_
+    ext v; simp [duffingForced2DJ, coordP2]
+  · have h := (((hfd_coord2 1 x).const_mul (-(3 / 10))).add (hfd_coord2 0 x)).sub (hfd_cube2 0 x)
+    refine (h.congr_fderiv ?_).congr_of_eventuallyEq
+      (Filter.Eventually.of_forall fun y => by simp [duffingForced2D])
+    ext v; simp [duffingForced2DJ, coordP2]; ring
+
+private theorem hasJac_brusselatorForced2D : HasJacobian brusselatorForced2D brusselatorForced2DJ := by
+  refine hasJacobian_two ?_ ?_ <;> intro x
+  · have h := ((hasFDerivAt_const (2 / 5 : ℝ) x).sub ((hfd_coord2 0 x).const_mul (11 / 5))).add
+      ((hfd_mul2 0 0 x).mul (hfd_coord2 1 x))
+    refine (h.congr_fderiv ?_).congr_of_eventuallyEq
+      (Filter.Eventually.of_forall fun y => by simp [brusselatorForced2D])
+    ext v; simp [brusselatorForced2DJ, coordP2]; ring
+  · have h := ((hfd_coord2 0 x).const_mul (6 / 5)).sub ((hfd_mul2 0 0 x).mul (hfd_coord2 1 x))
+    refine (h.congr_fderiv ?_).congr_of_eventuallyEq
+      (Filter.Eventually.of_forall fun y => by simp [brusselatorForced2D])
+    ext v; simp [brusselatorForced2DJ, coordP2]; ring
+
+private theorem hasJac_lotkaVolterraLog (α β γ δ : ℝ) :
+    HasJacobian (lotkaVolterraLog α β γ δ) (lotkaVolterraLogJ β δ) := by
+  refine hasJacobian_two ?_ ?_ <;> intro x
+  · have h := (hasFDerivAt_const α x).sub ((hasFDerivAt_exp_coord2 1 x).const_mul β)
+    refine (h.congr_fderiv ?_).congr_of_eventuallyEq
+      (Filter.Eventually.of_forall fun y => by simp [lotkaVolterraLog])
+    ext v; simp [lotkaVolterraLogJ, coordP2]; ring
+  · have h := ((hasFDerivAt_exp_coord2 0 x).const_mul δ).sub (hasFDerivAt_const γ x)
+    refine (h.congr_fderiv ?_).congr_of_eventuallyEq
+      (Filter.Eventually.of_forall fun y => by simp [lotkaVolterraLog])
+    ext v; simp [lotkaVolterraLogJ, coordP2]; ring
+
+private theorem hasJac_thermalRCFixed (invC1 invC2 g12 g1a tAmb qIn : ℝ) :
+    HasJacobian (thermalRCFixed invC1 invC2 g12 g1a tAmb qIn)
+      (thermalRCFixedJ invC1 invC2 g12 g1a) := by
+  refine hasJacobian_two ?_ ?_ <;> intro x
+  · have h := (((((hasFDerivAt_const tAmb x).sub (hfd_coord2 0 x)).const_mul g1a).add
+      (((hfd_coord2 1 x).sub (hfd_coord2 0 x)).const_mul g12)).add
+      (hasFDerivAt_const qIn x)).const_mul invC1
+    refine (h.congr_fderiv ?_).congr_of_eventuallyEq
+      (Filter.Eventually.of_forall fun y => by simp [thermalRCFixed])
+    ext v; simp [thermalRCFixedJ, coordP2]; ring
+  · have h := (((hfd_coord2 0 x).sub (hfd_coord2 1 x)).const_mul g12).const_mul invC2
+    refine (h.congr_fderiv ?_).congr_of_eventuallyEq
+      (Filter.Eventually.of_forall fun y => by simp [thermalRCFixed])
+    ext v; simp [thermalRCFixedJ, coordP2]; ring
+
+private theorem hasJac_fitzhughForced2D : HasJacobian fitzhughForced2D fitzhughForced2DJ := by
+  refine hasJacobian_two ?_ ?_ <;> intro x
+  · have h := (((hfd_coord2 0 x).sub ((hfd_cube2 0 x).const_mul (1 / 3))).sub
+      (hfd_coord2 1 x)).add (hasFDerivAt_const (1 / 2 : ℝ) x)
+    refine (h.congr_fderiv ?_).congr_of_eventuallyEq
+      (Filter.Eventually.of_forall fun y => by simp [fitzhughForced2D])
+    ext v; simp [fitzhughForced2DJ, coordP2]; ring
+  · have h := ((hasFDerivAt_const (7 / 125 : ℝ) x).add ((hfd_coord2 0 x).const_mul (2 / 25))).sub
+      ((hfd_coord2 1 x).const_mul (8 / 125))
+    refine (h.congr_fderiv ?_).congr_of_eventuallyEq
+      (Filter.Eventually.of_forall fun y => by simp [fitzhughForced2D])
+    ext v; simp [fitzhughForced2DJ, coordP2]; ring
+
+private theorem hasJac_vanderpolForced4D : HasJacobian vanderpolForced4D vanderpolForced4DJ := by
+  refine hasJacobian_four ?_ ?_ ?_ ?_ <;> intro x
+  · refine (hfd_coord4 1 x).congr_fderiv ?_
+    ext v; simp [vanderpolForced4DJ, coordP4]
+  · have h := ((((hfd_coord4 1 x).const_mul 2).sub
+      (((hfd_mul4 0 0 x).mul (hfd_coord4 1 x)).const_mul 2)).sub (hfd_coord4 0 x)).add
+      (hfd_coord4 2 x)
+    refine (h.congr_fderiv ?_).congr_of_eventuallyEq
+      (Filter.Eventually.of_forall fun y => by simp [vanderpolForced4D])
+    ext v; simp [vanderpolForced4DJ, coordP4]; ring
+  · refine ((hfd_coord4 3 x).const_mul (-(11 / 10))).congr_fderiv ?_
+    ext v; simp [vanderpolForced4DJ, coordP4]
+  · refine ((hfd_coord4 2 x).const_mul (11 / 10)).congr_fderiv ?_
+    ext v; simp [vanderpolForced4DJ, coordP4]
+
+private theorem hasJac_duffingForced4D : HasJacobian duffingForced4D duffingForced4DJ := by
+  refine hasJacobian_four ?_ ?_ ?_ ?_ <;> intro x
+  · refine (hfd_coord4 1 x).congr_fderiv ?_
+    ext v; simp [duffingForced4DJ, coordP4]
+  · have h := ((((hfd_coord4 1 x).const_mul (-(3 / 10))).add (hfd_coord4 0 x)).sub
+      (hfd_cube4 0 x)).add ((hfd_coord4 2 x).const_mul (1 / 2))
+    refine (h.congr_fderiv ?_).congr_of_eventuallyEq
+      (Filter.Eventually.of_forall fun y => by simp [duffingForced4D])
+    ext v; simp [duffingForced4DJ, coordP4]; ring
+  · refine ((hfd_coord4 3 x).const_mul (-(6 / 5))).congr_fderiv ?_
+    ext v; simp [duffingForced4DJ, coordP4]
+  · refine ((hfd_coord4 2 x).const_mul (6 / 5)).congr_fderiv ?_
+    ext v; simp [duffingForced4DJ, coordP4]
+
+private theorem hasJac_brusselatorForced4D : HasJacobian brusselatorForced4D brusselatorForced4DJ := by
+  refine hasJacobian_four ?_ ?_ ?_ ?_ <;> intro x
+  · have h := (((hasFDerivAt_const (2 / 5 : ℝ) x).sub ((hfd_coord4 0 x).const_mul (11 / 5))).add
+      ((hfd_mul4 0 0 x).mul (hfd_coord4 1 x))).add ((hfd_coord4 2 x).const_mul (1 / 20))
+    refine (h.congr_fderiv ?_).congr_of_eventuallyEq
+      (Filter.Eventually.of_forall fun y => by simp [brusselatorForced4D])
+    ext v; simp [brusselatorForced4DJ, coordP4]; ring
+  · have h := ((hfd_coord4 0 x).const_mul (6 / 5)).sub ((hfd_mul4 0 0 x).mul (hfd_coord4 1 x))
+    refine (h.congr_fderiv ?_).congr_of_eventuallyEq
+      (Filter.Eventually.of_forall fun y => by simp [brusselatorForced4D])
+    ext v; simp [brusselatorForced4DJ, coordP4]; ring
+  · refine ((hfd_coord4 3 x).const_mul (-(81 / 100))).congr_fderiv ?_
+    ext v; simp [brusselatorForced4DJ, coordP4]
+  · refine ((hfd_coord4 2 x).const_mul (81 / 100)).congr_fderiv ?_
+    ext v; simp [brusselatorForced4DJ, coordP4]
+
+private theorem hasJac_fitzhughForced4D : HasJacobian fitzhughForced4D fitzhughForced4DJ := by
+  refine hasJacobian_four ?_ ?_ ?_ ?_ <;> intro x
+  · have h := ((((hfd_coord4 0 x).sub ((hfd_cube4 0 x).const_mul (1 / 3))).sub
+      (hfd_coord4 1 x)).add (hasFDerivAt_const (1 / 2 : ℝ) x)).add
+      ((hfd_coord4 2 x).const_mul (3 / 10))
+    refine (h.congr_fderiv ?_).congr_of_eventuallyEq
+      (Filter.Eventually.of_forall fun y => by simp [fitzhughForced4D])
+    ext v; simp [fitzhughForced4DJ, coordP4]; ring
+  · have h := ((hasFDerivAt_const (7 / 125 : ℝ) x).add ((hfd_coord4 0 x).const_mul (2 / 25))).sub
+      ((hfd_coord4 1 x).const_mul (8 / 125))
+    refine (h.congr_fderiv ?_).congr_of_eventuallyEq
+      (Filter.Eventually.of_forall fun y => by simp [fitzhughForced4D])
+    ext v; simp [fitzhughForced4DJ, coordP4]; ring
+  · refine ((hfd_coord4 3 x).const_mul (-(1 / 5))).congr_fderiv ?_
+    ext v; simp [fitzhughForced4DJ, coordP4]
+  · refine ((hfd_coord4 2 x).const_mul (1 / 5)).congr_fderiv ?_
+    ext v; simp [fitzhughForced4DJ, coordP4]
+
+-- 6/6 2D Train × Val (`fitzhughForced2D`) + 3/3 4D Augmented Forced (`fitzhughForced4D`)
+
+theorem not_conj_vanDerPol_fitzhugh2D {μ : ℝ} (hμ : 1 / 2 < μ) :
+    ¬ AffineConjugacy (vanDerPolFamily μ) fitzhughForced2D :=
+  not_conj_of_det_nonpos_vs_pos (hasJac_vanDerPolFamily μ) hasJac_fitzhughForced2D
+    (x := ![1, -1])
+    (by simp [vanDerPolJ, Matrix.det_fin_two]; linarith)
+    (fun y => by simp [fitzhughForced2DJ, Matrix.det_fin_two]; nlinarith [sq_nonneg (y 0)])
+
+theorem not_conj_vanderpolForced2D_fitzhugh2D :
+    ¬ AffineConjugacy vanderpolForced2D fitzhughForced2D :=
+  not_conj_vanDerPol_fitzhugh2D (by norm_num)
+
+theorem not_conj_duffingForced2D_fitzhugh2D :
+    ¬ AffineConjugacy duffingForced2D fitzhughForced2D :=
+  not_conj_of_const_trace_vs_nonconst hasJac_duffingForced2D hasJac_fitzhughForced2D
+    (t := -(3 / 10))
+    (fun x => by simp [duffingForced2DJ, Matrix.trace, Fin.sum_univ_two])
+    (y₁ := ![0, 0]) (y₂ := ![1, 0])
+    (by simp [fitzhughForced2DJ, Matrix.trace, Fin.sum_univ_two])
+
+theorem not_conj_brusselatorForced2D_fitzhugh2D :
+    ¬ AffineConjugacy brusselatorForced2D fitzhughForced2D :=
+  not_conj_of_det_nonpos_vs_pos hasJac_brusselatorForced2D hasJac_fitzhughForced2D
+    (x := ![0, 0])
+    (by simp [brusselatorForced2DJ, Matrix.det_fin_two])
+    (fun y => by simp [fitzhughForced2DJ, Matrix.det_fin_two]; nlinarith [sq_nonneg (y 0)])
+
+theorem not_conj_lotkaVolterraLog_fitzhugh2D (α β γ δ : ℝ) :
+    ¬ AffineConjugacy (lotkaVolterraLog α β γ δ) fitzhughForced2D :=
+  not_conj_of_zero_trace_vs_nonzero (hasJac_lotkaVolterraLog α β γ δ) hasJac_fitzhughForced2D
+    (fun x => by simp [lotkaVolterraLogJ, Matrix.trace, Fin.sum_univ_two])
+    (y := ![0, 0])
+    (by simp [fitzhughForced2DJ, Matrix.trace, Fin.sum_univ_two]; norm_num)
+
+theorem not_conj_thermalRCFixed_fitzhugh2D (invC1 invC2 g12 g1a tAmb qIn : ℝ) :
+    ¬ AffineConjugacy (thermalRCFixed invC1 invC2 g12 g1a tAmb qIn) fitzhughForced2D :=
+  not_conj_of_const_trace_vs_nonconst
+    (hasJac_thermalRCFixed invC1 invC2 g12 g1a tAmb qIn) hasJac_fitzhughForced2D
+    (t := -invC1 * (g1a + g12) + -invC2 * g12)
+    (fun x => by simp [thermalRCFixedJ, Matrix.trace, Fin.sum_univ_two])
+    (y₁ := ![0, 0]) (y₂ := ![1, 0])
+    (by simp [fitzhughForced2DJ, Matrix.trace, Fin.sum_univ_two])
+
+private theorem det_block4 {a b c d e f ω : ℝ} :
+    Matrix.det (![![a, b, e, 0], ![c, d, f, 0], ![0, 0, 0, -ω], ![0, 0, ω, 0]] :
+      Matrix (Fin 4) (Fin 4) ℝ) =
+      ω ^ 2 * (a * d - b * c) := by
+  let M : Matrix (Fin (3 + 1)) (Fin (3 + 1)) ℝ :=
+    ![![a, b, e, 0], ![c, d, f, 0], ![0, 0, 0, -ω], ![0, 0, ω, 0]]
+  change Matrix.det M = ω ^ 2 * (a * d - b * c)
+  have hs0 : Fin.succAbove (0 : Fin 4) = ![1, 2, 3] := by ext i; fin_cases i <;> decide
+  have hs1 : Fin.succAbove (1 : Fin 4) = ![0, 2, 3] := by ext i; fin_cases i <;> decide
+  have hs2 : Fin.succAbove (2 : Fin 4) = ![0, 1, 3] := by ext i; fin_cases i <;> decide
+  rw [Matrix.det_succ_row_zero, Fin.sum_univ_four]
+  simp only [Matrix.det_fin_three, Matrix.submatrix_apply, Fin.isValue, Fin.succ_zero_eq_one,
+    Fin.succ_one_eq_two, hs0, hs1, hs2]
+  norm_num [M]
+  ring
+
+theorem not_conj_vanderpolForced4D_fitzhugh4D :
+    ¬ AffineConjugacy vanderpolForced4D fitzhughForced4D :=
+  not_conj_of_det_nonpos_vs_pos hasJac_vanderpolForced4D hasJac_fitzhughForced4D
+    (x := ![1, -1, 0, 0])
+    (by
+      have h := @det_block4 0 1 (-4 * (1 : ℝ) * (-1) - 1) (2 - 2 * (1 : ℝ) ^ 2) 0 1 (11 / 10)
+      change Matrix.det ![![0, 1, 0, 0], ![-4 * (1 : ℝ) * (-1) - 1, 2 - 2 * (1 : ℝ) ^ 2, 1, 0],
+        ![0, 0, 0, -(11 / 10)], ![0, 0, 11 / 10, 0]] ≤ 0
+      rw [h]; norm_num)
+    (fun y => by
+      have h := @det_block4 (1 - y 0 ^ 2) (-1) (2 / 25) (-(8 / 125)) (3 / 10) 0 (1 / 5)
+      change 0 < Matrix.det ![![1 - y 0 ^ 2, -1, 3 / 10, 0], ![2 / 25, -(8 / 125), 0, 0],
+        ![0, 0, 0, -(1 / 5)], ![0, 0, 1 / 5, 0]]
+      rw [h]; nlinarith [sq_nonneg (y 0)])
+
+theorem not_conj_duffingForced4D_fitzhugh4D :
+    ¬ AffineConjugacy duffingForced4D fitzhughForced4D :=
+  not_conj_of_const_trace_vs_nonconst hasJac_duffingForced4D hasJac_fitzhughForced4D
+    (t := -(3 / 10))
+    (fun x => by simp [duffingForced4DJ, Matrix.trace, Fin.sum_univ_four])
+    (y₁ := ![0, 0, 0, 0]) (y₂ := ![1, 0, 0, 0])
+    (by simp [fitzhughForced4DJ, Matrix.trace, Fin.sum_univ_four])
+
+theorem not_conj_brusselatorForced4D_fitzhugh4D :
+    ¬ AffineConjugacy brusselatorForced4D fitzhughForced4D :=
+  not_conj_of_det_nonpos_vs_pos hasJac_brusselatorForced4D hasJac_fitzhughForced4D
+    (x := ![0, 0, 0, 0])
+    (by
+      have h := @det_block4 (-(11 / 5) + 2 * (0 : ℝ) * 0) ((0 : ℝ) ^ 2)
+        ((6 / 5) - 2 * (0 : ℝ) * 0) (-(0 : ℝ) ^ 2) (1 / 20) 0 (81 / 100)
+      change Matrix.det ![![-(11 / 5) + 2 * (0 : ℝ) * 0, (0 : ℝ) ^ 2, 1 / 20, 0],
+        ![(6 / 5) - 2 * (0 : ℝ) * 0, -(0 : ℝ) ^ 2, 0, 0],
+        ![0, 0, 0, -(81 / 100)], ![0, 0, 81 / 100, 0]] ≤ 0
+      rw [h]; norm_num)
+    (fun y => by
+      have h := @det_block4 (1 - y 0 ^ 2) (-1) (2 / 25) (-(8 / 125)) (3 / 10) 0 (1 / 5)
+      change 0 < Matrix.det ![![1 - y 0 ^ 2, -1, 3 / 10, 0], ![2 / 25, -(8 / 125), 0, 0],
+        ![0, 0, 0, -(1 / 5)], ![0, 0, 1 / 5, 0]]
+      rw [h]; nlinarith [sq_nonneg (y 0)])
+
+-- 7/7 2D Train+Val × Test (`hydroReservoirClamped` on all of `ℝ²` via non-differentiability!)
+
+private theorem not_diff_hydroReservoirClamped {k1 k2 inflow : ℝ} (hk1 : k1 ≠ 0) :
+    ¬ DifferentiableAt ℝ (hydroReservoirClamped k1 k2 inflow) ![1 / 20, 1] := by
+  intro hd
+  let line : ℝ → (Fin 2 → ℝ) := fun t => ![1 / 20 + t, 1]
+  have hline : DifferentiableAt ℝ line 0 := by
+    rw [differentiableAt_pi]
+    intro i; fin_cases i
+    · exact (differentiableAt_const (1 / 20 : ℝ)).add differentiableAt_id
+    · exact differentiableAt_const (1 : ℝ)
+  have hline0 : line 0 = ![1 / 20, 1] := by ext i; fin_cases i <;> simp [line]
+  have hF_comp : DifferentiableAt ℝ (fun t : ℝ => hydroReservoirClamped k1 k2 inflow (line t)) 0 :=
+    (by rwa [hline0] : DifferentiableAt ℝ (hydroReservoirClamped k1 k2 inflow) (line 0)).comp 0 hline
+  have hcomp : DifferentiableAt ℝ (fun t : ℝ => hydroReservoirClamped k1 k2 inflow (line t) 0) 0 :=
+    (differentiableAt_pi.mp hF_comp) 0
+  have hpos : HasDerivWithinAt
+      (fun t : ℝ => hydroReservoirClamped k1 k2 inflow (line t) 0)
+      (-k1 * (3 / 2 : ℝ) * (1 / 20 : ℝ) ^ (1 / 2 : ℝ)) (Set.Ici 0) 0 := by
+    have hbase : HasDerivAt (fun t : ℝ => (1 / 20 : ℝ) + t) 1 0 :=
+      (hasDerivAt_id (0 : ℝ)).const_add (1 / 20 : ℝ)
+    have hrpow : HasDerivAt (fun t : ℝ => ((1 / 20 : ℝ) + t) ^ (3 / 2 : ℝ))
+        ((3 / 2 : ℝ) * (1 / 20 : ℝ) ^ ((3 / 2 : ℝ) - 1) * 1) 0 := by
+      have h := (Real.hasDerivAt_rpow_const
+        (Or.inl (by norm_num : (1 / 20 : ℝ) + 0 ≠ 0))
+        (p := (3 / 2 : ℝ))).comp 0 hbase
+      rw [add_zero] at h
+      exact h
+    have hfn : HasDerivAt (fun t : ℝ => inflow - k1 * ((1 / 20 : ℝ) + t) ^ (3 / 2 : ℝ))
+        (-k1 * (3 / 2 : ℝ) * (1 / 20 : ℝ) ^ (1 / 2 : ℝ)) 0 := by
+      have hsub := (hasDerivAt_const (0 : ℝ) inflow).sub (hrpow.const_mul k1)
+      refine hsub.congr_deriv ?_
+      rw [show (3 / 2 : ℝ) - 1 = 1 / 2 by norm_num]; ring
+    refine hfn.hasDerivWithinAt.congr_of_mem (fun t ht => ?_) (by simp)
+    have ht0 : 0 ≤ t := Set.mem_Ici.mp ht
+    simp only [hydroReservoirClamped, line, Matrix.cons_val_zero]
+    rw [max_eq_right (show (1 / 20 : ℝ) ≤ 1 / 20 + t by linarith)]
+  have hneg : HasDerivWithinAt
+      (fun t : ℝ => hydroReservoirClamped k1 k2 inflow (line t) 0)
+      0 (Set.Iic 0) 0 := by
+    refine (hasDerivAt_const (0 : ℝ) (inflow - k1 * (1 / 20 : ℝ) ^ (3 / 2 : ℝ))).hasDerivWithinAt.congr_of_mem
+      (fun t ht => ?_) (by simp)
+    have ht0 : t ≤ 0 := Set.mem_Iic.mp ht
+    simp only [hydroReservoirClamped, line, Matrix.cons_val_zero]
+    rw [max_eq_left (show 1 / 20 + t ≤ (1 / 20 : ℝ) by linarith)]
+  have h1 : deriv (fun t : ℝ => hydroReservoirClamped k1 k2 inflow (line t) 0) 0 =
+      -k1 * (3 / 2 : ℝ) * (1 / 20 : ℝ) ^ (1 / 2 : ℝ) := by
+    have hwd := uniqueDiffWithinAt_Ici (0 : ℝ)
+    exact (hcomp.hasDerivAt.hasDerivWithinAt.derivWithin hwd).symm.trans (hpos.derivWithin hwd)
+  have h2 : deriv (fun t : ℝ => hydroReservoirClamped k1 k2 inflow (line t) 0) 0 = 0 := by
+    have hwd := uniqueDiffWithinAt_Iic (0 : ℝ)
+    exact (hcomp.hasDerivAt.hasDerivWithinAt.derivWithin hwd).symm.trans (hneg.derivWithin hwd)
+  have hne : -k1 * (3 / 2 : ℝ) * (1 / 20 : ℝ) ^ (1 / 2 : ℝ) ≠ 0 := by
+    have hr : (0 : ℝ) < (1 / 20 : ℝ) ^ (1 / 2 : ℝ) := Real.rpow_pos_of_pos (by norm_num) _
+    intro hz
+    have hmul : k1 * ((3 / 2 : ℝ) * (1 / 20 : ℝ) ^ (1 / 2 : ℝ)) = 0 := by linarith
+    rcases mul_eq_zero.mp hmul with h | h
+    · exact hk1 h
+    · linarith
+  exact hne (h1.symm.trans h2)
+
+theorem not_conj_vanDerPol_hydroClamped {μ k1 k2 inflow : ℝ} (hk1 : k1 ≠ 0) :
+    ¬ AffineConjugacy (vanDerPolFamily μ) (hydroReservoirClamped k1 k2 inflow) :=
+  not_conj_of_diff_vs_nondiff (fun x => (hasJac_vanDerPolFamily μ x).differentiableAt)
+    (not_diff_hydroReservoirClamped hk1)
+
+theorem not_conj_vanderpolForced2D_hydroClamped {k1 k2 inflow : ℝ} (hk1 : k1 ≠ 0) :
+    ¬ AffineConjugacy vanderpolForced2D (hydroReservoirClamped k1 k2 inflow) :=
+  not_conj_vanDerPol_hydroClamped hk1
+
+theorem not_conj_duffingForced2D_hydroClamped {k1 k2 inflow : ℝ} (hk1 : k1 ≠ 0) :
+    ¬ AffineConjugacy duffingForced2D (hydroReservoirClamped k1 k2 inflow) :=
+  not_conj_of_diff_vs_nondiff (fun x => (hasJac_duffingForced2D x).differentiableAt)
+    (not_diff_hydroReservoirClamped hk1)
+
+theorem not_conj_brusselatorForced2D_hydroClamped {k1 k2 inflow : ℝ} (hk1 : k1 ≠ 0) :
+    ¬ AffineConjugacy brusselatorForced2D (hydroReservoirClamped k1 k2 inflow) :=
+  not_conj_of_diff_vs_nondiff (fun x => (hasJac_brusselatorForced2D x).differentiableAt)
+    (not_diff_hydroReservoirClamped hk1)
+
+theorem not_conj_lotkaVolterraLog_hydroClamped {α β γ δ k1 k2 inflow : ℝ} (hk1 : k1 ≠ 0) :
+    ¬ AffineConjugacy (lotkaVolterraLog α β γ δ) (hydroReservoirClamped k1 k2 inflow) :=
+  not_conj_of_diff_vs_nondiff (fun x => (hasJac_lotkaVolterraLog α β γ δ x).differentiableAt)
+    (not_diff_hydroReservoirClamped hk1)
+
+theorem not_conj_thermalRCFixed_hydroClamped {invC1 invC2 g12 g1a tAmb qIn k1 k2 inflow : ℝ}
+    (hk1 : k1 ≠ 0) :
+    ¬ AffineConjugacy (thermalRCFixed invC1 invC2 g12 g1a tAmb qIn)
+      (hydroReservoirClamped k1 k2 inflow) :=
+  not_conj_of_diff_vs_nondiff
+    (fun x => (hasJac_thermalRCFixed invC1 invC2 g12 g1a tAmb qIn x).differentiableAt)
+    (not_diff_hydroReservoirClamped hk1)
+
+theorem not_conj_fitzhughForced2D_hydroClamped {k1 k2 inflow : ℝ} (hk1 : k1 ≠ 0) :
+    ¬ AffineConjugacy fitzhughForced2D (hydroReservoirClamped k1 k2 inflow) :=
+  not_conj_of_diff_vs_nondiff (fun x => (hasJac_fitzhughForced2D x).differentiableAt)
+    (not_diff_hydroReservoirClamped hk1)
+
+/-- Nonzero 4th finite difference of `hydroReservoirPos` on `s₁ ∈ {1, 2, 3, 4, 5}` (separating
+the smooth unclamped `s₁^{3/2}` nonlinearity from every polynomial field of degree `≤ 3`). -/
+theorem hydroReservoirPos_fourthDiff_ne_zero {k1 k2 inflow : ℝ} (hk1 : k1 ≠ 0) :
+    fourthDiff (hydroReservoirPos k1 k2 inflow) ![1, 0] ![1, 0] ≠ 0 := by
+  intro hz
+  have h0 := congrFun hz 0
+  have hrpow_sqrt (n : ℝ) (hn : 0 < n) : n ^ (3 / 2 : ℝ) = n * Real.sqrt n := by
+    have h1 : (3 / 2 : ℝ) = 1 + 1 / 2 := by norm_num
+    rw [h1, Real.rpow_add hn, Real.rpow_one, Real.sqrt_eq_rpow]
+  have h1 : (1 : ℝ) ^ (3 / 2 : ℝ) = 1 := Real.one_rpow _
+  have h2 : (2 : ℝ) ^ (3 / 2 : ℝ) = 2 * Real.sqrt 2 := hrpow_sqrt 2 (by norm_num)
+  have h3 : (3 : ℝ) ^ (3 / 2 : ℝ) = 3 * Real.sqrt 3 := hrpow_sqrt 3 (by norm_num)
+  have h4 : (4 : ℝ) ^ (3 / 2 : ℝ) = 8 := by
+    rw [hrpow_sqrt 4 (by norm_num), show Real.sqrt 4 = 2 by
+      rw [show (4 : ℝ) = 2 ^ 2 by norm_num, Real.sqrt_sq (by norm_num)]]
+    norm_num
+  have h5 : (5 : ℝ) ^ (3 / 2 : ℝ) = 5 * Real.sqrt 5 := hrpow_sqrt 5 (by norm_num)
+  have hd4_pos : (0 : ℝ) < 5 * Real.sqrt 5 + 18 * Real.sqrt 3 - 8 * Real.sqrt 2 - 31 := by
+    have hs5 : (1118 / 100 : ℝ) < 5 * Real.sqrt 5 := by
+      have : (1118 / 100 : ℝ) ^ 2 < (5 * Real.sqrt 5) ^ 2 := by
+        rw [mul_pow, Real.sq_sqrt (by norm_num)]; norm_num
+      nlinarith [Real.sqrt_nonneg 5]
+    have hs3 : (3117 / 100 : ℝ) < 18 * Real.sqrt 3 := by
+      have : (3117 / 100 : ℝ) ^ 2 < (18 * Real.sqrt 3) ^ 2 := by
+        rw [mul_pow, Real.sq_sqrt (by norm_num)]; norm_num
+      nlinarith [Real.sqrt_nonneg 3]
+    have hs2 : 8 * Real.sqrt 2 < (1132 / 100 : ℝ) := by
+      have : (8 * Real.sqrt 2) ^ 2 < (1132 / 100 : ℝ) ^ 2 := by
+        rw [mul_pow, Real.sq_sqrt (by norm_num)]; norm_num
+      nlinarith [Real.sqrt_nonneg 2]
+    linarith
+  simp only [fourthDiff, hydroReservoirPos, Pi.add_apply, Pi.sub_apply, Pi.smul_apply,
+    smul_eq_mul, Matrix.cons_val_zero, Pi.zero_apply] at h0
+  norm_num [h1, h2, h3, h4, h5] at h0
+  have hfac : k1 * (5 * Real.sqrt 5 + 18 * Real.sqrt 3 - 8 * Real.sqrt 2 - 31) = 0 := by linarith
+  rcases mul_eq_zero.mp hfac with h | h
+  · exact hk1 h
+  · linarith
+
+theorem not_conj_vanDerPol_hydroPos {μ k1 k2 inflow : ℝ} (hk1 : k1 ≠ 0) :
+    ¬ AffineConjugacy (vanDerPolFamily μ) (hydroReservoirPos k1 k2 inflow) :=
+  not_conj_of_deg3_vs_fourthDiff_ne
+    (fun x0 v => by funext i; fin_cases i <;> simp [fourthDiff, vanDerPolFamily] <;> ring)
+    (hydroReservoirPos_fourthDiff_ne_zero hk1)
+
+theorem not_conj_duffingForced2D_hydroPos {k1 k2 inflow : ℝ} (hk1 : k1 ≠ 0) :
+    ¬ AffineConjugacy duffingForced2D (hydroReservoirPos k1 k2 inflow) :=
+  not_conj_of_deg3_vs_fourthDiff_ne
+    (fun x0 v => by funext i; fin_cases i <;> simp [fourthDiff, duffingForced2D] <;> ring)
+    (hydroReservoirPos_fourthDiff_ne_zero hk1)
+
+theorem not_conj_brusselatorForced2D_hydroPos {k1 k2 inflow : ℝ} (hk1 : k1 ≠ 0) :
+    ¬ AffineConjugacy brusselatorForced2D (hydroReservoirPos k1 k2 inflow) :=
+  not_conj_of_deg3_vs_fourthDiff_ne
+    (fun x0 v => by funext i; fin_cases i <;> simp [fourthDiff, brusselatorForced2D] <;> ring)
+    (hydroReservoirPos_fourthDiff_ne_zero hk1)
+
+theorem not_conj_thermalRCFixed_hydroPos {invC1 invC2 g12 g1a tAmb qIn k1 k2 inflow : ℝ}
+    (hk1 : k1 ≠ 0) :
+    ¬ AffineConjugacy (thermalRCFixed invC1 invC2 g12 g1a tAmb qIn)
+      (hydroReservoirPos k1 k2 inflow) :=
+  not_conj_of_deg3_vs_fourthDiff_ne
+    (fun x0 v => by funext i; fin_cases i <;> simp [fourthDiff, thermalRCFixed] <;> ring)
+    (hydroReservoirPos_fourthDiff_ne_zero hk1)
+
+theorem not_conj_fitzhughForced2D_hydroPos {k1 k2 inflow : ℝ} (hk1 : k1 ≠ 0) :
+    ¬ AffineConjugacy fitzhughForced2D (hydroReservoirPos k1 k2 inflow) :=
+  not_conj_of_deg3_vs_fourthDiff_ne
+    (fun x0 v => by funext i; fin_cases i <;> simp [fourthDiff, fitzhughForced2D] <;> ring)
+    (hydroReservoirPos_fourthDiff_ne_zero hk1)
+
+/-! ## Remaining 22/22 3D Cross-Split Pairs (`thomas` & `sir_epidemic`) — Completing 98/98 3D -/
+
+/-- Parametric `thomas` vector field (`ode_bank.py`, sampled `b ∈ [0.17, 0.23]`). -/
+def thomasFamily (b : ℝ) : VecField 3 := fun x =>
+  ![Real.sin (x 1) - b * x 0, Real.sin (x 2) - b * x 1, Real.sin (x 0) - b * x 2]
+
+def thomasFamilyJ (b : ℝ) (x : Fin 3 → ℝ) : Matrix (Fin 3) (Fin 3) ℝ :=
+  !![-b, Real.cos (x 1), 0; 0, -b, Real.cos (x 2); Real.cos (x 0), 0, -b]
+
+private theorem hasJac_thomasFamily (b : ℝ) : HasJacobian (thomasFamily b) (thomasFamilyJ b) := by
+  refine hasJacobian_three ?_ ?_ ?_ <;> intro x
+  · have h := (hasFDerivAt_sin_coord 1 x).sub ((hfd_coord 0 x).const_mul b)
+    refine (h.congr_fderiv ?_).congr_of_eventuallyEq
+      (Filter.Eventually.of_forall fun y => by simp [thomasFamily])
+    ext v; simp [thomasFamilyJ, coordP]; ring
+  · have h := (hasFDerivAt_sin_coord 2 x).sub ((hfd_coord 1 x).const_mul b)
+    refine (h.congr_fderiv ?_).congr_of_eventuallyEq
+      (Filter.Eventually.of_forall fun y => by simp [thomasFamily])
+    ext v; simp [thomasFamilyJ, coordP]; ring
+  · have h := (hasFDerivAt_sin_coord 0 x).sub ((hfd_coord 2 x).const_mul b)
+    refine (h.congr_fderiv ?_).congr_of_eventuallyEq
+      (Filter.Eventually.of_forall fun y => by simp [thomasFamily])
+    ext v; simp [thomasFamilyJ, coordP]; ring
+
+/-- Smooth unclamped polynomial `sir_epidemic` matching Python on the simplex interior `(0, 1.5)³`. -/
+def sirEpidemicUnclamped (βt γ μ : ℝ) : VecField 3 := fun x =>
+  let inf := βt * x 0 * x 1
+  ![μ * (1 - x 0) + (1 / 50) * x 2 - inf,
+    inf - (γ + μ) * x 1,
+    γ * x 1 - (μ + 1 / 50) * x 2]
+
+def sirEpidemicUnclampedJ (βt γ μ : ℝ) (x : Fin 3 → ℝ) : Matrix (Fin 3) (Fin 3) ℝ :=
+  !![-μ - βt * x 1, -βt * x 0, 1 / 50;
+     βt * x 1, βt * x 0 - (γ + μ), 0;
+     0, γ, -(μ + 1 / 50)]
+
+private theorem hasJac_sirEpidemicUnclamped (βt γ μ : ℝ) :
+    HasJacobian (sirEpidemicUnclamped βt γ μ) (sirEpidemicUnclampedJ βt γ μ) := by
+  refine hasJacobian_three ?_ ?_ ?_ <;> intro x
+  · have h := ((((hasFDerivAt_const (1 : ℝ) x).sub (hfd_coord 0 x)).const_mul μ).add
+      ((hfd_coord 2 x).const_mul (1 / 50))).sub ((hfd_mul_coords 0 1 x).const_mul βt)
+    refine (h.congr_fderiv ?_).congr_of_eventuallyEq
+      (Filter.Eventually.of_forall fun y => by simp [sirEpidemicUnclamped]; ring)
+    ext v; simp [sirEpidemicUnclampedJ, coordP]; ring
+  · have h := ((hfd_mul_coords 0 1 x).const_mul βt).sub ((hfd_coord 1 x).const_mul (γ + μ))
+    refine (h.congr_fderiv ?_).congr_of_eventuallyEq
+      (Filter.Eventually.of_forall fun y => by simp [sirEpidemicUnclamped]; ring)
+    ext v; simp [sirEpidemicUnclampedJ, coordP]; ring
+  · have h := ((hfd_coord 1 x).const_mul γ).sub ((hfd_coord 2 x).const_mul (μ + 1 / 50))
+    refine (h.congr_fderiv ?_).congr_of_eventuallyEq
+      (Filter.Eventually.of_forall fun y => by simp [sirEpidemicUnclamped])
+    ext v; simp [sirEpidemicUnclampedJ, coordP]; ring
+
+/-- Exact clamped Python RHS of `sir_epidemic` (`ode_bank.py`). -/
+def sirEpidemicClamped (βt γ μ : ℝ) : VecField 3 := fun x =>
+  let sC := max 0 (min (3 / 2) (x 0))
+  let iC := max 0 (min (3 / 2) (x 1))
+  let rC := max 0 (min (3 / 2) (x 2))
+  let inf := βt * sC * iC
+  ![μ * (1 - sC) + (1 / 50) * rC - inf,
+    inf - (γ + μ) * iC,
+    γ * iC - (μ + 1 / 50) * rC]
+
+private theorem not_diff_sirEpidemicClamped {βt γ μ : ℝ} (hβ : βt > 0) :
+    ¬ DifferentiableAt ℝ (sirEpidemicClamped βt γ μ) ![0, 1 / 2, 1 / 10] := by
+  intro hd
+  let line : ℝ → (Fin 3 → ℝ) := fun t => ![t, 1 / 2, 1 / 10]
+  have hline : DifferentiableAt ℝ line 0 := by
+    rw [differentiableAt_pi]
+    intro i; fin_cases i
+    · exact differentiableAt_id
+    · exact differentiableAt_const (1 / 2 : ℝ)
+    · exact differentiableAt_const (1 / 10 : ℝ)
+  have hline0 : line 0 = ![0, 1 / 2, 1 / 10] := by ext i; fin_cases i <;> simp [line]
+  have hF_comp : DifferentiableAt ℝ (fun t : ℝ => sirEpidemicClamped βt γ μ (line t)) 0 :=
+    (by rwa [hline0] : DifferentiableAt ℝ (sirEpidemicClamped βt γ μ) (line 0)).comp 0 hline
+  have hcomp : DifferentiableAt ℝ (fun t : ℝ => sirEpidemicClamped βt γ μ (line t) 1) 0 :=
+    (differentiableAt_pi.mp hF_comp) 1
+  have hpos : HasDerivWithinAt
+      (fun t : ℝ => sirEpidemicClamped βt γ μ (line t) 1)
+      (βt / 2) (Set.Icc 0 1) 0 := by
+    have hlin : HasDerivAt (fun t : ℝ => (βt / 2) * t - (γ + μ) * (1 / 2)) (βt / 2) 0 := by
+      simpa using ((hasDerivAt_id (0 : ℝ)).const_mul (βt / 2)).sub_const ((γ + μ) * (1 / 2))
+    refine hlin.hasDerivWithinAt.congr_of_mem (fun t ht => ?_) (by simp)
+    have ht0 : 0 ≤ t := (Set.mem_Icc.mp ht).1
+    have ht1 : t ≤ 1 := (Set.mem_Icc.mp ht).2
+    have hmin : min (3 / 2 : ℝ) t = t := min_eq_right (by linarith)
+    have hmax : max (0 : ℝ) t = t := max_eq_right ht0
+    simp [sirEpidemicClamped, line, hmin, hmax]
+    rw [min_eq_right (by norm_num : (2⁻¹ : ℝ) ≤ 3 / 2),
+      max_eq_right (by norm_num : (0 : ℝ) ≤ 2⁻¹)]
+    ring
+  have hneg : HasDerivWithinAt
+      (fun t : ℝ => sirEpidemicClamped βt γ μ (line t) 1)
+      0 (Set.Iic 0) 0 := by
+    refine (hasDerivAt_const (0 : ℝ) (-(γ + μ) * (1 / 2))).hasDerivWithinAt.congr_of_mem
+      (fun t ht => ?_) (by simp)
+    have ht0 : t ≤ 0 := Set.mem_Iic.mp ht
+    have hmin : min (3 / 2 : ℝ) t = t := min_eq_right (by linarith)
+    have hmax : max (0 : ℝ) t = 0 := max_eq_left ht0
+    simp [sirEpidemicClamped, line, hmin, hmax]
+    rw [min_eq_right (by norm_num : (2⁻¹ : ℝ) ≤ 3 / 2),
+      max_eq_right (by norm_num : (0 : ℝ) ≤ 2⁻¹)]
+    ring
+  have hu1 : deriv (fun t : ℝ => sirEpidemicClamped βt γ μ (line t) 1) 0 = βt / 2 := by
+    have hwd := uniqueDiffOn_Icc (by norm_num : (0 : ℝ) < 1) 0 (by simp)
+    exact (hcomp.hasDerivAt.hasDerivWithinAt.derivWithin hwd).symm.trans (hpos.derivWithin hwd)
+  have hu2 : deriv (fun t : ℝ => sirEpidemicClamped βt γ μ (line t) 1) 0 = 0 := by
+    have hwd := uniqueDiffWithinAt_Iic (0 : ℝ)
+    exact (hcomp.hasDerivAt.hasDerivWithinAt.derivWithin hwd).symm.trans (hneg.derivWithin hwd)
+  linarith [hu1, hu2]
+
+/-- **`thomas ≇ sir_epidemic` (smooth polynomial counterpart, constant trace `-3b` vs
+non-constant trace `β_t (S - I) - (γ + 3 μ + 0.02)`).** -/
+theorem not_conj_thomas_sirEpidemicUnclamped {b βt γ μ : ℝ} (hβ : βt > 0) :
+    ¬ AffineConjugacy (thomasFamily b) (sirEpidemicUnclamped βt γ μ) :=
+  not_conj_of_const_trace_vs_nonconst (hasJac_thomasFamily b)
+    (hasJac_sirEpidemicUnclamped βt γ μ)
+    (t := -3 * b)
+    (fun x => by simp [thomasFamilyJ, Matrix.trace, Fin.sum_univ_three]; ring)
+    (y₁ := ![1, 1 / 5, 1 / 10]) (y₂ := ![1 / 5, 1, 1 / 10])
+    (by simp [sirEpidemicUnclampedJ, Matrix.trace, Fin.sum_univ_three]; intro heq; linarith)
+
+/-- **`thomas ≇ sir_epidemic` (exact clamped Python RHS on `ℝ³`).** -/
+theorem not_conj_thomas_sirEpidemicClamped {b βt γ μ : ℝ} (hβ : βt > 0) :
+    ¬ AffineConjugacy (thomasFamily b) (sirEpidemicClamped βt γ μ) :=
+  not_conj_of_diff_vs_nondiff (fun x => (hasJac_thomasFamily b x).differentiableAt)
+    (not_diff_sirEpidemicClamped hβ)
+
+/-- `thomas` has nonzero 3rd central finite difference (`sin` along `y = π/2` gives `-4 ≠ 0`). -/
+private theorem thomasFamily_thirdDiff_ne_zero (b : ℝ) :
+    thomasFamily b ((2 : ℝ) • ![0, Real.pi / 2, 0]) -
+      (2 : ℝ) • thomasFamily b ![0, Real.pi / 2, 0] +
+      (2 : ℝ) • thomasFamily b (-![0, Real.pi / 2, 0]) -
+      thomasFamily b ((-2 : ℝ) • ![0, Real.pi / 2, 0]) ≠ 0 := by
+  intro hz
+  have h0 := congrFun hz 0
+  simp only [thomasFamily, Pi.sub_apply, Pi.add_apply, Pi.smul_apply, Pi.neg_apply,
+    Pi.zero_apply, smul_eq_mul, Matrix.cons_val_zero, Matrix.cons_val_one, Matrix.cons_val_two] at h0
+  have hp1 : (2 : ℝ) * (Real.pi / 2) = Real.pi := by ring
+  have hm1 : (-2 : ℝ) * (Real.pi / 2) = -Real.pi := by ring
+  rw [hp1, hm1, Real.sin_neg, Real.sin_pi, Real.sin_pi_div_two] at h0
+  norm_num at h0
+
+private def aizawaJ (x : Fin 3 → ℝ) : Matrix (Fin 3) (Fin 3) ℝ :=
+  !![x 2 - 7 / 10, -(7 / 2), x 0;
+     7 / 2, x 2 - 7 / 10, x 1;
+     -2 * x 0 - (1 / 2) * x 0 * x 2, -2 * x 1 - (1 / 2) * x 1 * x 2,
+       19 / 20 - x 2 ^ 2 - (1 / 4) * x 0 ^ 2 - (1 / 4) * x 1 ^ 2]
+
+private theorem hasJac_aizawa : HasJacobian aizawaNominal aizawaJ := by
+  refine hasJacobian_three ?_ ?_ ?_ <;> intro x
+  · have h := ((hfd_mul_coords 0 2 x).sub ((hfd_coord 0 x).const_mul (7 / 10))).sub
+      ((hfd_coord 1 x).const_mul (7 / 2))
+    refine (h.congr_fderiv ?_).congr_of_eventuallyEq
+      (Filter.Eventually.of_forall fun y => by simp [aizawaNominal])
+    ext v; simp [aizawaJ, coordP]; ring
+  · have h := (((hfd_coord 0 x).const_mul (7 / 2)).add (hfd_mul_coords 1 2 x)).sub
+      ((hfd_coord 1 x).const_mul (7 / 10))
+    refine (h.congr_fderiv ?_).congr_of_eventuallyEq
+      (Filter.Eventually.of_forall fun y => by simp [aizawaNominal])
+    ext v; simp [aizawaJ, coordP]; ring
+  · have h := ((((((hasFDerivAt_const (3 / 5 : ℝ) x).add ((hfd_coord 2 x).const_mul (19 / 20))).sub
+      (((hfd_mul_coords 2 2 x).mul (hfd_coord 2 x)).const_mul (1 / 3))).sub
+      (hfd_mul_coords 0 0 x)).sub (hfd_mul_coords 1 1 x)).sub
+      (((hfd_mul_coords 0 0 x).mul (hfd_coord 2 x)).const_mul (1 / 4))).sub
+      (((hfd_mul_coords 1 1 x).mul (hfd_coord 2 x)).const_mul (1 / 4))
+    refine (h.congr_fderiv ?_).congr_of_eventuallyEq
+      (Filter.Eventually.of_forall fun y => by simp [aizawaNominal]; ring)
+    ext v; simp [aizawaJ, coordP]; ring
+
+-- Remaining 5 `thomas` × val/test 3D polynomial pairs
+
+theorem not_conj_thomas_rossler (b : ℝ) : ¬ AffineConjugacy (thomasFamily b) rosslerNominal :=
+  not_conj_of_const_trace_vs_nonconst (hasJac_thomasFamily b) hasJac_rossler
+    (t := -3 * b)
+    (fun x => by simp [thomasFamilyJ, Matrix.trace, Fin.sum_univ_three]; ring)
+    (y₁ := ![0, 0, 0]) (y₂ := ![1, 0, 0])
+    (by simp [rosslerJ, Matrix.trace, Fin.sum_univ_three]; norm_num)
+
+theorem not_conj_thomas_genesio (b : ℝ) : ¬ AffineConjugacy (thomasFamily b) genesioNominal :=
+  fun h => not_conj_of_bilinQuad_vs_nondeg2 bqGenesio (thomasFamily_thirdDiff_ne_zero b)
+    ((affineConjugacy_equivalence 3).symm h)
+
+theorem not_conj_thomas_halvorsen (b : ℝ) : ¬ AffineConjugacy (thomasFamily b) halvorsenNominal :=
+  fun h => not_conj_of_bilinQuad_vs_nondeg2 bqHalvorsen (thomasFamily_thirdDiff_ne_zero b)
+    ((affineConjugacy_equivalence 3).symm h)
+
+theorem not_conj_thomas_aizawa (b : ℝ) : ¬ AffineConjugacy (thomasFamily b) aizawaNominal :=
+  not_conj_of_const_trace_vs_nonconst (hasJac_thomasFamily b) hasJac_aizawa
+    (t := -3 * b)
+    (fun x => by simp [thomasFamilyJ, Matrix.trace, Fin.sum_univ_three]; ring)
+    (y₁ := ![0, 0, 0]) (y₂ := ![0, 0, 1])
+    (by simp [aizawaJ, Matrix.trace, Fin.sum_univ_three]; norm_num)
+
+theorem not_conj_thomas_dadras (b : ℝ) : ¬ AffineConjugacy (thomasFamily b) dadrasNominal :=
+  fun h => not_conj_of_bilinQuad_vs_nondeg2 bqDadras (thomasFamily_thirdDiff_ne_zero b)
+    ((affineConjugacy_equivalence 3).symm h)
+
+private theorem differentiableAt_bilinQuad {n : ℕ} {F : VecField n}
+    (q : BilinQuadDecomp F) (x : Fin n → ℝ) : DifferentiableAt ℝ F x := by
+  have h1 : DifferentiableAt ℝ q.F1 x := q.F1.toContinuousLinearMap.differentiableAt
+  have hB_expand : ∀ y : Fin n → ℝ,
+      q.B y y = ∑ j : Fin n, ∑ k : Fin n, (y j * y k) • q.B (Pi.single j 1) (Pi.single k 1) := by
+    intro y
+    have hy : y = ∑ j : Fin n, y j • Pi.single j (1 : ℝ) := by
+      funext i; simp [Pi.single_apply]
+    conv_lhs => rw [hy]
+    simp only [map_sum, map_smul, LinearMap.sum_apply, LinearMap.smul_apply, smul_smul, Finset.smul_sum]
+    rw [Finset.sum_comm]
+    refine Finset.sum_congr rfl fun j _ => Finset.sum_congr rfl fun k _ => by ring_nf
+  have hB : DifferentiableAt ℝ (fun y => q.B y y) x := by
+    rw [funext hB_expand]
+    refine DifferentiableAt.fun_sum fun j _ => DifferentiableAt.fun_sum fun k _ => ?_
+    have hmul : DifferentiableAt ℝ (fun y : Fin n → ℝ => y j * y k) x :=
+      (ContinuousLinearMap.proj (R := ℝ) j : (Fin n → ℝ) →L[ℝ] ℝ).differentiableAt.mul
+        (ContinuousLinearMap.proj (R := ℝ) k : (Fin n → ℝ) →L[ℝ] ℝ).differentiableAt
+    exact hmul.smul_const _
+  rw [funext q.eq_decomp]
+  exact ((differentiableAt_const q.F0).add h1).add hB
+
+-- Remaining 16 `sir_epidemic` (clamped Python RHS) × train/test 3D polynomial pairs
+
+theorem not_conj_lorenz_sirClamped {βt γ μ : ℝ} (hβ : βt > 0) :
+    ¬ AffineConjugacy lorenzNominal (sirEpidemicClamped βt γ μ) :=
+  not_conj_of_diff_vs_nondiff (differentiableAt_bilinQuad bqLorenz) (not_diff_sirEpidemicClamped hβ)
+
+theorem not_conj_chen_sirClamped {βt γ μ : ℝ} (hβ : βt > 0) :
+    ¬ AffineConjugacy chenNominal (sirEpidemicClamped βt γ μ) :=
+  not_conj_of_diff_vs_nondiff (differentiableAt_bilinQuad bqChen) (not_diff_sirEpidemicClamped hβ)
+
+theorem not_conj_lu_sirClamped {βt γ μ : ℝ} (hβ : βt > 0) :
+    ¬ AffineConjugacy luNominal (sirEpidemicClamped βt γ μ) :=
+  not_conj_of_diff_vs_nondiff (differentiableAt_bilinQuad bqLu) (not_diff_sirEpidemicClamped hβ)
+
+theorem not_conj_sprottA_sirClamped {βt γ μ : ℝ} (hβ : βt > 0) :
+    ¬ AffineConjugacy sprottANominal (sirEpidemicClamped βt γ μ) :=
+  not_conj_of_diff_vs_nondiff (differentiableAt_bilinQuad bqSprottA) (not_diff_sirEpidemicClamped hβ)
+
+theorem not_conj_sprottB_sirClamped {βt γ μ : ℝ} (hβ : βt > 0) :
+    ¬ AffineConjugacy sprottBNominal (sirEpidemicClamped βt γ μ) :=
+  not_conj_of_diff_vs_nondiff (differentiableAt_bilinQuad bqSprottB) (not_diff_sirEpidemicClamped hβ)
+
+theorem not_conj_sprottC_sirClamped {βt γ μ : ℝ} (hβ : βt > 0) :
+    ¬ AffineConjugacy sprottCNominal (sirEpidemicClamped βt γ μ) :=
+  not_conj_of_diff_vs_nondiff (differentiableAt_bilinQuad bqSprottC) (not_diff_sirEpidemicClamped hβ)
+
+theorem not_conj_sprottE_sirClamped {βt γ μ : ℝ} (hβ : βt > 0) :
+    ¬ AffineConjugacy sprottENominal (sirEpidemicClamped βt γ μ) :=
+  not_conj_of_diff_vs_nondiff (differentiableAt_bilinQuad bqSprottE) (not_diff_sirEpidemicClamped hβ)
+
+theorem not_conj_sprottG_sirClamped {βt γ μ : ℝ} (hβ : βt > 0) :
+    ¬ AffineConjugacy sprottGNominal (sirEpidemicClamped βt γ μ) :=
+  not_conj_of_diff_vs_nondiff (differentiableAt_bilinQuad bqSprottG) (not_diff_sirEpidemicClamped hβ)
+
+theorem not_conj_sprottH_sirClamped {βt γ μ : ℝ} (hβ : βt > 0) :
+    ¬ AffineConjugacy sprottHNominal (sirEpidemicClamped βt γ μ) :=
+  not_conj_of_diff_vs_nondiff (differentiableAt_bilinQuad bqSprottH) (not_diff_sirEpidemicClamped hβ)
+
+theorem not_conj_sprottJ_sirClamped {βt γ μ : ℝ} (hβ : βt > 0) :
+    ¬ AffineConjugacy sprottJ (sirEpidemicClamped βt γ μ) :=
+  not_conj_of_diff_vs_nondiff (differentiableAt_bilinQuad bqSprottJ) (not_diff_sirEpidemicClamped hβ)
+
+theorem not_conj_sprottN_sirClamped {βt γ μ : ℝ} (hβ : βt > 0) :
+    ¬ AffineConjugacy sprottN (sirEpidemicClamped βt γ μ) :=
+  not_conj_of_diff_vs_nondiff (differentiableAt_bilinQuad bqSprottN) (not_diff_sirEpidemicClamped hβ)
+
+theorem not_conj_sprottK_sirClamped {βt γ μ : ℝ} (hβ : βt > 0) :
+    ¬ AffineConjugacy sprottKNominal (sirEpidemicClamped βt γ μ) :=
+  not_conj_of_diff_vs_nondiff (differentiableAt_bilinQuad bqSprottK) (not_diff_sirEpidemicClamped hβ)
+
+theorem not_conj_shimizu_sirClamped {βt γ μ : ℝ} (hβ : βt > 0) :
+    ¬ AffineConjugacy shimizuNominal (sirEpidemicClamped βt γ μ) :=
+  not_conj_of_diff_vs_nondiff (differentiableAt_bilinQuad bqShimizu) (not_diff_sirEpidemicClamped hβ)
+
+theorem not_conj_rucklidge_sirClamped {βt γ μ : ℝ} (hβ : βt > 0) :
+    ¬ AffineConjugacy rucklidgeNominal (sirEpidemicClamped βt γ μ) :=
+  not_conj_of_diff_vs_nondiff (differentiableAt_bilinQuad bqRucklidge) (not_diff_sirEpidemicClamped hβ)
+
+theorem not_conj_aizawa_sirClamped {βt γ μ : ℝ} (hβ : βt > 0) :
+    ¬ AffineConjugacy aizawaNominal (sirEpidemicClamped βt γ μ) :=
+  not_conj_of_diff_vs_nondiff (fun x => (hasJac_aizawa x).differentiableAt) (not_diff_sirEpidemicClamped hβ)
+
+theorem not_conj_dadras_sirClamped {βt γ μ : ℝ} (hβ : βt > 0) :
+    ¬ AffineConjugacy dadrasNominal (sirEpidemicClamped βt γ μ) :=
+  not_conj_of_diff_vs_nondiff (differentiableAt_bilinQuad bqDadras) (not_diff_sirEpidemicClamped hβ)
 
 end Aiono.ODE
