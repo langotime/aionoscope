@@ -24,6 +24,7 @@ from typing import Literal
 import torch
 import torch.nn.functional as F
 
+from ..core.events import EventBatch
 from ..core.types import ChannelContract
 from ..core.utils import utils_invalidate_oracle_meta
 from ._scan import _autocast_device_type, _fp32_no_autocast, blelloch_affine_scan, parallel_markov_chain
@@ -2822,7 +2823,7 @@ class RegimeCouplingNode(ProcessNode):
 
 
 class HistoryCropNode(ProcessNode):
-    """Crop ``[B, C, H + L] -> [B, C, L]`` once after coupling and shift contract."""
+    """Crop ``[B, C, H + L] -> [B, C, L]`` once after coupling, shift contract, and crop events."""
 
     def __init__(
         self,
@@ -2831,17 +2832,65 @@ class HistoryCropNode(ProcessNode):
         in_key: str = "latent",
         out_key: str = "latent",
         contract_key: str | None = "channel_contract",
+        events_key: str | None = "events",
     ) -> None:
         super().__init__()
         if isinstance(history_len, bool) or not isinstance(history_len, int) or history_len < 0:
             raise ValueError(f"history_len must be a non-negative int, got {history_len!r}.")
+        if events_key is not None and (not isinstance(events_key, str) or not events_key):
+            raise ValueError(
+                f"events_key must be a non-empty string or None, got {events_key!r}."
+            )
         self.history_len = history_len
         self.in_key = in_key
         self.out_key = out_key
         self.contract_key = contract_key
+        self.events_key = events_key
+
+    def _crop_events(self, events: EventBatch, *, total_len: int) -> EventBatch:
+        if events.schema.time_unit != "samples":
+            raise ValueError(
+                f"HistoryCropNode requires events.schema.time_unit == 'samples', "
+                f"got {events.schema.time_unit!r}."
+            )
+        hist = float(self.history_len)
+        end_win = float(total_len)
+        times = events.times  # [B, E]
+        mask = events.mask  # [B, E]
+        if "duration" in events.schema.param_names:
+            dur_idx = events.schema.param_id("duration")
+            duration = events.params[:, :, dur_idx]  # [B, E]
+            if bool(torch.any(mask & (duration < 0.0)).item()):
+                raise ValueError("HistoryCropNode requires non-negative event durations.")
+            end_times = times + duration  # [B, E]
+            keep = mask & (times < end_win) & torch.where(
+                duration > 0.0, end_times > hist, times >= hist
+            )  # [B, E]
+            clipped_start = torch.clamp(times, min=hist, max=end_win)  # [B, E]
+            clipped_end = torch.maximum(
+                torch.clamp(end_times, min=hist, max=end_win), clipped_start
+            )  # [B, E]
+            new_times = torch.where(keep, clipped_start - hist, torch.zeros_like(times))  # [B, E]
+            new_duration = torch.where(
+                keep, clipped_end - clipped_start, torch.zeros_like(duration)
+            )  # [B, E]
+            new_params = events.params.clone()  # [B, E, P]
+            new_params[:, :, dur_idx] = new_duration
+        else:
+            keep = mask & (times >= hist) & (times < end_win)  # [B, E]
+            new_times = torch.where(keep, times - hist, torch.zeros_like(times))  # [B, E]
+            new_params = events.params  # [B, E, P]
+        return EventBatch(
+            times=new_times,
+            type_ids=events.type_ids,
+            params=new_params,
+            mask=keep,
+            schema=events.schema,
+            meta=dict(events.meta),
+        )
 
     def forward(self, state: ProcessState, *, rng: torch.Generator) -> ProcessState:
-        """Remove leading ``history_len`` samples and shift contract cutoffs."""
+        """Remove leading ``history_len`` samples, shift contract cutoffs, and crop events."""
         self._record_seed(state, rng)
         signal, contract = _extract_coupling_input(
             state,
@@ -2854,8 +2903,24 @@ class HistoryCropNode(ProcessNode):
             raise ValueError(
                 f"HistoryCropNode signal length {total_len} must exceed history_len={self.history_len}."
             )
+        from .graph import _collect_spectral_required_history_len
+
+        spectral_req = _collect_spectral_required_history_len(state.meta)
+        if self.history_len < spectral_req:
+            raise ValueError(
+                f"HistoryCropNode history_len={self.history_len} is insufficient for "
+                f"cascaded spectral causal memory requirement H_req={spectral_req}."
+            )
         cropped_len = total_len - self.history_len
         state.data[self.out_key] = signal[:, :, self.history_len :]  # [B, C, L]
+        if self.events_key is not None and self.events_key in state.data:
+            raw_events = state.data[self.events_key]
+            if not isinstance(raw_events, EventBatch):
+                raise TypeError(
+                    f"HistoryCropNode expects state.data['{self.events_key}'] to be an "
+                    f"EventBatch, got {type(raw_events).__name__}."
+                )
+            state.data[self.events_key] = self._crop_events(raw_events, total_len=total_len)
 
         def _crop_calendar_tl(tl: dict[str, object]) -> dict[str, object]:
             cropped_tl: dict[str, object] = {}

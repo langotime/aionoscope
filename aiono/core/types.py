@@ -997,7 +997,7 @@ class ModelInput:
                 contract_dropped = True
             if (
                 entry.get("firewall_has_origin_fitted_transform") is True
-                or entry.get("view") == "NormalizeView"
+                or entry.get("view") in ("NormalizeView", "ComplexPowerNormalizeView")
                 or (entry.get("view") == "ECGLeadsView" and entry.get("causal_only") is False)
                 or (
                     entry.get("view") == "TargetEncodeCategoricalView"

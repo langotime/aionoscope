@@ -19,3 +19,4 @@ public import Aiono.Calendar.Gregorian
 public import Aiono.Stochastic.Variance
 public import Aiono.ODE.Equivalence
 public import Aiono.Sampling.Controls
+public import Aiono.Spectral.RF
