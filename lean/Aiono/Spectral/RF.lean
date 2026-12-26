@@ -1,5 +1,6 @@
 module
 
+public import Aiono.GP.Circulant
 public import Mathlib.Analysis.SpecialFunctions.Log.Base
 public import Mathlib.Analysis.SpecialFunctions.Trigonometric.Basic
 import Mathlib.Tactic.FieldSimp
@@ -8,11 +9,20 @@ import Mathlib.Tactic.NormNum
 import Mathlib.Tactic.Positivity
 import Mathlib.Tactic.Ring
 
-/-! Spectral and RF invariants for Phase S1 (`aiono/processes/spectral.py`, `aiono/views/channel.py`):
-noise-floor-first prefix parity under `do(emitter)` and full-burst empirical SNR leakage counterexample,
-silence-dilution bias (`+10 log₁₀(1/α)` dB), CFO power invariance and equal-gain I/Q scaling commutativity
-(plus per-channel `NormalizeView` distortion counterexample), mod-`2π` phase-wrap invariance and continuous
-phase step bound in cycles/sample, and cascaded causal FIR history sufficiency `H ≥ Σ(L_i - 1)`. -/
+/-! Spectral, RF, acoustic, and STFT invariants for Phases S1 and S2
+(`aiono/processes/spectral.py`, `aiono/views/channel.py`):
+- Phase S1: noise-floor-first prefix parity under `do(emitter)` and full-burst
+  empirical SNR leakage counterexample, silence-dilution bias (`+10 log₁₀(1/α)` dB),
+  CFO power invariance and equal-gain I/Q scaling commutativity (plus per-channel
+  `NormalizeView` distortion counterexample), mod-`2π` phase-wrap invariance and
+  continuous phase step bound in cycles/sample, and cascaded causal FIR history
+  sufficiency `H ≥ Σ(L_i - 1)`.
+- Phase S2: causal frame-start overlap-add non-interference (plus `center=True`
+  future-leak counterexample) and no-left-edge-truncation bound for `H ≥ n_fft`,
+  tight short-kernel FFT zero-pad bound `m ≥ T + K - 1` (reusing `Aiono.GP.Circulant`
+  with zero DFT duplication), post-crop steady-state exactness vs bi-infinite history
+  for `H ≥ K - 1` (plus startup-transient counterexample), and the pole-angle
+  denominator trigonometric identity used by `imag_allpole` conditioning. -/
 
 open scoped BigOperators
 
@@ -257,5 +267,212 @@ theorem cascadeCausalFIR_post_crop_invariant (stages : List ((ℕ → ℝ) × �
   cascadeCausalFIR_history_sufficient stages x₁ x₂ pad_start (total_len - 1)
     (fun s hs_lo hs_hi => hag s hs_lo (by omega))
     t (by omega) (by omega)
+
+/-! ## Phase S2: Frame-Start Overlap-Add Causality (R4) -/
+
+/-- Causal frame-start overlap-add synthesis (`SpectrogramPatchNode`):
+frame `f` is supported strictly on `[f * hop, f * hop + n_fft)`. -/
+noncomputable def frameStartOLA (n_fft hop : ℕ) (frames : ℕ → ℕ → ℝ) (numFrames t : ℕ) : ℝ :=
+  ∑ f ∈ Finset.range numFrames,
+    if f * hop ≤ t ∧ t < f * hop + n_fft then frames f (t - f * hop) else 0
+
+/-- **Frame-Start Overlap-Add Causality (R4):**
+if two frame arrays agree on every frame starting strictly before `origin`
+(`f * hop < origin`), then their synthesized outputs match identically at every
+sample `t < origin`; frames with `f * hop ≥ origin` cannot affect `t < origin`. -/
+theorem frameStartOLA_causal (n_fft hop : ℕ) (frames₁ frames₂ : ℕ → ℕ → ℝ)
+    (numFrames origin : ℕ)
+    (hag : ∀ f, f * hop < origin → ∀ n, n < n_fft → frames₁ f n = frames₂ f n)
+    {t : ℕ} (ht : t < origin) :
+    frameStartOLA n_fft hop frames₁ numFrames t =
+      frameStartOLA n_fft hop frames₂ numFrames t := by
+  unfold frameStartOLA
+  refine Finset.sum_congr rfl fun f _ => ?_
+  split_ifs with hsupp
+  · exact hag f (by omega) (t - f * hop) (by omega)
+  · rfl
+
+/-- **Frame-Index & No-Left-Edge-Truncation Bound (`H ≥ n_fft`):**
+for any sample `t ∈ [H, F * hop)` with `H ≥ n_fft`, every frame with `f * hop ≤ t`
+satisfies `f < F` and `n_fft ≤ t` (no left-edge truncation before `t`; periodic Hann
+COLA is checked numerically in Python). -/
+theorem frameStartOLA_full_support_of_ge_nfft {n_fft hop H F t : ℕ}
+    (hH : n_fft ≤ H) (ht_lo : H ≤ t) (ht_hi : t < F * hop) :
+    ∀ f : ℕ, f * hop ≤ t → f < F ∧ n_fft ≤ t := by
+  intro f hfl
+  refine ⟨?_, by omega⟩
+  by_contra hge
+  have hmul : F * hop ≤ f * hop := Nat.mul_le_mul_right hop (Nat.le_of_not_lt hge)
+  omega
+
+/-- Non-causal centered overlap-add (`torch.istft(..., center=True)`):
+frame `f` is placed starting at `f * hop - n_fft / 2`. -/
+noncomputable def centeredOLA (n_fft hop : ℕ) (frames : ℕ → ℕ → ℝ) (numFrames t : ℕ) : ℝ :=
+  ∑ f ∈ Finset.range numFrames,
+    if f * hop ≤ t + n_fft / 2 ∧ t + n_fft / 2 < f * hop + n_fft then
+      frames f (t + n_fft / 2 - f * hop)
+    else 0
+
+/-- **Centered OLA Future-Leak Counterexample (R4):**
+with `n_fft = 4`, `hop = 2`, `numFrames = 2`, and `origin = 2`, modifying only
+frame `f = 1` (which starts at `f * hop = 2 ≥ origin`) changes the centered output
+at `t = 1 < origin`, while `frameStartOLA` remains invariant. -/
+theorem centeredOLA_leaks_future_counterexample :
+    let frames₁ : ℕ → ℕ → ℝ := fun _ _ => 0
+    let frames₂ : ℕ → ℕ → ℝ := fun f n => if f = 1 ∧ n = 1 then 1 else 0
+    (∀ f, f * 2 < 2 → ∀ n, n < 4 → frames₁ f n = frames₂ f n) ∧
+      frameStartOLA 4 2 frames₁ 2 1 = frameStartOLA 4 2 frames₂ 2 1 ∧
+      centeredOLA 4 2 frames₁ 2 1 ≠ centeredOLA 4 2 frames₂ 2 1 := by
+  dsimp only
+  refine ⟨?_, ?_, ?_⟩
+  · intro f hf n _
+    have hf0 : f = 0 := by omega
+    simp [hf0]
+  · exact frameStartOLA_causal 4 2 _ _ 2 2
+      (fun f hf n _ => by
+        have hf0 : f = 0 := by omega
+        simp [hf0])
+      (by omega)
+  · unfold centeredOLA
+    simp [Finset.sum_range_succ]
+
+/-! ## Phase S2: Tight Short-Kernel FFT Zero-Pad Bound (`m ≥ T + K - 1`) -/
+
+/-- **Tight Short-Kernel Cyclic = Causal Linear Convolution (`CausalLinearMemoryOp`):**
+if kernel `h` is supported on `[0, K)` (`h k = 0` for `k ≥ K`), then zero-padded
+length-`m` cyclic convolution agrees with exact causal linear convolution on `[0, T)`
+whenever `m ≥ T + K - 1` (strictly tighter than `2 * T - 1` whenever `K < T`).
+Reuses `Aiono.GP.cyclicConv`, `Aiono.GP.zeroPad`, and `Aiono.GP.causalLinearConv`. -/
+theorem cyclicConv_shortKernel_eq_causalLinearConv {T K m : ℕ}
+    (hK : 0 < K) (hm : T + K - 1 ≤ m)
+    (h x : ℕ → ℝ) (hsupp : ∀ k, K ≤ k → h k = 0) {t : ℕ} (ht : t < T) :
+    Aiono.GP.cyclicConv m (Aiono.GP.zeroPad K h) (Aiono.GP.zeroPad T x) t =
+      Aiono.GP.causalLinearConv h x t := by
+  unfold Aiono.GP.cyclicConv Aiono.GP.causalLinearConv
+  have hsub : t + 1 ≤ m := by omega
+  have hzero_outside :
+      ∑ k ∈ Finset.range m,
+        Aiono.GP.zeroPad K h k * Aiono.GP.zeroPad T x ((t + m - k) % m) =
+      ∑ k ∈ Finset.range (t + 1),
+        Aiono.GP.zeroPad K h k * Aiono.GP.zeroPad T x ((t + m - k) % m) := by
+    symm
+    refine Finset.sum_subset (Finset.range_mono hsub) fun k hk hknot => ?_
+    simp only [Finset.mem_range] at hk hknot
+    by_cases hkK : k < K
+    · have hidx_eq : (t + m - k) % m = t + m - k := Nat.mod_eq_of_lt (by omega)
+      have hidx_ge : T ≤ t + m - k := by omega
+      simp [Aiono.GP.zeroPad, hidx_eq, not_lt.mpr hidx_ge]
+    · simp [Aiono.GP.zeroPad, hkK]
+  rw [hzero_outside]
+  refine Finset.sum_congr rfl fun k hk => ?_
+  simp only [Finset.mem_range] at hk
+  have hidx_eq : (t + m - k) % m = t - k := by
+    have hrew : t + m - k = (t - k) + m := by omega
+    rw [hrew, Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]
+  have hxt : Aiono.GP.zeroPad T x ((t + m - k) % m) = x (t - k) := by
+    rw [hidx_eq]
+    simp [Aiono.GP.zeroPad, show t - k < T by omega]
+  rw [hxt]
+  by_cases hkK : k < K
+  · simp [Aiono.GP.zeroPad, hkK]
+  · simp [Aiono.GP.zeroPad, hkK, hsupp k (Nat.le_of_not_lt hkK)]
+
+/-- Full end-to-end FFT convolution identity under the tight short-kernel bound
+`m ≥ T + K - 1`, reusing `Aiono.GP.dft_cyclicConv_eq_mul` and `Aiono.GP.idft_dft_eq`
+with zero duplication of DFT proofs. -/
+theorem idft_dft_shortKernel_eq_causalLinearConv {T K m : ℕ}
+    (hK : 0 < K) (hm : T + K - 1 ≤ m)
+    (h x : ℕ → ℝ) (hsupp : ∀ k, K ≤ k → h k = 0) {t : ℕ} (ht : t < T) :
+    (1 / (m : ℂ)) *
+      ∑ freq ∈ Finset.range m,
+        ((∑ k ∈ Finset.range m,
+            (Aiono.GP.zeroPad K h k : ℂ) *
+              Complex.exp (-2 * Real.pi * Complex.I * ((freq * k : ℝ) / m : ℝ))) *
+         (∑ j ∈ Finset.range m,
+            (Aiono.GP.zeroPad T x j : ℂ) *
+              Complex.exp (-2 * Real.pi * Complex.I * ((freq * j : ℝ) / m : ℝ)))) *
+        Complex.exp (2 * Real.pi * Complex.I * ((freq * t : ℝ) / m : ℝ)) =
+      (Aiono.GP.causalLinearConv h x t : ℂ) := by
+  have hm_pos : 0 < m := by omega
+  have ht_m : t < m := by omega
+  have hconv (freq : ℕ) :=
+    Aiono.GP.dft_cyclicConv_eq_mul hm_pos (Aiono.GP.zeroPad K h) (Aiono.GP.zeroPad T x) freq
+  simp_rw [← hconv]
+  rw [Aiono.GP.idft_dft_eq hm_pos
+    (fun s => (Aiono.GP.cyclicConv m (Aiono.GP.zeroPad K h) (Aiono.GP.zeroPad T x) s : ℂ)) ht_m]
+  exact_mod_cast cyclicConv_shortKernel_eq_causalLinearConv hK hm h x hsupp ht
+
+/-- Whenever `K < T`, the short-kernel bound `T + K - 1` is strictly tighter than `2 * T - 1`. -/
+theorem shortKernel_bound_tighter_than_2T {T K : ℕ} (hK : K < T) :
+    T + K - 1 < 2 * T - 1 := by
+  omega
+
+/-- Wrap-around counterexample showing `m = T + K - 2` is insufficient for `T = 2, K = 3`
+(`m = 3 < 4`): with `h = [0, 0, 1]` and `x = [0, 1]`, cyclic convolution wraps into `t = 0`. -/
+theorem shortKernel_wraparound_counterexample :
+    let h : ℕ → ℝ := fun k => if k = 2 then 1 else 0
+    let x : ℕ → ℝ := fun j => if j = 1 then 1 else 0
+    (∀ k, 3 ≤ k → h k = 0) ∧
+      Aiono.GP.cyclicConv 3 (Aiono.GP.zeroPad 3 h) (Aiono.GP.zeroPad 2 x) 0 = 1 ∧
+      Aiono.GP.causalLinearConv h x 0 = 0 ∧
+      Aiono.GP.cyclicConv 3 (Aiono.GP.zeroPad 3 h) (Aiono.GP.zeroPad 2 x) 0 ≠
+        Aiono.GP.causalLinearConv h x 0 := by
+  dsimp only
+  refine ⟨fun k hk => by simp [show k ≠ 2 by omega], ?_, ?_, ?_⟩
+  · unfold Aiono.GP.cyclicConv Aiono.GP.zeroPad
+    simp [Finset.sum_range_succ]
+  · unfold Aiono.GP.causalLinearConv
+    simp
+  · unfold Aiono.GP.cyclicConv Aiono.GP.causalLinearConv Aiono.GP.zeroPad
+    simp [Finset.sum_range_succ]
+
+/-! ## Phase S2: Post-Crop Steady-State Exactness (`H ≥ K - 1`) & Resonator Peak Norm -/
+
+/-- Causal `K`-tap FIR acting on a bi-infinite signal `x_hist : ℤ → ℝ`. -/
+noncomputable def biInfiniteCausalFIR (h : ℕ → ℝ) (x_hist : ℤ → ℝ) (K : ℕ) (t : ℤ) : ℝ :=
+  ∑ k ∈ Finset.range K, h k * x_hist (t - (k : ℤ))
+
+/-- **Post-Crop Steady-State Exactness:**
+applying a causal `K`-tap FIR with left zero-padding to `x(s) = x_hist(s)` on `[0, H + L)`
+and cropping the leading `H` samples matches the exact bi-infinite steady-state output
+at every visible index `t ∈ [0, L)` whenever `H ≥ K - 1` (zero startup transient). -/
+theorem causalFIR_post_crop_eq_biInfinite (h : ℕ → ℝ) (x_hist : ℤ → ℝ)
+    (K H L : ℕ) (hH : K - 1 ≤ H) {t : ℕ} (_ht : t < L) :
+    causalFIR h (fun s => x_hist (s : ℤ)) K (H + t) =
+      biInfiniteCausalFIR h x_hist K ((H + t : ℕ) : ℤ) := by
+  unfold causalFIR biInfiniteCausalFIR
+  refine Finset.sum_congr rfl fun k hk => ?_
+  have hk_lt : k < K := Finset.mem_range.mp hk
+  have hk_le : k ≤ H + t := by omega
+  simp only [hk_le, ↓reduceIte]
+  congr 2
+  omega
+
+/-- Startup-transient counterexample when `H < K - 1`: with `K = 3, H = 1, L = 1`,
+`h = [0, 0, 1]`, and `x_hist ≡ 1`, left-zero-padded output at visible `t = 0` (`H + 0 = 1`)
+is `0 ≠ 1`. -/
+theorem causalFIR_insufficient_history_counterexample :
+    let h : ℕ → ℝ := fun k => if k = 2 then 1 else 0
+    let x_hist : ℤ → ℝ := fun _ => 1
+    causalFIR h (fun s => x_hist (s : ℤ)) 3 1 = 0 ∧
+      biInfiniteCausalFIR h x_hist 3 1 = 1 ∧
+      causalFIR h (fun s => x_hist (s : ℤ)) 3 1 ≠ biInfiniteCausalFIR h x_hist 3 1 := by
+  dsimp only
+  refine ⟨?_, ?_, ?_⟩
+  · unfold causalFIR; simp [Finset.sum_range_succ]
+  · unfold biInfiniteCausalFIR; simp
+  · unfold causalFIR biInfiniteCausalFIR; simp [Finset.sum_range_succ]
+
+/-- Trigonometric denominator identity at the pole angle used for `imag_allpole`
+conditioning (`HarmonicAcousticNode`): `(1 - r)² + 4 r sin²(ω) = 1 - 2 r cos(2ω) + r²`.
+(This proves the denominator identity at `ω` only — not global maximization over `θ`;
+composite nominal power normalization is computed directly over `H_total(e^{jθ})` in Python.) -/
+theorem resonator_peak_norm_sq_eq (r ω : ℝ) :
+    (1 - r) ^ 2 + 4 * r * Real.sin ω ^ 2 = 1 - 2 * r * Real.cos (2 * ω) + r ^ 2 := by
+  rw [Real.cos_two_mul]
+  have hcos : Real.cos ω ^ 2 = 1 - Real.sin ω ^ 2 := by
+    linarith [Real.cos_sq_add_sin_sq ω]
+  rw [hcos]
+  ring
 
 end Aiono.Spectral
