@@ -79,6 +79,10 @@ from .processes.nodes import (
     UnionEventsNode,
 )
 from .processes.shard_pool import build_hybrid_multivariate_pipeline
+from .processes.signal_scm import (
+    build_foundational_signal_scm_pipeline,
+    signal_scm_required_history,
+)
 from .processes.spectral import (
     SUPPORTED_ACOUSTIC_MODES,
     SUPPORTED_RF_MODULATIONS,
@@ -2071,6 +2075,178 @@ def _build_eval_spectrogram_patterns(cfg: PresetConfig) -> SynthPipeline:
     )
 
 
+def _validate_signal_scm_common(cfg: PresetConfig, *, allow_exo: bool) -> None:
+    kw = cfg.kwargs
+    _require_int(kw["seq_len"], field_name="seq_len", minimum=16)
+    depth = _require_int(kw["depth"], field_name="depth", minimum=1)
+    _require_int(kw["channels"], field_name="channels", minimum=1)
+    max_fir_taps = _require_int(kw["max_fir_taps"], field_name="max_fir_taps", minimum=2)
+    max_lag = _require_int(kw["max_lag"], field_name="max_lag", minimum=1)
+    rr_lo, rr_hi = _require_pair_float(
+        kw["resonator_r_range"],
+        field_name="resonator_r_range",
+        low_min=0.25,
+        high_max=1.0,
+        strict_high=True,
+    )
+    tol = _require_nonneg_float(kw["resonator_decay_tol"], field_name="resonator_decay_tol", strict=True)
+    if tol >= 1.0:
+        raise ValueError(f"resonator_decay_tol must lie strictly in (0, 1), got {tol}.")
+    req_h = signal_scm_required_history(
+        depth=depth,
+        max_fir_taps=max_fir_taps,
+        max_lag=max_lag,
+        resonator_r_max=rr_hi,
+        resonator_decay_tol=tol,
+    )
+    _require_int(kw["history_len"], field_name="history_len", minimum=req_h)
+    snr_lo, snr_hi = _require_pair_float(kw["snr_db_range"], field_name="snr_db_range")
+    nf_lo, nf_hi = _require_pair_float(
+        kw["noise_floor_std_range"],
+        field_name="noise_floor_std_range",
+        low_min=0.0,
+        strict_low=True,
+    )
+    max_gain_f64 = math.pow(10.0, snr_hi / 20.0) if snr_hi < 308.0 else float("inf")
+    min_gain_f64 = math.pow(10.0, snr_lo / 20.0) if snr_lo > -308.0 else 0.0
+    f32_max = float(torch.finfo(torch.float32).max)
+    f32_tiny = float(torch.finfo(torch.float32).tiny)
+    if (
+        not math.isfinite(max_gain_f64)
+        or max_gain_f64 > f32_max * 1e-4
+        or min_gain_f64 <= 0.0
+        or nf_lo < f32_tiny
+        or nf_hi > f32_max * 1e-3
+        or nf_lo * min_gain_f64 < f32_tiny
+        or nf_hi * max(1.0, max_gain_f64) > f32_max * 1e-3
+    ):
+        raise ValueError(
+            f"snr_db_range={kw['snr_db_range']} and noise_floor_std_range="
+            f"{kw['noise_floor_std_range']} risk float32 overflow/underflow."
+        )
+    _ = rr_lo
+    _require_prob(kw["colored_noise_prob"], field_name="colored_noise_prob")
+    if kw["artifact_profile"] not in SUPPORTED_ARTIFACT_PROFILES:
+        raise ValueError(
+            f"artifact_profile must be one of {SUPPORTED_ARTIFACT_PROFILES}, "
+            f"got {kw['artifact_profile']!r}."
+        )
+    _require_bool(kw["permute_channels"], field_name="permute_channels")
+    _require_bool(kw["normalize"], field_name="normalize")
+    if allow_exo:
+        _require_int(kw["num_exogenous_covariates"], field_name="num_exogenous_covariates", minimum=0)
+        _require_pair_float(
+            kw["origin_frac_range"],
+            field_name="origin_frac_range",
+            low_min=0.0,
+            high_max=1.0,
+            strict_low=True,
+            strict_high=True,
+        )
+
+
+def _validate_foundational_signal_scm_streaming(cfg: PresetConfig) -> None:
+    _validate_signal_scm_common(cfg, allow_exo=False)
+    _require_int(cfg.kwargs["rows_per_recipe"], field_name="rows_per_recipe", minimum=1)
+
+
+def _build_foundational_signal_scm_streaming(cfg: PresetConfig) -> SynthPipeline:
+    kw = cfg.kwargs
+    return build_foundational_signal_scm_pipeline(
+        seq_len=int(kw["seq_len"]),
+        history_len=int(kw["history_len"]),
+        channels=int(kw["channels"]),
+        depth=int(kw["depth"]),
+        contract_mode="streaming_ssl",
+        num_exogenous_covariates=0,
+        snr_db_range=(float(kw["snr_db_range"][0]), float(kw["snr_db_range"][1])),
+        noise_floor_std_range=(
+            float(kw["noise_floor_std_range"][0]),
+            float(kw["noise_floor_std_range"][1]),
+        ),
+        colored_noise_prob=float(kw["colored_noise_prob"]),
+        artifact_profile=str(kw["artifact_profile"]),  # type: ignore[arg-type]
+        permute_channels=bool(kw["permute_channels"]),
+        rows_per_recipe=int(kw["rows_per_recipe"]),
+        max_fir_taps=int(kw["max_fir_taps"]),
+        max_lag=int(kw["max_lag"]),
+        resonator_r_range=(float(kw["resonator_r_range"][0]), float(kw["resonator_r_range"][1])),
+        resonator_decay_tol=float(kw["resonator_decay_tol"]),
+    )
+
+
+def _validate_foundational_signal_scm_forecast(cfg: PresetConfig) -> None:
+    _validate_signal_scm_common(cfg, allow_exo=True)
+    _require_int(cfg.kwargs["rows_per_recipe"], field_name="rows_per_recipe", minimum=1)
+
+
+def _build_foundational_signal_scm_forecast(cfg: PresetConfig) -> SynthPipeline:
+    kw = cfg.kwargs
+    return build_foundational_signal_scm_pipeline(
+        seq_len=int(kw["seq_len"]),
+        history_len=int(kw["history_len"]),
+        channels=int(kw["channels"]),
+        depth=int(kw["depth"]),
+        contract_mode="forecast",
+        num_exogenous_covariates=int(kw["num_exogenous_covariates"]),
+        origin_frac_range=(
+            float(kw["origin_frac_range"][0]),
+            float(kw["origin_frac_range"][1]),
+        ),
+        snr_db_range=(float(kw["snr_db_range"][0]), float(kw["snr_db_range"][1])),
+        noise_floor_std_range=(
+            float(kw["noise_floor_std_range"][0]),
+            float(kw["noise_floor_std_range"][1]),
+        ),
+        colored_noise_prob=float(kw["colored_noise_prob"]),
+        artifact_profile=str(kw["artifact_profile"]),  # type: ignore[arg-type]
+        permute_channels=bool(kw["permute_channels"]),
+        rows_per_recipe=int(kw["rows_per_recipe"]),
+        max_fir_taps=int(kw["max_fir_taps"]),
+        max_lag=int(kw["max_lag"]),
+        resonator_r_range=(float(kw["resonator_r_range"][0]), float(kw["resonator_r_range"][1])),
+        resonator_decay_tol=float(kw["resonator_decay_tol"]),
+    )
+
+
+def _validate_foundational_pfn_in_context(cfg: PresetConfig) -> None:
+    _validate_signal_scm_common(cfg, allow_exo=False)
+    kw = cfg.kwargs
+    _require_int(kw["num_classes"], field_name="num_classes", minimum=2)
+    _require_int(kw["context_shots_per_class"], field_name="context_shots_per_class", minimum=1)
+    _require_int(kw["query_shots_per_class"], field_name="query_shots_per_class", minimum=1)
+    _require_int(kw["episodes_per_batch"], field_name="episodes_per_batch", minimum=1)
+
+
+def _build_foundational_pfn_in_context(cfg: PresetConfig) -> SynthPipeline:
+    kw = cfg.kwargs
+    pipe = build_foundational_signal_scm_pipeline(
+        seq_len=int(kw["seq_len"]),
+        history_len=int(kw["history_len"]),
+        channels=int(kw["channels"]),
+        depth=int(kw["depth"]),
+        contract_mode="streaming_ssl",
+        num_exogenous_covariates=0,
+        snr_db_range=(float(kw["snr_db_range"][0]), float(kw["snr_db_range"][1])),
+        noise_floor_std_range=(
+            float(kw["noise_floor_std_range"][0]),
+            float(kw["noise_floor_std_range"][1]),
+        ),
+        colored_noise_prob=float(kw["colored_noise_prob"]),
+        artifact_profile=str(kw["artifact_profile"]),  # type: ignore[arg-type]
+        permute_channels=bool(kw["permute_channels"]),
+        rows_per_recipe=1,
+        max_fir_taps=int(kw["max_fir_taps"]),
+        max_lag=int(kw["max_lag"]),
+        resonator_r_range=(float(kw["resonator_r_range"][0]), float(kw["resonator_r_range"][1])),
+        resonator_decay_tol=float(kw["resonator_decay_tol"]),
+    )
+    pipe.process.base_meta["pfn_episodic_note"] = (
+        "Single-stream generator; call build_pfn_episode_sampler(cfg) for episodic PFNEpisode batches."
+    )
+    return pipe
+
+
 @dataclass(frozen=True)
 class _PresetSpec:
     category: PresetCategory
@@ -2446,6 +2622,93 @@ def _register_builtin_presets() -> None:
         validator=_validate_foundational_hybrid_full,
         contract_mode_resolver=_hybrid_contract_mode,
         adapter_kwargs_resolver=_hybrid_adapter_kwargs,
+    )
+    register_preset(
+        "foundational_signal_scm_streaming",
+        category="foundational",
+        contract_mode="streaming_ssl",
+        default_kwargs={
+            "seq_len": 256,
+            "history_len": 128,
+            "channels": 4,
+            "depth": 3,
+            "max_fir_taps": 9,
+            "max_lag": 4,
+            "resonator_r_range": [0.35, 0.85],
+            "resonator_decay_tol": 1e-3,
+            "snr_db_range": [0.0, 20.0],
+            "noise_floor_std_range": [0.05, 0.25],
+            "colored_noise_prob": 0.5,
+            "artifact_profile": "light",
+            "permute_channels": True,
+            "rows_per_recipe": 8,
+            "normalize": False,
+        },
+        default_pool_kwargs={"pool_steps": 8},
+        default_adapter_kwargs={"streaming": True, "norm_scope": "none", "binary_mode": "declared"},
+        builder=_build_foundational_signal_scm_streaming,
+        validator=_validate_foundational_signal_scm_streaming,
+    )
+    register_preset(
+        "foundational_signal_scm_forecast",
+        category="foundational",
+        contract_mode="forecast_grouped",
+        default_kwargs={
+            "seq_len": 256,
+            "history_len": 128,
+            "channels": 4,
+            "depth": 3,
+            "num_exogenous_covariates": 2,
+            "origin_frac_range": [0.35, 0.75],
+            "max_fir_taps": 9,
+            "max_lag": 4,
+            "resonator_r_range": [0.35, 0.85],
+            "resonator_decay_tol": 1e-3,
+            "snr_db_range": [0.0, 20.0],
+            "noise_floor_std_range": [0.05, 0.25],
+            "colored_noise_prob": 0.5,
+            "artifact_profile": "light",
+            "permute_channels": True,
+            "rows_per_recipe": 8,
+            "normalize": False,
+        },
+        default_pool_kwargs={"pool_steps": 8},
+        default_adapter_kwargs={
+            "streaming": False,
+            "norm_scope": "history",
+            "binary_mode": "declared",
+        },
+        builder=_build_foundational_signal_scm_forecast,
+        validator=_validate_foundational_signal_scm_forecast,
+    )
+    register_preset(
+        "foundational_pfn_in_context",
+        category="foundational",
+        contract_mode="streaming_ssl",
+        default_kwargs={
+            "seq_len": 256,
+            "history_len": 128,
+            "channels": 2,
+            "depth": 3,
+            "num_classes": 4,
+            "context_shots_per_class": 4,
+            "query_shots_per_class": 4,
+            "episodes_per_batch": 1,
+            "max_fir_taps": 9,
+            "max_lag": 4,
+            "resonator_r_range": [0.35, 0.85],
+            "resonator_decay_tol": 1e-3,
+            "snr_db_range": [0.0, 20.0],
+            "noise_floor_std_range": [0.05, 0.25],
+            "colored_noise_prob": 0.5,
+            "artifact_profile": "light",
+            "permute_channels": False,
+            "normalize": False,
+        },
+        default_pool_kwargs={"pool_steps": 1},
+        default_adapter_kwargs={"streaming": True, "norm_scope": "none", "binary_mode": "declared"},
+        builder=_build_foundational_pfn_in_context,
+        validator=_validate_foundational_pfn_in_context,
     )
     register_preset(
         "domain_ecg_ptbxl",

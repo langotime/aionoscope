@@ -128,10 +128,12 @@ def _collect_meta_representations(meta: dict[str, Any]) -> set[str]:
         reps.add(str(rf_rep))
     if meta.get("_acoustic_representation") == "acoustic":
         reps.add("acoustic")
+    if meta.get("representation") == "signal":
+        reps.add("signal")
     t1 = meta.get("tier1_params")
     if isinstance(t1, dict):
         for payload in t1.values():
-            if isinstance(payload, dict) and payload.get("representation") in ("iq", "passband", "acoustic"):
+            if isinstance(payload, dict) and payload.get("representation") in ("iq", "passband", "acoustic", "signal"):
                 reps.add(str(payload["representation"]))
     packed = meta.get("packed_mixtures")
     if isinstance(packed, dict):
@@ -145,20 +147,20 @@ def _collect_meta_representations(meta: dict[str, Any]) -> set[str]:
 
 
 def _resolve_upstream_representation(input_state: Observation) -> str | None:
-    """Resolve the most recent explicit signal representation (``'iq'``, ``'passband'``, or ``'acoustic'``)."""
+    """Resolve the most recent explicit signal representation (``'iq'``, ``'passband'``, ``'acoustic'``, or ``'signal'``)."""
     # Check top-level representation on the immediate input first so prepended
     # VariatePermutationView entries never mask a later passband conversion (H8).
     direct_rep = input_state.meta.get("representation")
-    if direct_rep in ("iq", "passband", "acoustic"):
+    if direct_rep in ("iq", "passband", "acoustic", "signal"):
         return str(direct_rep)
     entries = _iter_view_entries(input_state.meta)
     for entry in reversed(entries):
         rep = entry.get("representation")
-        if rep in ("iq", "passband", "acoustic"):
+        if rep in ("iq", "passband", "acoustic", "signal"):
             return str(rep)
     process_meta = utils_extract_process_meta(input_state.meta)
     reps = _collect_meta_representations(process_meta)
-    if "iq" in reps and ("acoustic" in reps or "passband" in reps):
+    if "iq" in reps and ("acoustic" in reps or "passband" in reps or "signal" in reps):
         raise ValueError(
             f"Mixed incompatible upstream representations {sorted(reps)} in process metadata."
         )
@@ -168,6 +170,8 @@ def _resolve_upstream_representation(input_state: Observation) -> str | None:
         return "passband"
     if "acoustic" in reps:
         return "acoustic"
+    if "signal" in reps:
+        return "signal"
     return None
 
 
@@ -311,6 +315,14 @@ class RFChannelView(View):
             if noise_floor_std_range is None
             else validate_range(noise_floor_std_range, name="noise_floor_std_range", positive=True)
         )
+        if self.noise_floor_std_range is not None:
+            f32_tiny = float(torch.finfo(torch.float32).tiny)
+            f32_max = float(torch.finfo(torch.float32).max)
+            if self.noise_floor_std_range[0] < f32_tiny or self.noise_floor_std_range[1] > f32_max * 1e-3:
+                raise ValueError(
+                    f"RFChannelView noise_floor_std_range={self.noise_floor_std_range} "
+                    "is unrepresentable or risks overflow/underflow in normal float32."
+                )
         if not isinstance(add_awgn, bool):
             raise TypeError(f"add_awgn must be a bool, got {type(add_awgn).__name__}.")
         if not isinstance(initial_phase_random, bool):
@@ -391,6 +403,17 @@ class RFChannelView(View):
                     "rf_noise_floor_std coverage."
                 )
             noise_floor_std = upstream_std
+        f32_tiny = float(torch.finfo(torch.float32).tiny)
+        f32_max = float(torch.finfo(torch.float32).max)
+        if not bool(
+            (torch.isfinite(noise_floor_std) & (noise_floor_std >= f32_tiny) & (noise_floor_std <= f32_max * 1e-3))
+            .all()
+            .item()
+        ):
+            raise ValueError(
+                "RFChannelView resolved noise_floor_std must be finite, normal positive, "
+                "and overflow-safe in float32."
+            )
 
         samples_meta: dict[str, Any] = {
             "noise_floor_std": noise_floor_std,
@@ -637,6 +660,13 @@ class RFChannelView(View):
                     out_r = desired_r + jam_r
                 out_x = out_r.to(dtype=signal.dtype)
 
+        if bool((torch.isfinite(signal) & ~torch.isfinite(out_x)).any().item()):
+            raise ValueError(
+                "RFChannelView produced non-finite output from finite input "
+                "(or one-sided NaN in an I/Q pair); "
+                "check noise_floor_std, jammer_jsr_db_range, and input magnitude."
+            )
+
         out_contract = views_invalidate_binary(contract, True)
         meta: dict[str, Any] = {
             "view": "RFChannelView",
@@ -721,7 +751,7 @@ class IQToPassbandView(View):
         process_meta = utils_extract_process_meta(input_state.meta)
         contract_dropped = _check_input_firewall(input_state.meta, name="IQToPassbandView")
         upstream_rep = _resolve_upstream_representation(input_state)
-        if upstream_rep in ("passband", "acoustic"):
+        if upstream_rep in ("passband", "acoustic", "signal"):
             raise ValueError(
                 f"IQToPassbandView requires I/Q input, got representation={upstream_rep!r}."
             )
@@ -837,7 +867,7 @@ class ComplexPowerNormalizeView(View):
             input_state.meta, name="ComplexPowerNormalizeView"
         )
         upstream_rep = _resolve_upstream_representation(input_state)
-        if upstream_rep in ("passband", "acoustic"):
+        if upstream_rep in ("passband", "acoustic", "signal"):
             raise ValueError(
                 f"ComplexPowerNormalizeView requires I/Q input, got representation={upstream_rep!r}."
             )
@@ -990,13 +1020,27 @@ class AcousticChannelView(View):
         colored_noise_prob: float = 0.0,
         colored_noise_alpha_range: tuple[float, float] = (0.5, 2.0),
         colored_noise_ratio_range: tuple[float, float] = (0.25, 1.0),
+        noise_floor_meta_key: str = "acoustic_noise_floor_std",
     ) -> None:
         super().__init__()
+        if not isinstance(noise_floor_meta_key, str) or not noise_floor_meta_key:
+            raise ValueError(
+                f"noise_floor_meta_key must be a non-empty string, got {noise_floor_meta_key!r}."
+            )
+        self.noise_floor_meta_key = noise_floor_meta_key
         self.noise_floor_std_range = (
             None
             if noise_floor_std_range is None
             else validate_range(noise_floor_std_range, name="noise_floor_std_range", positive=True)
         )
+        if self.noise_floor_std_range is not None:
+            f32_tiny = float(torch.finfo(torch.float32).tiny)
+            f32_max = float(torch.finfo(torch.float32).max)
+            if self.noise_floor_std_range[0] < f32_tiny or self.noise_floor_std_range[1] > f32_max * 1e-3:
+                raise ValueError(
+                    f"AcousticChannelView noise_floor_std_range={self.noise_floor_std_range} "
+                    "is unrepresentable or risks overflow/underflow in normal float32."
+                )
         if not isinstance(add_awgn, bool):
             raise TypeError(f"add_awgn must be a bool, got {type(add_awgn).__name__}.")
         if not (0.0 <= float(colored_noise_prob) <= 1.0):
@@ -1070,15 +1114,26 @@ class AcousticChannelView(View):
             )
         else:
             upstream_std, complete = _gather_tier1_field(
-                process_meta, "acoustic_noise_floor_std", batch_size=batch_size, device=device
+                process_meta, self.noise_floor_meta_key, batch_size=batch_size, device=device
             )
             if upstream_std is None or not complete:
                 raise ValueError(
                     "AcousticChannelView requires noise_floor_std_range when upstream "
                     "tier1_params (including packed_mixtures) does not provide complete "
-                    "acoustic_noise_floor_std coverage."
+                    f"{self.noise_floor_meta_key} coverage."
                 )
             noise_floor_std = upstream_std
+        f32_tiny = float(torch.finfo(torch.float32).tiny)
+        f32_max = float(torch.finfo(torch.float32).max)
+        if not bool(
+            (torch.isfinite(noise_floor_std) & (noise_floor_std >= f32_tiny) & (noise_floor_std <= f32_max * 1e-3))
+            .all()
+            .item()
+        ):
+            raise ValueError(
+                "AcousticChannelView resolved noise_floor_std must be finite, normal positive, "
+                "and overflow-safe in float32."
+            )
 
         samples_meta: dict[str, Any] = {
             "noise_floor_std": noise_floor_std,
@@ -1164,6 +1219,11 @@ class AcousticChannelView(View):
                 samples_meta["colored_noise_std"] = col_std
 
             out_x = (desired + total_noise).to(dtype=signal.dtype)
+            if bool((torch.isfinite(signal) & ~torch.isfinite(out_x)).any().item()):
+                raise ValueError(
+                    f"AcousticChannelView produced non-finite output in {signal.dtype}; "
+                    "reduce noise_floor_std_range or colored_noise_ratio_range."
+                )
             if seq_len > 0:
                 sig_pow = desired.square().mean(dim=-1)
                 noi_pow = total_noise.square().mean(dim=-1)

@@ -25,6 +25,7 @@ from ..core.grouped_adapter import (
     to_grouped_forecast_batch,
 )
 from ..core.pipeline import SynthPipeline
+from ..core.rng import rng_derive_seed
 from ..core.types import (
     ChannelContract,
     InterventionSpec,
@@ -42,6 +43,7 @@ from ..processes.covariates import (
 )
 from ..processes.graph import ProcessGraph
 from ..processes.long_range import LongRangePrecedentNode
+from ..processes.spectral import RFModulationNode, RFMultipathNode
 from ..processes.stochastic import _build_v2_root_mixture
 from ..views.artifacts import (
     CorrelatedDropoutView,
@@ -50,6 +52,8 @@ from ..views.artifacts import (
     TargetEncodeCategoricalView,
     VariatePermutationView,
 )
+from ..views.base import ViewChain
+from ..views.channel import RFChannelView
 from ..views.dense import DenseLatentView
 
 ProbeExpectation = Literal[
@@ -75,6 +79,12 @@ CORE_PROBE_NAMES: tuple[str, ...] = (
 )
 LONG_RANGE_PROBE_NAME = "long_range_precedent_recall"
 ALL_PROBE_NAMES: tuple[str, ...] = (*CORE_PROBE_NAMES, LONG_RANGE_PROBE_NAME)
+SPECTRAL_PROBE_NAMES: tuple[str, ...] = (
+    "carrier_phase_cfo_invariance",
+    "emitter_intervention_sensitivity",
+    "analytic_snr_degradation",
+)
+EXTENDED_PROBE_NAMES: tuple[str, ...] = (*ALL_PROBE_NAMES, *SPECTRAL_PROBE_NAMES)
 
 
 @dataclass(frozen=True)
@@ -1538,6 +1548,340 @@ def _build_long_range_precedent_recall(
     )
 
 
+def _build_carrier_phase_cfo_invariance(
+    *, batch_size: int, seq_len: int, history_len: int, seed: int, device: torch.device
+) -> ProbeCase:
+    """Paired factual vs random carrier phase/CFO rotation on identical RF baseband I/Q."""
+    rf_h = max(history_len, 64)
+    pipe = SynthPipeline(
+        process=ProcessGraph(
+            name="ProbeSpectralCFO",
+            outputs={"latent", "channel_contract"},
+            graph=[
+                RFModulationNode(
+                    seq_len=seq_len,
+                    history_len=rf_h,
+                    num_emitters_range=(1, 2),
+                    modulations=("bpsk", "qpsk", "qam16", "gfsk"),
+                    burst_prob=0.0,
+                    snr_db_range=(10.0, 10.0),
+                    noise_floor_std_range=(0.1, 0.1),
+                    carrier_freq_range=(-0.12, 0.12),
+                ),
+                HistoryCropNode(history_len=rf_h, events_key=None),
+            ],
+            base_meta={"saw_text": False},
+        ),
+        views={"clean": DenseLatentView()},
+    ).to(device)
+    obs_f = pipe(batch_size=batch_size, device=device, batch_seed=seed)["clean"]
+    cfo_rng = torch.Generator(device=device).manual_seed(rng_derive_seed(seed, 101))
+    two_pi = 2.0 * math.pi
+    phi0 = torch.rand((batch_size,), generator=cfo_rng, device=device, dtype=torch.float64) * two_pi
+    cfo = (torch.rand((batch_size,), generator=cfo_rng, device=device, dtype=torch.float64) * 2.0 - 1.0) * 0.05
+    t_idx = torch.arange(seq_len, device=device, dtype=torch.float64)[None, :]  # [1, L]
+    phase = torch.remainder(phi0[:, None] + two_pi * cfo[:, None] * t_idx, two_pi)
+    cos_p = torch.cos(phase)
+    sin_p = torch.sin(phase)
+    re_f = obs_f.x[:, 0, :].to(dtype=torch.float64)
+    im_f = obs_f.x[:, 1, :].to(dtype=torch.float64)
+    re_rot = re_f * cos_p - im_f * sin_p
+    im_rot = re_f * sin_p + im_f * cos_p
+    x_rot = torch.stack([re_rot, im_rot], dim=1).to(dtype=obs_f.x.dtype)
+    obs_rot = obs_f.with_updates(x=x_rot, preserve_alignment=True)
+
+    pow_f = re_f.square() + im_f.square()
+    pow_rot = x_rot[:, 0, :].to(dtype=torch.float64).square() + x_rot[:, 1, :].to(dtype=torch.float64).square()
+    max_power_diff = _max_abs(pow_rot - pow_f)
+    input_delta_l2 = _l2(x_rot - obs_f.x)
+    if max_power_diff >= 1e-4 or input_delta_l2 <= 0.0:
+        raise RuntimeError(
+            f"carrier_phase_cfo_invariance sanity failure: max_power_diff={max_power_diff}, "
+            f"input_delta_l2={input_delta_l2}."
+        )
+    mi_f = ModelInput.from_observation(obs_f, mask_unavailable=True, unavailable_fill="zero", require_streaming=True)
+    mi_rot = ModelInput.from_observation(obs_rot, mask_unavailable=True, unavailable_fill="zero", require_streaming=True)
+    cfo_list = [float(v) for v in cfo.tolist()]
+    phi0_list = [float(v) for v in phi0.tolist()]
+    arms = (
+        ProbeArm(
+            name="factual",
+            role="factual",
+            expectation="reference",
+            model_input=mi_f,
+            metadata={"cfo_cycles_per_sample": [0.0] * batch_size, "synthetic_in_distribution_only": True},
+        ),
+        ProbeArm(
+            name="cfo_rotated",
+            role="cfo_rotated",
+            expectation="invariant",
+            model_input=mi_rot,
+            metadata={
+                "cfo_cycles_per_sample": cfo_list,
+                "phase0_rad": phi0_list,
+                "synthetic_in_distribution_only": True,
+            },
+        ),
+    )
+    return ProbeCase(
+        name="carrier_phase_cfo_invariance",
+        description="Paired factual vs random carrier phase/CFO rotation on identical RF baseband I/Q (power-invariant).",
+        arms=arms,
+        evaluator_payload={
+            "batch_size": batch_size,
+            "seq_len": seq_len,
+            "horizon": seq_len,
+            "input_delta_l2": input_delta_l2,
+            "max_power_diff": max_power_diff,
+            "cfo_cycles_per_sample": cfo_list,
+            "phase0_rad": phi0_list,
+            "synthetic_in_distribution_only": True,
+        },
+        metadata={
+            "synthetic_in_distribution_only": True,
+            "batch_size": batch_size,
+            "seq_len": seq_len,
+            "horizon": seq_len,
+            "seed": seed,
+            "device": str(device),
+            "saw_text": False,
+        },
+    )
+
+
+def _build_emitter_intervention_sensitivity(
+    *, batch_size: int, seq_len: int, history_len: int, seed: int, device: torch.device
+) -> ProbeCase:
+    """Paired factual vs ``do(emitter=0, mode='zero', t_start=H+origin)`` on multi-emitter RF I/Q."""
+    rf_h = max(history_len, 64)
+    origin = seq_len // 2
+    pipe = SynthPipeline(
+        process=ProcessGraph(
+            name="ProbeSpectralEmitterDo",
+            outputs={"latent", "channel_contract", "events"},
+            graph=[
+                RFModulationNode(
+                    seq_len=seq_len,
+                    history_len=rf_h,
+                    num_emitters_range=(2, 3),
+                    modulations=("bpsk", "qpsk", "qam16", "gfsk"),
+                    burst_prob=0.0,
+                    snr_db_range=(10.0, 15.0),
+                    noise_floor_std_range=(0.1, 0.1),
+                    carrier_freq_range=(-0.15, 0.15),
+                    node_name="RFModulationNode",
+                ),
+                RFMultipathNode(history_len=rf_h, num_taps=5),
+                HistoryCropNode(history_len=rf_h, events_key="events"),
+            ],
+            base_meta={"saw_text": False},
+        ),
+        views={
+            "clean": DenseLatentView(),
+            "iq": ViewChain(
+                DenseLatentView(),
+                RFChannelView(representation="iq", add_awgn=True, jammer_prob=0.0),
+            ),
+        },
+    ).to(device)
+    spec = InterventionSpec(
+        node_name="RFModulationNode",
+        target_channel=0,
+        mode="zero",
+        t_start=rf_h + origin,
+    )
+    out_f = pipe(batch_size=batch_size, device=device, batch_seed=seed)
+    out_cf = pipe(batch_size=batch_size, device=device, batch_seed=seed, interventions=(spec,))
+    obs_f = out_f["iq"]
+    obs_cf = out_cf["iq"]
+    clean_f = out_f["clean"]
+    clean_cf = out_cf["clean"]
+
+    true_delta = obs_cf.x[:, :, origin:] - obs_f.x[:, :, origin:]
+    true_target_delta_l2 = _l2(true_delta)
+    pre_origin_max_diff = _max_abs(obs_cf.x[:, :, :origin] - obs_f.x[:, :, :origin])
+    noise_f = obs_f.x - clean_f.x
+    noise_cf = obs_cf.x - clean_cf.x
+    noise_max_diff = _max_abs(noise_cf - noise_f)
+    noise_seed_equal = (
+        obs_f.view_meta("RFChannelView")["seed"] == obs_cf.view_meta("RFChannelView")["seed"]
+    )
+    if (
+        true_target_delta_l2 <= 0.0
+        or pre_origin_max_diff != 0.0
+        or not noise_seed_equal
+        or noise_max_diff > 1e-6
+    ):
+        raise RuntimeError(
+            f"emitter_intervention_sensitivity sanity failure: "
+            f"true_target_delta_l2={true_target_delta_l2}, "
+            f"pre_origin_max_diff={pre_origin_max_diff}, "
+            f"noise_seed_equal={noise_seed_equal}, noise_max_diff={noise_max_diff}."
+        )
+    mi_f = ModelInput.from_observation(obs_f, mask_unavailable=True, unavailable_fill="zero", require_streaming=True)
+    mi_cf = ModelInput.from_observation(obs_cf, mask_unavailable=True, unavailable_fill="zero", require_streaming=True)
+    input_delta_l2 = _l2(mi_cf.x - mi_f.x)
+    arms = (
+        ProbeArm(
+            name="factual",
+            role="factual",
+            expectation="reference",
+            model_input=mi_f,
+            metadata={"synthetic_in_distribution_only": True},
+        ),
+        ProbeArm(
+            name="intervened",
+            role="do_emitter_0_zero",
+            expectation="respond",
+            model_input=mi_cf,
+            metadata={"t_start_visible": origin, "synthetic_in_distribution_only": True},
+        ),
+    )
+    return ProbeCase(
+        name="emitter_intervention_sensitivity",
+        description="Paired factual vs do(emitter=0, mode='zero', t_start=H+origin) on multi-emitter RF I/Q.",
+        arms=arms,
+        evaluator_payload={
+            "batch_size": batch_size,
+            "seq_len": seq_len,
+            "origin": origin,
+            "horizon": seq_len - origin,
+            "true_target_delta_l2": true_target_delta_l2,
+            "input_delta_l2": input_delta_l2,
+            "pre_origin_max_diff": pre_origin_max_diff,
+            "noise_max_diff": noise_max_diff,
+            "noise_seed_equal": noise_seed_equal,
+            "synthetic_in_distribution_only": True,
+        },
+        metadata={
+            "synthetic_in_distribution_only": True,
+            "batch_size": batch_size,
+            "seq_len": seq_len,
+            "origin": origin,
+            "horizon": seq_len - origin,
+            "seed": seed,
+            "device": str(device),
+            "saw_text": False,
+        },
+    )
+
+
+def _build_analytic_snr_degradation(
+    *, batch_size: int, seq_len: int, history_len: int, seed: int, device: torch.device
+) -> ProbeCase:
+    """Identical latent RF waveforms across noise-floor-first SNR levels (20, 5, -5 dB)."""
+    rf_h = max(history_len, 64)
+    origin = seq_len // 2
+    snr_levels = (20.0, 5.0, -5.0)
+    arm_names = ("snr_20db", "snr_5db", "snr_neg5db")
+    base_sigma = 0.1
+    pipe = SynthPipeline(
+        process=ProcessGraph(
+            name="ProbeAnalyticSNR",
+            outputs={"latent", "channel_contract"},
+            graph=[
+                RFModulationNode(
+                    seq_len=seq_len,
+                    history_len=rf_h,
+                    # Single continuous emitter guarantees unit nominal power matching nominal_snr_db.
+                    num_emitters_range=(1, 1),
+                    modulations=("bpsk", "qpsk", "qam16", "gfsk"),
+                    burst_prob=0.0,
+                    snr_db_range=(0.0, 0.0),
+                    noise_floor_std_range=(base_sigma, base_sigma),
+                    carrier_freq_range=(-0.15, 0.15),
+                    node_name="RFModulationNode",
+                ),
+                HistoryCropNode(history_len=rf_h, events_key=None),
+            ],
+            base_meta={"saw_text": False},
+        ),
+        views={"clean": DenseLatentView()},
+    ).to(device)
+    out_f = pipe(batch_size=batch_size, device=device, batch_seed=seed)
+    spec = InterventionSpec(
+        node_name="RFModulationNode",
+        target_channel=0,
+        mode="zero",
+        t_start=rf_h + origin,
+    )
+    out_cf = pipe(batch_size=batch_size, device=device, batch_seed=seed, interventions=(spec,))
+
+    # Normalize latent waveform analytically by known base_sigma (zero empirical power estimate).
+    clean_unit_f = out_f["clean"].x / base_sigma
+    clean_unit_cf = out_cf["clean"].x / base_sigma
+    noise_rng = torch.Generator(device=device).manual_seed(rng_derive_seed(seed, 202))
+    unit_noise = torch.randn(
+        clean_unit_f.shape, generator=noise_rng, device=device, dtype=torch.float64
+    ) / math.sqrt(2.0)  # E[n_I^2] = E[n_Q^2] = 1/2 -> E[|n|^2] = 1
+
+    arms: list[ProbeArm] = []
+    realized_snrs: dict[str, float] = {}
+    prefix_indep_diff = 0.0
+    sig_pow = float(clean_unit_f.to(dtype=torch.float64).square().sum(dim=1).mean().item())
+    for idx, (arm_name, snr_db) in enumerate(zip(arm_names, snr_levels, strict=True)):
+        sigma = math.pow(10.0, -snr_db / 20.0)
+        noisy_f = (clean_unit_f.to(dtype=torch.float64) + sigma * unit_noise).to(dtype=clean_unit_f.dtype)
+        noisy_cf = (clean_unit_cf.to(dtype=torch.float64) + sigma * unit_noise).to(dtype=clean_unit_cf.dtype)
+        prefix_indep_diff = max(
+            prefix_indep_diff, _max_abs(noisy_cf[:, :, :origin] - noisy_f[:, :, :origin])
+        )
+        noi_pow = float((sigma * unit_noise).square().sum(dim=1).mean().item())
+        realized_snrs[arm_name] = 10.0 * math.log10(max(sig_pow, 1e-24) / max(noi_pow, 1e-24))
+        obs = out_f["clean"].with_updates(x=noisy_f, preserve_alignment=True)
+        mi = ModelInput.from_observation(obs, mask_unavailable=True, unavailable_fill="zero", require_streaming=True)
+        expectation: ProbeExpectation = "reference" if idx == 0 else "degrade"
+        arms.append(
+            ProbeArm(
+                name=arm_name,
+                role=f"snr_{snr_db:g}db",
+                expectation=expectation,
+                model_input=mi,
+                metadata={
+                    "nominal_snr_db": snr_db,
+                    "noise_floor_std": sigma,
+                    "realized_snr_db": realized_snrs[arm_name],
+                    "synthetic_in_distribution_only": True,
+                },
+            )
+        )
+    if prefix_indep_diff != 0.0:
+        raise RuntimeError(
+            f"analytic_snr_degradation sanity failure: pre-origin scaling leaked future burst "
+            f"(max_diff={prefix_indep_diff})."
+        )
+    if not (realized_snrs["snr_20db"] > realized_snrs["snr_5db"] > realized_snrs["snr_neg5db"]):
+        raise RuntimeError(
+            f"analytic_snr_degradation sanity failure: non-monotone realized SNRs {realized_snrs}."
+        )
+    return ProbeCase(
+        name="analytic_snr_degradation",
+        description="Identical latent RF waveforms swept across noise-floor-first SNR levels (20, 5, -5 dB).",
+        arms=tuple(arms),
+        evaluator_payload={
+            "batch_size": batch_size,
+            "seq_len": seq_len,
+            "origin": origin,
+            "horizon": seq_len,
+            "clean_latent": clean_unit_f.detach().clone(),
+            "nominal_snr_db": dict(zip(arm_names, snr_levels, strict=True)),
+            "realized_snr_db": realized_snrs,
+            "prefix_independence_max_diff": prefix_indep_diff,
+            "synthetic_in_distribution_only": True,
+        },
+        metadata={
+            "synthetic_in_distribution_only": True,
+            "batch_size": batch_size,
+            "seq_len": seq_len,
+            "origin": origin,
+            "horizon": seq_len,
+            "seed": seed,
+            "device": str(device),
+            "saw_text": False,
+        },
+    )
+
+
 def build_probe_suite(
     probes: Sequence[str] | None = None,
     *,
@@ -1547,6 +1891,7 @@ def build_probe_suite(
     device: torch.device | str = "cpu",
     include_grouped: bool = False,
     include_long_range: bool = False,
+    include_spectral: bool = False,
     long_range_seq_len: int = 8192,
     long_range_horizon: int = 256,
 ) -> dict[str, ProbeCase]:
@@ -1560,22 +1905,39 @@ def build_probe_suite(
         raise TypeError(
             f"include_long_range must be a bool, got {type(include_long_range).__name__}."
         )
+    if not isinstance(include_spectral, bool):
+        raise TypeError(
+            f"include_spectral must be a bool, got {type(include_spectral).__name__}."
+        )
     if seq_len % 2 != 0:
         raise ValueError(f"seq_len must be even for clean origin split, got {seq_len}.")
 
     eff_device = _resolve_device(device)
     if probes is None:
-        selected = (*CORE_PROBE_NAMES, LONG_RANGE_PROBE_NAME) if include_long_range else CORE_PROBE_NAMES
+        sel_list = list(CORE_PROBE_NAMES)
+        if include_long_range:
+            sel_list.append(LONG_RANGE_PROBE_NAME)
+        if include_spectral:
+            sel_list.extend(SPECTRAL_PROBE_NAMES)
+        selected = tuple(sel_list)
     else:
         if isinstance(probes, (str, bytes)):
             raise TypeError("probes must be a sequence of probe names, not a string.")
         selected_list = list(probes)
-        unknown = [name for name in selected_list if name not in ALL_PROBE_NAMES]
+        unknown = [name for name in selected_list if name not in EXTENDED_PROBE_NAMES]
         if unknown:
-            raise ValueError(f"Unknown probe name(s): {unknown}; allowed={ALL_PROBE_NAMES}.")
+            raise ValueError(
+                f"Unknown probe name(s): {unknown}; allowed={EXTENDED_PROBE_NAMES}."
+            )
         if len(set(selected_list)) != len(selected_list):
             raise ValueError(f"Duplicate probe names in {selected_list!r}.")
         selected = tuple(selected_list)
+
+    if include_grouped and any(name in SPECTRAL_PROBE_NAMES for name in selected):
+        raise ValueError(
+            "Spectral probes expose raw streaming I/Q ModelInput arms and do not support "
+            "include_grouped=True; pass include_grouped=False when requesting spectral probes."
+        )
 
     history_len = max(32, seq_len // 2)
     builders: dict[str, Callable[[], ProbeCase]] = {
@@ -1616,6 +1978,27 @@ def build_probe_suite(
             seed=seed + 10,
             device=eff_device,
             include_grouped=include_grouped,
+        ),
+        "carrier_phase_cfo_invariance": lambda: _build_carrier_phase_cfo_invariance(
+            batch_size=batch_size,
+            seq_len=seq_len,
+            history_len=history_len,
+            seed=seed + 11,
+            device=eff_device,
+        ),
+        "emitter_intervention_sensitivity": lambda: _build_emitter_intervention_sensitivity(
+            batch_size=batch_size,
+            seq_len=seq_len,
+            history_len=history_len,
+            seed=seed + 12,
+            device=eff_device,
+        ),
+        "analytic_snr_degradation": lambda: _build_analytic_snr_degradation(
+            batch_size=batch_size,
+            seq_len=seq_len,
+            history_len=history_len,
+            seed=seed + 13,
+            device=eff_device,
         ),
     }
     return {name: builders[name]() for name in selected}
@@ -1750,6 +2133,33 @@ def _canonicalize_perm_pred(
     canon = torch.gather(sliced.to(dtype=torch.float64), dim=1, index=idx)
     t_idx = torch.tensor(list(target_channels), device=sliced.device, dtype=torch.int64)
     return canon.index_select(dim=1, index=t_idx)
+
+
+def _validate_spectral_pred(
+    tensor: Any,
+    *,
+    name: str,
+    batch_size: int,
+    ref: torch.Tensor | None = None,
+) -> torch.Tensor:
+    if not isinstance(tensor, torch.Tensor):
+        raise TypeError(f"predict_fn must return torch.Tensor for {name}, got {type(tensor).__name__}.")
+    _assert_finite_tensor(tensor, name=name)
+    if tensor.ndim < 2 or tensor.shape[0] != batch_size or tensor.numel() == 0:
+        raise ValueError(
+            f"{name} must be a non-empty tensor with shape [{batch_size}, ...], "
+            f"got {tuple(tensor.shape)}."
+        )
+    if ref is not None:
+        if tuple(tensor.shape) != tuple(ref.shape):
+            raise ValueError(
+                f"{name} shape {tuple(tensor.shape)} does not match reference shape {tuple(ref.shape)}."
+            )
+        if tensor.device != ref.device:
+            raise ValueError(
+                f"{name} device {tensor.device} does not match reference device {ref.device}."
+            )
+    return tensor
 
 
 def evaluate_probe(
@@ -2188,6 +2598,100 @@ def evaluate_probe(
         )
         return out
 
+    if case.name == "carrier_phase_cfo_invariance":
+        bs = int(ev["batch_size"])
+        pf = _validate_spectral_pred(preds["factual"], name="predict_fn[factual]", batch_size=bs)
+        pr = _validate_spectral_pred(
+            preds["cfo_rotated"], name="predict_fn[cfo_rotated]", batch_size=bs, ref=pf
+        )
+        diff = pr.to(dtype=torch.float64) - pf.to(dtype=torch.float64)
+        delta_l2 = _l2(diff)
+        denom = _l2(pf)
+        rel_delta: float | None = (
+            (delta_l2 / denom) if denom > 0.0 else (0.0 if delta_l2 == 0.0 else None)
+        )
+        out.update(
+            {
+                "pred_delta_l2": delta_l2,
+                "pred_delta_max": _max_abs(diff),
+                "pred_rel_delta": rel_delta,
+                "input_delta_l2": ev["input_delta_l2"],
+                "max_power_diff": ev["max_power_diff"],
+                "cfo_cycles_per_sample": ev["cfo_cycles_per_sample"],
+                "phase0_rad": ev["phase0_rad"],
+                "passed_sanity": ev["max_power_diff"] < 1e-4 and ev["input_delta_l2"] > 0.0,
+            }
+        )
+        return out
+
+    if case.name == "emitter_intervention_sensitivity":
+        bs = int(ev["batch_size"])
+        pf = _validate_spectral_pred(preds["factual"], name="predict_fn[factual]", batch_size=bs)
+        pcf = _validate_spectral_pred(
+            preds["intervened"], name="predict_fn[intervened]", batch_size=bs, ref=pf
+        )
+        diff = pcf.to(dtype=torch.float64) - pf.to(dtype=torch.float64)
+        out.update(
+            {
+                "pred_effect_l2": _l2(diff),
+                "pred_effect_max": _max_abs(diff),
+                "true_target_delta_l2": ev["true_target_delta_l2"],
+                "input_delta_l2": ev["input_delta_l2"],
+                "pre_origin_max_diff": ev["pre_origin_max_diff"],
+                "noise_max_diff": ev["noise_max_diff"],
+                "noise_seed_equal": ev["noise_seed_equal"],
+                "passed_sanity": (
+                    ev["true_target_delta_l2"] > 0.0
+                    and ev["pre_origin_max_diff"] == 0.0
+                    and ev["noise_seed_equal"] is True
+                    and ev["noise_max_diff"] <= 1e-6
+                ),
+            }
+        )
+        return out
+
+    if case.name == "analytic_snr_degradation":
+        bs = int(ev["batch_size"])
+        clean_latent = ev["clean_latent"]
+        arm_names = ("snr_20db", "snr_5db", "snr_neg5db")
+        p_ref = _validate_spectral_pred(
+            preds[arm_names[0]], name=f"predict_fn[{arm_names[0]}]", batch_size=bs
+        )
+        scores: dict[str, dict[str, Any]] = {}
+        is_recon = tuple(p_ref.shape) == tuple(clean_latent.shape)
+        mses: list[float] = []
+        for arm_name in arm_names:
+            pa = _validate_spectral_pred(
+                preds[arm_name], name=f"predict_fn[{arm_name}]", batch_size=bs, ref=p_ref
+            )
+            drift = _l2(pa.to(dtype=torch.float64) - p_ref.to(dtype=torch.float64))
+            entry: dict[str, Any] = {
+                "nominal_snr_db": ev["nominal_snr_db"][arm_name],
+                "realized_snr_db": ev["realized_snr_db"][arm_name],
+                "pred_drift_vs_20db_l2": drift,
+            }
+            if is_recon:
+                mse, mae = _mse_mae(pa, clean_latent)
+                entry["mse_vs_clean"] = mse
+                entry["mae_vs_clean"] = mae
+                mses.append(mse)
+            scores[arm_name] = entry
+        rs = ev["realized_snr_db"]
+        out.update(
+            {
+                "arms": scores,
+                "prefix_independence_max_diff": ev["prefix_independence_max_diff"],
+                "is_monotone_degrading": (
+                    (mses[0] <= mses[1] <= mses[2]) if is_recon else None
+                ),
+                "passed_sanity": (
+                    ev["prefix_independence_max_diff"] == 0.0
+                    and rs["snr_20db"] > rs["snr_5db"] > rs["snr_neg5db"]
+                ),
+            }
+        )
+        return out
+
     raise ValueError(f"Unsupported probe case {case.name!r}.")
 
 
@@ -2343,10 +2847,12 @@ def eval_varx_oracle_probe(
 __all__ = [
     "ALL_PROBE_NAMES",
     "CORE_PROBE_NAMES",
+    "EXTENDED_PROBE_NAMES",
     "LONG_RANGE_PROBE_NAME",
     "ProbeArm",
     "ProbeCase",
     "ProbeExpectation",
+    "SPECTRAL_PROBE_NAMES",
     "build_probe_suite",
     "eval_varx_oracle_probe",
     "evaluate_probe",

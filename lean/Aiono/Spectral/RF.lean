@@ -9,8 +9,9 @@ import Mathlib.Tactic.NormNum
 import Mathlib.Tactic.Positivity
 import Mathlib.Tactic.Ring
 
-/-! Spectral, RF, acoustic, and STFT invariants for Phases S1 and S2
-(`aiono/processes/spectral.py`, `aiono/views/channel.py`):
+/-! Spectral, RF, acoustic, STFT, Signal-SCM, and PFN invariants for Phases S1–S3
+(`aiono/processes/spectral.py`, `aiono/processes/signal_scm.py`,
+`aiono/datasets/pfn.py`, `aiono/views/channel.py`, `aiono/benchmarks/probe_suite.py`):
 - Phase S1: noise-floor-first prefix parity under `do(emitter)` and full-burst
   empirical SNR leakage counterexample, silence-dilution bias (`+10 log₁₀(1/α)` dB),
   CFO power invariance and equal-gain I/Q scaling commutativity (plus per-channel
@@ -22,7 +23,14 @@ import Mathlib.Tactic.Ring
   tight short-kernel FFT zero-pad bound `m ≥ T + K - 1` (reusing `Aiono.GP.Circulant`
   with zero DFT duplication), post-crop steady-state exactness vs bi-infinite history
   for `H ≥ K - 1` (plus startup-transient counterexample), and the pole-angle
-  denominator trigonometric identity used by `imag_allpole` conditioning. -/
+  denominator trigonometric identity used by `imag_allpole` conditioning.
+- Phase S3: multi-parent strictly causal (`lag ≥ 1`) DAG 1-step-ahead prefix
+  invariance (plus `lag = 0` counterexample), inductive depth-`d` sequential
+  prefix invariance (`signalDAG_depth_strict_prefix_invariance`, skip edges
+  stay at `t ≤ t_bound`), ARMA(1,1) unit-variance scaling algebra
+  (`arma11_norm_pos`, `arma11_unit_var_exact`), additive context-statistic
+  permutation invariance for shuffled episodes, and analytic noise-floor-first
+  SNR monotonicity/exactness. -/
 
 open scoped BigOperators
 
@@ -473,6 +481,171 @@ theorem resonator_peak_norm_sq_eq (r ω : ℝ) :
   have hcos : Real.cos ω ^ 2 = 1 - Real.sin ω ^ 2 := by
     linarith [Real.cos_sq_add_sin_sq ω]
   rw [hcos]
+  ring
+
+/-! ## Phase S3: Multi-Parent Strict-Lag DAG Causality, Additive Permutation Invariance & Analytic SNR -/
+
+/-- Left-zero-padded strictly causal shift (`_causal_lag_shift` in `signal_scm.py`). -/
+def lagShift (lag : ℕ) (src : ℕ → ℝ) (t : ℕ) : ℝ :=
+  if lag ≤ t then src (t - lag) else 0
+
+/-- Explicit causality predicate for multi-input signal operators
+(`CausalLinearMemoryOp`, `PhaseModulatorOp`, `resonator_pole_scan`, pointwise ops). -/
+def IsCausalMultiOp {k : ℕ} (op : (Fin k → ℕ → ℝ) → ℕ → ℝ) : Prop :=
+  ∀ xs ys : Fin k → ℕ → ℝ, ∀ τ : ℕ,
+    (∀ i : Fin k, ∀ s : ℕ, s ≤ τ → xs i s = ys i s) →
+    op xs τ = op ys τ
+
+/-- Multi-parent causal DAG node evaluation applying per-edge `lagShift` directly
+into an arbitrary causal operator (zero artificial output clamping before `lag`). -/
+def evalMultiParentNode {k : ℕ} (op : (Fin k → ℕ → ℝ) → ℕ → ℝ)
+    (lags : Fin k → ℕ) (parents : Fin k → ℕ → ℝ) (t : ℕ) : ℝ :=
+  op (fun i => lagShift (lags i) (parents i)) t
+
+/-- **Strict 1-Step-Ahead Multi-Parent Prefix Invariance (`SignalSCMNode`):**
+when every edge satisfies `1 ≤ lags i` and `op` is causal (`IsCausalMultiOp`),
+agreement of all parent signals strictly before `t_bound` (`s < t_bound`) implies
+agreement of the node output at every `t ≤ t_bound` (including `t = t_bound`,
+genuinely using `1 ≤ lags i`). -/
+theorem signalDAG_multiParent_strict_prefix_invariance {k : ℕ}
+    (op : (Fin k → ℕ → ℝ) → ℕ → ℝ) (hop : IsCausalMultiOp op)
+    (lags : Fin k → ℕ) (hlags : ∀ i : Fin k, 1 ≤ lags i)
+    (xs ys : Fin k → ℕ → ℝ) (t_bound t : ℕ)
+    (hag : ∀ i : Fin k, ∀ s : ℕ, s < t_bound → xs i s = ys i s)
+    (ht : t ≤ t_bound) :
+    evalMultiParentNode op lags xs t = evalMultiParentNode op lags ys t := by
+  unfold evalMultiParentNode
+  refine hop _ _ t fun i s hs => ?_
+  unfold lagShift
+  by_cases hle : lags i ≤ s
+  · simp only [hle, ↓reduceIte]
+    have hli : 1 ≤ lags i := hlags i
+    exact hag i (s - lags i) (by omega)
+  · simp [hle]
+
+/-- One multi-parent causal layer updating `k` channels simultaneously from the
+previous layer's `k` channels via strictly causal per-edge lags and causal ops. -/
+structure MultiParentLayer (k : ℕ) where
+  ops : Fin k → (Fin k → ℕ → ℝ) → ℕ → ℝ
+  hops : ∀ j : Fin k, IsCausalMultiOp (ops j)
+  lags : Fin k → Fin k → ℕ
+  hlags : ∀ j i : Fin k, 1 ≤ lags j i
+
+/-- Evaluate a finite list of multi-parent causal DAG layers sequentially. -/
+def evalCausalDAG {k : ℕ} (layers : List (MultiParentLayer k))
+    (roots : Fin k → ℕ → ℝ) : Fin k → ℕ → ℝ :=
+  match layers with
+  | [] => roots
+  | layer :: rest =>
+      evalCausalDAG rest (fun j => evalMultiParentNode (layer.ops j) (layer.lags j) roots)
+
+/-- **Depth-`d` Sequential Multi-Parent Strict Prefix Invariance:**
+for sequential layer-to-layer DAGs where each layer reads strictly from the
+immediately preceding layer with `1 ≤ lag`, agreement of all root signals strictly
+before `t_bound` (`s < t_bound`) implies agreement of every output channel for all
+`t < t_bound + layers.length` (advancing causality by 1 step per layer).
+Note: skip-edge DAGs (such as `SignalSCMNode`, which allows edges from any earlier
+layer) guarantee advancement by `min_root_to_output_hops` — in particular `t ≤ t_bound`
+for every non-root readout (not `t < t_bound + depth`). -/
+theorem signalDAG_depth_strict_prefix_invariance {k : ℕ}
+    (layers : List (MultiParentLayer k))
+    (xs ys : Fin k → ℕ → ℝ) (t_bound : ℕ)
+    (hag : ∀ i : Fin k, ∀ s : ℕ, s < t_bound → xs i s = ys i s) :
+    ∀ j : Fin k, ∀ t : ℕ, t < t_bound + layers.length →
+      evalCausalDAG layers xs j t = evalCausalDAG layers ys j t := by
+  induction layers generalizing xs ys t_bound with
+  | nil =>
+    intro j t ht
+    simp only [List.length_nil, Nat.add_zero] at ht
+    exact hag j t ht
+  | cons layer rest ih =>
+    simp only [evalCausalDAG, List.length_cons]
+    have hnext : ∀ j : Fin k, ∀ s : ℕ, s < t_bound + 1 →
+        evalMultiParentNode (layer.ops j) (layer.lags j) xs s =
+          evalMultiParentNode (layer.ops j) (layer.lags j) ys s := by
+      intro j s hs
+      exact signalDAG_multiParent_strict_prefix_invariance
+        (layer.ops j) (layer.hops j) (layer.lags j) (layer.hlags j) xs ys t_bound s hag (by omega)
+    intro j t ht
+    exact ih
+      (fun j' => evalMultiParentNode (layer.ops j') (layer.lags j') xs)
+      (fun j' => evalMultiParentNode (layer.ops j') (layer.lags j') ys)
+      (t_bound + 1)
+      hnext
+      j
+      t
+      (by omega)
+
+/-- **ARMA(1,1) Normalization Positivity & Exact Algebraic Unit Scaling (`arma_sde`):**
+for any MA coefficient `θ ∈ ℝ` and strictly stationary AR coefficient `|φ| < 1`,
+`D = 1 + θ² + 2 θ φ > 0`, and scaling a variable of variance `D` by `1 / √D` gives
+exact unit variance `D / (√D)² = 1` (assuming `Var(y_t) = Var(y_{t-1}) = 1` and
+`Cov(y_t, y_{t-1}) = φ` from the AR(1) scan). -/
+theorem arma11_norm_pos {θ φ : ℝ} (hφ : |φ| < 1) :
+    0 < 1 + θ ^ 2 + 2 * θ * φ := by
+  have hsq : 0 ≤ (θ + φ) ^ 2 := sq_nonneg _
+  have hphi_sq : φ ^ 2 < 1 := by
+    have h1 := (abs_lt.mp hφ).1
+    have h2 := (abs_lt.mp hφ).2
+    nlinarith
+  nlinarith
+
+theorem arma11_unit_var_exact {θ φ : ℝ} (hφ : |φ| < 1) :
+    (1 + θ ^ 2 + 2 * θ * φ) / (Real.sqrt (1 + θ ^ 2 + 2 * θ * φ)) ^ 2 = 1 := by
+  have hpos : 0 < 1 + θ ^ 2 + 2 * θ * φ := arma11_norm_pos hφ
+  rw [Real.sq_sqrt (le_of_lt hpos)]
+  exact div_self (ne_of_gt hpos)
+
+/-- Counterexample showing `lag = 0` breaks strict 1-step-ahead invariance at `t = t_bound`:
+with `op = fun xs τ => xs 0 τ`, `x = [0, 0]`, `y = [0, 1]`, agreement on `s < 1` does not
+prevent `evalMultiParentNode` at `t = 1` from diverging. -/
+theorem signalDAG_lag0_breaks_strict_advance :
+    let op : (Fin 1 → ℕ → ℝ) → ℕ → ℝ := fun xs τ => xs 0 τ
+    let x : ℕ → ℝ := fun _ => 0
+    let y : ℕ → ℝ := fun s => if s = 1 then 1 else 0
+    IsCausalMultiOp op ∧
+      (∀ s : ℕ, s < 1 → x s = y s) ∧
+      evalMultiParentNode op (fun _ => 0) (fun _ => x) 1 ≠
+        evalMultiParentNode op (fun _ => 0) (fun _ => y) 1 := by
+  dsimp only
+  refine ⟨fun xs ys τ h => h 0 τ le_rfl, fun s hs => by simp [show s ≠ 1 by omega], ?_⟩
+  simp [evalMultiParentNode, lagShift]
+
+/-- **Additive Context-Statistic Permutation Invariance (`PFNEpisodeSampler`):**
+reordering episode context pairs `(x_i, y_i)` by any bijection `π : Equiv.Perm (Fin N)`
+leaves any additive summary `∑ i, f(x_i, y_i)` unchanged. (This proves invariance of
+additive summaries only — absence of class-conditional view shortcuts is enforced in
+Python by shuffling before running each split's `view_chain` once.) -/
+theorem pfn_episode_sum_perm_invariance {N : ℕ} {α β γ : Type*} [AddCommMonoid γ]
+    (π : Equiv.Perm (Fin N)) (x : Fin N → α) (y : Fin N → β) (f : α → β → γ) :
+    ∑ i : Fin N, f (x (π i)) (y (π i)) = ∑ i : Fin N, f (x i) (y i) := by
+  exact Equiv.sum_comp π (fun i => f (x i) (y i))
+
+/-- Noise-floor-first standard deviation `σ(d) = 10^(-d / 20)` used by
+`analytic_snr_degradation`. -/
+noncomputable def analyticNoiseFloor (snr_db : ℝ) : ℝ :=
+  (10 : ℝ) ^ (-snr_db / 20)
+
+/-- **Analytic SNR Noise-Floor Monotonicity:**
+higher nominal SNR strictly lowers the independent noise floor `σ(d) = 10^(-d/20)`. -/
+theorem analytic_snr_floor_monotone {d₁ d₂ : ℝ} (h : d₂ < d₁) :
+    analyticNoiseFloor d₁ < analyticNoiseFloor d₂ := by
+  unfold analyticNoiseFloor
+  exact Real.rpow_lt_rpow_of_exponent_lt (by norm_num : (1 : ℝ) < 10) (by linarith)
+
+/-- For fixed signal power `P > 0`, the ideal SNR `10 * log₁₀(P / σ(d)²)` equals
+`10 * log₁₀(P) + d` and is strictly increasing in `d`. -/
+theorem analytic_snr_db_exact {P d : ℝ} (hP : 0 < P) :
+    10 * Real.logb 10 (P / analyticNoiseFloor d ^ 2) = 10 * Real.logb 10 P + d := by
+  unfold analyticNoiseFloor
+  have h10_pos : (0 : ℝ) < 10 := by norm_num
+  have h10_ne1 : (10 : ℝ) ≠ 1 := by norm_num
+  have hsq : ((10 : ℝ) ^ (-d / 20)) ^ 2 = (10 : ℝ) ^ (-d / 10) := by
+    rw [← Real.rpow_natCast ((10 : ℝ) ^ (-d / 20)) 2, ← Real.rpow_mul (le_of_lt h10_pos)]
+    congr 1
+    ring
+  rw [hsq, Real.logb_div (ne_of_gt hP) (ne_of_gt (Real.rpow_pos_of_pos h10_pos _)),
+      Real.logb_rpow h10_pos h10_ne1]
   ring
 
 end Aiono.Spectral
