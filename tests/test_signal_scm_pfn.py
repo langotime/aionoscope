@@ -876,7 +876,7 @@ def test_round1_review_regressions() -> None:
         SignalSCMNode(seq_len=64, history_len=128, noise_floor_std_range=(1e-50, 1e-50))
     with pytest.raises(ValueError, match="unrepresentable in normal float32"):
         SignalSCMNode(seq_len=64, history_len=128, noise_floor_std_range=(3e38, 3e38), snr_db_range=(-60.0, -60.0))
-    with pytest.raises(ValueError, match="underflows or overflows float32"):
+    with pytest.raises(ValueError, match="underflows or overflows normal float32"):
         basic.forward_from_recipe(
             b_rec,
             batch_size=2,
@@ -893,19 +893,15 @@ def test_round1_review_regressions() -> None:
             device=torch.device("cpu"),
             rng=torch.Generator().manual_seed(0),
         )
-    with pytest.raises(ValueError, match="non-finite output"):
-        AcousticChannelView(noise_floor_std_range=(3e38, 3e38))(
-            Observation(
-                x=torch.zeros((2, 2, 16)),
-                y={},
-                meta={"process": {"process": "D", "representation": "signal"}},
-            ),
-            rng=torch.Generator().manual_seed(0),
-        )
+    with pytest.raises(ValueError, match="unrepresentable or risks overflow/underflow"):
+        AcousticChannelView(noise_floor_std_range=(3e38, 3e38))
 
-    # 4. Closed-form resonator energy exact at r=0.99999, f=0.25 (632.4555...).
+    # 4. Closed-form resonator energy exact at r=0.99999, f=0.25 (both modes).
     exact_hi = _single_resonator_inv_rms(0.99999, 0.25, "imag_allpole")
-    assert abs(exact_hi - 632.4555) < 0.01
+    exact_ref = math.sqrt((1.0 + 0.99999) * (1.0 + 0.99999**2) / (1.0 - 0.99999))
+    assert abs(exact_hi - exact_ref) / exact_ref < 1e-6
+    exact_real_r0 = _single_resonator_inv_rms(0.0, 0.25, "real")
+    assert abs(exact_real_r0 - 1.0) < 1e-12
 
     # 5. phase_modes=("harmonic_stack",) always emits harmonic_stack (never silently downgrades).
     hm_node = SignalSCMNode(
@@ -970,3 +966,116 @@ def test_round1_review_regressions() -> None:
         IQToPassbandView(carrier_freq=0.25, bandwidth=0.2)(sig_obs)
     with pytest.raises(ValueError, match="representation='signal'"):
         ComplexPowerNormalizeView()(sig_obs)
+
+    # Round-3 regressions: packed-mixture "signal" detection, AcousticChannelView underflow &
+    # elementwise NaN+Inf overflow guard, forward_from_recipe 3e38, recipe element types,
+    # from_dict unknown keys, int-vs-float fingerprint parity, and retire_fq_kf_authority.
+    from aiono import PackedMixtureNode
+    from aiono.processes.graph import retire_fq_kf_authority
+
+    pm_pipe = SynthPipeline(
+        process=ProcessGraph(
+            name="TestPackedSignalGuard",
+            outputs={"latent", "channel_contract"},
+            graph=[
+                PackedMixtureNode(
+                    output_keys={"latent", "channel_contract"},
+                    history_len=128,
+                    families={
+                        "a": SignalSCMNode(seq_len=64, history_len=128, channels=2, depth=2),
+                        "b": SignalSCMNode(seq_len=64, history_len=128, channels=2, depth=2),
+                    },
+                ),
+                HistoryCropNode(history_len=128),
+            ],
+        ),
+        views={"clean": DenseLatentView()},
+    )
+    pm_obs = pm_pipe(batch_size=4, device=torch.device("cpu"), batch_seed=0)["clean"]
+    with pytest.raises(ValueError, match="representation='signal'"):
+        IQToPassbandView(carrier_freq=0.25, bandwidth=0.2)(pm_obs)
+    with pytest.raises(ValueError, match="representation='signal'"):
+        ComplexPowerNormalizeView()(pm_obs)
+
+    with pytest.raises(ValueError, match="unrepresentable or risks overflow/underflow"):
+        AcousticChannelView(noise_floor_std_range=(1e-50, 1e-50))
+    nan_in = torch.full((2, 2, 16), 3.4e38)
+    nan_in[0, 0, 0] = float("nan")
+    with pytest.raises(ValueError, match="non-finite output"):
+        AcousticChannelView(noise_floor_std_range=None)(
+            Observation(
+                x=nan_in,
+                y={},
+                meta={
+                    "process": {
+                        "process": "D",
+                        "representation": "signal",
+                        "tier1_params": {"D": {"acoustic_noise_floor_std": torch.full((2,), 1e35)}},
+                    }
+                },
+            ),
+            rng=torch.Generator().manual_seed(0),
+        )
+    with pytest.raises(ValueError, match="underflows or overflows normal float32"):
+        basic.forward_from_recipe(
+            b_rec, batch_size=2, device=torch.device("cpu"), rng=torch.Generator().manual_seed(0), noise_floor_std=3e38
+        )
+    with pytest.raises(ValueError, match="normal overflow-safe float32"):
+        basic.forward_from_recipe(
+            b_rec,
+            batch_size=2,
+            device=torch.device("cpu"),
+            rng=torch.Generator().manual_seed(0),
+            noise_floor_std=torch.full((2,), 3e38),
+        )
+    with pytest.raises(TypeError, match="SignalEdgeSpec instances"):
+        SignalDAGNodeSpec(layer=1, op="identity_mix", parents=("bad",), params=())  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="SignalRootSpec instances"):
+        SignalSCMRecipe(
+            recipe_seed=0,
+            depth=1,
+            channels=1,
+            num_exogenous_covariates=0,
+            roots=("bad",),  # type: ignore[arg-type]
+            nodes=(),
+            readout_nodes=(0,),
+            readout_snr_db=(0.0,),
+            readout_signs=(1.0,),
+            exogenous_nodes=(),
+            max_causal_memory_history=0,
+            max_resonator_stages=0,
+        )
+    bad_extra = r_valid.to_dict()
+    bad_extra["unexpected_key"] = 1
+    with pytest.raises(ValueError, match="key mismatch"):
+        SignalSCMRecipe.from_dict(bad_extra)
+    r_int = SignalSCMRecipe(
+        recipe_seed=per_rec.recipe_seed,
+        depth=per_rec.depth,
+        channels=per_rec.channels,
+        num_exogenous_covariates=0,
+        roots=per_rec.roots,
+        nodes=per_rec.nodes,
+        readout_nodes=per_rec.readout_nodes,
+        readout_snr_db=(10,),  # type: ignore[arg-type]
+        readout_signs=(1,),  # type: ignore[arg-type]
+        exogenous_nodes=(),
+        max_causal_memory_history=per_rec.max_causal_memory_history,
+        max_resonator_stages=per_rec.max_resonator_stages,
+    )
+    assert r_int.fingerprint() == SignalSCMRecipe.from_dict(r_int.to_dict()).fingerprint()
+    # Authority retirement sanity check on SignalSCMNode.forward.
+    from aiono.processes.graph import ProcessState
+
+    st_auth = ProcessState(
+        batch_size=2,
+        device=torch.device("cpu"),
+        data={},
+        y={},
+        meta={"_fq_kf_authority_by_contract": {"channel_contract": {"row_ids": torch.tensor([0, 1])}}},
+    )
+    SignalSCMNode(seq_len=64, history_len=128, channels=2, depth=2).forward(
+        st_auth, rng=torch.Generator().manual_seed(0)
+    )
+    assert "channel_contract" not in st_auth.meta.get("_fq_kf_authority_by_contract", {})
+    del retire_fq_kf_authority

@@ -25,7 +25,10 @@ import Mathlib.Tactic.Ring
   for `H ≥ K - 1` (plus startup-transient counterexample), and the pole-angle
   denominator trigonometric identity used by `imag_allpole` conditioning.
 - Phase S3: multi-parent strictly causal (`lag ≥ 1`) DAG 1-step-ahead prefix
-  invariance (plus `lag = 0` counterexample), additive context-statistic
+  invariance (plus `lag = 0` counterexample), inductive depth-`d` sequential
+  prefix invariance (`signalDAG_depth_strict_prefix_invariance`, skip edges
+  stay at `t ≤ t_bound`), ARMA(1,1) unit-variance scaling algebra
+  (`arma11_norm_pos`, `arma11_unit_var_exact`), additive context-statistic
   permutation invariance for shuffled episodes, and analytic noise-floor-first
   SNR monotonicity/exactness. -/
 
@@ -536,11 +539,14 @@ def evalCausalDAG {k : ℕ} (layers : List (MultiParentLayer k))
   | layer :: rest =>
       evalCausalDAG rest (fun j => evalMultiParentNode (layer.ops j) (layer.lags j) roots)
 
-/-- **Depth-`d` Multi-Parent Strict Prefix Invariance (`SignalSCMNode`):**
-composing any finite list `layers` of multi-parent causal operators where every
-edge satisfies `1 ≤ lag`, agreement of all root signals strictly before `t_bound`
-(`s < t_bound`) implies agreement of every output channel for all
-`t < t_bound + layers.length` (strictly advancing causality by 1 step per layer). -/
+/-- **Depth-`d` Sequential Multi-Parent Strict Prefix Invariance:**
+for sequential layer-to-layer DAGs where each layer reads strictly from the
+immediately preceding layer with `1 ≤ lag`, agreement of all root signals strictly
+before `t_bound` (`s < t_bound`) implies agreement of every output channel for all
+`t < t_bound + layers.length` (advancing causality by 1 step per layer).
+Note: skip-edge DAGs (such as `SignalSCMNode`, which allows edges from any earlier
+layer) guarantee advancement by `min_root_to_output_hops` — in particular `t ≤ t_bound`
+for every non-root readout (not `t < t_bound + depth`). -/
 theorem signalDAG_depth_strict_prefix_invariance {k : ℕ}
     (layers : List (MultiParentLayer k))
     (xs ys : Fin k → ℕ → ℝ) (t_bound : ℕ)
@@ -570,11 +576,11 @@ theorem signalDAG_depth_strict_prefix_invariance {k : ℕ}
       t
       (by omega)
 
-/-- **ARMA(1,1) Normalization Positivity & Unit Variance (`SignalSCMNode` `arma_sde`):**
+/-- **ARMA(1,1) Normalization Positivity & Exact Algebraic Unit Scaling (`arma_sde`):**
 for any MA coefficient `θ ∈ ℝ` and strictly stationary AR coefficient `|φ| < 1`,
-the denominator `1 + θ² + 2 θ φ` is strictly positive, and dividing `y_t + θ y_{t-1}`
-(where `Var(y_t) = Var(y_{t-1}) = 1` and `Cov(y_t, y_{t-1}) = φ`) by
-`√(1 + θ² + 2 θ φ)` yields exact unit variance `1`. -/
+`D = 1 + θ² + 2 θ φ > 0`, and scaling a variable of variance `D` by `1 / √D` gives
+exact unit variance `D / (√D)² = 1` (assuming `Var(y_t) = Var(y_{t-1}) = 1` and
+`Cov(y_t, y_{t-1}) = φ` from the AR(1) scan). -/
 theorem arma11_norm_pos {θ φ : ℝ} (hφ : |φ| < 1) :
     0 < 1 + θ ^ 2 + 2 * θ * φ := by
   have hsq : 0 ≤ (θ + φ) ^ 2 := sq_nonneg _

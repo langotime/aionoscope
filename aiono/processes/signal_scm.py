@@ -148,15 +148,17 @@ def _single_resonator_inv_rms(
       - ``"real"``: ``(1 - r) / (2(1 + r)) + (1 - r)^2 (1 - r^2 cos(2w)) / (2(1 - 2 r^2 cos(2w) + r^4))``
     """
     r2 = r_val * r_val
-    r4 = r2 * r2
-    cos_2w = math.cos(2.0 * _TWO_PI * freq_val)
-    denom = max(1.0 - 2.0 * r2 * cos_2w + r4, 1e-30)
+    sin_w = math.sin(_TWO_PI * freq_val)
+    sin2_w = sin_w * sin_w
+    one_minus_r2 = 1.0 - r2
+    denom = max(one_minus_r2 * one_minus_r2 + 4.0 * r2 * sin2_w, 1e-30)
     if output_mode == "imag_allpole":
         mean_sq = (1.0 - r_val) * (1.0 + r2) / ((1.0 + r_val) * denom)
     else:
         mean_sq = (
             (1.0 - r_val) / (2.0 * (1.0 + r_val))
-            + ((1.0 - r_val) * (1.0 - r_val) * (1.0 - r2 * cos_2w)) / (2.0 * denom)
+            + ((1.0 - r_val) * (1.0 - r_val) * (one_minus_r2 + 2.0 * r2 * sin2_w))
+            / (2.0 * denom)
         )
     return 1.0 / math.sqrt(max(mean_sq, 1e-30))
 
@@ -588,6 +590,10 @@ class SignalDAGNodeSpec:
             raise ValueError(
                 "SignalDAGNodeSpec.parents must be a non-empty immutable tuple of SignalEdgeSpec."
             )
+        if not all(isinstance(edge, SignalEdgeSpec) for edge in self.parents):
+            raise TypeError(
+                "SignalDAGNodeSpec.parents entries must all be SignalEdgeSpec instances."
+            )
         canon = _canonicalize_params(self.params, context=f"SignalDAGNodeSpec[{self.op}]")
         object.__setattr__(self, "params", canon)
         _validate_node_spec(self.op, canon)
@@ -653,6 +659,10 @@ class SignalSCMRecipe:
                 )
         if not self.roots:
             raise ValueError("SignalSCMRecipe requires at least one root.")
+        if not all(isinstance(root, SignalRootSpec) for root in self.roots):
+            raise TypeError("SignalSCMRecipe.roots entries must all be SignalRootSpec instances.")
+        if not all(isinstance(node, SignalDAGNodeSpec) for node in self.nodes):
+            raise TypeError("SignalSCMRecipe.nodes entries must all be SignalDAGNodeSpec instances.")
         if len(self.readout_nodes) != self.channels:
             raise ValueError("readout_nodes length must match channels.")
         if len(self.readout_snr_db) != self.channels:
@@ -665,14 +675,20 @@ class SignalSCMRecipe:
             _require_int(val, name=f"readout_nodes[{idx}]", minimum=0)
         for idx, val in enumerate(self.exogenous_nodes):
             _require_int(val, name=f"exogenous_nodes[{idx}]", minimum=0)
+        canon_snr: list[float] = []
         for idx, val in enumerate(self.readout_snr_db):
-            _require_finite_float(val, name=f"readout_snr_db[{idx}]")
+            fv = _require_finite_float(val, name=f"readout_snr_db[{idx}]")
+            canon_snr.append(0.0 if fv == 0.0 else fv)
+        canon_signs: list[float] = []
         for idx, val in enumerate(self.readout_signs):
             fv = _require_finite_float(val, name=f"readout_signs[{idx}]")
             if fv not in (-1.0, 1.0):
                 raise ValueError(
                     f"readout_signs[{idx}] must be strictly -1.0 or +1.0, got {val!r}."
                 )
+            canon_signs.append(fv)
+        object.__setattr__(self, "readout_snr_db", tuple(canon_snr))
+        object.__setattr__(self, "readout_signs", tuple(canon_signs))
         _require_int(self.max_causal_memory_history, name="max_causal_memory_history", minimum=0)
         _require_int(self.max_resonator_stages, name="max_resonator_stages", minimum=0)
         num_roots = len(self.roots)
@@ -751,6 +767,31 @@ class SignalSCMRecipe:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> SignalSCMRecipe:
+        expected_keys = frozenset(
+            {
+                "schema_version",
+                "recipe_seed",
+                "depth",
+                "channels",
+                "num_exogenous_covariates",
+                "roots",
+                "nodes",
+                "readout_nodes",
+                "readout_snr_db",
+                "readout_signs",
+                "exogenous_nodes",
+                "max_causal_memory_history",
+                "max_resonator_stages",
+            }
+        )
+        if not isinstance(data, Mapping):
+            raise TypeError(f"SignalSCMRecipe.from_dict expects a Mapping, got {type(data).__name__}.")
+        got_keys = set(data.keys())
+        if got_keys != expected_keys:
+            raise ValueError(
+                f"SignalSCMRecipe.from_dict key mismatch: "
+                f"missing={sorted(expected_keys - got_keys)}, unknown={sorted(got_keys - expected_keys)}."
+            )
         readout_raw = data["readout_nodes"]
         exo_raw = data["exogenous_nodes"]
         snr_raw = data["readout_snr_db"]
@@ -1738,21 +1779,30 @@ class SignalSCMNode(ProcessNode):
                     raise ValueError(
                         f"noise_floor_std tensor must have shape ({batch_size},), got {tuple(nf_std.shape)}."
                     )
-                if not bool((torch.isfinite(nf_std) & (nf_std > 0.0)).all().item()):
+                f32_tiny = float(torch.finfo(torch.float32).tiny)
+                f32_max = float(torch.finfo(torch.float32).max)
+                if not bool(
+                    (torch.isfinite(nf_std) & (nf_std >= f32_tiny) & (nf_std <= f32_max * 1e-3))
+                    .all()
+                    .item()
+                ):
                     raise ValueError(
-                        "noise_floor_std tensor entries must all be finite and strictly > 0."
+                        "noise_floor_std tensor entries must all be finite and strictly > 0 "
+                        "(normal overflow-safe float32)."
                     )
             else:
                 nf_val = _require_finite_float(noise_floor_std, name="noise_floor_std")
                 if nf_val <= 0.0:
                     raise ValueError(f"noise_floor_std must be > 0, got {nf_val}.")
+                f32_tiny = float(torch.finfo(torch.float32).tiny)
+                f32_max = float(torch.finfo(torch.float32).max)
+                if nf_val < f32_tiny or nf_val > f32_max * 1e-3:
+                    raise ValueError(
+                        f"noise_floor_std={nf_val!r} underflows or overflows normal float32."
+                    )
                 nf_std = torch.full(
                     (batch_size,), nf_val, device=eff_device, dtype=torch.float32
                 )
-                if not bool((torch.isfinite(nf_std) & (nf_std > 0.0)).all().item()):
-                    raise ValueError(
-                        f"noise_floor_std={nf_val!r} underflows or overflows float32."
-                    )
 
             root_signals = [
                 _sample_root_signal(
