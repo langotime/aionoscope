@@ -80,7 +80,12 @@ class LeadingHistoryPadView(View):
     Bounds ``pad_len[b]`` so at least ``min_history_len`` steps remain before
     ``origin[b]`` (and when ``require_observed=True``, at least
     ``min_history_len`` valid observed steps remain on every active channel
-    whenever available). ``preserve_alignment=True``.
+    whenever available). Because ``require_observed=True`` (with
+    ``min_history_len > 0``) computes suffix observation counts across the full
+    history ``[0, origin)``, it sets ``firewall_has_origin_fitted_transform = True``
+    so strict streaming rejects future-dependent padding; ``require_observed=False``
+    uses only RNG draws independent of observations and remains streaming-compatible.
+    ``preserve_alignment=True``.
     """
 
     def __init__(
@@ -187,6 +192,8 @@ class LeadingHistoryPadView(View):
             "samples": {"pad_len": pad_len},
             "process": process_meta,
         }
+        if self.require_observed and self.min_history_len > 0:
+            meta["firewall_has_origin_fitted_transform"] = True
         if contract_dropped:
             meta["contract_dropped"] = True
         views_propagate_firewall_meta(input_state, meta)

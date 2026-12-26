@@ -302,7 +302,8 @@ def to_grouped_forecast_batch(
             raise ValueError(
                 "streaming=True rejects ModelInput with origin-fitted or non-causal upstream "
                 "transforms (e.g. TargetEncodeCategoricalView(mode='history_only'), "
-                "NormalizeView, or ECGLeadsView(causal_only=False))."
+                "NormalizeView, LeadingHistoryPadView(require_observed=True), "
+                "or ECGLeadsView(causal_only=False))."
             )
         if norm_scope != "none":
             raise ValueError(
