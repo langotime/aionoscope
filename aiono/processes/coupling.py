@@ -12,7 +12,7 @@ Design notes:
     - ``HistoryCropNode`` performs the single post-coupling ``H + L -> L`` crop
       and shifts ``ChannelContract`` masks/cutoffs consistently.
 
-Lean: ``lean/Aiono/Causal/Interventions.lean``, ``lean/Aiono/Stochastic/Variance.lean``.
+Lean: ``lean/Aiono/Causal/{ContractPropagation,Interventions,Planner}.lean``, ``lean/Aiono/Stochastic/Variance.lean``.
 """
 
 from __future__ import annotations

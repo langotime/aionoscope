@@ -4,7 +4,7 @@ All views transform an ``Observation`` via ``Observation.with_updates(...)``,
 respect ``ChannelContract`` polarity (``obs_mask == True`` = observed), keep
 operations strictly causal, and leave v1 ``MissingnessView`` untouched.
 
-Lean: ``lean/Aiono/Causal/Contract.lean``.
+Lean: ``lean/Aiono/Causal/{Contract,ContractPropagation}.lean``.
 """
 
 from __future__ import annotations

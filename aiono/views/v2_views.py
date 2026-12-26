@@ -10,7 +10,7 @@ All views follow the Phase 0 ``ChannelContract`` & streaming firewall contracts:
   and mint fresh ``alignment_token`` UUIDs whenever values are transformed,
   channels are dropped, or timestamps are resampled/filtered.
 
-Lean: ``lean/Aiono/Causal/Interventions.lean``.
+Lean: ``lean/Aiono/Causal/{Interventions,ContractPropagation}.lean``.
 """
 
 from __future__ import annotations

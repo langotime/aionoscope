@@ -30,7 +30,7 @@ validate recipe schema integrity (``version=6``, dimensions, finiteness, and
 layout completeness), but cannot verify that a caller-supplied shim generated
 the shard tensor from that DGP.
 
-Lean: ``lean/Aiono/Causal/VARXOracle.lean``.
+Lean: ``lean/Aiono/Causal/VARXOracle.lean``, ``lean/Aiono/Sampling/Controls.lean``.
 """
 
 from __future__ import annotations
