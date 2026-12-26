@@ -62,7 +62,11 @@ from .datasets.hybrid import (
 from .datasets.pool import SuperBatchPool
 from .kernels.pqrst import make_pqrst_kernel_bank, pqrst_kernel_size
 from .kernels.ptbxl import make_ptbxl_kernel_bank, ptbxl_kernel_size
-from .processes._scan import blelloch_clamped_affine_scan
+from .processes._scan import (
+    blelloch_clamped_affine_scan,
+    blelloch_complex_affine_scan,
+    resonator_pole_scan,
+)
 from .processes.calendar import (
     ALL_COVARIATE_ROLES,
     CALENDAR_FREQS,
@@ -144,6 +148,17 @@ from .processes.shard_pool import (
     apply_prefix_h_normalization,
     build_hybrid_multivariate_pipeline,
 )
+from .processes.spectral import (
+    CausalLinearMemoryOp,
+    PhaseModulatorOp,
+    RFModulationNode,
+    RFMultipathNode,
+    SUPPORTED_RF_MODULATIONS,
+    collect_causal_memory_history,
+    design_causal_gaussian_pulse_fp64,
+    design_rrc_fir_fp64,
+    record_causal_memory_history,
+)
 from .processes.stochastic import (
     AdditiveETSNode,
     AnalyticMorphPulseNode,
@@ -198,6 +213,7 @@ from .views.artifacts import (
     TargetEncodeCategoricalView,
     VariatePermutationView,
 )
+from .views.channel import ComplexPowerNormalizeView, IQToPassbandView, RFChannelView
 from .views.dense import DenseLatentView
 from .views.ecg_leads import ECGLeadsView
 from .views.events import EventImpulseView, EventStreamView, KernelConvView
@@ -267,6 +283,7 @@ __all__ = [
     "CategoricalSampler",
     "CausalKernelCouplingNode",
     "CausalLaggedSCMNode",
+    "CausalLinearMemoryOp",
     "CausalTimeWarpView",
     "ChannelContract",
     "ChirpView",
@@ -430,7 +447,20 @@ __all__ = [
     "ViewChain",
     "apply_channel_intervention",
     "apply_prefix_h_normalization",
+    "PhaseModulatorOp",
+    "RFChannelView",
+    "RFModulationNode",
+    "RFMultipathNode",
+    "ComplexPowerNormalizeView",
+    "IQToPassbandView",
+    "SUPPORTED_RF_MODULATIONS",
+    "collect_causal_memory_history",
+    "design_causal_gaussian_pulse_fp64",
+    "design_rrc_fir_fp64",
+    "record_causal_memory_history",
+    "resonator_pole_scan",
     "blelloch_clamped_affine_scan",
+    "blelloch_complex_affine_scan",
     "build_calendar_features",
     "build_hybrid_multivariate_pipeline",
     "build_tier1_covariate_pipeline",

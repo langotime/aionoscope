@@ -1,4 +1,8 @@
-from ._scan import blelloch_clamped_affine_scan
+from ._scan import (
+    blelloch_clamped_affine_scan,
+    blelloch_complex_affine_scan,
+    resonator_pole_scan,
+)
 from .base import Process
 from .calendar import (
     ALL_COVARIATE_ROLES,
@@ -108,6 +112,17 @@ from .shard_pool import (
     apply_prefix_h_normalization,
     build_hybrid_multivariate_pipeline,
 )
+from .spectral import (
+    CausalLinearMemoryOp,
+    PhaseModulatorOp,
+    RFModulationNode,
+    RFMultipathNode,
+    SUPPORTED_RF_MODULATIONS,
+    collect_causal_memory_history,
+    design_causal_gaussian_pulse_fp64,
+    design_rrc_fir_fp64,
+    record_causal_memory_history,
+)
 from .stochastic import (
     AdditiveETSNode,
     AnalyticMorphPulseNode,
@@ -149,6 +164,7 @@ __all__ = [
     "DEFAULT_DRIVER_FAMILIES",
     "DEFAULT_WAVE_MODES",
     "CausalKernelCouplingNode",
+    "CausalLinearMemoryOp",
     "CausalLaggedSCMNode",
     "CointegrationCouplingNode",
     "CointegrationRootNode",
@@ -192,6 +208,7 @@ __all__ = [
     "PackedMixtureNode",
     "Parallel",
     "PerChannelRootMixtureNode",
+    "PhaseModulatorOp",
     "PostCouplingRolePlanner",
     "Process",
     "ProcessChain",
@@ -200,6 +217,8 @@ __all__ = [
     "ProcessState",
     "PulseTrainProcess",
     "QUEUE_OBSERVABLES",
+    "RFModulationNode",
+    "RFMultipathNode",
     "RegimeCouplingNode",
     "RegimeOUNode",
     "RootDirichletMixupNode",
@@ -208,6 +227,7 @@ __all__ = [
     "SUPPORTED_EFFECT_MODES",
     "SUPPORTED_INTERMITTENT_MODES",
     "SUPPORTED_LONG_RANGE_EFFECT_MODES",
+    "SUPPORTED_RF_MODULATIONS",
     "SUPPORTED_WAVE_MODES",
     "SampleMultiLabelNode",
     "SampleLabelNode",
@@ -230,6 +250,7 @@ __all__ = [
     "VariableChannelCountNode",
     "apply_prefix_h_normalization",
     "blelloch_clamped_affine_scan",
+    "blelloch_complex_affine_scan",
     "build_calendar_features",
     "build_hybrid_multivariate_pipeline",
     "build_tier1_covariate_pipeline",
@@ -239,9 +260,14 @@ __all__ = [
     "build_v2_long_range_precedent_pipeline",
     "calendar_channel_names",
     "civil_from_days",
+    "collect_causal_memory_history",
     "days_from_civil",
     "days_seconds_to_timestamps_ns",
+    "design_causal_gaussian_pulse_fp64",
+    "design_rrc_fir_fp64",
     "easter_sunday_days",
+    "record_causal_memory_history",
+    "resonator_pole_scan",
     "sample_calendar_timeline",
     "us_thanksgiving_days",
 ]

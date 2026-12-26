@@ -2,9 +2,11 @@ module
 
 public import Aiono.Common
 public import Aiono.Scan.HillisSteele
+public import Mathlib.Analysis.SpecialFunctions.Trigonometric.Basic
 public import Mathlib.Data.Matrix.Mul
 import Mathlib.Tactic.Linarith
 import Mathlib.Tactic.NormNum
+import Mathlib.Tactic.Positivity
 import Mathlib.Tactic.Ring
 
 /-! Affine, matrix-affine (`AdditiveETSNode` 2×2 decoupling), strided seasonal doubling (`AdditiveETSNode._sample_strided_seasonal`), and causal zero-run envelope scan (`_causal_envelope_scan_f64`) proofs. -/
@@ -641,5 +643,409 @@ theorem r2_postMaskOnly_counterexample_and_fix :
     norm_num [envelopeRun, envStep, r2Input, zeroRunStep, hclip0, hclip1, hclipHalf]
   · rw [causalEnvelopeScan_eq_envelopeRun (fun j => r2Input (3 + j)) (1 / 2) _ _ 1 (by omega : 0 < 1)]
     norm_num [envelopeRun, envStep, r2Input, zeroRunStep, hclip0, hclip1, hclipHalf]
+
+/-! ### Complex 1-pole affine scan (`blelloch_complex_affine_scan` & `resonator_pole_scan`) -/
+
+/-- First-order complex affine map `z ↦ a * z + b` stored explicitly as `(re, im)` pairs
+(mirroring `aiono/processes/_scan.py::blelloch_complex_affine_scan`). -/
+@[ext]
+structure ComplexAffineOp where
+  a_re : ℝ
+  a_im : ℝ
+  b_re : ℝ
+  b_im : ℝ
+
+namespace ComplexAffineOp
+
+def eval (op : ComplexAffineOp) (z : ℝ × ℝ) : ℝ × ℝ :=
+  (op.a_re * z.1 - op.a_im * z.2 + op.b_re, op.a_re * z.2 + op.a_im * z.1 + op.b_im)
+
+instance : One ComplexAffineOp := ⟨⟨1, 0, 0, 0⟩⟩
+
+/-- Diagrammatic composition matching `blelloch_complex_affine_scan`: apply `op₁` first, then `op₂`. -/
+instance : Mul ComplexAffineOp :=
+  ⟨fun op₁ op₂ =>
+    ⟨op₂.a_re * op₁.a_re - op₂.a_im * op₁.a_im,
+     op₂.a_re * op₁.a_im + op₂.a_im * op₁.a_re,
+     op₂.a_re * op₁.b_re - op₂.a_im * op₁.b_im + op₂.b_re,
+     op₂.a_re * op₁.b_im + op₂.a_im * op₁.b_re + op₂.b_im⟩⟩
+
+@[simp] theorem one_a_re : (1 : ComplexAffineOp).a_re = 1 := rfl
+@[simp] theorem one_a_im : (1 : ComplexAffineOp).a_im = 0 := rfl
+@[simp] theorem one_b_re : (1 : ComplexAffineOp).b_re = 0 := rfl
+@[simp] theorem one_b_im : (1 : ComplexAffineOp).b_im = 0 := rfl
+@[simp] theorem mul_a_re (x y : ComplexAffineOp) :
+    (x * y).a_re = y.a_re * x.a_re - y.a_im * x.a_im := rfl
+@[simp] theorem mul_a_im (x y : ComplexAffineOp) :
+    (x * y).a_im = y.a_re * x.a_im + y.a_im * x.a_re := rfl
+@[simp] theorem mul_b_re (x y : ComplexAffineOp) :
+    (x * y).b_re = y.a_re * x.b_re - y.a_im * x.b_im + y.b_re := rfl
+@[simp] theorem mul_b_im (x y : ComplexAffineOp) :
+    (x * y).b_im = y.a_re * x.b_im + y.a_im * x.b_re + y.b_im := rfl
+
+instance : Monoid ComplexAffineOp where
+  mul_assoc x y z := by ext <;> simp <;> ring
+  one_mul x := by ext <;> simp
+  mul_one x := by ext <;> simp
+
+theorem eval_one (z : ℝ × ℝ) : (1 : ComplexAffineOp).eval z = z := by
+  cases z; simp [eval]
+
+theorem eval_mul (op₁ op₂ : ComplexAffineOp) (z : ℝ × ℝ) :
+    (op₁ * op₂).eval z = op₂.eval (op₁.eval z) := by
+  cases z; ext <;> simp [eval] <;> ring
+
+/-- Exact embedding into `MatrixAffineOp 2` via the 2×2 real rotation-scaling representation. -/
+def toMatrixAffine (op : ComplexAffineOp) : MatrixAffineOp 2 where
+  mat := Matrix.of fun i j =>
+    match i, j with
+    | 0, 0 => op.a_re
+    | 0, 1 => -op.a_im
+    | 1, 0 => op.a_im
+    | 1, 1 => op.a_re
+  vec := fun i =>
+    match i with
+    | 0 => op.b_re
+    | 1 => op.b_im
+
+theorem toMatrixAffine_one : toMatrixAffine 1 = 1 := by
+  ext i j
+  · fin_cases i <;> fin_cases j <;> simp [toMatrixAffine, MatrixAffineOp.one_mat]
+  · fin_cases i <;> simp [toMatrixAffine, MatrixAffineOp.one_vec]
+
+theorem toMatrixAffine_mul (op₁ op₂ : ComplexAffineOp) :
+    toMatrixAffine (op₁ * op₂) = toMatrixAffine op₁ * toMatrixAffine op₂ := by
+  ext i j
+  · fin_cases i <;> fin_cases j <;>
+      simp [toMatrixAffine, Matrix.mul_apply, Fin.sum_univ_two] <;> ring
+  · fin_cases i <;>
+      simp [toMatrixAffine, Matrix.mulVec, dotProduct, Fin.sum_univ_two] <;> ring
+
+theorem toMatrixAffine_eval (op : ComplexAffineOp) (z : ℝ × ℝ) :
+    let v : Fin 2 → ℝ := fun i => match i with | 0 => z.1 | 1 => z.2
+    (toMatrixAffine op).eval v 0 = (op.eval z).1 ∧
+      (toMatrixAffine op).eval v 1 = (op.eval z).2 := by
+  constructor <;>
+    simp [toMatrixAffine, MatrixAffineOp.eval, eval, Matrix.mulVec, dotProduct, Fin.sum_univ_two] <;>
+    ring
+
+theorem hillisSteele_toMatrixAffine (ops : ℕ → ComplexAffineOp) (k t : ℕ) :
+    hillisSteele (fun s => toMatrixAffine (ops s)) k t = toMatrixAffine (hillisSteele ops k t) := by
+  induction k generalizing t with
+  | zero => rfl
+  | succ k ih =>
+    simp only [hillisSteele, hillisSteeleStep]
+    by_cases h : 2 ^ k ≤ t
+    · simp only [h, ↓reduceIte, ih t, ih (t - 2 ^ k), toMatrixAffine_mul]
+    · simp only [h, ↓reduceIte, ih t]
+
+end ComplexAffineOp
+
+/-- Sequential complex affine recurrence `z_0 = a_0 z0 + b_0`, `z_{t+1} = a_{t+1} z_t + b_{t+1}`. -/
+def seqComplexAffine (a b : ℕ → ℝ × ℝ) (z0 : ℝ × ℝ) : ℕ → ℝ × ℝ
+  | 0 => (ComplexAffineOp.mk (a 0).1 (a 0).2 (b 0).1 (b 0).2).eval z0
+  | t + 1 =>
+    (ComplexAffineOp.mk (a (t + 1)).1 (a (t + 1)).2 (b (t + 1)).1 (b (t + 1)).2).eval
+      (seqComplexAffine a b z0 t)
+
+theorem seqComplexAffine_eq_matrixSeq (a b : ℕ → ℝ × ℝ) (z0 : ℝ × ℝ) (t : ℕ) :
+    let v0 : Fin 2 → ℝ := fun i => match i with | 0 => z0.1 | 1 => z0.2
+    let mseq := seqRec MatrixAffineOp.eval
+      (fun s => ComplexAffineOp.toMatrixAffine ⟨(a s).1, (a s).2, (b s).1, (b s).2⟩) v0 t
+    mseq 0 = (seqComplexAffine a b z0 t).1 ∧ mseq 1 = (seqComplexAffine a b z0 t).2 := by
+  induction t with
+  | zero =>
+    simpa [seqRec, seqComplexAffine] using
+      ComplexAffineOp.toMatrixAffine_eval ⟨(a 0).1, (a 0).2, (b 0).1, (b 0).2⟩ z0
+  | succ t ih =>
+    rcases ih with ⟨ih0, ih1⟩
+    simp only [seqRec, seqComplexAffine]
+    have hv : seqRec MatrixAffineOp.eval
+        (fun s => ComplexAffineOp.toMatrixAffine ⟨(a s).1, (a s).2, (b s).1, (b s).2⟩)
+        (fun i : Fin 2 => match i with | 0 => z0.1 | 1 => z0.2) t =
+      (fun i : Fin 2 => match i with
+        | 0 => (seqComplexAffine a b z0 t).1
+        | 1 => (seqComplexAffine a b z0 t).2) := by
+      funext ⟨i, hi⟩
+      match i, hi with
+      | 0, _ => exact ih0
+      | 1, _ => exact ih1
+    rw [hv]
+    exact ComplexAffineOp.toMatrixAffine_eval
+      ⟨(a (t + 1)).1, (a (t + 1)).2, (b (t + 1)).1, (b (t + 1)).2⟩
+      (seqComplexAffine a b z0 t)
+
+/-- `ceil(log₂ T)` Hillis–Steele complex affine scan matches `seqComplexAffine`, proved by
+bridging through `ComplexAffineOp.toMatrixAffine` to `hillisSteele_matrixAffine_eq_seq`. -/
+theorem hillisSteele_complexAffine_eq_seq (a b : ℕ → ℝ × ℝ) (z0 : ℝ × ℝ)
+    {T t : ℕ} (ht : t < T) :
+    (hillisSteele (fun s => ComplexAffineOp.mk (a s).1 (a s).2 (b s).1 (b s).2)
+      (Nat.clog 2 T) t).eval z0 = seqComplexAffine a b z0 t := by
+  let ops : ℕ → ComplexAffineOp := fun s => ⟨(a s).1, (a s).2, (b s).1, (b s).2⟩
+  let v0 : Fin 2 → ℝ := fun i => match i with | 0 => z0.1 | 1 => z0.2
+  have hmat := hillisSteele_matrixAffine_eq_seq (fun s => ComplexAffineOp.toMatrixAffine (ops s)) v0 ht
+  rw [ComplexAffineOp.hillisSteele_toMatrixAffine] at hmat
+  have hev := ComplexAffineOp.toMatrixAffine_eval (hillisSteele ops (Nat.clog 2 T) t) z0
+  have hseq := seqComplexAffine_eq_matrixSeq a b z0 t
+  ext
+  · calc
+      ((hillisSteele ops (Nat.clog 2 T) t).eval z0).1
+        = (ComplexAffineOp.toMatrixAffine (hillisSteele ops (Nat.clog 2 T) t)).eval v0 0 := hev.1.symm
+      _ = seqRec MatrixAffineOp.eval (fun s => ComplexAffineOp.toMatrixAffine (ops s)) v0 t 0 := congrFun hmat 0
+      _ = (seqComplexAffine a b z0 t).1 := hseq.1
+  · calc
+      ((hillisSteele ops (Nat.clog 2 T) t).eval z0).2
+        = (ComplexAffineOp.toMatrixAffine (hillisSteele ops (Nat.clog 2 T) t)).eval v0 1 := hev.2.symm
+      _ = seqRec MatrixAffineOp.eval (fun s => ComplexAffineOp.toMatrixAffine (ops s)) v0 t 1 := congrFun hmat 1
+      _ = (seqComplexAffine a b z0 t).2 := hseq.2
+
+/-- Squared Euclidean norm `re² + im²` of a complex pair. -/
+def cNormSq (z : ℝ × ℝ) : ℝ := z.1 ^ 2 + z.2 ^ 2
+
+/-- Euclidean norm `√(re² + im²)` of a complex pair. -/
+noncomputable def cNorm (z : ℝ × ℝ) : ℝ := Real.sqrt (cNormSq z)
+
+/-- Explicit complex multiplication on `ℝ × ℝ`. -/
+def cMul (a z : ℝ × ℝ) : ℝ × ℝ := (a.1 * z.1 - a.2 * z.2, a.1 * z.2 + a.2 * z.1)
+
+theorem cNormSq_nonneg (z : ℝ × ℝ) : 0 ≤ cNormSq z := by unfold cNormSq; positivity
+
+theorem cNorm_nonneg (z : ℝ × ℝ) : 0 ≤ cNorm z := Real.sqrt_nonneg _
+
+theorem cNorm_mul (a z : ℝ × ℝ) : cNorm (cMul a z) = cNorm a * cNorm z := by
+  unfold cNorm cNormSq cMul
+  rw [← Real.sqrt_mul (by positivity : 0 ≤ a.1 ^ 2 + a.2 ^ 2)]
+  congr 1
+  ring
+
+theorem cNorm_add_le (u v : ℝ × ℝ) : cNorm (u.1 + v.1, u.2 + v.2) ≤ cNorm u + cNorm v := by
+  have hsq : cNormSq (u.1 + v.1, u.2 + v.2) ≤ (cNorm u + cNorm v) ^ 2 := by
+    have hdot : (u.1 * v.1 + u.2 * v.2) ^ 2 ≤ cNormSq u * cNormSq v := by
+      have : cNormSq u * cNormSq v - (u.1 * v.1 + u.2 * v.2) ^ 2 = (u.1 * v.2 - u.2 * v.1) ^ 2 := by
+        unfold cNormSq; ring
+      nlinarith [sq_nonneg (u.1 * v.2 - u.2 * v.1)]
+    have hprod : u.1 * v.1 + u.2 * v.2 ≤ cNorm u * cNorm v := by
+      have hnn : 0 ≤ cNorm u * cNorm v := mul_nonneg (cNorm_nonneg u) (cNorm_nonneg v)
+      have hprod_sq : (cNorm u * cNorm v) ^ 2 = cNormSq u * cNormSq v := by
+        unfold cNorm
+        rw [mul_pow, Real.sq_sqrt (cNormSq_nonneg u), Real.sq_sqrt (cNormSq_nonneg v)]
+      nlinarith
+    have hcu : cNorm u ^ 2 = cNormSq u := Real.sq_sqrt (cNormSq_nonneg u)
+    have hcv : cNorm v ^ 2 = cNormSq v := Real.sq_sqrt (cNormSq_nonneg v)
+    unfold cNormSq at hcu hcv ⊢
+    nlinarith
+  have hrhs_nn : 0 ≤ cNorm u + cNorm v := add_nonneg (cNorm_nonneg u) (cNorm_nonneg v)
+  exact (Real.sqrt_le_iff).2 ⟨hrhs_nn, hsq⟩
+
+/-- **BIBO Stability Bound for Time-Varying 1-Pole Complex Affine Recurrences:**
+if `0 ≤ r_max < 1`, `‖a_t‖ ≤ r_max`, and `‖b_t‖ ≤ M` for all `t`, then starting at `0`,
+`‖z_t‖ ≤ M / (1 - r_max)` for every `t : ℕ`. -/
+theorem complexAffine_bibo_bound (a b : ℕ → ℝ × ℝ) {r_max M : ℝ}
+    (hr_nn : 0 ≤ r_max) (hr_lt : r_max < 1) (hM_nn : 0 ≤ M)
+    (ha : ∀ t, cNorm (a t) ≤ r_max) (hb : ∀ t, cNorm (b t) ≤ M) (t : ℕ) :
+    cNorm (seqComplexAffine a b (0, 0) t) ≤ M / (1 - r_max) := by
+  have hden_pos : 0 < 1 - r_max := by linarith
+  induction t with
+  | zero =>
+    have hz : seqComplexAffine a b (0, 0) 0 = b 0 := by
+      ext <;> simp [seqComplexAffine, ComplexAffineOp.eval]
+    rw [hz]
+    have hle : M ≤ M / (1 - r_max) := by
+      rw [le_div_iff₀ hden_pos]
+      nlinarith
+    exact le_trans (hb 0) hle
+  | succ t ih =>
+    have hstep : seqComplexAffine a b (0, 0) (t + 1) =
+        ((cMul (a (t + 1)) (seqComplexAffine a b (0, 0) t)).1 + (b (t + 1)).1,
+         (cMul (a (t + 1)) (seqComplexAffine a b (0, 0) t)).2 + (b (t + 1)).2) := by
+      ext <;> simp [seqComplexAffine, ComplexAffineOp.eval, cMul]
+    rw [hstep]
+    calc
+      cNorm _ ≤ cNorm (cMul (a (t + 1)) (seqComplexAffine a b (0, 0) t)) + cNorm (b (t + 1)) :=
+        cNorm_add_le _ _
+      _ = cNorm (a (t + 1)) * cNorm (seqComplexAffine a b (0, 0) t) + cNorm (b (t + 1)) := by
+        rw [cNorm_mul]
+      _ ≤ r_max * (M / (1 - r_max)) + M := by
+        have hmul : cNorm (a (t + 1)) * cNorm (seqComplexAffine a b (0, 0) t) ≤
+            r_max * (M / (1 - r_max)) :=
+          mul_le_mul (ha (t + 1)) ih (cNorm_nonneg _) hr_nn
+        linarith [hb (t + 1)]
+      _ = M / (1 - r_max) := by
+        have hne : 1 - r_max ≠ 0 := ne_of_gt hden_pos
+        field_simp [hne]
+        ring
+
+/-- Sharp `(1 - r_t)` gain-normalized BIBO bound: when `‖a_t‖ ≤ r_t ∈ [0, 1)` and
+`‖b_t‖ ≤ (1 - r_t) * U`, the resonator state obeys `‖z_t‖ ≤ U` uniformly for all `t`. -/
+theorem resonator_bibo_unit_bound (a b : ℕ → ℝ × ℝ) (r : ℕ → ℝ) {U : ℝ}
+    (hU_nn : 0 ≤ U) (hr_nn : ∀ t, 0 ≤ r t) (_hr_lt : ∀ t, r t < 1)
+    (ha : ∀ t, cNorm (a t) ≤ r t) (hb : ∀ t, cNorm (b t) ≤ (1 - r t) * U) (t : ℕ) :
+    cNorm (seqComplexAffine a b (0, 0) t) ≤ U := by
+  induction t with
+  | zero =>
+    have hz : seqComplexAffine a b (0, 0) 0 = b 0 := by
+      ext <;> simp [seqComplexAffine, ComplexAffineOp.eval]
+    rw [hz]
+    have : (1 - r 0) * U ≤ U := by nlinarith [hr_nn 0]
+    exact le_trans (hb 0) this
+  | succ t ih =>
+    have hstep : seqComplexAffine a b (0, 0) (t + 1) =
+        ((cMul (a (t + 1)) (seqComplexAffine a b (0, 0) t)).1 + (b (t + 1)).1,
+         (cMul (a (t + 1)) (seqComplexAffine a b (0, 0) t)).2 + (b (t + 1)).2) := by
+      ext <;> simp [seqComplexAffine, ComplexAffineOp.eval, cMul]
+    rw [hstep]
+    calc
+      cNorm _ ≤ cNorm (cMul (a (t + 1)) (seqComplexAffine a b (0, 0) t)) + cNorm (b (t + 1)) :=
+        cNorm_add_le _ _
+      _ = cNorm (a (t + 1)) * cNorm (seqComplexAffine a b (0, 0) t) + cNorm (b (t + 1)) := by
+        rw [cNorm_mul]
+      _ ≤ r (t + 1) * U + (1 - r (t + 1)) * U := by
+        have hmul : cNorm (a (t + 1)) * cNorm (seqComplexAffine a b (0, 0) t) ≤ r (t + 1) * U :=
+          mul_le_mul (ha (t + 1)) ih (cNorm_nonneg _) (hr_nn (t + 1))
+        linarith [hb (t + 1)]
+      _ = U := by ring
+
+/-- Constant-`(r, ω)` 1-pole complex resonator sequence with real forcing `x` and gain `(1 - r)`. -/
+noncomputable def constResonator (r ω : ℝ) (x : ℕ → ℝ) : ℕ → ℝ × ℝ :=
+  seqComplexAffine
+    (fun _ => (r * Real.cos ω, r * Real.sin ω))
+    (fun t => ((1 - r) * x t, 0))
+    (0, 0)
+
+/-- Constant-`(r, ω)` **real part** obeys the 2-pole/1-zero difference equation
+`Re(z_{t+2}) - 2r cos(ω) Re(z_{t+1}) + r² Re(z_t) = (1 - r) (x_{t+2} - r cos(ω) x_{t+1})`. -/
+theorem resonator_re_pole_zero_eq (r ω : ℝ) (x : ℕ → ℝ) (t : ℕ) :
+    let z := constResonator r ω x
+    (z (t + 2)).1 - 2 * r * Real.cos ω * (z (t + 1)).1 + r ^ 2 * (z t).1 =
+      (1 - r) * (x (t + 2) - r * Real.cos ω * x (t + 1)) := by
+  dsimp only
+  have hsin_sq : Real.sin ω ^ 2 = 1 - Real.cos ω ^ 2 := by
+    linarith [Real.cos_sq_add_sin_sq ω]
+  change (constResonator r ω x (t + 1 + 1)).1 - 2 * r * Real.cos ω * (constResonator r ω x (t + 1)).1 +
+      r ^ 2 * (constResonator r ω x t).1 =
+    (1 - r) * (x (t + 1 + 1) - r * Real.cos ω * x (t + 1))
+  simp only [constResonator, seqComplexAffine, ComplexAffineOp.eval]
+  set zr := (seqComplexAffine (fun _ => (r * Real.cos ω, r * Real.sin ω))
+    (fun s => ((1 - r) * x s, 0)) (0, 0) t).1
+  set zi := (seqComplexAffine (fun _ => (r * Real.cos ω, r * Real.sin ω))
+    (fun s => ((1 - r) * x s, 0)) (0, 0) t).2
+  calc
+    r * Real.cos ω * (r * Real.cos ω * zr - r * Real.sin ω * zi + (1 - r) * x (t + 1)) -
+        r * Real.sin ω * (r * Real.cos ω * zi + r * Real.sin ω * zr + 0) + (1 - r) * x (t + 1 + 1) -
+        2 * r * Real.cos ω * (r * Real.cos ω * zr - r * Real.sin ω * zi + (1 - r) * x (t + 1)) +
+        r ^ 2 * zr
+      = -r ^ 2 * zr * Real.sin ω ^ 2 + r ^ 2 * zr * (1 - Real.cos ω ^ 2) +
+          (1 - r) * (x (t + 1 + 1) - r * Real.cos ω * x (t + 1)) := by ring
+    _ = (1 - r) * (x (t + 1 + 1) - r * Real.cos ω * x (t + 1)) := by rw [hsin_sq]; ring
+
+/-- Constant-`(r, ω)` **imaginary part** obeys the pure 2-pole Klatt all-pole difference equation
+`Im(z_{t+2}) - 2r cos(ω) Im(z_{t+1}) + r² Im(z_t) = (1 - r) r sin(ω) x_{t+1}`. -/
+theorem resonator_im_allpole_eq (r ω : ℝ) (x : ℕ → ℝ) (t : ℕ) :
+    let z := constResonator r ω x
+    (z (t + 2)).2 - 2 * r * Real.cos ω * (z (t + 1)).2 + r ^ 2 * (z t).2 =
+      (1 - r) * r * Real.sin ω * x (t + 1) := by
+  dsimp only
+  have hsin_sq : Real.sin ω ^ 2 = 1 - Real.cos ω ^ 2 := by
+    linarith [Real.cos_sq_add_sin_sq ω]
+  change (constResonator r ω x (t + 1 + 1)).2 - 2 * r * Real.cos ω * (constResonator r ω x (t + 1)).2 +
+      r ^ 2 * (constResonator r ω x t).2 =
+    (1 - r) * r * Real.sin ω * x (t + 1)
+  simp only [constResonator, seqComplexAffine, ComplexAffineOp.eval]
+  set zr := (seqComplexAffine (fun _ => (r * Real.cos ω, r * Real.sin ω))
+    (fun s => ((1 - r) * x s, 0)) (0, 0) t).1
+  set zi := (seqComplexAffine (fun _ => (r * Real.cos ω, r * Real.sin ω))
+    (fun s => ((1 - r) * x s, 0)) (0, 0) t).2
+  calc
+    r * Real.cos ω * (r * Real.cos ω * zi + r * Real.sin ω * zr + 0) +
+        r * Real.sin ω * (r * Real.cos ω * zr - r * Real.sin ω * zi + (1 - r) * x (t + 1)) + 0 -
+        2 * r * Real.cos ω * (r * Real.cos ω * zi + r * Real.sin ω * zr + 0) +
+        r ^ 2 * zi
+      = -r ^ 2 * zi * Real.sin ω ^ 2 + r ^ 2 * zi * (1 - Real.cos ω ^ 2) +
+          (1 - r) * r * Real.sin ω * x (t + 1) := by ring
+    _ = (1 - r) * r * Real.sin ω * x (t + 1) := by rw [hsin_sq]; ring
+
+/-- Divided `imag_allpole` corollary matching `resonator_pole_scan(output_mode="imag_allpole")`:
+when `r * sin ω ≠ 0`, `y_t = Im(z_t) / (r sin ω)` satisfies
+`y_{t+2} - 2r cos(ω) y_{t+1} + r² y_t = (1 - r) x_{t+1}`. -/
+theorem resonator_imag_allpole_div_eq (r ω : ℝ) (x : ℕ → ℝ)
+    (hden : r * Real.sin ω ≠ 0) (t : ℕ) :
+    let y : ℕ → ℝ := fun s => (constResonator r ω x s).2 / (r * Real.sin ω)
+    y (t + 2) - 2 * r * Real.cos ω * y (t + 1) + r ^ 2 * y t = (1 - r) * x (t + 1) := by
+  dsimp only
+  have him := resonator_im_allpole_eq r ω x t
+  dsimp only at him
+  calc
+    (constResonator r ω x (t + 2)).2 / (r * Real.sin ω) -
+        2 * r * Real.cos ω * ((constResonator r ω x (t + 1)).2 / (r * Real.sin ω)) +
+        r ^ 2 * ((constResonator r ω x t).2 / (r * Real.sin ω))
+      = ((constResonator r ω x (t + 2)).2 -
+          2 * r * Real.cos ω * (constResonator r ω x (t + 1)).2 +
+          r ^ 2 * (constResonator r ω x t).2) / (r * Real.sin ω) := by ring
+    _ = ((1 - r) * r * Real.sin ω * x (t + 1)) / (r * Real.sin ω) := by rw [him]
+    _ = ((1 - r) * x (t + 1)) * (r * Real.sin ω) / (r * Real.sin ω) := by ring
+    _ = (1 - r) * x (t + 1) := mul_div_cancel_right₀ _ hden
+
+/-- Time-varying 2-pole companion matrix `[[1.8, -0.81], [1, 0]]` (frozen double pole at `+0.9`). -/
+noncomputable def companionPos : Matrix (Fin 2) (Fin 2) ℝ :=
+  Matrix.of fun i j =>
+    match i, j with
+    | 0, 0 => 9 / 5
+    | 0, 1 => -(81 / 100)
+    | 1, 0 => 1
+    | 1, 1 => 0
+
+/-- Time-varying 2-pole companion matrix `[[-1.8, -0.81], [1, 0]]` (frozen double pole at `-0.9`). -/
+noncomputable def companionNeg : Matrix (Fin 2) (Fin 2) ℝ :=
+  Matrix.of fun i j =>
+    match i, j with
+    | 0, 0 => -(9 / 5)
+    | 0, 1 => -(81 / 100)
+    | 1, 0 => 1
+    | 1, 1 => 0
+
+/-- **Time-Varying 2-Pole Companion-Matrix Instability Counterexample:**
+both `companionPos` and `companionNeg` have frozen double poles of radius `0.9 < 1`
+(characteristic polynomials `(λ ∓ 0.9)²`), yet their 2-step product
+`P = companionNeg * companionPos` has trace `-4.86`, determinant `0.6561`, and a real
+eigenvalue `λ < -4.7` (`|λ| > 4.7`), causing unbounded exponential blow-up. -/
+theorem companion_two_step_instability_counterexample :
+    (∀ μ : ℝ, μ ^ 2 - (companionPos 0 0 + companionPos 1 1) * μ +
+        (companionPos 0 0 * companionPos 1 1 - companionPos 0 1 * companionPos 1 0) =
+      (μ - 9 / 10) ^ 2) ∧
+    (∀ μ : ℝ, μ ^ 2 - (companionNeg 0 0 + companionNeg 1 1) * μ +
+        (companionNeg 0 0 * companionNeg 1 1 - companionNeg 0 1 * companionNeg 1 0) =
+      (μ + 9 / 10) ^ 2) ∧
+    (let P := companionNeg * companionPos
+     P 0 0 + P 1 1 = -(243 / 50) ∧
+     P 0 0 * P 1 1 - P 0 1 * P 1 0 = 6561 / 10000 ∧
+     ∃ μ : ℝ,
+       μ ^ 2 - (P 0 0 + P 1 1) * μ + (P 0 0 * P 1 1 - P 0 1 * P 1 0) = 0 ∧
+       |μ| > 47 / 10) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro μ; simp [companionPos]; ring
+  · intro μ; simp [companionNeg]; ring
+  · dsimp only
+    have htr : (companionNeg * companionPos) 0 0 + (companionNeg * companionPos) 1 1 = -(243 / 50) := by
+      simp [companionNeg, companionPos, Matrix.mul_apply, Fin.sum_univ_two]; norm_num
+    have hdet :
+        (companionNeg * companionPos) 0 0 * (companionNeg * companionPos) 1 1 -
+          (companionNeg * companionPos) 0 1 * (companionNeg * companionPos) 1 0 =
+        6561 / 10000 := by
+      simp [companionNeg, companionPos, Matrix.mul_apply, Fin.sum_univ_two]; norm_num
+    refine ⟨htr, hdet, ?_⟩
+    -- Exact largest-magnitude root: μ = (-2.43 - √(2.43² - 0.6561)) < -4.7.
+    let disc : ℝ := (243 / 100) ^ 2 - 6561 / 10000
+    have hdisc_gt : (227 / 100 : ℝ) ^ 2 < disc := by
+      dsimp only [disc]; norm_num
+    have hsqrt_gt : (227 / 100 : ℝ) < Real.sqrt disc := by
+      exact Real.lt_sqrt_of_sq_lt hdisc_gt
+    have hdisc_nn : 0 ≤ disc := by dsimp only [disc]; norm_num
+    refine ⟨-(243 / 100) - Real.sqrt disc, ?_, ?_⟩
+    · rw [htr, hdet]
+      have hsq : Real.sqrt disc ^ 2 = disc := Real.sq_sqrt hdisc_nn
+      dsimp only [disc] at hsq
+      nlinarith
+    · rw [abs_of_neg (by linarith)]
+      linarith
 
 end Aiono.Scan

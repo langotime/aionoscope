@@ -1015,10 +1015,30 @@ class VariatePermutationView(View):
         *,
         fixed_perm: torch.Tensor | None = None,
         share_across_views: bool = False,
+        block_size: int = 1,
     ) -> None:
         super().__init__()
+        if isinstance(block_size, bool) or not isinstance(block_size, int) or block_size < 1:
+            raise ValueError(f"block_size must be an int >= 1, got {block_size!r}.")
+        self.block_size = block_size
         if fixed_perm is not None:
             _validate_perm_tensor(fixed_perm, name="VariatePermutationView.fixed_perm")
+            if block_size > 1:
+                channels = int(fixed_perm.shape[-1])
+                if channels % block_size != 0:
+                    raise ValueError(
+                        f"fixed_perm width C={channels} must be divisible by block_size={block_size}."
+                    )
+                num_blocks = channels // block_size
+                reshaped = fixed_perm.reshape(*fixed_perm.shape[:-1], num_blocks, block_size)
+                base_idx = reshaped[..., :1]
+                offsets = torch.arange(block_size, device=fixed_perm.device, dtype=fixed_perm.dtype)
+                if bool(torch.any(base_idx % block_size != 0).item()) or bool(
+                    torch.any(reshaped != base_idx + offsets).item()
+                ):
+                    raise ValueError(
+                        f"fixed_perm must preserve contiguous blocks of size block_size={block_size}."
+                    )
             self.register_buffer("fixed_perm", fixed_perm.detach().clone())
         else:
             self.fixed_perm: torch.Tensor | None = None
@@ -1065,8 +1085,17 @@ class VariatePermutationView(View):
                         f"fixed_perm shape {tuple(fp.shape)} does not match {(batch_size, channels)}."
                     )
                 perm = fp.contiguous()  # [B, C]
+            if self.block_size > 1 and channels % self.block_size != 0:
+                raise ValueError(
+                    f"C={channels} must be divisible by block_size={self.block_size}."
+                )
             seed = None
         else:
+            if self.block_size > 1 and channels % self.block_size != 0:
+                raise ValueError(
+                    f"VariatePermutationView(block_size={self.block_size}) requires "
+                    f"channel count C={channels} to be divisible by {self.block_size}."
+                )
             if self.share_across_views:
                 proc_seed = process_meta.get("seed")
                 if isinstance(proc_seed, bool) or not isinstance(proc_seed, int):
@@ -1078,10 +1107,23 @@ class VariatePermutationView(View):
                 generator = torch.Generator(device=device).manual_seed(seed)
             else:
                 generator, seed, _ = rng_make_generator(rng=rng, device=device)
-            perm = torch.argsort(
-                torch.rand((batch_size, channels), generator=generator, device=device),
-                dim=1,
-            )  # [B, C]
+            if self.block_size == 1:
+                perm = torch.argsort(
+                    torch.rand((batch_size, channels), generator=generator, device=device),
+                    dim=1,
+                )  # [B, C]
+            else:
+                num_blocks = channels // self.block_size
+                block_perm = torch.argsort(
+                    torch.rand((batch_size, num_blocks), generator=generator, device=device),
+                    dim=1,
+                )  # [B, num_blocks]
+                offsets = torch.arange(
+                    self.block_size, device=device, dtype=torch.int64
+                )[None, None, :]  # [1, 1, block_size]
+                perm = (
+                    block_perm[:, :, None] * self.block_size + offsets
+                ).reshape(batch_size, channels)  # [B, C]
 
         ch_arange = torch.arange(channels, device=device, dtype=torch.int64)[None, :].expand(
             batch_size, channels
@@ -1193,6 +1235,7 @@ class VariatePermutationView(View):
             "seed": seed,
             "perm": perm,
             "inv_perm": inv_perm,
+            "block_size": self.block_size,
             "channel_coordinates": "permuted",
             "process": out_process_meta,
         }

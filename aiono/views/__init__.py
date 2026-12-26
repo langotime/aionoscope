@@ -7,6 +7,7 @@ from .artifacts import (
     VariatePermutationView,
 )
 from .base import View, ViewChain
+from .channel import ComplexPowerNormalizeView, IQToPassbandView, RFChannelView
 from .dense import DenseLatentView
 from .ecg_leads import ECGLeadsView
 from .events import EventImpulseView, EventStreamView, KernelConvView
@@ -55,6 +56,7 @@ __all__ = [
     "ClippingView",
     "ECGLeadsView",
     "ColoredNoiseView",
+    "ComplexPowerNormalizeView",
     "CorrelatedDropoutView",
     "CovariateDropoutView",
     "DampedSineWaveView",
@@ -66,6 +68,7 @@ __all__ = [
     "EventStreamView",
     "FutureCutoffView",
     "GaussianNoiseView",
+    "IQToPassbandView",
     "KernelConvView",
     "LaplaceNoiseView",
     "LeadingHistoryPadView",
@@ -79,6 +82,7 @@ __all__ = [
     "PiecewiseLinearTrendView",
     "PrefixCensorAmpModView",
     "QuadraticTrendView",
+    "RFChannelView",
     "RandomCausalFilterView",
     "RandomWalkNoiseView",
     "SawtoothWaveView",

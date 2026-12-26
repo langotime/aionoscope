@@ -737,3 +737,15 @@ See `examples/21_v2_long_range_precedent_and_summary.py` (and Jupyter-safe match
 | 1,048,576 | `float32` | H100 | `181.89 ms / 137.30 MiB` | `184.86 ms / 344.02 MiB` | `240.02 MiB` | `1.27 ms / 440.02 MiB` | `2.27 ms / 1,192.02 MiB` | `5.10 ms / 2,200.03 MiB` |
 | 1,048,576 | `bfloat16` | H200 | `180.24 ms / 89.30 MiB` | `179.17 ms / 224.02 MiB` | `144.02 MiB` | `1.10 ms / 296.02 MiB` | `1.77 ms / 1,048.02 MiB` | `4.07 ms / 2,152.03 MiB` |
 | 1,048,576 | `bfloat16` | H100 | `182.81 ms / 89.30 MiB` | `185.11 ms / 224.02 MiB` | `144.02 MiB` | `1.20 ms / 296.02 MiB` | `2.07 ms / 1,048.02 MiB` | `4.98 ms / 2,152.03 MiB` |
+
+## Phase S1 Usage: Spectrum-First Layer-1 Primitives & RF Channel Views
+
+*   **Layer-1 scans & operators:**
+    *   `blelloch_complex_affine_scan(a_re, a_im, b_re, b_im, y0_re=None, y0_im=None, *, use_float64=False)` and `resonator_pole_scan(radius, omega, x, *, output_mode="imag_allpole"|"real"|"complex", use_float64=True)` in `aiono/processes/_scan.py` (backed by `lean/Aiono/Scan/Affine.lean`).
+    *   `PhaseModulatorOp` (`"single"`, `"harmonic_stack"`, `"carrier_grid"`) and `CausalLinearMemoryOp` (strictly causal chunked `unfold + einsum`, cumulative `H_req = sum(L_i - 1)`) in `aiono/processes/spectral.py` (backed by `lean/Aiono/Spectral/RF.lean`).
+*   **Pre-crop RF generation & post-crop views:**
+    *   Compose `RFModulationNode -> [RFMultipathNode] -> HistoryCropNode(history_len=H, events_key="events") -> DenseLatentView -> RFChannelView -> [ComplexPowerNormalizeView | IQToPassbandView] -> [VariatePermutationView(block_size=2)]`.
+    *   Keep `H >= sum(L_i - 1)` across cascaded pulse-shaping and multipath FIR stages; both `RFMultipathNode` and `HistoryCropNode` fail fast if `H` is insufficient.
+    *   `RFModulationNode` draws `rf_noise_floor_std` first and independently (`tier1_params`), keeps `emit_labels=False` by default for `PackedMixtureNode` safety, sets `_has_disqualifying_role_meta = True`, and accepts `InterventionSpec(node_name=self.node_name, target_channel=emitter_idx, mode="zero"|"scale", t_start=H + visible_start)`.
+    *   `RFChannelView` fails fast when `representation="passband"` receives complex impairment parameters (`cfo_range`, `phase_noise_std_range`, `iq_gain_imbalance_db_range`, `iq_phase_imbalance_rad_range`, `rapp_smoothness`) and logs `realized_snr_db` strictly retrospectively in `meta["samples"]`.
+    *   `ComplexPowerNormalizeView` scales I/Q pairs equally with zero centering, marks `firewall_has_origin_fitted_transform = True`, and rejects upstream `VariatePermutationView`. Use `norm_scope="none"` when passing raw stacked `iq` tensors into `GroupedForecastBatch`.

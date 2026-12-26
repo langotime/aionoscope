@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import functools
 import math
-from typing import Any, Callable, TypeVar
+from typing import Any, Callable, Literal, TypeVar
 
 import torch
 
@@ -562,3 +562,298 @@ def blelloch_clamped_affine_scan(
                 "(likely float64 overflow from sustained |a_t| > 1)."
             )
         return out_f64.to(dtype=out_dtype)
+
+
+def blelloch_complex_affine_scan(
+    a_re: torch.Tensor,
+    a_im: torch.Tensor,
+    b_re: torch.Tensor,
+    b_im: torch.Tensor,
+    y0_re: torch.Tensor | None = None,
+    y0_im: torch.Tensor | None = None,
+    *,
+    use_float64: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Solve ``z_t = a_t * z_{t-1} + b_t`` over ``C`` via explicit real/imag Hillis-Steele scan.
+
+    Avoids PyTorch complex CUDA/``torch.compile`` edge cases by storing real and
+    imaginary components explicitly in ``[..., T]`` tensors. Performs
+    ``ceil(log2(T))`` vectorized doubling steps with ``torch.amp.autocast``
+    disabled. Matches ``ComplexAffineOp`` in ``lean/Aiono/Scan/Affine.lean``.
+
+    Args:
+        a_re: Real part of recurrence multiplier ``[..., T]``.
+        a_im: Imaginary part of recurrence multiplier ``[..., T]``.
+        b_re: Real part of additive forcing term ``[..., T]``.
+        b_im: Imaginary part of additive forcing term ``[..., T]``.
+        y0_re: Optional real part of initial state ``[...]`` (defaults to zero).
+        y0_im: Optional imaginary part of initial state ``[...]`` (defaults to zero).
+        use_float64: When True, execute the doubling scan internally in ``float64``.
+
+    Returns:
+        Tuple ``(z_re, z_im)`` of tensors with shape ``[..., T]`` and promoted dtype.
+    """
+    required = (("a_re", a_re), ("a_im", a_im), ("b_re", b_re), ("b_im", b_im))
+    for name, value in required:
+        if not isinstance(value, torch.Tensor):
+            raise TypeError(
+                f"blelloch_complex_affine_scan expects torch.Tensor for {name}, "
+                f"got {type(value).__name__}."
+            )
+    if a_re.ndim < 1:
+        raise ValueError(
+            f"a_re must have at least 1 dimension [..., T], got {tuple(a_re.shape)}."
+        )
+    for name, value in required:
+        if value.is_complex() or not value.is_floating_point():
+            raise TypeError(
+                f"blelloch_complex_affine_scan expects real floating-point tensors; "
+                f"{name} has dtype {value.dtype}."
+            )
+    for name, value in required[1:]:
+        if value.shape != a_re.shape:
+            raise ValueError(
+                f"a_re, a_im, b_re, b_im must have identical shapes; a_re has {tuple(a_re.shape)} "
+                f"but {name} has {tuple(value.shape)}."
+            )
+        if value.device != a_re.device:
+            raise ValueError(
+                f"{name} device {value.device} does not match a_re device {a_re.device}."
+            )
+
+    out_dtype = torch.result_type(a_re, a_im)
+    out_dtype = torch.promote_types(out_dtype, b_re.dtype)
+    out_dtype = torch.promote_types(out_dtype, b_im.dtype)
+    leading_shape = a_re.shape[:-1]
+    for name, init in (("y0_re", y0_re), ("y0_im", y0_im)):
+        if init is None:
+            continue
+        if not isinstance(init, torch.Tensor):
+            raise TypeError(f"{name} must be a torch.Tensor or None, got {type(init).__name__}.")
+        if init.is_complex() or not init.is_floating_point():
+            raise TypeError(
+                f"{name} must be a real floating-point tensor, got {init.dtype}."
+            )
+        if init.shape != leading_shape:
+            raise ValueError(
+                f"{name} must have shape {tuple(leading_shape)} matching a_re.shape[:-1], "
+                f"got {tuple(init.shape)}."
+            )
+        if init.device != a_re.device:
+            raise ValueError(
+                f"{name} device {init.device} does not match a_re device {a_re.device}."
+            )
+        out_dtype = torch.promote_types(out_dtype, init.dtype)
+
+    work_dtype = torch.float64 if use_float64 else torch.promote_types(torch.float32, out_dtype)
+    seq_len = int(a_re.shape[-1])
+    if seq_len == 0:
+        empty = torch.empty(a_re.shape, dtype=out_dtype, device=a_re.device)  # [..., 0]
+        return empty, empty.clone()
+
+    with torch.amp.autocast(device_type=_autocast_device_type(a_re.device), enabled=False):
+        ar_cur = a_re.to(dtype=work_dtype).contiguous().clone()  # [..., T]
+        ai_cur = a_im.to(dtype=work_dtype).contiguous().clone()  # [..., T]
+        br_cur = b_re.to(dtype=work_dtype).contiguous().clone()  # [..., T]
+        bi_cur = b_im.to(dtype=work_dtype).contiguous().clone()  # [..., T]
+
+        if y0_re is not None or y0_im is not None:
+            init_re = (
+                torch.zeros(leading_shape, dtype=work_dtype, device=a_re.device)
+                if y0_re is None
+                else y0_re.to(dtype=work_dtype)
+            )  # [...]
+            init_im = (
+                torch.zeros(leading_shape, dtype=work_dtype, device=a_re.device)
+                if y0_im is None
+                else y0_im.to(dtype=work_dtype)
+            )  # [...]
+            ar0 = ar_cur[..., 0]  # [...]
+            ai0 = ai_cur[..., 0]  # [...]
+            br_cur[..., 0] = br_cur[..., 0] + (ar0 * init_re - ai0 * init_im)
+            bi_cur[..., 0] = bi_cur[..., 0] + (ar0 * init_im + ai0 * init_re)
+
+        if seq_len == 1:
+            return br_cur.to(dtype=out_dtype), bi_cur.to(dtype=out_dtype)
+
+        num_steps = math.ceil(math.log2(seq_len))
+        ar_next = torch.empty_like(ar_cur)  # [..., T]
+        ai_next = torch.empty_like(ai_cur)  # [..., T]
+        br_next = torch.empty_like(br_cur)  # [..., T]
+        bi_next = torch.empty_like(bi_cur)  # [..., T]
+
+        for step in range(num_steps):
+            stride = 1 << step
+            ar_next[..., :stride].copy_(ar_cur[..., :stride])
+            ai_next[..., :stride].copy_(ai_cur[..., :stride])
+            br_next[..., :stride].copy_(br_cur[..., :stride])
+            bi_next[..., :stride].copy_(bi_cur[..., :stride])
+
+            prev_ar = ar_cur[..., :-stride]  # [..., T - stride]
+            prev_ai = ai_cur[..., :-stride]  # [..., T - stride]
+            prev_br = br_cur[..., :-stride]  # [..., T - stride]
+            prev_bi = bi_cur[..., :-stride]  # [..., T - stride]
+            curr_ar = ar_cur[..., stride:]  # [..., T - stride]
+            curr_ai = ai_cur[..., stride:]  # [..., T - stride]
+            curr_br = br_cur[..., stride:]  # [..., T - stride]
+            curr_bi = bi_cur[..., stride:]  # [..., T - stride]
+
+            torch.sub(
+                curr_ar * prev_ar,
+                curr_ai * prev_ai,
+                out=ar_next[..., stride:],
+            )
+            torch.add(
+                curr_ar * prev_ai,
+                curr_ai * prev_ar,
+                out=ai_next[..., stride:],
+            )
+            torch.add(
+                curr_br,
+                curr_ar * prev_br - curr_ai * prev_bi,
+                out=br_next[..., stride:],
+            )
+            torch.add(
+                curr_bi,
+                curr_ar * prev_bi + curr_ai * prev_br,
+                out=bi_next[..., stride:],
+            )
+
+            ar_cur, ar_next = ar_next, ar_cur
+            ai_cur, ai_next = ai_next, ai_cur
+            br_cur, br_next = br_next, br_cur
+            bi_cur, bi_next = bi_next, bi_cur
+
+        return br_cur.to(dtype=out_dtype), bi_cur.to(dtype=out_dtype)
+
+
+def resonator_pole_scan(
+    radius: torch.Tensor,
+    omega: torch.Tensor,
+    x: torch.Tensor,
+    *,
+    output_mode: Literal["imag_allpole", "real", "complex"] = "imag_allpole",
+    use_float64: bool = True,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Run a time-varying 1-pole complex resonator ``z_t = r_t e^{j ω_t} z_{t-1} + (1 - r_t) x_t``.
+
+    Uses ``blelloch_complex_affine_scan`` (default ``use_float64=True``) rather than
+    a real 2-pole companion matrix so time-varying ``(r_t, ω_t)`` with ``0 <= r_t < 1``
+    remains BIBO stable (see ``lean/Aiono/Scan/Affine.lean`` for the BIBO bound and
+    the companion-matrix instability counterexample).
+
+    Output modes:
+        - ``"imag_allpole"`` (default): returns ``Im(z_t) / (r_t sin ω_t)``, matching
+          the pure 2-pole Klatt all-pole resonator (delayed by 1 sample) for constant
+          ``(r, ω)`` with ``r sin ω != 0``.
+        - ``"real"``: returns ``Re(z_t)`` (pole-zero response for constant ``(r, ω)``).
+        - ``"complex"``: returns ``(Re(z_t), Im(z_t))``.
+
+    Args:
+        radius: Pole radius tensor broadcastable to ``x.shape`` with ``0 <= r < 1``.
+        omega: Pole angular frequency in radians/sample broadcastable to ``x.shape``.
+        x: Real-valued forcing signal ``[..., T]``.
+        output_mode: One of ``"imag_allpole"``, ``"real"``, ``"complex"``.
+        use_float64: Execute scan internally in ``float64`` (default True).
+
+    Returns:
+        Real tensor ``[..., T]`` for ``"imag_allpole"`` / ``"real"``, or
+        ``(z_re, z_im)`` tuple of ``[..., T]`` tensors for ``"complex"``.
+    """
+    if output_mode not in ("imag_allpole", "real", "complex"):
+        raise ValueError(
+            "resonator_pole_scan output_mode must be 'imag_allpole', 'real', or 'complex', "
+            f"got {output_mode!r}."
+        )
+    for name, value in (("radius", radius), ("omega", omega), ("x", x)):
+        if not isinstance(value, torch.Tensor):
+            raise TypeError(
+                f"resonator_pole_scan expects torch.Tensor for {name}, got {type(value).__name__}."
+            )
+        if value.is_complex() or not value.is_floating_point():
+            raise TypeError(
+                f"resonator_pole_scan expects real floating-point tensors; "
+                f"{name} has dtype {value.dtype}."
+            )
+    if x.ndim < 1:
+        raise ValueError(f"x must have at least 1 dimension [..., T], got {tuple(x.shape)}.")
+    if radius.device != x.device or omega.device != x.device:
+        raise ValueError(
+            f"radius ({radius.device}), omega ({omega.device}), and x ({x.device}) "
+            "must share the same device."
+        )
+    try:
+        radius_b = torch.broadcast_to(radius, x.shape)  # [..., T]
+    except RuntimeError as exc:
+        raise ValueError(
+            f"radius shape {tuple(radius.shape)} is not broadcastable to x shape {tuple(x.shape)}."
+        ) from exc
+    try:
+        omega_b = torch.broadcast_to(omega, x.shape)  # [..., T]
+    except RuntimeError as exc:
+        raise ValueError(
+            f"omega shape {tuple(omega.shape)} is not broadcastable to x shape {tuple(x.shape)}."
+        ) from exc
+
+    out_dtype = torch.result_type(radius, omega)
+    out_dtype = torch.promote_types(out_dtype, x.dtype)
+    work_dtype = torch.float64 if use_float64 else torch.promote_types(torch.float32, out_dtype)
+
+    if int(x.shape[-1]) == 0:
+        empty = torch.empty(x.shape, dtype=out_dtype, device=x.device)  # [..., 0]
+        return (empty, empty.clone()) if output_mode == "complex" else empty
+
+    with torch.amp.autocast(device_type=_autocast_device_type(x.device), enabled=False):
+        rad_w = radius_b.to(dtype=work_dtype)  # [..., T]
+        om_w = omega_b.to(dtype=work_dtype)  # [..., T]
+        x_w = x.to(dtype=work_dtype)  # [..., T]
+
+        finite_ok = (
+            torch.isfinite(rad_w).all()
+            & torch.isfinite(om_w).all()
+            & torch.isfinite(x_w).all()
+        )
+        radius_ok = ((rad_w >= 0.0) & (rad_w < 1.0)).all()
+        denom_w = rad_w * torch.sin(om_w)  # [..., T]
+        if output_mode == "imag_allpole":
+            denom_ok = (denom_w.abs() > 1e-12).all()
+            checks = torch.stack([finite_ok, radius_ok, denom_ok])
+            if not bool(checks.all().item()):
+                flags = checks.tolist()
+                if not flags[0]:
+                    raise ValueError(
+                        "resonator_pole_scan requires finite radius, omega, and x inputs."
+                    )
+                if not flags[1]:
+                    raise ValueError(
+                        "resonator_pole_scan requires pole radius strictly in [0, 1)."
+                    )
+                raise ValueError(
+                    "resonator_pole_scan(output_mode='imag_allpole') requires "
+                    "|r * sin(omega)| > 1e-12 everywhere to avoid dividing by zero."
+                )
+        else:
+            checks = torch.stack([finite_ok, radius_ok])
+            if not bool(checks.all().item()):
+                flags = checks.tolist()
+                if not flags[0]:
+                    raise ValueError(
+                        "resonator_pole_scan requires finite radius, omega, and x inputs."
+                    )
+                raise ValueError(
+                    "resonator_pole_scan requires pole radius strictly in [0, 1)."
+                )
+
+        a_re = rad_w * torch.cos(om_w)  # [..., T]
+        a_im = denom_w  # [..., T]
+        b_re = (1.0 - rad_w) * x_w  # [..., T]
+        b_im = torch.zeros_like(b_re)  # [..., T]
+
+        z_re, z_im = blelloch_complex_affine_scan(
+            a_re, a_im, b_re, b_im, use_float64=use_float64
+        )  # [..., T], [..., T]
+        if output_mode == "complex":
+            return z_re.to(dtype=out_dtype), z_im.to(dtype=out_dtype)
+        if output_mode == "real":
+            return z_re.to(dtype=out_dtype)
+        return (z_im / denom_w).to(dtype=out_dtype)
