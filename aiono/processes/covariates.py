@@ -1546,7 +1546,8 @@ class LinkedDriversNode(ProcessNode):
         - ``consequence``: causally driven by targets with lag ``>= 1``.
           **Hard ban:** ``known_future_mask`` is always forced to ``False``.
         - ``indirect_cause``: causally drives an intermediate ``genuine_driver``
-          channel with lag ``>= 1`` (variance-preserving mix, propagating
+          channel with lag ``>= 1`` (variance-preserving mix under a common
+          conditional-variance assumption, propagating
           availability constraints so past-only indirect causes never leak
           future values through known-future intermediates).
         - ``independent_decoy``: independent draw from the **exact same marginal

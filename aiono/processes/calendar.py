@@ -11,6 +11,8 @@ Attribution:
     numbering. Holiday observance is non-shifted calendar-date (New Year Jan 1,
     Good Friday, Easter Sunday, US Independence Jul 4, US Thanksgiving 4th Thu
     of Nov, Christmas Dec 25).
+
+Lean: ``lean/Aiono/Calendar/Gregorian.lean``.
 """
 
 from __future__ import annotations

@@ -17,7 +17,13 @@ without smooth stationary terms).
 
 Per-trajectory kernel specifications and solver diagnostics are sealed inside
 ``meta/kernel_expressions.json`` and ``meta/clipped_spectral_mass.bin``.
+``is_exact_bank`` checks zero circulant spectral clipping, zero jitter, and
+zero applied clipping mass (it does not imply zero periodic Jacobi-Anger
+harmonic truncation error). Linear kernels use marginal variance
+``t_norm^2 + 0.25`` for ``t_norm`` in ``[-1, 1]``.
 Zero extra dependencies beyond PyTorch.
+
+Lean: ``lean/Aiono/GP/{Kernels,JacobiAnger,Circulant}.lean``.
 """
 
 from __future__ import annotations

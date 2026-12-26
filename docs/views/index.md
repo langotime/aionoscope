@@ -20,6 +20,8 @@ This page is the public observation-model catalog for fast navigation.
 - Trends: `LinearTrendView`, `QuadraticTrendView`, `LogTrendView`, `ExponentialTrendView`, `PiecewiseLinearTrendView`, `SigmoidTrendView`.
 - Units and scaling: `UnitsAbsoluteView`, `UnitsPercentOfCapacityView`, `NormalizeView`, `ClippingView`.
 - Sampling and missingness: `SamplingAggregationView`, `MissingnessView`.
-- Tier-1/2 observation artifacts (v2 Phases 1–2): `CorrelatedDropoutView`, `PersistentSampleHoldView`, `DiscretizationView`, `FutureCutoffView`.
+- Tier-1/2 observation artifacts (v2 Phases 1–2): `CorrelatedDropoutView`, `PersistentSampleHoldView`, `DiscretizationView`, `FutureCutoffView`, `VariatePermutationView`.
+- Categorical encoding (v2 Phase 6B): `TargetEncodeCategoricalView`.
+- Observation, missingness, link & causal augmentation views (v2 Phase 6C): `LeadingHistoryPadView`, `CovariateDropoutView`, `PatchMaskingView`, `ObservationLinkView`, `PrefixCensorAmpModView`, `CausalTimeWarpView`, `RandomCausalFilterView`.
 
 Use [ARCHITECTURE.md](../../ARCHITECTURE.md) for boundary rules and [DOCUMENTATION.md](../../DOCUMENTATION.md) for example-oriented guidance.

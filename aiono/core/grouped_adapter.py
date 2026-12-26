@@ -17,6 +17,8 @@ Firewall invariant:
     Supervision extraction (``extract_grouped_supervision``) runs separately on
     the raw ``Observation`` using stored ``(row_batch_index, row_channel_index)``
     coordinates.
+
+Lean: ``lean/Aiono/Causal/Contract.lean``.
 """
 
 from __future__ import annotations

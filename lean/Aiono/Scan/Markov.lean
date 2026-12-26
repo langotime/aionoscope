@@ -63,7 +63,7 @@ theorem hillisSteele_markov_eq_seq {R : ℕ} (maps : ℕ → TransitionMap R) (i
   rw [seqMarkov_eq_seqRec]
   exact act_hillisSteele_clog_eq_seqRec TransitionMap.eval TransitionMap.eval_mul maps init ht
 
-/-! ### Exact CDF-threshold step-map characterization (`aiono/processes/_scan.py:194`) -/
+/-! ### Exact CDF-threshold step-map characterization (`aiono/processes/_scan.py::parallel_markov_chain`) -/
 
 /-- Inclusive CDF `cdf p k = ∑_{j ≤ k} p j`. -/
 def cdf {R : ℕ} (p : Fin R → ℝ) (k : Fin R) : ℝ :=

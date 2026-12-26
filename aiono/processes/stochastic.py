@@ -14,6 +14,8 @@ Design notes:
     - ``CounterResetNode`` targets monotonic observability counters with resets,
       and ``AnalyticMorphPulseNode`` targets general multiphasic pulse
       morphology with zero real-ECG leakage.
+
+Lean: ``lean/Aiono/Stochastic/Variance.lean``, ``lean/Aiono/GP/Circulant.lean``.
 """
 
 from __future__ import annotations
@@ -1089,7 +1091,11 @@ class AdditiveETSNode(ProcessNode):
 
 
 class JumpDiffusionNode(ProcessNode):
-    """Merton / Kou compound-Poisson jump-diffusion root on GPU."""
+    """Merton / clipped Kou compound-Poisson jump-diffusion root on GPU.
+
+    Kou double-exponential draws clamp ``u_exp`` to ``[1e-6, 1 - 1e-6]`` and cap
+    jumps at ``max_kou_jumps_per_step``.
+    """
 
     def __init__(
         self,

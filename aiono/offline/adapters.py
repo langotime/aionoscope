@@ -24,6 +24,13 @@ CauKerV2, and un-licensed repositories):
     - ``wwhenxuan/S2Generator`` (``e3fc1397``, MIT)
     - ``GilpinLab/dysts`` (Apache-2.0; unpinned)
     - ``langotime/aionoscope-fsm`` (Langotime internal)
+
+Note: ``select_varx_oracle_entry`` and ``evaluate_varx_oracle_forecast``
+validate recipe schema integrity (``version=6``, dimensions, finiteness, and
+layout completeness), but cannot verify that a caller-supplied shim generated
+the shard tensor from that DGP.
+
+Lean: ``lean/Aiono/Causal/VARXOracle.lean``.
 """
 
 from __future__ import annotations

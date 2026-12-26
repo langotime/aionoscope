@@ -1,3 +1,8 @@
+"""Core data contracts (``LatentState``, ``Observation``, ``ChannelContract``, ``ModelInput``, ``InterventionSpec``).
+
+Lean: ``lean/Aiono/Causal/{Contract,Interventions}.lean``.
+"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field

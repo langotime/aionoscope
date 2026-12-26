@@ -11,6 +11,8 @@ Design notes:
       strictly causal integer ``gather`` lags.
     - ``HistoryCropNode`` performs the single post-coupling ``H + L -> L`` crop
       and shifts ``ChannelContract`` masks/cutoffs consistently.
+
+Lean: ``lean/Aiono/Causal/Interventions.lean``, ``lean/Aiono/Stochastic/Variance.lean``.
 """
 
 from __future__ import annotations
@@ -1444,7 +1446,8 @@ class CausalKernelCouplingNode(ProcessNode):
             b_force = (1.0 - lam[:, :, None]).to(dtype=work_dtype) * delayed_x
             # Bit-exact causal delayed exponential carryover via parallel affine scan.
             adstock_resp = blelloch_affine_scan(a_coeff.to(dtype=work_dtype), b_force)  # [B, C, T]
-            # Scale analytically for stationary unit-var input: std = sqrt((1 - lam) / (1 + lam)).
+            # Scale analytically for stationary unit-var white input: std = sqrt((1 - lam) / (1 + lam)).
+            # (Autocorrelated inputs yield larger variance.)
             ad_gain = torch.sqrt((1.0 + lam) / (1.0 - lam).clamp(min=1e-4))[:, :, None].clamp(max=4.0).to(dtype=work_dtype)
             cand_out = self.self_weight * safe_signal + parent_beta * (adstock_resp * ad_gain)
             upd_ch = in_mode[:, None] & has_parent_cand

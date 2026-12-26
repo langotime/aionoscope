@@ -404,7 +404,7 @@ theorem clampedAffine_no_identity :
   have hp : probe.hi = e.hi + 1 := rfl
   linarith
 
-/-! ### 4. `FluidQueueNode` Conservation Law (`aiono/processes/roots_v2.py:242`) -/
+/-! ### 4. `FluidQueueNode` Conservation Law (`aiono/processes/roots_v2.py::FluidQueueNode.forward`) -/
 
 /-- Fluid queue backlog after `t` steps (`queueState A S q0 0 = q0`,
 `queueState A S q0 (t + 1) = max 0 (queueState A S q0 t + A t - S t)`). -/

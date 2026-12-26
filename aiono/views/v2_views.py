@@ -9,6 +9,8 @@ All views follow the Phase 0 ``ChannelContract`` & streaming firewall contracts:
 - set ``preserve_alignment=True`` strictly for order-preserving masking views,
   and mint fresh ``alignment_token`` UUIDs whenever values are transformed,
   channels are dropped, or timestamps are resampled/filtered.
+
+Lean: ``lean/Aiono/Causal/Interventions.lean``.
 """
 
 from __future__ import annotations
@@ -447,9 +449,11 @@ class ObservationLinkView(View):
     ``boxcox -> mult_noise -> unit_scale -> count_obs``
     (keeping count outputs exact integers when ``count_obs`` fires).
 
-    Count sampling uses **fixed-coordinate** ``Uniform(0, 1)`` draws plus
-    vectorized exact Poisson inverse-CDF (and signal-independent Gamma
-    overdispersion for Negative Binomial), guaranteeing 100% bit-exact
+    Count sampling uses **fixed-coordinate** ``Uniform(0, 1)`` draws (clamped to
+    ``[0, 1 - 1e-12]``) plus vectorized truncated Poisson inverse-CDF
+    (``eff_rate`` clamped to ``[1e-4, max_rate]``, truncated at
+    ``k_max = int(max_rate + 12 * sqrt(max_rate)) + 16``) and signal-independent
+    Gamma overdispersion for Negative Binomial, guaranteeing 100% bit-exact
     causality across multiple rows and channels on both CPU and CUDA.
     Skips ``is_binary | is_categorical`` channels and preserves ``~obs_mask``.
     """

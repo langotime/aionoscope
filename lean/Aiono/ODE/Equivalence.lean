@@ -24,8 +24,8 @@ import Mathlib.Tactic.Ring
 
 /-! Affine state-time conjugacy certificates, RK4 equivariance, cross-split polynomial
 non-conjugacy obstructions, and fixed-run skew-product RK4 driver independence mirroring
-`aiono/offline/ode_bank.py` (`ODE_SYSTEM_SPECS`, `_simulate_sparse_monomial_batch` at
-lines 760–901, and `_simulate_group_with_retries` at lines 1312–1450).
+`aiono/offline/ode_bank.py` (`ODE_SYSTEM_SPECS`, `_simulate_sparse_monomial_batch`,
+and `_simulate_group_with_retries`).
 
 Scope caveats:
 - Non-conjugacy results certify **nominal-parameter affine** inequivalence (`AffineConjugacy`)
@@ -36,13 +36,13 @@ Scope caveats:
   families by ambient dimension, while the cross-split 2D pairs (`fitzhugh_forced` vs the 4 train
   2D families) and the non-polynomial 3D pair (`thomas` vs `sir_epidemic`) are outside these
   nominal 3D polynomial certificates.
-- For the 4 forced systems, `ode_bank.py:893-897` projects the harmonic clock `(U, V)` back onto
+- For the 4 forced systems, `ode_bank.py::_simulate_sparse_monomial_batch` projects the harmonic clock `(U, V)` back onto
   the unit circle after every RK4 substep; that nonlinear projection is not modeled by `rk4Iter`.
 - Skew-product driver independence holds for a **single fixed run with fixed `(dt, substeps, f, x₀)`**.
-  In `ode_bank.py`, pairing alters `dt = min(...)` and `substeps = max(...)` (lines `803–804`),
-  enabling skew consumes a `jitter_rsp` draw before the driver initial state (lines `825–838`),
-  and joint rejection retries couple acceptance and halve coupling across attempts
-  (lines `1380–1450`, rejection checks at `1423–1449`). -/
+  In `ode_bank.py`, pairing alters `dt = min(...)` and `substeps = max(...)`,
+  enabling skew consumes a `jitter_rsp` draw before the driver initial state,
+  and joint rejection retries couple acceptance and halve coupling via `0.5 ** min(attempt, 6)`
+  (freezing at `0.5^6` after attempt 6 inside `_simulate_group_with_retries`). -/
 
 open Matrix
 open scoped BigOperators
@@ -169,7 +169,7 @@ theorem affineConjugacy_equivalence (n : ℕ) : Equivalence (@AffineConjugacy n)
 
 /-! ## Classical RK4 Step & Equivariance Under Affine Conjugacy -/
 
-/-- One classical 4th-order Runge–Kutta step matching `ode_bank.py:888-892, 921-925`. -/
+/-- One classical 4th-order Runge–Kutta step matching `ode_bank.py::_simulate_sparse_monomial_batch`. -/
 noncomputable def rk4Step {n : ℕ} (F : VecField n) (dt : ℝ) (x : Fin n → ℝ) : Fin n → ℝ :=
   let k1 := F x
   let k2 := F (x + (dt / 2) • k1)
@@ -634,11 +634,11 @@ def sprottHNominal : VecField 3 := fun x =>
 def sprottHJ (x : Fin 3 → ℝ) : Matrix (Fin 3) (Fin 3) ℝ :=
   !![0, -1, 2 * x 2; 1, 1 / 2, 0; 1, 0, -1]
 
-/-- Literal `sprott_j` from `ode_bank.py:374-392`. -/
+/-- Literal `sprott_j` from `ode_bank.py::ODE_SYSTEM_SPECS`. -/
 def sprottJ : VecField 3 := fun x =>
   ![2 * x 2, -2 * x 1 + x 2, -x 0 + x 1 + x 1 * x 1]
 
-/-- Literal `sprott_n` from `ode_bank.py:393-411`. -/
+/-- Literal `sprott_n` from `ode_bank.py::ODE_SYSTEM_SPECS`. -/
 def sprottN : VecField 3 := fun x =>
   ![-2 * x 1, x 0 + x 2 * x 2, 1 + x 1 - 2 * x 2]
 
@@ -652,7 +652,7 @@ def sprottKJac (x : Fin 3 → ℝ) : Matrix (Fin 3) (Fin 3) ℝ :=
 def shimizuFamily (a b : ℝ) : VecField 3 := fun x =>
   ![x 1, x 0 - a * x 1 - x 0 * x 2, -b * x 2 + x 0 * x 0]
 
-/-- Literal `shimizu` from `ode_bank.py:431-449` (`a = 0.75, b = 0.45`). -/
+/-- Literal `shimizu` from `ode_bank.py::ODE_SYSTEM_SPECS` (`a = 0.75, b = 0.45`). -/
 def shimizuNominal : VecField 3 := shimizuFamily (3 / 4) (9 / 20)
 
 def shimizuNominalJ (x : Fin 3 → ℝ) : Matrix (Fin 3) (Fin 3) ℝ :=
@@ -662,7 +662,7 @@ def shimizuNominalJ (x : Fin 3 → ℝ) : Matrix (Fin 3) (Fin 3) ℝ :=
 def rucklidgeFamily (κ lam : ℝ) : VecField 3 := fun x =>
   ![-κ * x 0 + lam * x 1 - x 1 * x 2, x 0, -x 2 + x 1 * x 1]
 
-/-- Literal `rucklidge` from `ode_bank.py:450-468` (`κ = 2, λ = 6.7`). -/
+/-- Literal `rucklidge` from `ode_bank.py::ODE_SYSTEM_SPECS` (`κ = 2, λ = 6.7`). -/
 def rucklidgeNominal : VecField 3 := rucklidgeFamily 2 (67 / 10)
 
 def rucklidgeNominalJ (x : Fin 3 → ℝ) : Matrix (Fin 3) (Fin 3) ℝ :=
@@ -702,7 +702,7 @@ def dadrasNominal : VecField 3 := fun x =>
 
 /-! ## Exact Conjugacy Certificates & `shimizuNominal ≇ rucklidgeNominal` -/
 
-/-- **Literal Catalog Conjugacy `sprott_j ≅ sprott_n` (`ode_bank.py:374-411`):**
+/-- **Literal Catalog Conjugacy `sprott_j ≅ sprott_n` (`ode_bank.py::ODE_SYSTEM_SPECS`):**
 `(X, Y, Z) = (-x - 1/4, z, y + 1/2)` with `c = 1`. -/
 def sprottJ_conj_sprottN : AffineConjData sprottJ sprottN where
   A := !![-1, 0, 0; 0, 0, 1; 0, 1, 0]
@@ -1760,7 +1760,7 @@ theorem not_conj_sprottK_dadras : ¬ AffineConjugacy sprottKNominal dadrasNomina
       fin_cases i <;> simp_all [BilinQuadDecomp.quadPart, bqSprottK, mkBilinQuad3, Fin.sum_univ_three]
   rw [dadras_quad_span_finrank]; omega
 
-/-! ## Skew-Product Fixed-Run RK4 Driver Independence (`ode_bank.py:760-901, 1312-1450`) -/
+/-! ## Skew-Product Fixed-Run RK4 Driver Independence (`ode_bank.py::_simulate_sparse_monomial_batch`, `_simulate_group_with_retries`) -/
 
 /-- Extract the `m`-dimensional driver coordinates from a coupled `(m + k)`-dimensional state. -/
 def driverPart {m k : ℕ} (z : Fin (m + k) → ℝ) : Fin m → ℝ :=
@@ -1813,10 +1813,10 @@ theorem driverPart_rk4Iter_skew {m k : ℕ}
 choices of response dynamics `(g₁, g₂)`, coupling maps `(h₁, h₂)`, coupling strengths `(ε₁, ε₂)`,
 and response initial states `(y₁, y₂)`, the driver trajectory after `n` RK4 steps is strictly
 identical.
-Caveats in `ode_bank.py`: pairing sets `dt = min(...)` and `substeps = max(...)` (lines `803–804`),
-enabling skew consumes a `jitter_rsp` draw before driver initial state (lines `825–838`), and
-joint rejection retries couple acceptance and halve coupling across attempts (lines `1380–1450`,
-rejection checks at `1423–1449`). -/
+Caveats in `ode_bank.py`: pairing sets `dt = min(...)` and `substeps = max(...)`,
+enabling skew consumes a `jitter_rsp` draw before driver initial state, and
+joint rejection retries couple acceptance and halve coupling via `0.5 ** min(attempt, 6)`
+(freezing at `0.5^6` after attempt 6 inside `_simulate_group_with_retries`). -/
 theorem skew_rk4_driver_independent {m k : ℕ}
     (f : VecField m)
     (g₁ g₂ : VecField k)
