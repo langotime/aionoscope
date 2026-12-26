@@ -42,7 +42,9 @@ def suffixObsCount {C L : ℕ} (ct : ChannelContract C L)
     (xRaw : Fin C → Fin L → Option ℝ) (c : Fin C) (t : Fin L) : ℕ :=
   (univ.filter fun s : Fin L => t.val ≤ s.val ∧ validHistEntry ct xRaw c s = true).card
 
-/-- Data-independent upper bound `min(floor(origin * max_pad_frac), max(0, origin - min_history_len))`. -/
+/-- Data-independent upper bound `min(floor(origin * max_pad_frac), max(0, origin - min_history_len))`.
+Note: modeled over exact `ℝ`; Python computes `floor(origin * max_pad_frac)` in `float32`, so
+boundary values can differ by 1 at exact integers. -/
 noncomputable def baseMaxPad (origin minHistoryLen : ℕ) (maxPadFrac : ℝ) : ℕ :=
   min ⌊(origin : ℝ) * maxPadFrac⌋₊ (origin - minHistoryLen)
 
@@ -59,7 +61,8 @@ noncomputable def maxPadObs {C L : ℕ} (ct : ChannelContract C L)
     (xRaw : Fin C → Fin L → Option ℝ) (minHistoryLen : ℕ) (maxPadFrac : ℝ) : ℕ :=
   (univ.filter fun s : Fin L => padRowOk ct xRaw minHistoryLen maxPadFrac s = true).sup Fin.val
 
-/-- Sampled leading pad length from RNG draw `(applyPad, uPad)` and upper bound `maxPad`. -/
+/-- Sampled leading pad length from RNG draw `(applyPad, uPad)` and upper bound `maxPad`.
+Note: modeled over exact `ℝ`; Python computes `floor(uPad * (maxPad + 1))` in `float32`. -/
 noncomputable def padLenFromMax (applyPad : Bool) (uPad : ℝ) (maxPad : ℕ) : ℕ :=
   if applyPad then min ⌊uPad * ((maxPad + 1 : ℕ) : ℝ)⌋₊ maxPad else 0
 
@@ -254,9 +257,9 @@ theorem leadingHistoryPad_non_observed_padLen_indep {C L : ℕ}
       leadingPadLen ct₂ x₂ false minHistoryLen maxPadFrac applyPad uPad := by
   simp [leadingPadLen, horig]
 
-/-- End-to-end streaming non-interference for `LeadingHistoryPadView(require_observed=False)`:
-perturbing any entry at `t ≥ origin` (or any entry at `t ≥ t₀` when evaluated pointwise on
-`[0, t₀)`) leaves the masked `ModelInput` strictly identical. -/
+/-- End-to-end streaming non-interference for `LeadingHistoryPadView(require_observed=False)`
+under a fixed contract `ct`: perturbing any entry at `t ≥ origin` leaves the entire masked
+`ModelInput` returned by `fromObservation` strictly identical. -/
 theorem leadingHistoryPad_non_observed_streaming_noninterference {C L : ℕ}
     (obs₁ obs₂ : Observation C L) (ct : ChannelContract C L)
     (minHistoryLen : ℕ) (maxPadFrac : ℝ) (applyPad : Bool) (uPad : ℝ)
@@ -334,6 +337,121 @@ theorem leadingHistoryPad_non_observed_streaming_noninterference {C L : ℕ}
         } := by
       simp [fromObservation, leadingHistoryPadObs, hof₂, hpad2, outCt, hkf_false]
     rw [h1, h2, hmask, hfa, hsan]
+
+/-- Pointwise prefix non-interference for `LeadingHistoryPadView(require_observed=False)`
+at an arbitrary cutoff `t₀ : ℕ` (including `t₀ < origin`, directly covering the H1 class):
+if two observations agree on `xRaw` and `obsMask` on `[0, t₀)` and share `origin`, `channelMask`,
+`knownFutureMask`, and `futureCutoff` (with `hasOriginFittedTransform = false`), then their
+streamed `ModelInput` values and `availableMask` agree pointwise at every `t < t₀`. -/
+theorem leadingHistoryPad_non_observed_pointwise_noninterference {C L : ℕ}
+    (obs₁ obs₂ : Observation C L) (ct₁ ct₂ : ChannelContract C L)
+    (minHistoryLen : ℕ) (maxPadFrac : ℝ) (applyPad : Bool) (uPad : ℝ)
+    (fill padFill : Option ℝ) (t₀ : ℕ)
+    (hof₁ : obs₁.hasOriginFittedTransform = false)
+    (hof₂ : obs₂.hasOriginFittedTransform = false)
+    (horig : ct₁.origin = ct₂.origin)
+    (hch : ct₁.channelMask = ct₂.channelMask)
+    (hkf : ct₁.knownFutureMask = ct₂.knownFutureMask)
+    (hfc : ct₁.futureCutoff = ct₂.futureCutoff)
+    (hobs_ag : ∀ c (t : Fin L), t.val < t₀ → ct₁.obsMask c t = ct₂.obsMask c t)
+    (hx_ag : ∀ c (t : Fin L), t.val < t₀ → obs₁.xRaw c t = obs₂.xRaw c t) :
+    match
+      fromObservation
+        (leadingHistoryPadObs obs₁ ct₁ false minHistoryLen maxPadFrac applyPad uPad padFill)
+        true fill true,
+      fromObservation
+        (leadingHistoryPadObs obs₂ ct₂ false minHistoryLen maxPadFrac applyPad uPad padFill)
+        true fill true
+    with
+    | .ok m₁, .ok m₂ =>
+      ∀ c (t : Fin L), t.val < t₀ →
+        m₁.x c t = m₂.x c t ∧
+        m₁.availableMask.map (fun am => am c t) = m₂.availableMask.map (fun am => am c t) ∧
+        m₁.contract.map (fun c' => c'.obsMask c t) = m₂.contract.map (fun c' => c'.obsMask c t)
+    | .error e₁, .error e₂ => e₁ = e₂
+    | _, _ => False := by
+  have hpad :
+      leadingPadLen ct₁ obs₁.xRaw false minHistoryLen maxPadFrac applyPad uPad =
+      leadingPadLen ct₂ obs₂.xRaw false minHistoryLen maxPadFrac applyPad uPad :=
+    leadingHistoryPad_non_observed_padLen_indep ct₁ ct₂ obs₁.xRaw obs₂.xRaw
+      minHistoryLen maxPadFrac applyPad uPad horig
+  set padLen := leadingPadLen ct₁ obs₁.xRaw false minHistoryLen maxPadFrac applyPad uPad
+  set outCt₁ : ChannelContract C L := { ct₁ with obsMask := fun c t => ct₁.obsMask c t && decide (padLen ≤ t.val) }
+  set outCt₂ : ChannelContract C L := { ct₂ with obsMask := fun c t => ct₂.obsMask c t && decide (padLen ≤ t.val) }
+  have hkf_eq : hasActiveKnownFuture outCt₁ = hasActiveKnownFuture outCt₂ := by
+    simp only [hasActiveKnownFuture, outCt₁, outCt₂, hch, hkf]
+  by_cases hkf_on : hasActiveKnownFuture outCt₁ = true
+  · have hkf_on2 : hasActiveKnownFuture outCt₂ = true := by rwa [← hkf_eq]
+    simp [fromObservation, leadingHistoryPadObs, hof₁, hof₂, ← hpad, padLen, outCt₁, outCt₂,
+      hkf_on, hkf_on2]
+  · have hkf_off1 : hasActiveKnownFuture outCt₁ = false := by
+      cases h : hasActiveKnownFuture outCt₁ <;> simp_all
+    have hkf_off2 : hasActiveKnownFuture outCt₂ = false := by rwa [← hkf_eq]
+    have hno_kf1 := (hasActiveKnownFuture_eq_false_iff outCt₁).mp hkf_off1
+    have h1 :
+        fromObservation
+          (leadingHistoryPadObs obs₁ ct₁ false minHistoryLen maxPadFrac applyPad uPad padFill)
+          true fill true =
+        .ok {
+          x := outCt₁.maskSignal fill
+            (leadingHistoryPadObs obs₁ ct₁ false minHistoryLen maxPadFrac applyPad uPad padFill).xRaw
+          contract := some (outCt₁.sanitizeContract
+            (leadingHistoryPadObs obs₁ ct₁ false minHistoryLen maxPadFrac applyPad uPad padFill).xRaw)
+          availableMask := some (outCt₁.finiteAvail
+            (leadingHistoryPadObs obs₁ ct₁ false minHistoryLen maxPadFrac applyPad uPad padFill).xRaw)
+          hasOriginFittedTransform := false
+        } := by
+      simp [fromObservation, leadingHistoryPadObs, hof₁, padLen, outCt₁, hkf_off1]
+    have h2 :
+        fromObservation
+          (leadingHistoryPadObs obs₂ ct₂ false minHistoryLen maxPadFrac applyPad uPad padFill)
+          true fill true =
+        .ok {
+          x := outCt₂.maskSignal fill
+            (leadingHistoryPadObs obs₂ ct₂ false minHistoryLen maxPadFrac applyPad uPad padFill).xRaw
+          contract := some (outCt₂.sanitizeContract
+            (leadingHistoryPadObs obs₂ ct₂ false minHistoryLen maxPadFrac applyPad uPad padFill).xRaw)
+          availableMask := some (outCt₂.finiteAvail
+            (leadingHistoryPadObs obs₂ ct₂ false minHistoryLen maxPadFrac applyPad uPad padFill).xRaw)
+          hasOriginFittedTransform := false
+        } := by
+      simp [fromObservation, leadingHistoryPadObs, hof₂, ← hpad, padLen, outCt₂, hkf_off2]
+    rw [h1, h2]
+    intro c t ht
+    have hch_c : ct₁.channelMask c = ct₂.channelMask c := congrFun hch c
+    have hobs_c : ct₁.obsMask c t = ct₂.obsMask c t := hobs_ag c t ht
+    have hcut_eq : outCt₁.effCutoff c = outCt₂.effCutoff c := by
+      cases hact : ct₁.channelMask c
+      · have hkf1_f : ct₁.knownFutureMask c = false := by
+          cases hk : ct₁.knownFutureMask c
+          · rfl
+          · exfalso
+            have hsub := ct₁.known_sub c hk
+            simp [hact] at hsub
+        have hkf2_f : ct₂.knownFutureMask c = false := by rw [← congrFun hkf c, hkf1_f]
+        simp [ChannelContract.effCutoff, outCt₁, outCt₂, hkf1_f, hkf2_f, horig, hfc]
+      · have hkf1_f : ct₁.knownFutureMask c = false := by
+          cases hk : ct₁.knownFutureMask c
+          · rfl
+          · exfalso; exact hno_kf1 c ⟨hact, hk⟩
+        have hkf2_f : ct₂.knownFutureMask c = false := by rw [← congrFun hkf c, hkf1_f]
+        simp [ChannelContract.effCutoff, outCt₁, outCt₂, hkf1_f, hkf2_f, horig, hfc]
+    have hav_eq : outCt₁.avail c t = outCt₂.avail c t := by
+      simp only [ChannelContract.avail, outCt₁, outCt₂, hch_c, hobs_c, hcut_eq]
+    have hraw_eq :
+        (leadingHistoryPadObs obs₁ ct₁ false minHistoryLen maxPadFrac applyPad uPad padFill).xRaw c t =
+        (leadingHistoryPadObs obs₂ ct₂ false minHistoryLen maxPadFrac applyPad uPad padFill).xRaw c t := by
+      simp only [leadingHistoryPadObs, ← hpad, padLen, hch_c, hobs_c, hx_ag c t ht]
+    have hfa_eq :
+        outCt₁.finiteAvail
+          (leadingHistoryPadObs obs₁ ct₁ false minHistoryLen maxPadFrac applyPad uPad padFill).xRaw c t =
+        outCt₂.finiteAvail
+          (leadingHistoryPadObs obs₂ ct₂ false minHistoryLen maxPadFrac applyPad uPad padFill).xRaw c t := by
+      simp only [ChannelContract.finiteAvail, hav_eq, hraw_eq]
+    refine ⟨?_, ?_, ?_⟩
+    · simp only [ChannelContract.maskSignal, hfa_eq, hraw_eq]
+    · exact congrArg some hfa_eq
+    · exact congrArg some hfa_eq
 
 /-! ### 2. Linear-mix & `CointegrationCouplingNode` contract propagation -/
 
@@ -473,7 +591,9 @@ def cumMissObs {C L : ℕ} (validSrc : Fin C → Bool) (obs : Fin C → Fin L �
   obs c t && !decide (∃ s : Fin L, s.val ≤ t.val ∧ validSrc c = true ∧ obs c s = false)
 
 /-- Contract transformation of `CointegrationCouplingNode.forward` for both
-`preserve_residuals = false` and `preserve_residuals = true`. -/
+`preserve_residuals = false` and `preserve_residuals = true`.
+Note: `dxObs` abstracts the per-step increment observability mask (`obs[:, t] & obs[:, t-1]`
+for `t ≥ 1` and `obs[:, 0]` at `t = 0` in Python) as an arbitrary boolean mask. -/
 def cointegrationContract {C L : ℕ} (preserveResiduals : Bool)
     (ct : ChannelContract C L) (dxObs : Fin C → Fin L → Bool) : ChannelContract C L :=
   let activeCount := (univ.filter fun c : Fin C => ct.channelMask c = true).card
@@ -489,7 +609,8 @@ def cointegrationContract {C L : ℕ} (preserveResiduals : Bool)
 /-- Both `CointegrationCouplingNode(preserve_residuals=False)` and
 `CointegrationCouplingNode(preserve_residuals=True)` clear `known_future_mask` on every channel
 and contract `future_cutoff` to at most the cutoff of any active `target` or `past_only` channel
-whenever the row is coupled (`≥ 2` active channels). -/
+whenever the row is coupled (`≥ 2` active channels) and contains such a source `k`.
+Scope: contract metadata only (does not formalize tensor arithmetic or `dxObs` construction). -/
 theorem cointegrationContract_no_future_leak_both_modes {C L : ℕ}
     (preserveResiduals : Bool) (ct : ChannelContract C L) (dxObs : Fin C → Fin L → Bool)
     (hcoupled : 2 ≤ (univ.filter fun c : Fin C => ct.channelMask c = true).card)
@@ -577,8 +698,9 @@ theorem agg_bucket_lt_cutoff {window origin j r : ℕ}
       _ ≤ origin := hmul
   omega
 
-/-- Physical frequency invariance under `_rescale_process_sample_rate`: downsampling by `s`
-scales normalized digital frequency `f / f_s` by exact factor `s`. -/
+/-- Sample-rate metadata consistency under `_rescale_process_sample_rate`: downsampling by `s`
+scales normalized digital frequency `f / f_s` by exact factor `s` at fixed physical frequency `f`
+(pure algebraic rescaling; does not address aliasing or Nyquist folding). -/
 theorem normalizedFreq_downsample_invariant (f fs : ℝ) (s : ℕ)
     (hfs : fs ≠ 0) (hs : (s : ℝ) ≠ 0) :
     f / (fs / (s : ℝ)) = (s : ℝ) * (f / fs) := by
@@ -676,7 +798,8 @@ theorem cummaxCandIdx_eq_lastValidIdx {L : ℕ} (sampleMask : Fin L → Bool) (t
         change max (-1 : ℤ) ((k + 1 : ℕ) : ℤ) = ((k + 1 : ℕ) : ℤ)
         exact max_eq_right (by omega)
 
-/-- Output of `PersistentSampleHoldView.forward` at time `t`. -/
+/-- Output of `PersistentSampleHoldView.forward` at time `t`.
+Note: modeled over exact `ℝ`; Python's optional `NaN` leading fill is outside `ℝ`. -/
 def persistentSampleHold {L : ℕ} (sampleMask : Fin L → Bool) (x : Fin L → ℝ)
     (leadFill : ℝ) (t : Fin L) : ℝ :=
   match lastValidIdx sampleMask t with
@@ -706,7 +829,8 @@ theorem lastValidIdx_spec {L : ℕ} (sampleMask : Fin L → Bool) {t s : Fin L}
   · rw [dite_eq_right hne] at hs
     cases hs
 
-/-- Observed positions are preserved verbatim by `PersistentSampleHoldView`. -/
+/-- Sampled positions (`sampleMask t = true`) are preserved verbatim by `PersistentSampleHoldView`
+(note: observed positions that are *not* sampled are overwritten with the held sample in Python). -/
 theorem persistentSampleHold_preserves_observed {L : ℕ} (sampleMask : Fin L → Bool)
     (x : Fin L → ℝ) (leadFill : ℝ) {t : Fin L} (ht : sampleMask t = true) :
     persistentSampleHold sampleMask x leadFill t = x t := by
@@ -796,7 +920,9 @@ def causalQuantilePrefix {L : ℕ} (obs : Fin L → Bool) (t : Fin L) : Finset (
     univ.filter fun s : Fin L => s.val < dyadicCheckpoint t.val ∧ obs s = true
 
 /-- Every index contributing to `causalQuantile` bucket statistics at `t` lies in `[0, t]`
-(and strictly `< t` whenever `t ≥ 8`), guaranteeing non-interference with any `s > t`. -/
+(and strictly `< t` whenever `t ≥ 8`; see `causalQuantilePrefix_lt_of_ge_eight`).
+Note: in Python, `DiscretizationView` falls back to `causal_minmax` when `n_valid < 8`, which
+can include the current index `t` even when `t ≥ 8`. -/
 theorem causalQuantilePrefix_le {L : ℕ} (obs : Fin L → Bool) {t s : Fin L}
     (hs : s ∈ causalQuantilePrefix obs t) : s.val ≤ t.val := by
   unfold causalQuantilePrefix at hs
@@ -805,9 +931,21 @@ theorem causalQuantilePrefix_le {L : ℕ} (obs : Fin L → Bool) {t s : Fin L}
   · have hle := (dyadicCheckpoint_bounds (by omega : 8 ≤ t.val)).2.1
     exact le_trans (le_of_lt (mem_filter.mp hs).2.1) hle
 
-/-- Full bucket-bounds non-interference for `DiscretizationView(mode="causal_quantile")`:
-for any `t`, perturbing `(obs, x)` at any index `s > t` leaves the dyadic prefix sample multiset,
-sorted order statistics, and `causal_minmax` fallback bounds strictly identical. -/
+/-- Strict-past guarantee for the dyadic branch (`t ≥ 8` and `n_valid ≥ 8` in Python):
+every index in `causalQuantilePrefix obs t` satisfies `s < t`. -/
+theorem causalQuantilePrefix_lt_of_ge_eight {L : ℕ} (obs : Fin L → Bool) {t s : Fin L}
+    (h8 : 8 ≤ t.val) (hs : s ∈ causalQuantilePrefix obs t) : s.val < t.val := by
+  have hnot : ¬ t.val < 8 := by omega
+  unfold causalQuantilePrefix at hs
+  simp only [hnot, ↓reduceIte, mem_filter, mem_univ, true_and] at hs
+  exact lt_of_lt_of_le hs.1 (dyadicCheckpoint_bounds h8).2.1
+
+/-- Prefix-set, sample-multiset, and fallback-bound non-interference for
+`DiscretizationView(mode="causal_quantile")`: for any `t`, perturbing `(obs, x)` at any index
+`s > t` leaves the dyadic prefix sample multiset (and hence any deterministic function of its
+sorted order statistics / quantile interpolation / bin edges) and `causal_minmax` fallback
+bounds strictly identical. Does not directly formalize quantile interpolation or the `n_valid < 8`
+fallback branch. -/
 theorem causalQuantile_noninterference {L : ℕ}
     {obs₁ obs₂ : Fin L → Bool} {x₁ x₂ : Fin L → ℝ} (t : Fin L)
     (hobs : ∀ s : Fin L, s.val ≤ t.val → obs₁ s = obs₂ s)
@@ -836,16 +974,22 @@ theorem causalQuantile_noninterference {L : ℕ}
     exact hx s (causalQuantilePrefix_le obs₂ hs)
   exact ⟨hpref, hmap, causalMinmaxBounds_noninterference t hobs hx⟩
 
-/-- Forward scaling of `GroupedForecastBatch` (`asinh((x - loc) / scale)` or `(x - loc) / scale`). -/
+/-- Forward scaling of `GroupedForecastBatch` (`asinh((x - loc) / scale)` or `(x - loc) / scale`).
+Note: exact `ℝ` model for transformed rows (`transformed_mask = True`) and `scale > 0`.
+Python additionally skips untransformed rows, runs in `float64`, saturates to the output dtype
+range after affine restoration (preserving `NaN`), and casts back to `out_dtype`. -/
 noncomputable def groupedForward (useArcsinh : Bool) (loc scale x : ℝ) : ℝ :=
   let z := (x - loc) / scale
   if useArcsinh then Real.arsinh z else z
 
-/-- Exact inverse transform mirroring `GroupedForecastBatch.inverse_transform` (unclamped `ℝ`). -/
+/-- Exact inverse transform mirroring `GroupedForecastBatch.inverse_transform` (unclamped `ℝ`,
+transformed rows only, `scale > 0`). -/
 noncomputable def groupedInverse (useArcsinh : Bool) (loc scale y : ℝ) : ℝ :=
   (if useArcsinh then Real.sinh y else y) * scale + loc
 
-/-- Clamped inverse transform mirroring `sinh(clamp(y, -sinhClamp, sinhClamp)) * scale + loc`. -/
+/-- Clamped inverse transform mirroring `sinh(clamp(y, -sinhClamp, sinhClamp)) * scale + loc`
+(excludes Python's post-affine dtype saturation, `transformed_mask = False` bypass, and
+`float64`/output-dtype rounding). -/
 noncomputable def groupedInverseClamped (useArcsinh : Bool) (sinhClamp loc scale y : ℝ) : ℝ :=
   let y' := if useArcsinh then max (-sinhClamp) (min sinhClamp y) else y
   groupedInverse useArcsinh loc scale y'
@@ -876,16 +1020,18 @@ theorem groupedForward_groupedInverse (useArcsinh : Bool) (loc scale y : ℝ)
       field_simp [hne]
     rw [hsimp, Real.arsinh_sinh]
 
-/-- Clamped inverse matches exact round-trip whenever `|groupedForward ... x| ≤ sinhClamp`. -/
+/-- Clamped inverse matches exact round-trip over `ℝ` when `scale > 0` and (if `useArcsinh = true`)
+`|groupedForward ... x| ≤ sinhClamp` (excludes Python's post-affine dtype saturation, float
+rounding, and `transformed_mask = False` bypass). -/
 theorem groupedInverseClamped_groupedForward (useArcsinh : Bool) (sinhClamp loc scale x : ℝ)
     (hscale : 0 < scale)
-    (hbound : |groupedForward useArcsinh loc scale x| ≤ sinhClamp) :
+    (hbound : useArcsinh = true → |groupedForward useArcsinh loc scale x| ≤ sinhClamp) :
     groupedInverseClamped useArcsinh sinhClamp loc scale (groupedForward useArcsinh loc scale x) = x := by
   unfold groupedInverseClamped
   cases h : useArcsinh
   · exact groupedInverse_groupedForward false loc scale x hscale
   · subst h
-    have ⟨hlo, hhi⟩ := abs_le.mp hbound
+    have ⟨hlo, hhi⟩ := abs_le.mp (hbound rfl)
     simp only [↓reduceIte]
     rw [min_eq_right hhi, max_eq_right hlo]
     exact groupedInverse_groupedForward true loc scale x hscale
@@ -953,7 +1099,10 @@ theorem crossCorr1d_unflipped_impulse {L k : ℕ} (t₀ : ℕ) (h : Fin (2 * k +
 /-- **H2 Certificate:** Flipping an odd-length kernel `h : Fin (2*k + 1) → ℝ` prior to
 `F.conv1d(..., padding=k)` yields exact forward-time convolution: at `t = t₀ + Δ` (`-k ≤ Δ ≤ k`),
 the output equals `h[k + Δ]` (so pre-anchor waves at `Δ < 0` render before `t₀` and post-anchor
-waves at `Δ > 0` render after `t₀`). -/
+waves at `Δ > 0` render after `t₀`).
+Scope: odd kernel width `2k + 1`, centered `padding = k`, `stride = 1`, `dilation = 1`, single
+channel, no bias, and interior impulse (`k ≤ t₀`, `t₀ + k < L`). Python also supports other widths
+and padding modes. -/
 theorem kernelConv_flipped_impulse {L k : ℕ} (t₀ : ℕ) (h : Fin (2 * k + 1) → ℝ) (Δ : ℤ)
     (hlo₀ : k ≤ t₀) (hhi₀ : t₀ + k < L) (hΔlo : -(k : ℤ) ≤ Δ) (hΔhi : Δ ≤ (k : ℤ)) :
     crossCorr1d (unitImpulse (⟨t₀, by omega⟩ : Fin L)) (flipKernel h)

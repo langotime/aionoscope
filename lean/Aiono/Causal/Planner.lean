@@ -236,12 +236,19 @@ theorem boolReachIter_earlyStop {C : ℕ} (adj : Fin C → Fin C → Bool) {m k 
     rw [ih, hfp]
 
 /-- Augmented adjacency including gating parents on `gate` children, matching
-`PostCouplingRolePlanner.forward`. -/
+`PostCouplingRolePlanner.forward`.
+**Structural-completeness assumption:** Proofs below establish exclusion relative to the supplied
+`(adj, gateEdge, isGateChild)`. In Python, `PostCouplingRolePlanner.forward` reconstructs `adj`
+from `weights != 0.0`, while `CausalLaggedSCMNode.forward` (when `distinct_gating_parent=False`)
+computes `gate_drive` from structural `edge_mask` — so an active edge with exact weight `0.0`
+would omit a gating parent from `adj` unless structural adjacency is supplied. -/
 def plannerAdjBool {C : ℕ} (adj gateEdge : Fin C → Fin C → Bool) (isGateChild : Fin C → Bool)
     (child parent : Fin C) : Bool :=
   adj child parent || (gateEdge child parent && isGateChild child)
 
-/-- Structural `kf_eligible` predicate computed by `PostCouplingRolePlanner.forward`. -/
+/-- Structural `kf_eligible` predicate computed by `PostCouplingRolePlanner.forward` for the
+`causal_dag` path (conditional on structural completeness of `adj` / `gateEdge` / `latAdj`).
+Excludes the `fluid_queue_coupled` path, SHA-256 signal digests, staleness, and metadata checks. -/
 def plannerKfEligible {C U : ℕ} (adj gateEdge : Fin C → Fin C → Bool) (isGateChild : Fin C → Bool)
     (latAdj : Fin C → Fin U → Bool) (covActive targetMask : Fin C → Bool) (c : Fin C) : Bool :=
   let reach := boolReachIter (plannerAdjBool adj gateEdge isGateChild) (C - 1)
@@ -337,7 +344,11 @@ theorem plannerFutureCutoff_past_le {C L : ℕ} (ct : ChannelContract C L)
 
 /-- Specification of an arbitrary `D`-layer strictly causal lagged SCM with general pointwise
 edge activations, positive integer lags `≥ 1`, gating drives, prefix-`H` gating threshold
-functionals (e.g. `nanmedian`), and prefix-`H` variance stabilization functionals. -/
+functionals (e.g. `prefixMedian`), and prefix-`H` variance stabilization functionals taking both
+the raw input prefix and the unstabilized child prefix.
+Scope: abstract exact-`ℝ` recurrence; omits validity/availability mask propagation, `p_in_cnt`/
+`c_cnt >= 2` guards, `1e-4` std thresholds, `[0.25, 4.0]` scale clamping, non-finite zeroing,
+`fp16`/`bf16` clamping/casts, output contracts, and `per_edge_activations` quadratic stats. -/
 structure LaggedSCMSpec (C T H D : ℕ) where
   depth : Fin C → ℕ
   depth_le : ∀ c, depth c ≤ D
@@ -353,10 +364,14 @@ structure LaggedSCMSpec (C T H D : ℕ) where
   edgeAct : Fin C → Fin C → (Fin H → ℝ) → ℝ → ℝ
   gateThresh : Fin C → (Fin H → ℝ) → ℝ
   childMech : Fin C → ℝ → ℝ → ℝ → ℝ → ℝ
-  childScale : Fin C → (Fin H → ℝ) → ℝ
+  childScale : Fin C → (Fin H → ℝ) → (Fin H → ℝ) → ℝ
   selfWeight : ℝ
   parentBeta : ℝ
   hH_le_T : H ≤ T
+
+/-- Mirrors `has_parent = edge_mask.any(dim=-1, keepdim=True)` in `CausalLaggedSCMNode.forward`. -/
+def scmHasParent {C T H D : ℕ} (spec : LaggedSCMSpec C T H D) (c : Fin C) : Bool :=
+  decide (∃ p : Fin C, spec.edge c p = true)
 
 /-- Causal zero-padded lag gather (`0` when `t < lag`). -/
 def causalLagRead {T : ℕ} (sig : Fin T → ℝ) (lag t : ℕ) : ℝ :=
@@ -373,12 +388,13 @@ theorem causalLagRead_congr {T : ℕ} {s₁ s₂ : Fin T → ℝ} {lag t t₀ : 
   · rfl
   · rfl
 
-/-- Evaluate one topological depth layer `d` of `LaggedSCMSpec` (matching the `for depth in
-range(1, num_layers)` loop of `CausalLaggedSCMNode.forward`). -/
+/-- Evaluate one topological depth layer `d` of `LaggedSCMSpec`, updating only channels with
+`spec.depth c = d ∧ scmHasParent spec c = true` (matching `update_mask = in_depth & has_parent`
+in `CausalLaggedSCMNode.forward`). -/
 def scmStep {C T H D : ℕ} (spec : LaggedSCMSpec C T H D)
     (safeSignal latentDrive : Fin C → Fin T → ℝ)
     (prev : Fin C → Fin T → ℝ) (d : ℕ) (c : Fin C) (t : Fin T) : ℝ :=
-  if spec.depth c ≠ d then prev c t
+  if spec.depth c ≠ d ∨ scmHasParent spec c = false then prev c t
   else
     let weightedSum : Fin T → ℝ := fun u =>
       ∑ p : Fin C,
@@ -395,7 +411,9 @@ def scmStep {C T H D : ℕ} (spec : LaggedSCMSpec C T H D)
       spec.selfWeight * safeSignal c u +
         spec.parentBeta * spec.childMech c (safeSignal c u) (weightedSum u) (gateDrive u) gThresh +
         latentDrive c u
-    let cScale : ℝ := spec.childScale c (fun s => rawChild ⟨s.val, lt_of_lt_of_le s.isLt spec.hH_le_T⟩)
+    let inPref : Fin H → ℝ := fun s => safeSignal c ⟨s.val, lt_of_lt_of_le s.isLt spec.hH_le_T⟩
+    let cScale : ℝ := spec.childScale c inPref
+      (fun s => rawChild ⟨s.val, lt_of_lt_of_le s.isLt spec.hH_le_T⟩)
     rawChild t * cScale
 
 /-- Execute `d` layers of `LaggedSCMSpec` starting from `safeSignal + latentDrive` (`d = 0`). -/
@@ -538,29 +556,54 @@ theorem causalLaggedSCM_depth_prefix_parity {C T H D : ℕ} (spec : LaggedSCMSpe
               lat₂ c ⟨s.val, lt_of_lt_of_le s.isLt spec.hH_le_T⟩) := by
         funext s
         exact hraw ⟨s.val, lt_of_lt_of_le s.isLt spec.hH_le_T⟩ (lt_of_lt_of_le s.isLt ht₀)
+      have hin_pref :
+          (fun s : Fin H => sig₁ c ⟨s.val, lt_of_lt_of_le s.isLt spec.hH_le_T⟩) =
+          (fun s : Fin H => sig₂ c ⟨s.val, lt_of_lt_of_le s.isLt spec.hH_le_T⟩) := by
+        funext s
+        exact hsig c ⟨s.val, lt_of_lt_of_le s.isLt spec.hH_le_T⟩ (lt_of_lt_of_le s.isLt ht₀)
       dsimp only
-      rw [hraw t ht, hraw_pref]
+      rw [hraw t ht, hin_pref, hraw_pref]
 
-/-- Concrete prefix median computed over `[0, H)` (instantiating `gateThresh` in `LaggedSCMSpec`). -/
-noncomputable def prefixMedian {H : ℕ} (v : Fin H → ℝ) : ℝ :=
-  let s := (List.ofFn v).mergeSort (fun a b => decide (a ≤ b))
+/-- Filtered lower-median estimator over mature valid entries in `[matureStart, H)`, returning
+`0` when no valid entries remain — matching `torch.nanmedian` (which returns `s[(n - 1) / 2]` on
+even lengths) and the non-finite `0.0` fallback in `CausalLaggedSCMNode.forward`.
+Note: IEEE-754 `NaN`/non-finite bit filtering is abstracted as the boolean mask `valid`. -/
+noncomputable def prefixMedian {H : ℕ} (matureStart : ℕ) (valid : Fin H → Bool) (v : Fin H → ℝ) : ℝ :=
+  let idxs := (List.finRange H).filter fun i => decide (matureStart ≤ i.val) && valid i
+  let s := (idxs.map v).mergeSort (fun a b => decide (a ≤ b))
   if h : s.length = 0 then 0
-  else
-    let lo := s[(s.length - 1) / 2]'(by omega)
-    let hi := s[s.length / 2]'(by omega)
-    (lo + hi) / 2
+  else s[(s.length - 1) / 2]'(by omega)
 
-/-- Prefix median depends strictly on observations in `[0, H)`. -/
-theorem prefixMedian_congr {T H : ℕ} (hHT : H ≤ T) {x₁ x₂ : Fin T → ℝ}
-    (hagree : ∀ t : Fin T, t.val < H → x₁ t = x₂ t) :
-    prefixMedian (fun s : Fin H => x₁ ⟨s.val, lt_of_lt_of_le s.isLt hHT⟩) =
-      prefixMedian (fun s : Fin H => x₂ ⟨s.val, lt_of_lt_of_le s.isLt hHT⟩) := by
-  have hfun :
-      (fun s : Fin H => x₁ ⟨s.val, lt_of_lt_of_le s.isLt hHT⟩) =
-      (fun s : Fin H => x₂ ⟨s.val, lt_of_lt_of_le s.isLt hHT⟩) := by
-    funext s
-    exact hagree ⟨s.val, lt_of_lt_of_le s.isLt hHT⟩ s.isLt
-  rw [hfun]
+/-- Filtered lower prefix median depends strictly on validity and values in `[matureStart, H)`. -/
+theorem prefixMedian_congr {T H : ℕ} (hHT : H ≤ T) (matureStart : ℕ)
+    {valid₁ valid₂ : Fin H → Bool} {x₁ x₂ : Fin T → ℝ}
+    (hvalid : ∀ i : Fin H, matureStart ≤ i.val → valid₁ i = valid₂ i)
+    (hagree : ∀ t : Fin T, matureStart ≤ t.val → t.val < H → x₁ t = x₂ t) :
+    prefixMedian matureStart valid₁ (fun s : Fin H => x₁ ⟨s.val, lt_of_lt_of_le s.isLt hHT⟩) =
+      prefixMedian matureStart valid₂ (fun s : Fin H => x₂ ⟨s.val, lt_of_lt_of_le s.isLt hHT⟩) := by
+  have hidxs :
+      (List.finRange H).filter (fun i => decide (matureStart ≤ i.val) && valid₁ i) =
+      (List.finRange H).filter (fun i => decide (matureStart ≤ i.val) && valid₂ i) := by
+    refine List.filter_congr fun i _ => ?_
+    by_cases hm : matureStart ≤ i.val
+    · simp [hm, hvalid i hm]
+    · simp [hm]
+  have hvals :
+      ((List.finRange H).filter (fun i => decide (matureStart ≤ i.val) && valid₁ i)).map
+        (fun s : Fin H => x₁ ⟨s.val, lt_of_lt_of_le s.isLt hHT⟩) =
+      ((List.finRange H).filter (fun i => decide (matureStart ≤ i.val) && valid₂ i)).map
+        (fun s : Fin H => x₂ ⟨s.val, lt_of_lt_of_le s.isLt hHT⟩) := by
+    rw [hidxs]
+    refine List.map_congr_left fun i hi => ?_
+    have hm : matureStart ≤ i.val := by
+      have := (List.mem_filter.mp hi).2
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at this
+      exact this.1
+    exact hagree ⟨i.val, lt_of_lt_of_le i.isLt hHT⟩ hm i.isLt
+  unfold prefixMedian
+  exact congrArg (fun l : List ℝ =>
+    let s := l.mergeSort (fun a b => decide (a ≤ b))
+    if h : s.length = 0 then (0 : ℝ) else s[(s.length - 1) / 2]'(by omega)) hvals
 
 /-! ### 3. Covariate lead gating & `rebound` zero-area conservation -/
 
@@ -568,7 +611,8 @@ theorem prefixMedian_congr {T H : ℕ} (hHT : H ≤ T) {x₁ x₂ : Fin T → �
 def covariateLeadValid (useLead kf : Bool) (futureCutoff totalLen t lead : ℕ) : Bool :=
   useLead && kf && decide (t + lead < futureCutoff) && decide (t + lead < totalLen)
 
-/-- Masked covariate anticipation value (mechanism-neutral `0` outside the permitted horizon). -/
+/-- Masked covariate anticipation value (mechanism-neutral `0` outside the permitted horizon;
+isolates the lead branch — when `useLead = false`, Python falls back to the lagged driver value). -/
 def covariateLeadVal {L : ℕ} (useLead kf : Bool) (futureCutoff : ℕ)
     (drv : Fin L → ℝ) (t lead : ℕ) : ℝ :=
   if h : covariateLeadValid useLead kf futureCutoff L t lead = true then
@@ -583,7 +627,8 @@ theorem covariateLeadValid_lt_cutoff {useLead kf : Bool} {futureCutoff totalLen 
   simp only [covariateLeadValid, Bool.and_eq_true, decide_eq_true_eq] at h
   exact ⟨h.1.1.2, h.1.2, h.2⟩
 
-/-- Lead gating never reads past `futureCutoff` (and never reads at all when `kf = false`). -/
+/-- Lead gating has no effective dependence on entries at `≥ futureCutoff` (or any entry when
+`kf = false`; note Python performs a clamped gather before masking out invalid leads). -/
 theorem covariateLeadVal_noninterference {L : ℕ} (useLead kf : Bool) (futureCutoff : ℕ)
     {drv₁ drv₂ : Fin L → ℝ} (t lead : ℕ)
     (hagree : ∀ s : Fin L, kf = true → s.val < futureCutoff → drv₁ s = drv₂ s) :
@@ -685,7 +730,11 @@ theorem tsum_reboundTerm_eq {ρ : ℝ} (rf : ℝ) {pulse : ℕ → ℝ} {M : ℕ
     (∑' t, reboundTerm ρ rf pulse t) = (1 - rf) * ∑ t ∈ Finset.range M, pulse t :=
   (hasSum_reboundTerm rf hρ0 hρ1 hsupp).tsum_eq
 
-/-- **Exact zero net area at `rf = 1`:** `rebound` is summable and integrates to `0`. -/
+/-- **Exact zero net area at `rf = 1` over `ℕ`:** for the isolated additive `rebound` term with
+`0 ≤ ρ < 1` and finite-support `pulse`, the infinite series converges to `0` at `rf = 1`
+(for general `rf`, net area is `(1 - rf) * ∑ pulse`; Python defaults to
+`rebound_frac_range = (0.35, 0.85)`, runs on a finite window leaving a residual tail, and applies
+downstream closure/capacity clipping). -/
 theorem reboundTerm_zero_area {ρ : ℝ} {pulse : ℕ → ℝ} {M : ℕ}
     (hρ0 : 0 ≤ ρ) (hρ1 : ρ < 1) (hsupp : ∀ t, M ≤ t → pulse t = 0) :
     Summable (reboundTerm ρ 1 pulse) ∧ (∑' t, reboundTerm ρ 1 pulse t) = 0 := by

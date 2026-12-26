@@ -269,7 +269,10 @@ private theorem intervalIntegrable_floor_add (x : ℝ) :
   exact ((intervalIntegrable_const (c := (w : ℝ))).congr_ae hleft_ae).trans
     ((intervalIntegrable_const (c := (w : ℝ) + 1)).congr_ae hright_ae)
 
-/-- **Exact unbiasedness:** `∫ u in (0:ℝ)..1, (quotaCount p B u k : ℝ) = B * p_k`. -/
+/-- **Exact unbiasedness (continuous idealization):** `∫ u in (0:ℝ)..1, (quotaCount p B u k : ℝ) = B * p_k`.
+Note: holds over continuous uniform `u ∈ [0, 1)`, exact `ℝ`, and a fixed category ordering.
+Python shuffles active families, accumulates in `float64`, draws discrete `float64` `torch.rand`,
+and applies monotonicity/range clamps. -/
 theorem quotaCount_integral_eq {K : ℕ} {p : Fin K → ℝ} (hsum : ∑ i : Fin K, p i = 1)
     (B : ℕ) (k : Fin K) :
     (∫ u in (0 : ℝ)..1, (quotaCount p B u k : ℝ)) = (B : ℝ) * p k := by
@@ -470,6 +473,60 @@ theorem searchsortedShard_spec {S : ℕ} (offsets : Fin (S + 1) → ℕ)
       have hle : s'.val ≤ m.val := Finset.le_max' filt _ hs'_mem
       omega
 
+/-- Instantiation of `searchsortedShard_spec` directly on `shardOffsets sizes` for positive shard
+row counts (`aiono/offline/manifest.py::ShardFileEntry` enforces `num_rows ≥ 1`). -/
+theorem searchsortedShard_shardOffsets_spec {S : ℕ} (sizes : Fin S → ℕ)
+    (hpos : ∀ i : Fin S, 0 < sizes i)
+    {row : ℕ} (hrow : row < shardOffsets sizes S) :
+    let offsets : Fin (S + 1) → ℕ := fun k => shardOffsets sizes k.val
+    let s := searchsortedShard offsets row
+    ∃ hs : s < S,
+      offsets ⟨s, Nat.lt_trans hs (Nat.lt_succ_self S)⟩ ≤ row ∧
+      row < offsets ⟨s + 1, Nat.succ_lt_succ hs⟩ ∧
+      offsets ⟨s, Nat.lt_trans hs (Nat.lt_succ_self S)⟩ +
+        (row - offsets ⟨s, Nat.lt_trans hs (Nat.lt_succ_self S)⟩) = row ∧
+      (∀ s' : Fin S,
+        offsets ⟨s'.val, Nat.lt_trans s'.isLt (Nat.lt_succ_self S)⟩ ≤ row →
+        row < offsets ⟨s'.val + 1, Nat.succ_lt_succ s'.isLt⟩ → s'.val = s) := by
+  let offsets : Fin (S + 1) → ℕ := fun k => shardOffsets sizes k.val
+  have h0 : offsets ⟨0, Nat.zero_lt_succ S⟩ = 0 := by
+    simp [offsets, shardOffsets]
+  have hmono : StrictMono offsets := by
+    intro a b hab
+    have hlt_nat : a.val < b.val := hab
+    have hstep : ∀ k (hk : k < S), shardOffsets sizes k < shardOffsets sizes (k + 1) := by
+      intro k hk
+      unfold shardOffsets
+      have hset :
+          (univ.filter fun i : Fin S => i.val < k + 1) =
+            insert ⟨k, hk⟩ (univ.filter fun i : Fin S => i.val < k) := by
+        ext i
+        simp only [mem_filter, mem_univ, true_and, mem_insert]
+        constructor
+        · intro hi
+          by_cases heq : i.val = k
+          · left; exact Fin.ext heq
+          · right; exact Nat.lt_of_le_of_ne (Nat.lt_succ_iff.mp hi) heq
+        · rintro (rfl | hi)
+          · exact Nat.lt_succ_self k
+          · exact Nat.lt_succ_of_lt hi
+      have hnotmem : (⟨k, hk⟩ : Fin S) ∉ univ.filter (fun i : Fin S => i.val < k) := by simp
+      rw [hset, Finset.sum_insert hnotmem]
+      have hp := hpos ⟨k, hk⟩
+      omega
+    have hind : ∀ d, a.val + d + 1 < S + 1 →
+        shardOffsets sizes a.val < shardOffsets sizes (a.val + d + 1) := by
+      intro d hd
+      induction d with
+      | zero => exact hstep a.val (by omega)
+      | succ d ih =>
+        exact lt_trans (ih (by omega)) (hstep (a.val + d + 1) (by omega))
+    have hb_eq : b.val = a.val + (b.val - a.val - 1) + 1 := by omega
+    change shardOffsets sizes a.val < shardOffsets sizes b.val
+    rw [hb_eq]
+    exact hind (b.val - a.val - 1) (by have := b.isLt; omega)
+  exact searchsortedShard_spec offsets h0 hmono hrow
+
 /-- Set of unique trajectory rows drawn across global steps `0..step`. -/
 def hybridDrawnSet {N B W : ℕ} (hB : 0 < B) (hW : 0 < W) (hcap : B * W ≤ N)
     (cyclePerm : ℕ → Equiv.Perm (Fin N)) (step : ℕ) : Finset (Fin N) :=
@@ -589,6 +646,232 @@ theorem hybrid_reuse_accounting {N B W : ℕ} (hB : 0 < B) (hW : 0 < W) (hcap : 
           ring
   exact ⟨heq_card, by omega⟩
 
+/-- Image of the first `m` indices `[0, min m N)` under cycle permutation `cyclePerm c`. -/
+def hybridCyclePrefix {N : ℕ} (cyclePerm : ℕ → Equiv.Perm (Fin N)) (c m : ℕ) : Finset (Fin N) :=
+  (univ.filter fun k : Fin N => k.val < m).image (cyclePerm c)
+
+/-- Exact equivalence between `hybridDrawnSet` and the union of completed-cycle prefixes
+(`c_perm[:effective_cycle_capacity]`) plus the current-cycle prefix
+(`c_perm[:(c_step + 1) * global_batch_size]`), matching `HybridBatchPlanner.plan_batch`. -/
+theorem hybridDrawnSet_eq_prefix_union {N B W : ℕ} (hB : 0 < B) (hW : 0 < W) (hcap : B * W ≤ N)
+    (cyclePerm : ℕ → Equiv.Perm (Fin N)) (step : ℕ) :
+    let G := N / (B * W)
+    let curCycle := step / G
+    let curEnd := ((step % G) + 1) * (B * W)
+    hybridDrawnSet hB hW hcap cyclePerm step =
+      ((Finset.range curCycle).biUnion fun c => hybridCyclePrefix cyclePerm c (G * (B * W))) ∪
+        hybridCyclePrefix cyclePerm curCycle curEnd := by
+  intro G curCycle curEnd
+  have hGpos : 0 < G := Nat.div_pos hcap (Nat.mul_pos hB hW)
+  have hdiv_s : ∀ s r, r < W → (s * W + r) / (G * W) = s / G := by
+    intro s r hr
+    have hrew : s * W + r = (s / G) * (G * W) + ((s % G) * W + r) := by
+      have := Nat.div_add_mod s G; nlinarith
+    have hrem : (s % G) * W + r < G * W := by
+      have hm : s % G < G := Nat.mod_lt _ hGpos
+      have : (s % G + 1) * W ≤ G * W := Nat.mul_le_mul_right W hm
+      nlinarith
+    rw [hrew, Nat.add_comm, Nat.add_mul_div_right _ _ (Nat.mul_pos hGpos hW),
+      Nat.div_eq_of_lt hrem, zero_add]
+  have hmod_s : ∀ s r, r < W → (s * W + r) % (G * W) = (s % G) * W + r := by
+    intro s r hr
+    have hrew : s * W + r = (s / G) * (G * W) + ((s % G) * W + r) := by
+      have := Nat.div_add_mod s G; nlinarith
+    have hrem : (s % G) * W + r < G * W := by
+      have hm : s % G < G := Nat.mod_lt _ hGpos
+      have : (s % G + 1) * W ≤ G * W := Nat.mul_le_mul_right W hm
+      nlinarith
+    rw [hrew, Nat.add_comm, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hrem]
+  ext y
+  constructor
+  · intro hy
+    unfold hybridDrawnSet at hy
+    obtain ⟨s, hs, hy'⟩ := Finset.mem_biUnion.mp hy
+    obtain ⟨⟨r, i⟩, _, rfl⟩ := Finset.mem_image.mp hy'
+    have hs_le : s ≤ step := Nat.lt_succ_iff.mp (Finset.mem_range.mp hs)
+    have hc_le : s / G ≤ curCycle := Nat.div_le_div_right hs_le
+    unfold hybridRowId
+    dsimp only
+    have hcd := hdiv_s s r.val r.isLt
+    have hmd := hmod_s s r.val r.isLt
+    have hslot_lt : (s % G) * W + r.val < G * W := by
+      have hm : s % G < G := Nat.mod_lt _ hGpos
+      have hr : r.val < W := r.isLt
+      have : (s % G + 1) * W ≤ G * W := Nat.mul_le_mul_right W hm
+      nlinarith
+    have hidx_lt_N : ((s * W + r.val) % (G * W)) * B + i.val < N := by
+      rw [hmd]
+      have hi := i.isLt
+      have : ((s % G) * W + r.val + 1) * B ≤ G * W * B := Nat.mul_le_mul_right B hslot_lt
+      have hcap' : G * W * B ≤ N := by
+        have : G * W * B = G * (B * W) := by ring
+        rw [this]; exact Nat.div_mul_le_self N (B * W)
+      nlinarith
+    apply Finset.mem_union.mpr
+    rcases lt_or_eq_of_le hc_le with hlt | heq
+    · left
+      refine Finset.mem_biUnion.mpr ⟨s / G, Finset.mem_range.mpr hlt, ?_⟩
+      refine Finset.mem_image.mpr ⟨⟨((s * W + r.val) % (G * W)) * B + i.val, hidx_lt_N⟩, ?_, ?_⟩
+      · refine mem_filter.mpr ⟨mem_univ _, ?_⟩
+        change ((s * W + r.val) % (G * W)) * B + i.val < G * (B * W)
+        rw [hmd]
+        have hi := i.isLt
+        have : ((s % G) * W + r.val + 1) * B ≤ G * W * B := Nat.mul_le_mul_right B hslot_lt
+        nlinarith
+      · rw [hcd]
+    · right
+      refine Finset.mem_image.mpr ⟨⟨((s * W + r.val) % (G * W)) * B + i.val, hidx_lt_N⟩, ?_, ?_⟩
+      · refine mem_filter.mpr ⟨mem_univ _, ?_⟩
+        change ((s * W + r.val) % (G * W)) * B + i.val < curEnd
+        rw [hmd]
+        have hs_rem_le : s % G ≤ step % G := by
+          have hd1 := Nat.div_add_mod s G
+          have hd2 := Nat.div_add_mod step G
+          have heq' : s / G = step / G := heq
+          nlinarith
+        have hslot_cur : (s % G) * W + r.val < (step % G + 1) * W := by
+          have hr := r.isLt
+          nlinarith
+        have hi := i.isLt
+        have : ((s % G) * W + r.val + 1) * B ≤ ((step % G + 1) * W) * B :=
+          Nat.mul_le_mul_right B hslot_cur
+        dsimp only [curEnd]
+        nlinarith
+      · rw [hcd, heq]
+  · intro hy
+    have hmem_of : ∀ (c : ℕ) (k : Fin N), k.val < G * (B * W) →
+        c * G + (k.val / B) / W ≤ step →
+        cyclePerm c k ∈ hybridDrawnSet hB hW hcap cyclePerm step := by
+      intro c k hk_cap hs_le
+      set slot := k.val / B
+      set i : Fin B := ⟨k.val % B, Nat.mod_lt _ hB⟩
+      set s_rem := slot / W
+      set r : Fin W := ⟨slot % W, Nat.mod_lt _ hW⟩
+      set s := c * G + s_rem
+      have hslot_lt : slot < G * W := by
+        have h1 : slot * B ≤ k.val := Nat.div_mul_le_self k.val B
+        by_contra hge
+        have : G * W * B ≤ slot * B := Nat.mul_le_mul_right B (by omega)
+        nlinarith
+      have hs_rem_lt : s_rem < G := by
+        have h1 : s_rem * W ≤ slot := Nat.div_mul_le_self slot W
+        by_contra hge
+        have : G * W ≤ s_rem * W := Nat.mul_le_mul_right W (by omega)
+        omega
+      have hs_div : s / G = c := by
+        rw [show s = s_rem + c * G by ring, Nat.add_mul_div_right _ _ hGpos,
+          Nat.div_eq_of_lt hs_rem_lt, zero_add]
+      have hs_mod : s % G = s_rem := by
+        rw [show s = s_rem + c * G by ring, Nat.add_mul_mod_self_right,
+          Nat.mod_eq_of_lt hs_rem_lt]
+      have hslot_eq : (s % G) * W + r.val = slot := by
+        rw [hs_mod]
+        have := Nat.div_add_mod slot W
+        change W * s_rem + r.val = slot at this
+        nlinarith
+      have hk_eq : ((s * W + r.val) % (G * W)) * B + i.val = k.val := by
+        rw [hmod_s s r.val r.isLt, hslot_eq]
+        have := Nat.div_add_mod k.val B
+        change B * slot + i.val = k.val at this
+        nlinarith
+      unfold hybridDrawnSet
+      refine Finset.mem_biUnion.mpr ⟨s, Finset.mem_range.mpr (by omega), ?_⟩
+      refine Finset.mem_image.mpr ⟨(r, i), Finset.mem_univ _, ?_⟩
+      unfold hybridRowId
+      dsimp only
+      have hcd : (s * W + r.val) / (G * W) = c := by rw [hdiv_s s r.val r.isLt, hs_div]
+      have hf : ∀ (c1 c2 : ℕ) (hce : c1 = c2) (x1 x2 : Fin N), x1.val = x2.val →
+          cyclePerm c1 x1 = cyclePerm c2 x2 := by
+        intro c1 c2 hce x1 x2 hxe
+        subst hce; exact congrArg (cyclePerm c1) (Fin.ext hxe)
+      exact hf _ c hcd _ k hk_eq
+    rcases Finset.mem_union.mp hy with hcomp | hcur
+    · obtain ⟨c, hc, hy'⟩ := Finset.mem_biUnion.mp hcomp
+      obtain ⟨k, hk, rfl⟩ := Finset.mem_image.mp hy'
+      have hc_lt : c < curCycle := Finset.mem_range.mp hc
+      have hk_cap : k.val < G * (B * W) := (mem_filter.mp hk).2
+      have hslot_lt : k.val / B < G * W := by
+        have h1 : (k.val / B) * B ≤ k.val := Nat.div_mul_le_self k.val B
+        by_contra hge
+        have : G * W * B ≤ (k.val / B) * B := Nat.mul_le_mul_right B (by omega)
+        nlinarith
+      have hs_rem_lt : (k.val / B) / W < G := by
+        have h1 : ((k.val / B) / W) * W ≤ k.val / B := Nat.div_mul_le_self _ W
+        by_contra hge
+        have : G * W ≤ ((k.val / B) / W) * W := Nat.mul_le_mul_right W (by omega)
+        omega
+      have hs_le : c * G + (k.val / B) / W ≤ step := by
+        have hd := Nat.div_add_mod step G
+        change G * curCycle + step % G = step at hd
+        have hmul : (c + 1) * G ≤ curCycle * G := Nat.mul_le_mul_right G hc_lt
+        have h1 : c * G + (k.val / B) / W < (c + 1) * G := by
+          rw [Nat.add_one_mul]; omega
+        have h2 : curCycle * G = G * curCycle := Nat.mul_comm curCycle G
+        omega
+      exact hmem_of c k hk_cap hs_le
+    · obtain ⟨k, hk, rfl⟩ := Finset.mem_image.mp hcur
+      have hk_end : k.val < curEnd := (mem_filter.mp hk).2
+      have hrem_lt : step % G < G := Nat.mod_lt _ hGpos
+      have hk_cap : k.val < G * (B * W) := by
+        have : (step % G + 1) * (B * W) ≤ G * (B * W) :=
+          Nat.mul_le_mul_right (B * W) hrem_lt
+        exact lt_of_lt_of_le hk_end this
+      have hslot_lt : k.val / B < (step % G + 1) * W := by
+        have h1 : (k.val / B) * B ≤ k.val := Nat.div_mul_le_self k.val B
+        by_contra hge
+        have : ((step % G + 1) * W) * B ≤ (k.val / B) * B := Nat.mul_le_mul_right B (by omega)
+        dsimp only [curEnd] at hk_end
+        nlinarith
+      have hs_rem_le : (k.val / B) / W ≤ step % G := by
+        have h1 : ((k.val / B) / W) * W ≤ k.val / B := Nat.div_mul_le_self _ W
+        by_contra hge
+        have : (step % G + 1) * W ≤ ((k.val / B) / W) * W := Nat.mul_le_mul_right W (by omega)
+        omega
+      have hs_le : curCycle * G + (k.val / B) / W ≤ step := by
+        have hd := Nat.div_add_mod step G
+        change G * curCycle + step % G = step at hd
+        nlinarith
+      exact hmem_of curCycle k hk_cap hs_le
+
+/-- Exact divisible-capacity branch (`B * W ∣ N`): `uniqueSeen = min N totalDrawn` and
+`reuseCount = totalDrawn - min N totalDrawn` across ALL cycles, matching
+`HybridBatchPlanner.plan_batch`'s `num_trajectories % global_batch_size == 0` fast path. -/
+theorem hybrid_reuse_divisible {N B W : ℕ} (hB : 0 < B) (hW : 0 < W) (hcap : B * W ≤ N)
+    (hdiv : B * W ∣ N) (cyclePerm : ℕ → Equiv.Perm (Fin N)) (step : ℕ) :
+    let uniqueSeen := (hybridDrawnSet hB hW hcap cyclePerm step).card
+    let totalDrawn := (step + 1) * B * W
+    let reuseCount := totalDrawn - uniqueSeen
+    uniqueSeen = min N totalDrawn ∧ reuseCount = totalDrawn - min N totalDrawn := by
+  intro uniqueSeen totalDrawn reuseCount
+  set G := N / (B * W)
+  have hGmul : G * (B * W) = N := Nat.div_mul_cancel hdiv
+  by_cases hcyc0 : step < G
+  · have h0 := (hybrid_reuse_accounting hB hW hcap cyclePerm step).2.2 hcyc0
+    have hle : totalDrawn ≤ N := by
+      have : (step + 1) * (B * W) ≤ G * (B * W) := Nat.mul_le_mul_right (B * W) hcyc0
+      dsimp only [totalDrawn]; nlinarith
+    have hmin : min N totalDrawn = totalDrawn := min_eq_right hle
+    exact ⟨h0.1.trans hmin.symm, by omega⟩
+  · have hGpos : 0 < G := Nat.div_pos hcap (Nat.mul_pos hB hW)
+    have hcur_pos : 0 < step / G := Nat.div_pos (by omega) hGpos
+    have huniv : hybridDrawnSet hB hW hcap cyclePerm step = univ := by
+      rw [hybridDrawnSet_eq_prefix_union hB hW hcap cyclePerm step]
+      apply Finset.eq_univ_iff_forall.mpr
+      intro y
+      apply Finset.mem_union_left
+      refine Finset.mem_biUnion.mpr ⟨0, Finset.mem_range.mpr hcur_pos, ?_⟩
+      refine Finset.mem_image.mpr ⟨(cyclePerm 0).symm y, ?_, (cyclePerm 0).apply_symm_apply y⟩
+      refine mem_filter.mpr ⟨mem_univ _, ?_⟩
+      rw [hGmul]
+      exact ((cyclePerm 0).symm y).isLt
+    have hcard : uniqueSeen = N := by
+      simp [uniqueSeen, huniv, Fintype.card_fin]
+    have hle : N ≤ totalDrawn := by
+      have : G * (B * W) ≤ (step + 1) * (B * W) := Nat.mul_le_mul_right (B * W) (by omega)
+      dsimp only [totalDrawn]; nlinarith
+    have hmin : min N totalDrawn = N := min_eq_left hle
+    exact ⟨hcard.trans hmin.symm, by omega⟩
+
 /-! ### 3. `_derangement_perm_cpu` bijection, fixed-point-freeness & cycle count -/
 
 /-- Cyclic shift bijection `j ↦ (j + shift) % n` on `Fin n`. -/
@@ -629,6 +912,17 @@ def cyclicShiftEquiv (n shift : ℕ) (hn : 0 < n) : Equiv.Perm (Fin n) where
 def derangementPerm {n : ℕ} (perm : Equiv.Perm (Fin n)) (shift : ℕ) (hn : 0 < n) :
     Equiv.Perm (Fin n) :=
   perm.symm.trans ((cyclicShiftEquiv n shift hn).trans perm)
+
+/-- Shift-bounds lemma for `aiono/core/controls.py::_derangement_perm_cpu`:
+for `size ≥ 2` and `0 ≤ shiftU < 1`, `shift = 1 + min (size - 2) ⌊shiftU * (size - 1)⌋₊`
+satisfies `1 ≤ shift < size` (exact `ℝ` floor; Python computes the floor in `float64`). -/
+theorem derangement_shift_bounds {size : ℕ} (hsize : 2 ≤ size) {shiftU : ℝ}
+    (_hu0 : 0 ≤ shiftU) (_hu1 : shiftU < 1) :
+    let shift := 1 + min (size - 2) ⌊shiftU * ((size - 1 : ℕ) : ℝ)⌋₊
+    1 ≤ shift ∧ shift < size := by
+  intro shift
+  have hle : min (size - 2) ⌊shiftU * ((size - 1 : ℕ) : ℝ)⌋₊ ≤ size - 2 := min_le_left _ _
+  exact ⟨by omega, by omega⟩
 
 /-- Zero fixed points for `1 ≤ shift < n`. -/
 theorem derangementPerm_ne_self {n : ℕ} (perm : Equiv.Perm (Fin n)) {shift : ℕ}
@@ -868,9 +1162,26 @@ theorem derangement_witness_4_2 (perm : Equiv.Perm (Fin 4)) :
   · have := derangementPerm_cycle_count perm (shift := 2) (by omega) (by omega)
     simpa using this
 
-/-! ### 4. `canonicalize_expression` AST soundness & H3 certificate -/
+/-! ### 4. `canonicalize_expression` AST soundness & H3 certificate
 
-/-- Algebraic expression AST mirroring the supported core of `aiono/offline/adapters.py`. -/
+Scope & limitations relative to `aiono/offline/adapters.py::canonicalize_expression`:
+- Covers the exact algebraic fragment `{var, const, add, mul, powNat, neg}` with exact `ℝ`
+  constants, positive integer exponents (`n ≥ 1`), and intermediate exponent sums/products below
+  `_MAX_FOLDED_EXPONENT = 2^53`.
+- Python's `_as_positive_int_exponent` retains `x**0` whereas `canonPow` here reduces `x^0` to `1`.
+- Pre-existing runtime counterexamples at `2^53` (reproduced in review):
+  `(x**9007199254740992 * x) * x` vs `x**9007199254740992 * (x * x)` produce different keys
+  (breaking associativity at the cap), and `x**9007199254740993` vs `x**9007199254740992` produce
+  identical keys (IEEE-754 `float()` rounding collapses distinct exponents).
+- `AlgExpr.lt` orders constructors by tag (variables before constants), whereas Python sorts by
+  lexicographic `ast.dump` strings (so results agree up to deterministic ordering, not identical
+  serialized trees).
+- Subtraction, division, unary plus, function calls, and negative/fractional powers are unmodeled. -/
+
+/-- Algebraic expression AST for the exact `{var, const, add, mul, powNat, neg}` core of
+`aiono/offline/adapters.py::canonicalize_expression` (exact `ℝ` constants, unbounded `ℕ` exponents;
+excludes subtraction, division, unary plus, calls, negative/fractional powers, IEEE-754 `float()`
+rounding, and Python's `_MAX_FOLDED_EXPONENT = 2^53` cap). -/
 inductive AlgExpr where
   | var : String → AlgExpr
   | const : ℝ → AlgExpr
@@ -888,7 +1199,8 @@ def AlgExpr.eval (env : String → ℝ) : AlgExpr → ℝ
   | .powNat a n => (a.eval env) ^ n
   | .neg a => -(a.eval env)
 
-/-- Constructor tag used for the structural total order on `AlgExpr`. -/
+/-- Constructor tag used for the structural total order on `AlgExpr` (variables before
+constants; differs from Python's lexicographic `ast.dump` string ordering). -/
 def AlgExpr.tag : AlgExpr → ℕ
   | .var _ => 0
   | .const _ => 1
@@ -1367,8 +1679,11 @@ private theorem eval_canonPowFlat (env : String → ℝ) (n : ℕ) (e : AlgExpr)
   | _ =>
     simp [canonPowFlat, eval_buildPower, AlgExpr.eval]
 
-/-- **(a) Semantic soundness:** `canonicalize_expression` preserves real semantics identically
-for every environment `env : String → ℝ` and every AST `e : AlgExpr`. -/
+/-- **(a) Semantic soundness (exact fragment):** `canon` preserves real semantics identically
+for every environment `env : String → ℝ` and every AST `e : AlgExpr` in the exact
+`{var, const, add, mul, powNat, neg}` fragment (exact `ℝ` constants and unbounded `ℕ` exponents).
+Does **not** claim soundness for Python's `float()` literal rounding (e.g., `x**(2^53 + 1)` vs
+`x**2^53`) or unmodeled syntax. -/
 theorem canon_eval (env : String → ℝ) (e : AlgExpr) :
     (canon e).eval env = e.eval env := by
   induction e with
@@ -2082,7 +2397,9 @@ private theorem flattenMul_canon_mul (x y : AlgExpr) :
     foldMultFactors (flattenMul (canon x) ++ flattenMul (canon y))
   exact flattenMul_rebuildAssoc _ (foldMultFactors_nonempty _) hno
 
-/-- **(c) Associativity of `*`.** -/
+/-- **(c) Associativity of `*` (exact fragment, unbounded exponents).**
+Note: Python's `_MAX_FOLDED_EXPONENT = 2^53` breaks associativity at the cap
+(e.g., `(x**9007199254740992 * x) * x` vs `x**9007199254740992 * (x * x)`). -/
 theorem canon_mul_assoc (a b c : AlgExpr) :
     canon (.mul (.mul a b) c) = canon (.mul a (.mul b c)) := by
   have hvalid_ab : ∀ f ∈ flattenMul (canon a) ++ flattenMul (canon b), isValidFactor f := by
@@ -2118,7 +2435,8 @@ theorem canon_mul_assoc (a b c : AlgExpr) :
 
 /-- **(b) H3 equivalence certificate:**
 `canon ((x * x) * y) = canon (x * (x * y)) = canon ((x * y) * x) = canon (x^2 * y)`
-for ALL variable names `x y : String` (covering both `x ≠ y` and `x = y`). -/
+for ALL variable names `x y : String` (covering both `x ≠ y` and `x = y`; all exponents are `≤ 2`,
+strictly inside Python's `_MAX_FOLDED_EXPONENT = 2^53` cap). -/
 theorem canon_h3_equiv (x y : String) :
     canon (.mul (.mul (.var x) (.var x)) (.var y)) =
       canon (.mul (.var x) (.mul (.var x) (.var y))) ∧
