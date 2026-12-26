@@ -660,6 +660,12 @@ class RFChannelView(View):
                     out_r = desired_r + jam_r
                 out_x = out_r.to(dtype=signal.dtype)
 
+        if bool((torch.isfinite(signal) & ~torch.isfinite(out_x)).any().item()):
+            raise ValueError(
+                "RFChannelView produced non-finite output from finite input; "
+                "check noise_floor_std, jammer_jsr_db_range, and input magnitude."
+            )
+
         out_contract = views_invalidate_binary(contract, True)
         meta: dict[str, Any] = {
             "view": "RFChannelView",

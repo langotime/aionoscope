@@ -837,7 +837,7 @@ def test_round1_review_regressions() -> None:
     # phase_modes=("harmonic_stack",), periodic GP Nyquist at replay, and IQ guards on "signal".
     from aiono import ComplexPowerNormalizeView, IQToPassbandView
     from aiono.core.types import Observation
-    from aiono.views.channel import AcousticChannelView
+    from aiono.views.channel import AcousticChannelView, RFChannelView
 
     # 1. Mutable lists rejected on SignalSCMRecipe.
     r_valid = fc_node.sample_recipe(recipe_seed=1)
@@ -886,7 +886,7 @@ def test_round1_review_regressions() -> None:
         )
     bad_snr_rec = b_rec.to_dict()
     bad_snr_rec["readout_snr_db"][0] = -1000.0
-    with pytest.raises(ValueError, match="overflowed or underflowed float32"):
+    with pytest.raises(ValueError, match="underflows or overflows normal float32"):
         basic.forward_from_recipe(
             SignalSCMRecipe.from_dict(bad_snr_rec),
             batch_size=2,
@@ -967,11 +967,11 @@ def test_round1_review_regressions() -> None:
     with pytest.raises(ValueError, match="representation='signal'"):
         ComplexPowerNormalizeView()(sig_obs)
 
-    # Round-3 regressions: packed-mixture "signal" detection, AcousticChannelView underflow &
-    # elementwise NaN+Inf overflow guard, forward_from_recipe 3e38, recipe element types,
-    # from_dict unknown keys, int-vs-float fingerprint parity, and retire_fq_kf_authority.
+    # Round-3 & Round-4 regressions: packed-mixture "signal" detection, AcousticChannelView &
+    # RFChannelView underflow / elementwise NaN+Inf overflow guards, forward_from_recipe bounds &
+    # subnormal gain guard, ARMA large-theta overflow safety, nested from_dict exact keys,
+    # recipe element types, float-param fingerprint parity, and authority retirement.
     from aiono import PackedMixtureNode
-    from aiono.processes.graph import retire_fq_kf_authority
 
     pm_pipe = SynthPipeline(
         process=ProcessGraph(
@@ -1010,12 +1010,92 @@ def test_round1_review_regressions() -> None:
                     "process": {
                         "process": "D",
                         "representation": "signal",
-                        "tier1_params": {"D": {"acoustic_noise_floor_std": torch.full((2,), 1e35)}},
+                        "tier1_params": {"D": {"acoustic_noise_floor_std": torch.full((2,), 3.4e35)}},
                     }
                 },
             ),
             rng=torch.Generator().manual_seed(0),
         )
+    # RFChannelView noise-floor underflow/overflow & elementwise NaN+Inf overflow (both modes).
+    with pytest.raises(ValueError, match="unrepresentable or risks overflow/underflow"):
+        RFChannelView(representation="iq", noise_floor_std_range=(1e-50, 1e-50))
+    with pytest.raises(ValueError, match="unrepresentable or risks overflow/underflow"):
+        RFChannelView(representation="passband", noise_floor_std_range=(3e38, 3e38))
+    for rf_mode in ("iq", "passband"):
+        with pytest.raises(ValueError, match="RFChannelView produced non-finite output"):
+            RFChannelView(representation=rf_mode, noise_floor_std_range=None, jammer_prob=0.0)(
+                Observation(
+                    x=nan_in.clone(),
+                    y={},
+                    meta={
+                        "process": {
+                            "process": "RF",
+                            "representation": rf_mode,
+                            "tier1_params": {"RF": {"rf_noise_floor_std": torch.full((2,), 3.4e35)}},
+                        }
+                    },
+                ),
+                rng=torch.Generator().manual_seed(0),
+            )
+    # Replay rejects subnormal combined amplitude gain (f32_tiny * 10^(-140/20)).
+    sub_rec = SignalSCMRecipe(
+        recipe_seed=0,
+        depth=1,
+        channels=1,
+        num_exogenous_covariates=0,
+        roots=(SignalRootSpec(kind="piecewise_step", params=(("change_prob", 0.1),)),),
+        nodes=(),
+        readout_nodes=(0,),
+        readout_snr_db=(-140.0,),
+        readout_signs=(1.0,),
+        exogenous_nodes=(),
+        max_causal_memory_history=0,
+        max_resonator_stages=0,
+    )
+    with pytest.raises(ValueError, match="underflows or overflows normal float32"):
+        SignalSCMNode(
+            seq_len=32, history_len=64, channels=1, depth=1, noise_floor_std_range=(1e-2, 1e-2)
+        ).forward_from_recipe(
+            sub_rec,
+            batch_size=2,
+            device=torch.device("cpu"),
+            rng=torch.Generator().manual_seed(0),
+            noise_floor_std=float(torch.finfo(torch.float32).tiny),
+        )
+    # Large finite ma_theta in arma_sde stays finite and nonzero (no float32 denominator overflow).
+    arma_big_rec = SignalSCMRecipe(
+        recipe_seed=0,
+        depth=1,
+        channels=1,
+        num_exogenous_covariates=0,
+        roots=(
+            SignalRootSpec(
+                kind="arma_sde",
+                params=(
+                    ("ar_phi", 0.5),
+                    ("ar_phi_alt", 0.5),
+                    ("ma_theta", 1e20),
+                    ("regime_switch_prob", 0.0),
+                ),
+            ),
+        ),
+        nodes=(),
+        readout_nodes=(0,),
+        readout_snr_db=(0.0,),
+        readout_signs=(1.0,),
+        exogenous_nodes=(),
+        max_causal_memory_history=0,
+        max_resonator_stages=0,
+    )
+    arma_big_out = SignalSCMNode(seq_len=32, history_len=64, channels=1, depth=1).forward_from_recipe(
+        arma_big_rec,
+        batch_size=4,
+        device=torch.device("cpu"),
+        rng=torch.Generator().manual_seed(0),
+        noise_floor_std=1.0,
+    ).latent
+    assert bool(torch.isfinite(arma_big_out).all().item())
+    assert float(arma_big_out.abs().max().item()) > 0.1
     with pytest.raises(ValueError, match="underflows or overflows normal float32"):
         basic.forward_from_recipe(
             b_rec, batch_size=2, device=torch.device("cpu"), rng=torch.Generator().manual_seed(0), noise_floor_std=3e38
@@ -1049,6 +1129,25 @@ def test_round1_review_regressions() -> None:
     bad_extra["unexpected_key"] = 1
     with pytest.raises(ValueError, match="key mismatch"):
         SignalSCMRecipe.from_dict(bad_extra)
+    bad_missing = r_valid.to_dict()
+    del bad_missing["depth"]
+    with pytest.raises(ValueError, match="key mismatch"):
+        SignalSCMRecipe.from_dict(bad_missing)
+    # Nested from_dict rejects unknown keys and non-Mapping payloads.
+    bad_root_dict = r_valid.to_dict()
+    bad_root_dict["roots"][0]["extra"] = 1
+    with pytest.raises(ValueError, match="SignalRootSpec.from_dict key mismatch"):
+        SignalSCMRecipe.from_dict(bad_root_dict)
+    with pytest.raises(ValueError, match="SignalEdgeSpec.from_dict key mismatch"):
+        SignalEdgeSpec.from_dict({"src": 0, "lag": 1, "weight": 1.0, "extra": 0})
+    with pytest.raises(ValueError, match="SignalDAGNodeSpec.from_dict key mismatch"):
+        SignalDAGNodeSpec.from_dict(
+            {"layer": 1, "op": "identity_mix", "parents": [], "params": {}, "extra": 0}
+        )
+    # Float param canonicalization gives int-vs-float fingerprint parity (e.g. change_prob=0 vs 0.0).
+    pw_int = SignalRootSpec(kind="piecewise_step", params=(("change_prob", 0),))
+    pw_flt = SignalRootSpec(kind="piecewise_step", params=(("change_prob", 0.0),))
+    assert pw_int == pw_flt
     r_int = SignalSCMRecipe(
         recipe_seed=per_rec.recipe_seed,
         depth=per_rec.depth,
@@ -1078,4 +1177,3 @@ def test_round1_review_regressions() -> None:
         st_auth, rng=torch.Generator().manual_seed(0)
     )
     assert "channel_contract" not in st_auth.meta.get("_fq_kf_authority_by_contract", {})
-    del retire_fq_kf_authority

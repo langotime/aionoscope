@@ -304,7 +304,52 @@ def _check_exact_param_keys(
         )
 
 
-def _validate_root_spec(kind: SignalRootKind, params: tuple[tuple[str, Any], ...]) -> None:
+def _check_exact_dict_keys(
+    data: Any,
+    expected: frozenset[str],
+    *,
+    context: str,
+) -> None:
+    if not isinstance(data, Mapping):
+        raise TypeError(f"{context} expects a Mapping, got {type(data).__name__}.")
+    got = set(data.keys())
+    if got != expected:
+        raise ValueError(
+            f"{context} key mismatch: "
+            f"missing={sorted(expected - got)}, unknown={sorted(got - expected)}."
+        )
+
+
+def _canonicalize_typed_params(
+    params: tuple[tuple[str, Any], ...],
+    *,
+    float_keys: frozenset[str] = frozenset(),
+    float_seq_keys: frozenset[str] = frozenset(),
+    context: str,
+) -> tuple[tuple[str, Any], ...]:
+    """Canonicalize float and float-sequence parameter entries to exact ``float`` (``-0.0 -> 0.0``)."""
+    out: list[tuple[str, Any]] = []
+    for key, val in params:
+        if key in float_keys:
+            fv = _require_finite_float(val, name=f"{context}.{key}")
+            out.append((key, 0.0 if fv == 0.0 else fv))
+        elif key in float_seq_keys:
+            if not isinstance(val, tuple):
+                raise ValueError(f"{context}.{key} must be a sequence.")
+            canon_seq = tuple(
+                0.0 if fv == 0.0 else fv
+                for fv in (
+                    _require_finite_float(item, name=f"{context}.{key}[{idx}]")
+                    for idx, item in enumerate(val)
+                )
+            )
+            out.append((key, canon_seq))
+        else:
+            out.append((key, val))
+    return tuple(out)
+
+
+def _validate_root_spec(kind: SignalRootKind, params: tuple[tuple[str, Any], ...]) -> tuple[tuple[str, Any], ...]:
     if kind == "smooth_gp":
         _check_exact_param_keys(
             params,
@@ -319,6 +364,9 @@ def _validate_root_spec(kind: SignalRootKind, params: tuple[tuple[str, Any], ...
         _require_int(_get_param(params, "num_harmonics"), name="num_harmonics", minimum=1)
         if ls <= 0.0 or pf <= 0.0:
             raise ValueError(f"smooth_gp lengthscale_frac and period_frac must be > 0, got {ls}, {pf}.")
+        return _canonicalize_typed_params(
+            params, float_keys=frozenset({"lengthscale_frac", "period_frac"}), context="smooth_gp"
+        )
     elif kind == "arma_sde":
         _check_exact_param_keys(
             params,
@@ -333,6 +381,11 @@ def _validate_root_spec(kind: SignalRootKind, params: tuple[tuple[str, Any], ...
             raise ValueError(f"arma_sde AR coefficients must lie strictly in (-1, 1), got {ar_phi}, {ar_alt}.")
         if not (0.0 <= sw <= 1.0):
             raise ValueError(f"arma_sde regime_switch_prob must lie in [0, 1], got {sw}.")
+        return _canonicalize_typed_params(
+            params,
+            float_keys=frozenset({"ar_phi", "ar_phi_alt", "ma_theta", "regime_switch_prob"}),
+            context="arma_sde",
+        )
     elif kind == "jumps":
         _check_exact_param_keys(
             params, frozenset({"ar_phi", "jump_prob", "jump_std"}), context="jumps"
@@ -342,11 +395,17 @@ def _validate_root_spec(kind: SignalRootKind, params: tuple[tuple[str, Any], ...
         js = _require_finite_float(_get_param(params, "jump_std"), name="jump_std")
         if abs(ar_phi) >= 1.0 or not (0.0 <= jp <= 1.0) or js < 0.0:
             raise ValueError(f"Invalid jumps params: ar_phi={ar_phi}, jump_prob={jp}, jump_std={js}.")
+        return _canonicalize_typed_params(
+            params, float_keys=frozenset({"ar_phi", "jump_prob", "jump_std"}), context="jumps"
+        )
     elif kind == "piecewise_step":
         _check_exact_param_keys(params, frozenset({"change_prob"}), context="piecewise_step")
         cp = _require_finite_float(_get_param(params, "change_prob"), name="change_prob")
         if not (0.0 <= cp <= 1.0):
             raise ValueError(f"piecewise_step change_prob must lie in [0, 1], got {cp}.")
+        return _canonicalize_typed_params(
+            params, float_keys=frozenset({"change_prob"}), context="piecewise_step"
+        )
     elif kind == "markov_discrete":
         _check_exact_param_keys(
             params, frozenset({"num_states", "transition_probs"}), context="markov_discrete"
@@ -362,6 +421,9 @@ def _validate_root_spec(kind: SignalRootKind, params: tuple[tuple[str, Any], ...
             ]
             if any(v < 0.0 for v in vals) or abs(sum(vals) - 1.0) > 1e-4:
                 raise ValueError(f"markov_discrete transition_probs row {row} must be a valid distribution.")
+        return _canonicalize_typed_params(
+            params, float_seq_keys=frozenset({"transition_probs"}), context="markov_discrete"
+        )
     elif kind == "impulse_events":
         _check_exact_param_keys(
             params, frozenset({"event_prob", "decay_phi", "bipolar"}), context="impulse_events"
@@ -371,17 +433,24 @@ def _validate_root_spec(kind: SignalRootKind, params: tuple[tuple[str, Any], ...
         bp = _get_param(params, "bipolar")
         if not (0.0 <= ep <= 1.0) or abs(dp) >= 1.0 or not isinstance(bp, bool):
             raise ValueError(f"Invalid impulse_events params: event_prob={ep}, decay_phi={dp}, bipolar={bp!r}.")
+        return _canonicalize_typed_params(
+            params, float_keys=frozenset({"event_prob", "decay_phi"}), context="impulse_events"
+        )
+    raise ValueError(f"Unsupported SignalRootSpec kind {kind!r}.")
 
 
-def _validate_node_spec(op: SignalOpKind, params: tuple[tuple[str, Any], ...]) -> None:
+def _validate_node_spec(op: SignalOpKind, params: tuple[tuple[str, Any], ...]) -> tuple[tuple[str, Any], ...]:
     if op == "identity_mix":
         _check_exact_param_keys(params, frozenset(), context="identity_mix")
-        return
+        return params
     if op == "multiplicative_mix":
         _check_exact_param_keys(params, frozenset({"mod_depth"}), context="multiplicative_mix")
         md = _require_finite_float(_get_param(params, "mod_depth"), name="mod_depth")
         if md < 0.0:
             raise ValueError(f"multiplicative_mix mod_depth must be >= 0, got {md}.")
+        return _canonicalize_typed_params(
+            params, float_keys=frozenset({"mod_depth"}), context="multiplicative_mix"
+        )
     elif op == "phase_mod":
         _check_exact_param_keys(
             params,
@@ -421,6 +490,12 @@ def _validate_node_spec(op: SignalOpKind, params: tuple[tuple[str, Any], ...]) -
                 f"phase_mod aliasing violation: num_harmonics * (|carrier_freq| + |fm_dev|) = "
                 f"{float(nh) * (abs(fc) + abs(fm)):.4f} >= 0.5."
             )
+        return _canonicalize_typed_params(
+            params,
+            float_keys=frozenset({"carrier_freq", "fm_dev", "pm_depth", "am_depth"}),
+            float_seq_keys=frozenset({"harmonic_weights"}),
+            context="phase_mod",
+        )
     elif op == "resonator":
         _check_exact_param_keys(
             params,
@@ -443,6 +518,11 @@ def _validate_node_spec(op: SignalOpKind, params: tuple[tuple[str, Any], ...]) -
             raise ValueError(f"imag_allpole resonator requires r_base - r_mod > 0, got {rb - rm}.")
         if fb - fm <= 0.0 or fb + fm >= 0.5:
             raise ValueError(f"Resonator freq range [{fb - fm}, {fb + fm}] must lie in (0, 0.5).")
+        return _canonicalize_typed_params(
+            params,
+            float_keys=frozenset({"r_base", "r_mod", "freq_base", "freq_mod", "inv_rms_scale"}),
+            context="resonator",
+        )
     elif op == "causal_fir":
         _check_exact_param_keys(params, frozenset({"taps"}), context="causal_fir")
         taps = _get_param(params, "taps")
@@ -450,12 +530,19 @@ def _validate_node_spec(op: SignalOpKind, params: tuple[tuple[str, Any], ...]) -
             raise ValueError("causal_fir taps must be a non-empty sequence.")
         for t in taps:
             _require_finite_float(t, name="causal_fir.tap")
+        return _canonicalize_typed_params(
+            params, float_seq_keys=frozenset({"taps"}), context="causal_fir"
+        )
     elif op == "pointwise_nl":
         _check_exact_param_keys(params, frozenset({"nl", "gain"}), context="pointwise_nl")
         nl = _get_param(params, "nl")
         if nl not in SUPPORTED_SIGNAL_NONLINEARITIES:
             raise ValueError(f"Unsupported pointwise_nl {nl!r}; allowed={SUPPORTED_SIGNAL_NONLINEARITIES}.")
         _require_finite_float(_get_param(params, "gain"), name="pointwise_nl.gain")
+        return _canonicalize_typed_params(
+            params, float_keys=frozenset({"gain"}), context="pointwise_nl"
+        )
+    raise ValueError(f"Unsupported SignalDAGNodeSpec op {op!r}.")
 
 
 def _recompute_recipe_budgets(
@@ -537,14 +624,17 @@ class SignalRootSpec:
         if self.kind not in SUPPORTED_SIGNAL_ROOTS:
             raise ValueError(f"Unsupported SignalRootSpec kind {self.kind!r}.")
         canon = _canonicalize_params(self.params, context=f"SignalRootSpec[{self.kind}]")
+        canon = _validate_root_spec(self.kind, canon)
         object.__setattr__(self, "params", canon)
-        _validate_root_spec(self.kind, canon)
 
     def to_dict(self) -> dict[str, Any]:
         return {"kind": self.kind, "params": _params_dict(self.params)}
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> SignalRootSpec:
+        _check_exact_dict_keys(
+            data, frozenset({"kind", "params"}), context="SignalRootSpec.from_dict"
+        )
         kind = data["kind"]
         if kind not in SUPPORTED_SIGNAL_ROOTS:
             raise ValueError(f"Unsupported SignalRootSpec kind {kind!r}.")
@@ -570,6 +660,9 @@ class SignalEdgeSpec:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> SignalEdgeSpec:
+        _check_exact_dict_keys(
+            data, frozenset({"src", "lag", "weight"}), context="SignalEdgeSpec.from_dict"
+        )
         return cls(src=data["src"], lag=data["lag"], weight=data["weight"])
 
 
@@ -595,8 +688,8 @@ class SignalDAGNodeSpec:
                 "SignalDAGNodeSpec.parents entries must all be SignalEdgeSpec instances."
             )
         canon = _canonicalize_params(self.params, context=f"SignalDAGNodeSpec[{self.op}]")
+        canon = _validate_node_spec(self.op, canon)
         object.__setattr__(self, "params", canon)
-        _validate_node_spec(self.op, canon)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -608,11 +701,19 @@ class SignalDAGNodeSpec:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> SignalDAGNodeSpec:
+        _check_exact_dict_keys(
+            data,
+            frozenset({"layer", "op", "parents", "params"}),
+            context="SignalDAGNodeSpec.from_dict",
+        )
         op = data["op"]
         if op not in SUPPORTED_SIGNAL_OPS:
             raise ValueError(f"Unsupported SignalDAGNodeSpec op {op!r}.")
         layer = _require_int(data["layer"], name="SignalDAGNodeSpec.layer", minimum=1)
-        parents = tuple(SignalEdgeSpec.from_dict(item) for item in data["parents"])
+        parents_raw = data["parents"]
+        if not isinstance(parents_raw, (list, tuple)):
+            raise TypeError("SignalDAGNodeSpec.from_dict 'parents' must be a list or tuple.")
+        parents = tuple(SignalEdgeSpec.from_dict(item) for item in parents_raw)
         if not parents:
             raise ValueError("SignalDAGNodeSpec requires at least one causal parent edge.")
         return cls(layer=layer, op=op, parents=parents, params=_freeze_params(data["params"]))
@@ -784,14 +885,7 @@ class SignalSCMRecipe:
                 "max_resonator_stages",
             }
         )
-        if not isinstance(data, Mapping):
-            raise TypeError(f"SignalSCMRecipe.from_dict expects a Mapping, got {type(data).__name__}.")
-        got_keys = set(data.keys())
-        if got_keys != expected_keys:
-            raise ValueError(
-                f"SignalSCMRecipe.from_dict key mismatch: "
-                f"missing={sorted(expected_keys - got_keys)}, unknown={sorted(got_keys - expected_keys)}."
-            )
+        _check_exact_dict_keys(data, expected_keys, context="SignalSCMRecipe.from_dict")
         readout_raw = data["readout_nodes"]
         exo_raw = data["exogenous_nodes"]
         snr_raw = data["readout_snr_db"]
@@ -1005,9 +1099,15 @@ def _sample_root_signal(
         if ma_theta == 0.0:
             return y_ar
         # Since eps_t ⊥ y_{t-1}, Cov(y_t, y_{t-1}) = phi_t, giving exact Var(y_t + theta * y_{t-1}) = 1 + theta^2 + 2*theta*phi_t.
+        # Factor out max(1, |ma_theta|) so arbitrarily large finite ma_theta cannot overflow float32.
         y_prev = torch.cat([y_m1[:, None], y_ar[:, :-1]], dim=-1)
-        ma_norm = torch.sqrt((1.0 + ma_theta * ma_theta + 2.0 * ma_theta * phi_t).clamp(min=1e-6))
-        return (y_ar + ma_theta * y_prev) / ma_norm
+        scale_ma = max(1.0, abs(ma_theta))
+        inv_s = 1.0 / scale_ma
+        t_s = ma_theta * inv_s
+        ma_norm_s = torch.sqrt(
+            (inv_s * inv_s + t_s * t_s + 2.0 * inv_s * t_s * phi_t).clamp(min=1e-6)
+        )
+        return (inv_s * y_ar + t_s * y_prev) / ma_norm_s
 
     if kind == "jumps":
         ar_phi = float(_get_param(params, "ar_phi"))
@@ -1760,6 +1860,8 @@ class SignalSCMNode(ProcessNode):
                 f"(memory={recipe.max_causal_memory_history}, burnin={recipe_burnin})."
             )
 
+        f32_tiny = float(torch.finfo(torch.float32).tiny)
+        f32_max = float(torch.finfo(torch.float32).max)
         with torch.amp.autocast(device_type=_autocast_device_type(eff_device), enabled=False):
             if noise_floor_std is None:
                 nf_std = sample_uniform_range(
@@ -1779,8 +1881,6 @@ class SignalSCMNode(ProcessNode):
                     raise ValueError(
                         f"noise_floor_std tensor must have shape ({batch_size},), got {tuple(nf_std.shape)}."
                     )
-                f32_tiny = float(torch.finfo(torch.float32).tiny)
-                f32_max = float(torch.finfo(torch.float32).max)
                 if not bool(
                     (torch.isfinite(nf_std) & (nf_std >= f32_tiny) & (nf_std <= f32_max * 1e-3))
                     .all()
@@ -1794,8 +1894,6 @@ class SignalSCMNode(ProcessNode):
                 nf_val = _require_finite_float(noise_floor_std, name="noise_floor_std")
                 if nf_val <= 0.0:
                     raise ValueError(f"noise_floor_std must be > 0, got {nf_val}.")
-                f32_tiny = float(torch.finfo(torch.float32).tiny)
-                f32_max = float(torch.finfo(torch.float32).max)
                 if nf_val < f32_tiny or nf_val > f32_max * 1e-3:
                     raise ValueError(
                         f"noise_floor_std={nf_val!r} underflows or overflows normal float32."
@@ -1830,9 +1928,17 @@ class SignalSCMNode(ProcessNode):
                 list(recipe.readout_signs), device=eff_device, dtype=torch.float32
             )  # [C]
             amp_gains = nf_std[:, None] * torch.pow(10.0, snr_vec[None, :] / 20.0) * sign_vec[None, :]  # [B, C]
-            if not bool((torch.isfinite(amp_gains) & (amp_gains.abs() > 0.0)).all().item()):
+            if not bool(
+                (
+                    torch.isfinite(amp_gains)
+                    & (amp_gains.abs() >= f32_tiny)
+                    & (amp_gains.abs() <= f32_max * 1e-3)
+                )
+                .all()
+                .item()
+            ):
                 raise ValueError(
-                    "SignalSCMNode amplitude gain overflowed or underflowed float32; "
+                    "SignalSCMNode amplitude gain underflows or overflows normal float32; "
                     "check snr_db and noise_floor_std."
                 )
             targets = torch.stack(
@@ -1848,9 +1954,17 @@ class SignalSCMNode(ProcessNode):
                     dtype=torch.float32,
                 )
                 exo_gains = nf_std[:, None] * torch.pow(10.0, exo_snr / 20.0)
-                if not bool((torch.isfinite(exo_gains) & (exo_gains.abs() > 0.0)).all().item()):
+                if not bool(
+                    (
+                        torch.isfinite(exo_gains)
+                        & (exo_gains.abs() >= f32_tiny)
+                        & (exo_gains.abs() <= f32_max * 1e-3)
+                    )
+                    .all()
+                    .item()
+                ):
                     raise ValueError(
-                        "SignalSCMNode exogenous amplitude gain overflowed or underflowed float32."
+                        "SignalSCMNode exogenous amplitude gain underflows or overflows normal float32."
                     )
                 exos = torch.stack(
                     [node_vals[idx] for idx in recipe.exogenous_nodes], dim=1
