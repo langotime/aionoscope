@@ -475,4 +475,91 @@ theorem resonator_peak_norm_sq_eq (r ω : ℝ) :
   rw [hcos]
   ring
 
+/-! ## Phase S3: Signal-SCM DAG Causal Prefix, PFN Episode Permutation & Analytic SNR Monotonicity -/
+
+/-- One causal lagged DAG node update reading strictly earlier time indices `t - lag`
+(`lag ≥ 1`) from earlier node outputs. -/
+def causalDagStep (op : (ℕ → ℝ) → ℕ → ℝ) (lag : ℕ) (src : ℕ → ℝ) (t : ℕ) : ℝ :=
+  if lag ≤ t then op (fun s => if s ≤ t - lag then src s else 0) (t - lag) else 0
+
+/-- **Signal-SCM DAG Causal Prefix Invariance (`SignalSCMNode`):**
+for any finite sequence of strictly causal node operators with `lag ≥ 1`, if a node
+value `x₁` and `x₂` agree on `[0, t_bound)` and `op` depends only on indices `≤ τ`,
+then `causalDagStep op lag x₁ t = causalDagStep op lag x₂ t` for every `t < t_bound`. -/
+theorem signalDAG_step_prefix_invariance (op : (ℕ → ℝ) → ℕ → ℝ) (lag : ℕ)
+    (hlag : 1 ≤ lag) (x₁ x₂ : ℕ → ℝ) (t_bound t : ℕ)
+    (hag : ∀ s < t_bound, x₁ s = x₂ s) (ht : t < t_bound) :
+    causalDagStep op lag x₁ t = causalDagStep op lag x₂ t := by
+  unfold causalDagStep
+  by_cases hle : lag ≤ t
+  · simp only [hle, ↓reduceIte]
+    have hfun :
+        (fun s => if s ≤ t - lag then x₁ s else 0) =
+          (fun s => if s ≤ t - lag then x₂ s else 0) := by
+      funext s
+      by_cases hs : s ≤ t - lag
+      · simp only [hs, ↓reduceIte]
+        exact hag s (by omega)
+      · simp [hs]
+    rw [hfun]
+  · simp [hle]
+
+/-- Induction over a finite causal DAG chain: composing any list of strictly causal
+`(op_i, lag_i)` layers with `lag_i ≥ 1` preserves exact prefix equality on `[0, t_bound)`. -/
+def evalCausalChain (layers : List (((ℕ → ℝ) → ℕ → ℝ) × ℕ)) (x : ℕ → ℝ) : ℕ → ℝ :=
+  match layers with
+  | [] => x
+  | (op, lag) :: rest => evalCausalChain rest (causalDagStep op lag x)
+
+theorem signalDAG_prefix_invariance (layers : List (((ℕ → ℝ) → ℕ → ℝ) × ℕ))
+    (hlags : ∀ p ∈ layers, 1 ≤ p.2) (x₁ x₂ : ℕ → ℝ) (t_bound : ℕ)
+    (hag : ∀ s < t_bound, x₁ s = x₂ s) :
+    ∀ t < t_bound, evalCausalChain layers x₁ t = evalCausalChain layers x₂ t := by
+  induction layers generalizing x₁ x₂ with
+  | nil =>
+    exact hag
+  | cons hd rest ih =>
+    rcases hd with ⟨op, lag⟩
+    have hlag_hd : 1 ≤ lag := hlags (op, lag) (by simp)
+    have hlag_rest : ∀ p ∈ rest, 1 ≤ p.2 := fun p hp => hlags p (by simp [hp])
+    refine ih hlag_rest (causalDagStep op lag x₁) (causalDagStep op lag x₂) ?_
+    intro s hs
+    exact signalDAG_step_prefix_invariance op lag hlag_hd x₁ x₂ t_bound s hag hs
+
+/-- **PFN Episode Permutation Invariance (`PFNEpisodeSampler`):**
+shuffling episode context pairs `(x_i, y_i)` by any bijection `π : Equiv.Perm (Fin N)`
+leaves any additive permutation-invariant context statistic `∑ i, f(x_i, y_i)` unchanged,
+preventing class-slot ordering from encoding extra information. -/
+theorem pfn_episode_label_equivariance {N : ℕ} {α β γ : Type*} [AddCommMonoid γ]
+    (π : Equiv.Perm (Fin N)) (x : Fin N → α) (y : Fin N → β) (f : α → β → γ) :
+    ∑ i : Fin N, f (x (π i)) (y (π i)) = ∑ i : Fin N, f (x i) (y i) := by
+  exact Equiv.sum_comp π (fun i => f (x i) (y i))
+
+/-- Noise-floor-first standard deviation `σ(d) = 10^(-d / 20)` used by
+`analytic_snr_degradation`. -/
+noncomputable def analyticNoiseFloor (snr_db : ℝ) : ℝ :=
+  (10 : ℝ) ^ (-snr_db / 20)
+
+/-- **Analytic SNR Noise-Floor Monotonicity:**
+higher nominal SNR strictly lowers the independent noise floor `σ(d) = 10^(-d/20)`. -/
+theorem analytic_snr_floor_monotone {d₁ d₂ : ℝ} (h : d₂ < d₁) :
+    analyticNoiseFloor d₁ < analyticNoiseFloor d₂ := by
+  unfold analyticNoiseFloor
+  exact Real.rpow_lt_rpow_of_exponent_lt (by norm_num : (1 : ℝ) < 10) (by linarith)
+
+/-- For fixed signal power `P > 0`, the ideal SNR `10 * log₁₀(P / σ(d)²)` equals
+`10 * log₁₀(P) + d` and is strictly increasing in `d`. -/
+theorem analytic_snr_db_exact {P d : ℝ} (hP : 0 < P) :
+    10 * Real.logb 10 (P / analyticNoiseFloor d ^ 2) = 10 * Real.logb 10 P + d := by
+  unfold analyticNoiseFloor
+  have h10_pos : (0 : ℝ) < 10 := by norm_num
+  have h10_ne1 : (10 : ℝ) ≠ 1 := by norm_num
+  have hsq : ((10 : ℝ) ^ (-d / 20)) ^ 2 = (10 : ℝ) ^ (-d / 10) := by
+    rw [← Real.rpow_natCast ((10 : ℝ) ^ (-d / 20)) 2, ← Real.rpow_mul (le_of_lt h10_pos)]
+    congr 1
+    ring
+  rw [hsq, Real.logb_div (ne_of_gt hP) (ne_of_gt (Real.rpow_pos_of_pos h10_pos _)),
+      Real.logb_rpow h10_pos h10_ne1]
+  ring
+
 end Aiono.Spectral

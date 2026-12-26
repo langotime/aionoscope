@@ -11,10 +11,12 @@ from .aiono_basic_components import (
 from .probe_suite import (
     ALL_PROBE_NAMES,
     CORE_PROBE_NAMES,
+    EXTENDED_PROBE_NAMES,
     LONG_RANGE_PROBE_NAME,
     ProbeArm,
     ProbeCase,
     ProbeExpectation,
+    SPECTRAL_PROBE_NAMES,
     build_probe_suite,
     eval_varx_oracle_probe,
     evaluate_probe,
@@ -23,6 +25,7 @@ from .probe_suite import (
 __all__ = [
     "ALL_PROBE_NAMES",
     "CORE_PROBE_NAMES",
+    "EXTENDED_PROBE_NAMES",
     "LONG_RANGE_PROBE_NAME",
     "ProbeArm",
     "ProbeCase",
@@ -33,6 +36,7 @@ __all__ = [
     "AIONO_BASIC_COMPONENTS_BENCHMARK_FAMILY",
     "AIONO_BASIC_COMPONENTS_BENCHMARK_VERSION",
     "AionoBasicComponentsPeriodicConfig",
+    "SPECTRAL_PROBE_NAMES",
     "UniformRange",
     "build_probe_suite",
     "eval_varx_oracle_probe",

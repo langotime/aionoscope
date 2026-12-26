@@ -63,6 +63,9 @@ def test_preset_ladder_exports_and_categories() -> None:
         "foundational_ssl_streaming",
         "foundational_forecast_grouped",
         "foundational_hybrid_full",
+        "foundational_signal_scm_streaming",
+        "foundational_signal_scm_forecast",
+        "foundational_pfn_in_context",
     }
     assert list_presets("domain") == ("domain_ecg_ptbxl",)
     assert set(list_presets("eval")) == {

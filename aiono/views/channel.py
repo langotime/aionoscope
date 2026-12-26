@@ -990,8 +990,14 @@ class AcousticChannelView(View):
         colored_noise_prob: float = 0.0,
         colored_noise_alpha_range: tuple[float, float] = (0.5, 2.0),
         colored_noise_ratio_range: tuple[float, float] = (0.25, 1.0),
+        noise_floor_meta_key: str = "acoustic_noise_floor_std",
     ) -> None:
         super().__init__()
+        if not isinstance(noise_floor_meta_key, str) or not noise_floor_meta_key:
+            raise ValueError(
+                f"noise_floor_meta_key must be a non-empty string, got {noise_floor_meta_key!r}."
+            )
+        self.noise_floor_meta_key = noise_floor_meta_key
         self.noise_floor_std_range = (
             None
             if noise_floor_std_range is None
@@ -1070,13 +1076,13 @@ class AcousticChannelView(View):
             )
         else:
             upstream_std, complete = _gather_tier1_field(
-                process_meta, "acoustic_noise_floor_std", batch_size=batch_size, device=device
+                process_meta, self.noise_floor_meta_key, batch_size=batch_size, device=device
             )
             if upstream_std is None or not complete:
                 raise ValueError(
                     "AcousticChannelView requires noise_floor_std_range when upstream "
                     "tier1_params (including packed_mixtures) does not provide complete "
-                    "acoustic_noise_floor_std coverage."
+                    f"{self.noise_floor_meta_key} coverage."
                 )
             noise_floor_std = upstream_std
 

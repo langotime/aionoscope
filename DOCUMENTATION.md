@@ -112,6 +112,7 @@ Recommended reading order:
 *   `examples/21_v2_long_range_precedent_and_summary.py`: Phase 7B (Wave P2-B) `O(L)` 3D sparse `LongRangePrecedentNode` (`L = 64k..1M`), causal `do(distractor)` vs `do(genuine)` checks, matched shuffle control, and `norm_scope="none"` grouped adapter + supervision.
 *   `examples/22_v2_presets_and_probe_suite.py`: Phase P2 unified preset ladder (`aiono/presets.py`), JSON-safe `PresetConfig` fingerprinting, external `MultiStreamBatchSchedule`, and diagnostic `build_probe_suite()` / `evaluate_probe()` battery (`synthetic_in_distribution_only=True`).
 *   `examples/23_v2_spectrum_rf_and_acoustic.py`: Phase S2 RF (`iq` vs separate `passband`), `HarmonicAcousticNode` + `AcousticReverbNode` + `AcousticChannelView`, causal frame-start `SpectrogramPatchNode`, and unified `build_v2_spectrum_pipeline`.
+*   `examples/24_v2_signal_scm_pfn.py`: Phase S3 domain-agnostic `SignalSCMNode` (`foundational_signal_scm_streaming` & `foundational_signal_scm_forecast`), `PFNEpisodeSampler` (`build_pfn_episode_sampler("foundational_pfn_in_context")`), and the 3 spectral diagnostic probes (`carrier_phase_cfo_invariance`, `emitter_intervention_sensitivity`, `analytic_snr_degradation`).
 
 ### Component selection examples (06–08)
 
@@ -758,7 +759,15 @@ See `examples/21_v2_long_range_precedent_and_summary.py` (and Jupyter-safe match
 See `examples/22_v2_presets_and_probe_suite.py` (and matching `.ipynb`):
 
 *   **Presets (`aiono.presets`, exported from `aiono`):** Discover with `list_presets(category=None)`, inspect/hash configs with `get_preset_config(name, **overrides)` (`.to_dict()`, `.from_dict()`, `.fingerprint()`), build validated pipelines with `get_preset(name, **overrides)` or `build_preset(config)`, schedule homogeneous multi-length/multi-freq batches outside `SuperBatchPool` with `MultiStreamBatchSchedule` (`HYBRID_FORECAST_STAGES` / `HYBRID_STREAMING_STAGES`), and register Track B / custom presets cleanly via `register_preset(...)`.
-*   **Diagnostic probes (`aiono.benchmarks.probe_suite`, exported from `aiono` & `aiono.benchmarks`):** Build lazily with `build_probe_suite(probes=..., include_grouped=..., include_long_range=...)`, score strictly on sanitized `ModelInput` / `GroupedForecastBatch` arms via `evaluate_probe(case, predict_fn)`, and evaluate verified `VARXTruth` shard banks via `eval_varx_oracle_probe(shard_dir, ...)`. All returned metadata and summaries set `"synthetic_in_distribution_only": True`.
+*   **Diagnostic probes (`aiono.benchmarks.probe_suite`, exported from `aiono` & `aiono.benchmarks`):** Build lazily with `build_probe_suite(probes=..., include_grouped=..., include_long_range=..., include_spectral=...)`, score strictly on sanitized `ModelInput` / `GroupedForecastBatch` arms via `evaluate_probe(case, predict_fn)`, and evaluate verified `VARXTruth` shard banks via `eval_varx_oracle_probe(shard_dir, ...)`. All returned metadata and summaries set `"synthetic_in_distribution_only": True`.
+
+## Phase S3 Usage: General Domain `SignalSCMNode`, `PFNEpisodeSampler` & Spectral Probes
+
+See `examples/24_v2_signal_scm_pfn.py` (and matching `.ipynb`):
+
+*   **Domain-agnostic general prior (`aiono.processes.signal_scm`, exported from `aiono` & `aiono.processes`):** Construct via `SignalSCMNode(...)` or `build_foundational_signal_scm_pipeline(...)` (presets: `foundational_signal_scm_streaming`, `foundational_signal_scm_forecast`). Sample immutable JSON-safe DAG recipes via `node.sample_recipe(recipe_seed=...)` and draw independent GPU realizations via `node.forward_from_recipe(recipe, ...)`. `AcousticChannelView` supports `noise_floor_meta_key="signal_scm_noise_floor_std"` to pair noise-floor-first AWGN and oversampled Parseval colored noise cleanly.
+*   **TabPFN-style episodic sampler (`aiono.datasets.pfn`, exported from `aiono` & `aiono.datasets`):** Build via `build_pfn_episode_sampler("foundational_pfn_in_context", seed=..., ...)` or `PFNEpisodeSampler(...)`. Each yielded frozen `PFNEpisode` exposes strictly allowlisted `context_inputs`, `query_inputs`, and `context_labels` (plus optional `grouped_context`/`grouped_query`), keeping `query_labels` and `episode_meta` strictly evaluator-only. Context and query shots are shuffled before applying the causal `ViewChain` once per split to eliminate class-conditional batch-scalar view shortcuts.
+*   **Spectral diagnostic probes (`aiono.benchmarks.probe_suite`):** Opt in via `include_spectral=True` or `probes=SPECTRAL_PROBE_NAMES` (default `build_probe_suite()` remains backward-compatible with the 10 core / 11 with long-range probes): `carrier_phase_cfo_invariance`, `emitter_intervention_sensitivity`, and `analytic_snr_degradation`.
 
 ## Phase S2 Usage: Harmonic Acoustic, Causal STFT, Reverb & Spectrum Eval Builders
 

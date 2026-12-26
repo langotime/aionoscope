@@ -395,6 +395,24 @@ def _phase_s2_spectrum_smoke(device: torch.device) -> SmokeResult:
     )
 
 
+def _phase_s3_signal_scm_pfn_smoke(device: torch.device) -> SmokeResult:
+    import importlib.util
+    from pathlib import Path
+
+    script_path = Path(__file__).resolve().parent.parent / "examples" / "24_v2_signal_scm_pfn.py"
+    spec = importlib.util.spec_from_file_location("example_24_phase_s3", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    summary = mod.run_demo(seq_len=128, batch_size=4, device=device)
+    assert all(summary["probe_sanity"].values())
+    return SmokeResult(
+        name="phase_s3_signal_scm_pfn",
+        shape=tuple(summary["ssl_shape"]),
+        labels=sorted(summary["probe_sanity"].keys()),
+    )
+
+
 def run_smoke_examples() -> list[SmokeResult]:
     device = _resolve_device()
     return [
@@ -405,6 +423,7 @@ def run_smoke_examples() -> list[SmokeResult]:
         _phase7b_long_range_smoke(device),
         _phase_p2_presets_and_probes_smoke(device),
         _phase_s2_spectrum_smoke(device),
+        _phase_s3_signal_scm_pfn_smoke(device),
     ]
 
 
