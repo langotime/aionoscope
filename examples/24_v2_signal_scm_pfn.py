@@ -64,10 +64,11 @@ def run_demo(
     )
     episode = pfn_sampler.sample_episode(episode_id=0)
 
+    probe_seq_len = max(64, seq_len + (seq_len % 2))
     suite = build_probe_suite(
         probes=SPECTRAL_PROBE_NAMES,
         batch_size=4,
-        seq_len=max(64, seq_len),
+        seq_len=probe_seq_len,
         seed=2029,
         device=eff_device,
     )

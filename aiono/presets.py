@@ -2099,16 +2099,28 @@ def _validate_signal_scm_common(cfg: PresetConfig, *, allow_exo: bool) -> None:
         resonator_r_max=rr_hi,
         resonator_decay_tol=tol,
     )
-    del rr_lo
-    hist = _require_int(kw["history_len"], field_name="history_len", minimum=req_h)
-    del hist
-    _require_pair_float(kw["snr_db_range"], field_name="snr_db_range")
-    _require_pair_float(
+    _require_int(kw["history_len"], field_name="history_len", minimum=req_h)
+    snr_lo, snr_hi = _require_pair_float(kw["snr_db_range"], field_name="snr_db_range")
+    nf_lo, nf_hi = _require_pair_float(
         kw["noise_floor_std_range"],
         field_name="noise_floor_std_range",
         low_min=0.0,
         strict_low=True,
     )
+    max_gain_f64 = math.pow(10.0, snr_hi / 20.0) if snr_hi < 308.0 else float("inf")
+    min_gain_f64 = math.pow(10.0, snr_lo / 20.0) if snr_lo > -308.0 else 0.0
+    f32_max = float(torch.finfo(torch.float32).max)
+    if (
+        not math.isfinite(max_gain_f64)
+        or max_gain_f64 > f32_max * 1e-4
+        or min_gain_f64 <= 0.0
+        or nf_hi * max_gain_f64 > f32_max * 1e-2
+    ):
+        raise ValueError(
+            f"snr_db_range={kw['snr_db_range']} and noise_floor_std_range="
+            f"{kw['noise_floor_std_range']} risk float32 overflow/underflow."
+        )
+    _ = (rr_lo, nf_lo)
     _require_prob(kw["colored_noise_prob"], field_name="colored_noise_prob")
     if kw["artifact_profile"] not in SUPPORTED_ARTIFACT_PROFILES:
         raise ValueError(
@@ -2204,7 +2216,7 @@ def _validate_foundational_pfn_in_context(cfg: PresetConfig) -> None:
 
 def _build_foundational_pfn_in_context(cfg: PresetConfig) -> SynthPipeline:
     kw = cfg.kwargs
-    return build_foundational_signal_scm_pipeline(
+    pipe = build_foundational_signal_scm_pipeline(
         seq_len=int(kw["seq_len"]),
         history_len=int(kw["history_len"]),
         channels=int(kw["channels"]),
@@ -2225,6 +2237,10 @@ def _build_foundational_pfn_in_context(cfg: PresetConfig) -> SynthPipeline:
         resonator_r_range=(float(kw["resonator_r_range"][0]), float(kw["resonator_r_range"][1])),
         resonator_decay_tol=float(kw["resonator_decay_tol"]),
     )
+    pipe.process.base_meta["pfn_episodic_note"] = (
+        "Single-stream generator; call build_pfn_episode_sampler(cfg) for episodic PFNEpisode batches."
+    )
+    return pipe
 
 
 @dataclass(frozen=True)

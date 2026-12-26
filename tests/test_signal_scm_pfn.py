@@ -186,9 +186,9 @@ def test_signal_scm_all_roots_and_ops_finite_and_unit_scale(device: torch.device
     # Exercise every single DAG operator, phase mode, nonlinearity, and resonator mode.
     node = SignalSCMNode(
         seq_len=128,
-        history_len=128,
+        history_len=192,
         channels=2,
-        depth=2,
+        depth=4,
         op_kinds=SUPPORTED_SIGNAL_OPS,
         nonlinearities=SUPPORTED_SIGNAL_NONLINEARITIES,
         phase_modes=SUPPORTED_SIGNAL_PHASE_MODES,
@@ -234,7 +234,7 @@ def test_signal_scm_all_roots_and_ops_finite_and_unit_scale(device: torch.device
             ),
         ),
         SignalDAGNodeSpec(
-            layer=1,
+            layer=2,
             op="resonator",
             parents=(SignalEdgeSpec(2, 1, 1.0),),
             params=_freeze_params(
@@ -249,13 +249,13 @@ def test_signal_scm_all_roots_and_ops_finite_and_unit_scale(device: torch.device
             ),
         ),
         SignalDAGNodeSpec(
-            layer=2,
+            layer=3,
             op="causal_fir",
             parents=(SignalEdgeSpec(4, 2, 0.70710678), SignalEdgeSpec(5, 1, 0.70710678)),
             params=_freeze_params({"taps": [0.6, 0.5, 0.4, 0.3, 0.2, 0.1, 0.05]}),
         ),
         SignalDAGNodeSpec(
-            layer=2,
+            layer=4,
             op="pointwise_nl",
             parents=(SignalEdgeSpec(6, 1, 1.0),),
             params=_freeze_params({"nl": "softplus", "gain": 1.5}),
@@ -263,7 +263,7 @@ def test_signal_scm_all_roots_and_ops_finite_and_unit_scale(device: torch.device
     )
     recipe = SignalSCMRecipe(
         recipe_seed=123,
-        depth=2,
+        depth=4,
         channels=2,
         num_exogenous_covariates=0,
         roots=roots,
@@ -272,7 +272,7 @@ def test_signal_scm_all_roots_and_ops_finite_and_unit_scale(device: torch.device
         readout_snr_db=(10.0, 5.0),
         readout_signs=(1.0, -1.0),
         exogenous_nodes=(),
-        max_causal_memory_history=10,
+        max_causal_memory_history=11,
         max_resonator_stages=1,
     )
     state = node.forward_from_recipe(
@@ -282,7 +282,7 @@ def test_signal_scm_all_roots_and_ops_finite_and_unit_scale(device: torch.device
         rng=torch.Generator(device=device).manual_seed(99),
         random_phase=True,
     )
-    assert state.latent is not None and state.latent.shape == (8, 2, 256)
+    assert state.latent is not None and state.latent.shape == (8, 2, 320)
     assert torch.isfinite(state.latent).all()
     assert state.meta["saw_text"] is False
     assert state.y == {}
@@ -575,3 +575,259 @@ def test_example_24_smoke(device: torch.device) -> None:
     summary: dict[str, Any] = mod.run_demo(seq_len=128, batch_size=4, device=device)
     assert summary["saw_text"] is False
     assert all(summary["probe_sanity"].values())
+    odd_summary: dict[str, Any] = mod.run_demo(seq_len=65, batch_size=2, device=device)
+    assert all(odd_summary["probe_sanity"].values())
+
+
+def test_round1_review_regressions() -> None:
+    from aiono import CausalLaggedSCMNode, HistoryCropNode, PostCouplingRolePlanner, ProcessGraph, SynthPipeline
+    from aiono.processes.signal_scm import _single_resonator_inv_rms
+    from aiono.views.base import View
+
+    # C1: Depth-1 forecast never selects exogenous layer-0 roots as target readouts.
+    fc_node = SignalSCMNode(
+        seq_len=64,
+        history_len=128,
+        channels=4,
+        depth=1,
+        roots_range=(2, 3),
+        nodes_per_layer_range=(2, 2),
+        contract_mode="forecast",
+        num_exogenous_covariates=2,
+    )
+    for seed in range(50):
+        rec = fc_node.sample_recipe(recipe_seed=seed)
+        assert set(rec.readout_nodes).isdisjoint(rec.exogenous_nodes)
+        assert all(idx >= len(rec.roots) for idx in rec.readout_nodes)
+
+    # C1: Direct recipe tampering with overlapping readout/exogenous index fails fast.
+    bad_rec = fc_node.sample_recipe(recipe_seed=0).to_dict()
+    bad_rec["readout_nodes"][0] = bad_rec["exogenous_nodes"][0]
+    with pytest.raises(ValueError, match="Forecast leakage violation"):
+        SignalSCMRecipe.from_dict(bad_rec)
+
+    # C2: SignalSCMNode sets _has_disqualifying_role_meta so PostCouplingRolePlanner fails closed.
+    role_pipe = SynthPipeline(
+        process=ProcessGraph(
+            name="TestRoleBlock",
+            outputs={"latent", "channel_contract"},
+            graph=[
+                SignalSCMNode(seq_len=64, history_len=128, channels=4, depth=2),
+                CausalLaggedSCMNode(history_len=128, compute_provenance_digest=True),
+                PostCouplingRolePlanner(seq_len=64, history_len=128, known_future_prob=0.5),
+                HistoryCropNode(history_len=128),
+            ],
+        ),
+        views={"clean": DenseLatentView()},
+    )
+    role_obs = role_pipe(batch_size=4, device=torch.device("cpu"), batch_seed=0)["clean"]
+    assert role_obs.contract is not None
+    assert not bool(role_obs.contract.known_future_mask.any().item())
+
+    # H1: Resonator burn-in enforced on downstream HistoryCropNode and forward_from_recipe.
+    res_node = SignalSCMNode(
+        seq_len=64,
+        history_len=128,
+        channels=2,
+        depth=3,
+        op_kinds=("resonator",),
+        resonator_r_range=(0.85, 0.85),
+    )
+    res_pipe = SynthPipeline(
+        process=ProcessGraph(
+            name="TestBurninCrop",
+            outputs={"latent", "channel_contract"},
+            graph=[res_node, HistoryCropNode(history_len=20)],
+        ),
+        views={"clean": DenseLatentView()},
+    )
+    with pytest.raises(ValueError, match="insufficient for cascaded spectral causal memory"):
+        res_pipe(batch_size=2, device=torch.device("cpu"), batch_seed=1)
+
+    rec_res = res_node.sample_recipe(recipe_seed=3)
+    bad_mem = rec_res.to_dict()
+    bad_mem["max_causal_memory_history"] = max(0, bad_mem["max_causal_memory_history"] - 1)
+    with pytest.raises(ValueError, match="does not match topology-derived"):
+        SignalSCMRecipe.from_dict(bad_mem)
+
+    # H1: Reject post-crop execution of SignalSCMNode.
+    crop_first = SynthPipeline(
+        process=ProcessGraph(
+            name="TestCropFirst",
+            outputs={"latent", "channel_contract"},
+            graph=[
+                SignalSCMNode(seq_len=64, history_len=128, channels=2, depth=2),
+                HistoryCropNode(history_len=128),
+                SignalSCMNode(seq_len=64, history_len=128, channels=2, depth=2),
+            ],
+        ),
+        views={"clean": DenseLatentView()},
+    )
+    with pytest.raises(ValueError, match="pre-crop"):
+        crop_first(batch_size=2, device=torch.device("cpu"), batch_seed=2)
+
+    # H2: PFN permute_channels=True succeeds cleanly with aligned episode channel_perm.
+    pfn_perm = build_pfn_episode_sampler(
+        "foundational_pfn_in_context",
+        seed=9,
+        seq_len=64,
+        channels=3,
+        num_classes=2,
+        context_shots_per_class=2,
+        query_shots_per_class=2,
+        permute_channels=True,
+    )
+    ep_perm = pfn_perm.sample_episode(episode_id=0)
+    assert ep_perm.episode_meta["episodes"][0]["channel_perm"] is not None
+    assert ep_perm.context_inputs.x.shape == (4, 3, 64)
+    assert ep_perm.query_inputs.x.shape == (4, 3, 64)
+
+    # H2/M2: include_grouped=True keeps public ModelInputs strictly NaN-free even under dropout.
+    pfn_grp = build_pfn_episode_sampler(
+        "foundational_pfn_in_context",
+        seed=9,
+        seq_len=96,
+        artifact_profile="light",
+        include_grouped=True,
+        grouped_context_len=32,
+        grouped_horizon=16,
+    )
+    ep_grp = pfn_grp.sample_episode(episode_id=0)
+    assert torch.isfinite(ep_grp.context_inputs.x).all()
+    assert torch.isfinite(ep_grp.query_inputs.x).all()
+
+    # M6/custom view: dropping contract with episodes_per_batch=2 triggers firewall error (not torch.cat([])).
+    class _DropContractView(View):
+        def forward(self, input_state: Any, *, rng: torch.Generator | None = None) -> Any:
+            return input_state.with_updates(
+                contract=None,
+                meta={"view": "Drop", "contract_dropped": True, "process": input_state.meta.get("process", {})},
+            )
+
+    s_drop = PFNEpisodeSampler(
+        signal_scm=SignalSCMNode(seq_len=64, history_len=128, channels=2, depth=2),
+        num_classes=2,
+        context_shots_per_class=1,
+        query_shots_per_class=1,
+        episodes_per_batch=2,
+        view_chain=ViewChain(DenseLatentView(), _DropContractView()),
+        require_streaming=False,
+    )
+    with pytest.raises(ValueError, match="ChannelContract"):
+        s_drop.sample_episode(episode_id=0)
+
+    # H3: Invalid noise_floor_std tensors and overflowing snr_db_range fail fast.
+    basic = SignalSCMNode(seq_len=64, history_len=128, channels=2, depth=2)
+    b_rec = basic.sample_recipe(recipe_seed=0)
+    for bad_nf in (0.0, -0.1, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="finite and strictly > 0"):
+            basic.forward_from_recipe(
+                b_rec,
+                batch_size=2,
+                device=torch.device("cpu"),
+                rng=torch.Generator().manual_seed(0),
+                noise_floor_std=torch.tensor([0.1, bad_nf]),
+            )
+    with pytest.raises(ValueError, match="overflow/underflow"):
+        get_preset("foundational_signal_scm_streaming", snr_db_range=[800.0, 800.0])
+    with pytest.raises(ValueError, match="seq_len >= 2"):
+        SignalSCMNode(seq_len=1, history_len=128, contract_mode="forecast")
+
+    # M1: Exact ARMA(1,1) analytic unit variance at extreme phi=0.92, theta=+-0.6.
+    for theta in (-0.6, 0.6):
+        arma_spec = SignalRootSpec(
+            kind="arma_sde",
+            params=_freeze_params(
+                {"ar_phi": 0.92, "ma_theta": theta, "regime_switch_prob": 0.0, "ar_phi_alt": 0.0}
+            ),
+        )
+        arma_x = _sample_root_signal(
+            arma_spec,
+            batch_size=512,
+            total_len=256,
+            rng=torch.Generator().manual_seed(12),
+            device=torch.device("cpu"),
+        )
+        emp_var = float(arma_x.to(torch.float64).var().item())
+        assert 0.85 < emp_var < 1.15, f"ARMA(1,1) theta={theta} var={emp_var}"
+
+    # M2: Unknown modes and nested NaN fail fast on recipe deserialization.
+    with pytest.raises(ValueError, match="Unsupported smooth_gp kernel"):
+        SignalRootSpec(
+            kind="smooth_gp",
+            params=_freeze_params({"kernel": "typo", "lengthscale_frac": 0.05, "period_frac": 0.1, "num_harmonics": 2}),
+        )
+    with pytest.raises(ValueError, match="Unsupported resonator output_mode"):
+        SignalDAGNodeSpec(
+            layer=1,
+            op="resonator",
+            parents=(SignalEdgeSpec(0, 1, 1.0),),
+            params=_freeze_params(
+                {"r_base": 0.7, "r_mod": 0.0, "freq_base": 0.2, "freq_mod": 0.0, "output_mode": "typo", "inv_rms_scale": 1.0}
+            ),
+        )
+    with pytest.raises(ValueError, match="must be finite"):
+        _freeze_params({"nested": [[1.0, float("nan")]]})
+
+    # M3 & M5: max_parents=1 honored; harmonic stacks & periodic GP stay strictly below Nyquist.
+    p1_node = SignalSCMNode(
+        seq_len=128,
+        history_len=128,
+        channels=2,
+        depth=2,
+        max_parents=1,
+        op_kinds=("multiplicative_mix", "phase_mod"),
+        root_kinds=("smooth_gp",),
+    )
+    for seed in range(25):
+        r = p1_node.sample_recipe(recipe_seed=seed)
+        for n in r.nodes:
+            assert len(n.parents) <= 1
+            if n.op == "phase_mod":
+                d = dict(n.params)
+                assert d["num_harmonics"] * (d["carrier_freq"] + d["fm_dev"]) < 0.5
+
+    # Preset num_exogenous_covariates=3 validates and builds cleanly.
+    fc3 = get_preset("foundational_signal_scm_forecast", seq_len=64, num_exogenous_covariates=3)
+    fc3_obs = fc3.pipeline(batch_size=2, device=torch.device("cpu"), batch_seed=0)["clean"]
+    assert fc3_obs.x.shape == (2, 7, 64)
+
+    # Adaptive grid accuracy for narrow pole r=0.995 (< 0.5% error vs high-res reference).
+    est = _single_resonator_inv_rms(0.995, 0.2, "imag_allpole")
+    import math
+    om, r_val, n_ref = 2.0 * math.pi * 0.2, 0.995, 65536
+    step = math.pi / float(n_ref - 1)
+    acc = sum(
+        (0.5 if i in (0, n_ref - 1) else 1.0)
+        * ((1.0 - r_val) ** 2)
+        / max(
+            ((1.0 - r_val * math.cos(i * step - om)) ** 2 + (r_val * math.sin(i * step - om)) ** 2)
+            * ((1.0 - r_val * math.cos(i * step + om)) ** 2 + (r_val * math.sin(i * step + om)) ** 2),
+            1e-24,
+        )
+        for i in range(n_ref)
+    )
+    ref = 1.0 / math.sqrt(acc / float(n_ref - 1))
+    assert abs(est - ref) / ref < 0.005
+
+    # Spectral probes reject include_grouped=True, empty [B, 0], and undefined rel delta returns None.
+    with pytest.raises(ValueError, match="include_grouped=True"):
+        build_probe_suite(probes=("carrier_phase_cfo_invariance",), batch_size=2, seq_len=64, include_grouped=True)
+    cfo_case = build_probe_suite(probes=("carrier_phase_cfo_invariance",), batch_size=2, seq_len=64)["carrier_phase_cfo_invariance"]
+    with pytest.raises(ValueError, match="non-empty"):
+        evaluate_probe(cfo_case, lambda mi: torch.zeros((2, 0)))
+    calls = {"n": 0}
+
+    def _zero_then_two(mi: ModelInput) -> torch.Tensor:
+        calls["n"] += 1
+        return torch.zeros((2, 1)) if calls["n"] == 1 else torch.full((2, 1), 2.0)
+
+    rel_res = evaluate_probe(cfo_case, _zero_then_two)
+    assert rel_res["pred_delta_l2"] > 0.0
+    assert rel_res["pred_rel_delta"] is None
+
+    # Signal representation preserved through AcousticChannelView.
+    ssl_obs = get_preset("foundational_signal_scm_streaming", seq_len=64).pipeline(
+        batch_size=2, device=torch.device("cpu"), batch_seed=0
+    )["clean"]
+    assert ssl_obs.view_meta("AcousticChannelView")["representation"] == "signal"

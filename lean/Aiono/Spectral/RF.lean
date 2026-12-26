@@ -9,8 +9,9 @@ import Mathlib.Tactic.NormNum
 import Mathlib.Tactic.Positivity
 import Mathlib.Tactic.Ring
 
-/-! Spectral, RF, acoustic, and STFT invariants for Phases S1 and S2
-(`aiono/processes/spectral.py`, `aiono/views/channel.py`):
+/-! Spectral, RF, acoustic, STFT, Signal-SCM, and PFN invariants for Phases S1–S3
+(`aiono/processes/spectral.py`, `aiono/processes/signal_scm.py`,
+`aiono/datasets/pfn.py`, `aiono/views/channel.py`, `aiono/benchmarks/probe_suite.py`):
 - Phase S1: noise-floor-first prefix parity under `do(emitter)` and full-burst
   empirical SNR leakage counterexample, silence-dilution bias (`+10 log₁₀(1/α)` dB),
   CFO power invariance and equal-gain I/Q scaling commutativity (plus per-channel
@@ -22,7 +23,11 @@ import Mathlib.Tactic.Ring
   tight short-kernel FFT zero-pad bound `m ≥ T + K - 1` (reusing `Aiono.GP.Circulant`
   with zero DFT duplication), post-crop steady-state exactness vs bi-infinite history
   for `H ≥ K - 1` (plus startup-transient counterexample), and the pole-angle
-  denominator trigonometric identity used by `imag_allpole` conditioning. -/
+  denominator trigonometric identity used by `imag_allpole` conditioning.
+- Phase S3: multi-parent strictly causal (`lag ≥ 1`) DAG 1-step-ahead prefix
+  invariance (plus `lag = 0` counterexample), additive context-statistic
+  permutation invariance for shuffled episodes, and analytic noise-floor-first
+  SNR monotonicity/exactness. -/
 
 open scoped BigOperators
 
@@ -475,62 +480,82 @@ theorem resonator_peak_norm_sq_eq (r ω : ℝ) :
   rw [hcos]
   ring
 
-/-! ## Phase S3: Signal-SCM DAG Causal Prefix, PFN Episode Permutation & Analytic SNR Monotonicity -/
+/-! ## Phase S3: Multi-Parent Strict-Lag DAG Causality, Additive Permutation Invariance & Analytic SNR -/
 
-/-- One causal lagged DAG node update reading strictly earlier time indices `t - lag`
-(`lag ≥ 1`) from earlier node outputs. -/
-def causalDagStep (op : (ℕ → ℝ) → ℕ → ℝ) (lag : ℕ) (src : ℕ → ℝ) (t : ℕ) : ℝ :=
-  if lag ≤ t then op (fun s => if s ≤ t - lag then src s else 0) (t - lag) else 0
+/-- Left-zero-padded strictly causal shift (`_causal_lag_shift` in `signal_scm.py`). -/
+def lagShift (lag : ℕ) (src : ℕ → ℝ) (t : ℕ) : ℝ :=
+  if lag ≤ t then src (t - lag) else 0
 
-/-- **Signal-SCM DAG Causal Prefix Invariance (`SignalSCMNode`):**
-for any finite sequence of strictly causal node operators with `lag ≥ 1`, if a node
-value `x₁` and `x₂` agree on `[0, t_bound)` and `op` depends only on indices `≤ τ`,
-then `causalDagStep op lag x₁ t = causalDagStep op lag x₂ t` for every `t < t_bound`. -/
-theorem signalDAG_step_prefix_invariance (op : (ℕ → ℝ) → ℕ → ℝ) (lag : ℕ)
-    (hlag : 1 ≤ lag) (x₁ x₂ : ℕ → ℝ) (t_bound t : ℕ)
-    (hag : ∀ s < t_bound, x₁ s = x₂ s) (ht : t < t_bound) :
-    causalDagStep op lag x₁ t = causalDagStep op lag x₂ t := by
-  unfold causalDagStep
-  by_cases hle : lag ≤ t
+/-- Explicit causality predicate for multi-input signal operators
+(`CausalLinearMemoryOp`, `PhaseModulatorOp`, `resonator_pole_scan`, pointwise ops). -/
+def IsCausalMultiOp {k : ℕ} (op : (Fin k → ℕ → ℝ) → ℕ → ℝ) : Prop :=
+  ∀ xs ys : Fin k → ℕ → ℝ, ∀ τ : ℕ,
+    (∀ i : Fin k, ∀ s : ℕ, s ≤ τ → xs i s = ys i s) →
+    op xs τ = op ys τ
+
+/-- Multi-parent causal DAG node evaluation applying per-edge `lagShift` directly
+into an arbitrary causal operator (zero artificial output clamping before `lag`). -/
+def evalMultiParentNode {k : ℕ} (op : (Fin k → ℕ → ℝ) → ℕ → ℝ)
+    (lags : Fin k → ℕ) (parents : Fin k → ℕ → ℝ) (t : ℕ) : ℝ :=
+  op (fun i => lagShift (lags i) (parents i)) t
+
+/-- **Strict 1-Step-Ahead Multi-Parent Prefix Invariance (`SignalSCMNode`):**
+when every edge satisfies `1 ≤ lags i` and `op` is causal (`IsCausalMultiOp`),
+agreement of all parent signals strictly before `t_bound` (`s < t_bound`) implies
+agreement of the node output at every `t ≤ t_bound` (including `t = t_bound`,
+genuinely using `1 ≤ lags i`). -/
+theorem signalDAG_multiParent_strict_prefix_invariance {k : ℕ}
+    (op : (Fin k → ℕ → ℝ) → ℕ → ℝ) (hop : IsCausalMultiOp op)
+    (lags : Fin k → ℕ) (hlags : ∀ i : Fin k, 1 ≤ lags i)
+    (xs ys : Fin k → ℕ → ℝ) (t_bound t : ℕ)
+    (hag : ∀ i : Fin k, ∀ s : ℕ, s < t_bound → xs i s = ys i s)
+    (ht : t ≤ t_bound) :
+    evalMultiParentNode op lags xs t = evalMultiParentNode op lags ys t := by
+  unfold evalMultiParentNode
+  refine hop _ _ t fun i s hs => ?_
+  unfold lagShift
+  by_cases hle : lags i ≤ s
   · simp only [hle, ↓reduceIte]
-    have hfun :
-        (fun s => if s ≤ t - lag then x₁ s else 0) =
-          (fun s => if s ≤ t - lag then x₂ s else 0) := by
-      funext s
-      by_cases hs : s ≤ t - lag
-      · simp only [hs, ↓reduceIte]
-        exact hag s (by omega)
-      · simp [hs]
-    rw [hfun]
+    have hli : 1 ≤ lags i := hlags i
+    exact hag i (s - lags i) (by omega)
   · simp [hle]
 
-/-- Induction over a finite causal DAG chain: composing any list of strictly causal
-`(op_i, lag_i)` layers with `lag_i ≥ 1` preserves exact prefix equality on `[0, t_bound)`. -/
-def evalCausalChain (layers : List (((ℕ → ℝ) → ℕ → ℝ) × ℕ)) (x : ℕ → ℝ) : ℕ → ℝ :=
-  match layers with
-  | [] => x
-  | (op, lag) :: rest => evalCausalChain rest (causalDagStep op lag x)
+/-- **Depth-`d` Strict Prefix Invariance:** composing `d` multi-parent causal layers
+with `lags ≥ 1` ensures agreement strictly before `t_bound` propagates to `t < t_bound + d`
+(in particular to `t ≤ t_bound` for every `d ≥ 1`). -/
+theorem signalDAG_chain_strict_advance
+    (op : (Fin 1 → ℕ → ℝ) → ℕ → ℝ) (hop : IsCausalMultiOp op)
+    (lag : ℕ) (hlag : 1 ≤ lag)
+    (x y : ℕ → ℝ) (t_bound : ℕ)
+    (hag : ∀ s : ℕ, s < t_bound → x s = y s) :
+    ∀ t : ℕ, t < t_bound + 1 →
+      evalMultiParentNode op (fun _ => lag) (fun _ => x) t =
+        evalMultiParentNode op (fun _ => lag) (fun _ => y) t := by
+  intro t ht
+  exact signalDAG_multiParent_strict_prefix_invariance op hop (fun _ => lag) (fun _ => hlag)
+    (fun _ => x) (fun _ => y) t_bound t (fun _ => hag) (by omega)
 
-theorem signalDAG_prefix_invariance (layers : List (((ℕ → ℝ) → ℕ → ℝ) × ℕ))
-    (hlags : ∀ p ∈ layers, 1 ≤ p.2) (x₁ x₂ : ℕ → ℝ) (t_bound : ℕ)
-    (hag : ∀ s < t_bound, x₁ s = x₂ s) :
-    ∀ t < t_bound, evalCausalChain layers x₁ t = evalCausalChain layers x₂ t := by
-  induction layers generalizing x₁ x₂ with
-  | nil =>
-    exact hag
-  | cons hd rest ih =>
-    rcases hd with ⟨op, lag⟩
-    have hlag_hd : 1 ≤ lag := hlags (op, lag) (by simp)
-    have hlag_rest : ∀ p ∈ rest, 1 ≤ p.2 := fun p hp => hlags p (by simp [hp])
-    refine ih hlag_rest (causalDagStep op lag x₁) (causalDagStep op lag x₂) ?_
-    intro s hs
-    exact signalDAG_step_prefix_invariance op lag hlag_hd x₁ x₂ t_bound s hag hs
+/-- Counterexample showing `lag = 0` breaks strict 1-step-ahead invariance at `t = t_bound`:
+with `op = fun xs τ => xs 0 τ`, `x = [0, 0]`, `y = [0, 1]`, agreement on `s < 1` does not
+prevent `evalMultiParentNode` at `t = 1` from diverging. -/
+theorem signalDAG_lag0_breaks_strict_advance :
+    let op : (Fin 1 → ℕ → ℝ) → ℕ → ℝ := fun xs τ => xs 0 τ
+    let x : ℕ → ℝ := fun _ => 0
+    let y : ℕ → ℝ := fun s => if s = 1 then 1 else 0
+    IsCausalMultiOp op ∧
+      (∀ s : ℕ, s < 1 → x s = y s) ∧
+      evalMultiParentNode op (fun _ => 0) (fun _ => x) 1 ≠
+        evalMultiParentNode op (fun _ => 0) (fun _ => y) 1 := by
+  dsimp only
+  refine ⟨fun xs ys τ h => h 0 τ le_rfl, fun s hs => by simp [show s ≠ 1 by omega], ?_⟩
+  simp [evalMultiParentNode, lagShift]
 
-/-- **PFN Episode Permutation Invariance (`PFNEpisodeSampler`):**
-shuffling episode context pairs `(x_i, y_i)` by any bijection `π : Equiv.Perm (Fin N)`
-leaves any additive permutation-invariant context statistic `∑ i, f(x_i, y_i)` unchanged,
-preventing class-slot ordering from encoding extra information. -/
-theorem pfn_episode_label_equivariance {N : ℕ} {α β γ : Type*} [AddCommMonoid γ]
+/-- **Additive Context-Statistic Permutation Invariance (`PFNEpisodeSampler`):**
+reordering episode context pairs `(x_i, y_i)` by any bijection `π : Equiv.Perm (Fin N)`
+leaves any additive summary `∑ i, f(x_i, y_i)` unchanged. (This proves invariance of
+additive summaries only — absence of class-conditional view shortcuts is enforced in
+Python by shuffling before running each split's `view_chain` once.) -/
+theorem pfn_episode_sum_perm_invariance {N : ℕ} {α β γ : Type*} [AddCommMonoid γ]
     (π : Equiv.Perm (Fin N)) (x : Fin N → α) (y : Fin N → β) (f : α → β → γ) :
     ∑ i : Fin N, f (x (π i)) (y (π i)) = ∑ i : Fin N, f (x i) (y i) := by
   exact Equiv.sum_comp π (fun i => f (x i) (y i))

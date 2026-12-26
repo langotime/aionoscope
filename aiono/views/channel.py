@@ -149,12 +149,12 @@ def _resolve_upstream_representation(input_state: Observation) -> str | None:
     # Check top-level representation on the immediate input first so prepended
     # VariatePermutationView entries never mask a later passband conversion (H8).
     direct_rep = input_state.meta.get("representation")
-    if direct_rep in ("iq", "passband", "acoustic"):
+    if direct_rep in ("iq", "passband", "acoustic", "signal"):
         return str(direct_rep)
     entries = _iter_view_entries(input_state.meta)
     for entry in reversed(entries):
         rep = entry.get("representation")
-        if rep in ("iq", "passband", "acoustic"):
+        if rep in ("iq", "passband", "acoustic", "signal"):
             return str(rep)
     process_meta = utils_extract_process_meta(input_state.meta)
     reps = _collect_meta_representations(process_meta)
@@ -168,6 +168,8 @@ def _resolve_upstream_representation(input_state: Observation) -> str | None:
         return "passband"
     if "acoustic" in reps:
         return "acoustic"
+    if process_meta.get("representation") == "signal":
+        return "signal"
     return None
 
 

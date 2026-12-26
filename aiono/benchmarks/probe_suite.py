@@ -1563,8 +1563,7 @@ def _build_carrier_phase_cfo_invariance(
                     history_len=rf_h,
                     num_emitters_range=(1, 2),
                     modulations=("bpsk", "qpsk", "qam16", "gfsk"),
-                    burst_prob=1.0,
-                    burst_duty_range=(0.8, 1.0),
+                    burst_prob=0.0,
                     snr_db_range=(10.0, 10.0),
                     noise_floor_std_range=(0.1, 0.1),
                     carrier_freq_range=(-0.12, 0.12),
@@ -1666,8 +1665,7 @@ def _build_emitter_intervention_sensitivity(
                     history_len=rf_h,
                     num_emitters_range=(2, 3),
                     modulations=("bpsk", "qpsk", "qam16", "gfsk"),
-                    burst_prob=1.0,
-                    burst_duty_range=(0.9, 1.0),
+                    burst_prob=0.0,
                     snr_db_range=(10.0, 15.0),
                     noise_floor_std_range=(0.1, 0.1),
                     carrier_freq_range=(-0.15, 0.15),
@@ -1785,10 +1783,10 @@ def _build_analytic_snr_degradation(
                 RFModulationNode(
                     seq_len=seq_len,
                     history_len=rf_h,
-                    num_emitters_range=(1, 2),
+                    # Single continuous emitter guarantees unit nominal power matching nominal_snr_db.
+                    num_emitters_range=(1, 1),
                     modulations=("bpsk", "qpsk", "qam16", "gfsk"),
-                    burst_prob=1.0,
-                    burst_duty_range=(0.9, 1.0),
+                    burst_prob=0.0,
                     snr_db_range=(0.0, 0.0),
                     noise_floor_std_range=(base_sigma, base_sigma),
                     carrier_freq_range=(-0.15, 0.15),
@@ -1814,29 +1812,29 @@ def _build_analytic_snr_degradation(
         t_start=rf_h + origin,
     )
     out_cf = pipe(batch_size=batch_size, device=device, batch_seed=seed, interventions=(spec,))
-    prefix_indep_diff = _max_abs(out_cf["iq"].x[:, :, :origin] - out_f["iq"].x[:, :, :origin])
-    if prefix_indep_diff != 0.0:
-        raise RuntimeError(
-            f"analytic_snr_degradation sanity failure: pre-origin scaling leaked future burst "
-            f"(max_diff={prefix_indep_diff})."
-        )
 
     # Normalize latent waveform analytically by known base_sigma (zero empirical power estimate).
-    clean_unit = out_f["clean"].x / base_sigma  # nominal unit power
+    clean_unit_f = out_f["clean"].x / base_sigma
+    clean_unit_cf = out_cf["clean"].x / base_sigma
     noise_rng = torch.Generator(device=device).manual_seed(rng_derive_seed(seed, 202))
     unit_noise = torch.randn(
-        clean_unit.shape, generator=noise_rng, device=device, dtype=torch.float64
+        clean_unit_f.shape, generator=noise_rng, device=device, dtype=torch.float64
     ) / math.sqrt(2.0)  # E[n_I^2] = E[n_Q^2] = 1/2 -> E[|n|^2] = 1
 
     arms: list[ProbeArm] = []
     realized_snrs: dict[str, float] = {}
-    sig_pow = float(clean_unit.to(dtype=torch.float64).square().sum(dim=1).mean().item())
+    prefix_indep_diff = 0.0
+    sig_pow = float(clean_unit_f.to(dtype=torch.float64).square().sum(dim=1).mean().item())
     for idx, (arm_name, snr_db) in enumerate(zip(arm_names, snr_levels, strict=True)):
         sigma = math.pow(10.0, -snr_db / 20.0)
-        noisy_x = (clean_unit.to(dtype=torch.float64) + sigma * unit_noise).to(dtype=clean_unit.dtype)
+        noisy_f = (clean_unit_f.to(dtype=torch.float64) + sigma * unit_noise).to(dtype=clean_unit_f.dtype)
+        noisy_cf = (clean_unit_cf.to(dtype=torch.float64) + sigma * unit_noise).to(dtype=clean_unit_cf.dtype)
+        prefix_indep_diff = max(
+            prefix_indep_diff, _max_abs(noisy_cf[:, :, :origin] - noisy_f[:, :, :origin])
+        )
         noi_pow = float((sigma * unit_noise).square().sum(dim=1).mean().item())
         realized_snrs[arm_name] = 10.0 * math.log10(max(sig_pow, 1e-24) / max(noi_pow, 1e-24))
-        obs = out_f["clean"].with_updates(x=noisy_x, preserve_alignment=True)
+        obs = out_f["clean"].with_updates(x=noisy_f, preserve_alignment=True)
         mi = ModelInput.from_observation(obs, mask_unavailable=True, unavailable_fill="zero", require_streaming=True)
         expectation: ProbeExpectation = "reference" if idx == 0 else "degrade"
         arms.append(
@@ -1853,6 +1851,11 @@ def _build_analytic_snr_degradation(
                 },
             )
         )
+    if prefix_indep_diff != 0.0:
+        raise RuntimeError(
+            f"analytic_snr_degradation sanity failure: pre-origin scaling leaked future burst "
+            f"(max_diff={prefix_indep_diff})."
+        )
     if not (realized_snrs["snr_20db"] > realized_snrs["snr_5db"] > realized_snrs["snr_neg5db"]):
         raise RuntimeError(
             f"analytic_snr_degradation sanity failure: non-monotone realized SNRs {realized_snrs}."
@@ -1866,7 +1869,7 @@ def _build_analytic_snr_degradation(
             "seq_len": seq_len,
             "origin": origin,
             "horizon": seq_len,
-            "clean_latent": clean_unit.detach().clone(),
+            "clean_latent": clean_unit_f.detach().clone(),
             "nominal_snr_db": dict(zip(arm_names, snr_levels, strict=True)),
             "realized_snr_db": realized_snrs,
             "prefix_independence_max_diff": prefix_indep_diff,
@@ -1935,6 +1938,12 @@ def build_probe_suite(
         if len(set(selected_list)) != len(selected_list):
             raise ValueError(f"Duplicate probe names in {selected_list!r}.")
         selected = tuple(selected_list)
+
+    if include_grouped and any(name in SPECTRAL_PROBE_NAMES for name in selected):
+        raise ValueError(
+            "Spectral probes expose raw streaming I/Q ModelInput arms and do not support "
+            "include_grouped=True; pass include_grouped=False when requesting spectral probes."
+        )
 
     history_len = max(32, seq_len // 2)
     builders: dict[str, Callable[[], ProbeCase]] = {
@@ -2130,6 +2139,33 @@ def _canonicalize_perm_pred(
     canon = torch.gather(sliced.to(dtype=torch.float64), dim=1, index=idx)
     t_idx = torch.tensor(list(target_channels), device=sliced.device, dtype=torch.int64)
     return canon.index_select(dim=1, index=t_idx)
+
+
+def _validate_spectral_pred(
+    tensor: Any,
+    *,
+    name: str,
+    batch_size: int,
+    ref: torch.Tensor | None = None,
+) -> torch.Tensor:
+    if not isinstance(tensor, torch.Tensor):
+        raise TypeError(f"predict_fn must return torch.Tensor for {name}, got {type(tensor).__name__}.")
+    _assert_finite_tensor(tensor, name=name)
+    if tensor.ndim < 2 or tensor.shape[0] != batch_size or tensor.numel() == 0:
+        raise ValueError(
+            f"{name} must be a non-empty tensor with shape [{batch_size}, ...], "
+            f"got {tuple(tensor.shape)}."
+        )
+    if ref is not None:
+        if tuple(tensor.shape) != tuple(ref.shape):
+            raise ValueError(
+                f"{name} shape {tuple(tensor.shape)} does not match reference shape {tuple(ref.shape)}."
+            )
+        if tensor.device != ref.device:
+            raise ValueError(
+                f"{name} device {tensor.device} does not match reference device {ref.device}."
+            )
+    return tensor
 
 
 def evaluate_probe(
@@ -2569,24 +2605,22 @@ def evaluate_probe(
         return out
 
     if case.name == "carrier_phase_cfo_invariance":
-        pf = preds["factual"]
-        pr = preds["cfo_rotated"]
-        if not isinstance(pf, torch.Tensor) or not isinstance(pr, torch.Tensor):
-            raise TypeError("predict_fn must return torch.Tensor.")
-        _assert_finite_tensor(pf, name="predict_fn[factual]")
-        _assert_finite_tensor(pr, name="predict_fn[cfo_rotated]")
-        if tuple(pf.shape) != tuple(pr.shape) or pf.ndim < 2 or pf.shape[0] != int(ev["batch_size"]):
-            raise ValueError(
-                f"carrier_phase_cfo_invariance expects matching [B, ...] tensors with "
-                f"B={ev['batch_size']}, got {tuple(pf.shape)} and {tuple(pr.shape)}."
-            )
+        bs = int(ev["batch_size"])
+        pf = _validate_spectral_pred(preds["factual"], name="predict_fn[factual]", batch_size=bs)
+        pr = _validate_spectral_pred(
+            preds["cfo_rotated"], name="predict_fn[cfo_rotated]", batch_size=bs, ref=pf
+        )
         diff = pr.to(dtype=torch.float64) - pf.to(dtype=torch.float64)
+        delta_l2 = _l2(diff)
         denom = _l2(pf)
+        rel_delta: float | None = (
+            (delta_l2 / denom) if denom > 0.0 else (0.0 if delta_l2 == 0.0 else None)
+        )
         out.update(
             {
-                "pred_delta_l2": _l2(diff),
+                "pred_delta_l2": delta_l2,
                 "pred_delta_max": _max_abs(diff),
-                "pred_rel_delta": (_l2(diff) / denom) if denom > 0.0 else 0.0,
+                "pred_rel_delta": rel_delta,
                 "input_delta_l2": ev["input_delta_l2"],
                 "max_power_diff": ev["max_power_diff"],
                 "cfo_cycles_per_sample": ev["cfo_cycles_per_sample"],
@@ -2597,17 +2631,11 @@ def evaluate_probe(
         return out
 
     if case.name == "emitter_intervention_sensitivity":
-        pf = preds["factual"]
-        pcf = preds["intervened"]
-        if not isinstance(pf, torch.Tensor) or not isinstance(pcf, torch.Tensor):
-            raise TypeError("predict_fn must return torch.Tensor.")
-        _assert_finite_tensor(pf, name="predict_fn[factual]")
-        _assert_finite_tensor(pcf, name="predict_fn[intervened]")
-        if tuple(pf.shape) != tuple(pcf.shape) or pf.ndim < 2 or pf.shape[0] != int(ev["batch_size"]):
-            raise ValueError(
-                f"emitter_intervention_sensitivity expects matching [B, ...] tensors with "
-                f"B={ev['batch_size']}, got {tuple(pf.shape)} and {tuple(pcf.shape)}."
-            )
+        bs = int(ev["batch_size"])
+        pf = _validate_spectral_pred(preds["factual"], name="predict_fn[factual]", batch_size=bs)
+        pcf = _validate_spectral_pred(
+            preds["intervened"], name="predict_fn[intervened]", batch_size=bs, ref=pf
+        )
         diff = pcf.to(dtype=torch.float64) - pf.to(dtype=torch.float64)
         out.update(
             {
@@ -2629,25 +2657,19 @@ def evaluate_probe(
         return out
 
     if case.name == "analytic_snr_degradation":
+        bs = int(ev["batch_size"])
         clean_latent = ev["clean_latent"]
         arm_names = ("snr_20db", "snr_5db", "snr_neg5db")
-        p_ref = preds[arm_names[0]]
-        if not isinstance(p_ref, torch.Tensor):
-            raise TypeError("predict_fn must return torch.Tensor.")
-        _assert_finite_tensor(p_ref, name=f"predict_fn[{arm_names[0]}]")
+        p_ref = _validate_spectral_pred(
+            preds[arm_names[0]], name=f"predict_fn[{arm_names[0]}]", batch_size=bs
+        )
         scores: dict[str, dict[str, Any]] = {}
         is_recon = tuple(p_ref.shape) == tuple(clean_latent.shape)
         mses: list[float] = []
         for arm_name in arm_names:
-            pa = preds[arm_name]
-            if not isinstance(pa, torch.Tensor):
-                raise TypeError("predict_fn must return torch.Tensor.")
-            _assert_finite_tensor(pa, name=f"predict_fn[{arm_name}]")
-            if tuple(pa.shape) != tuple(p_ref.shape):
-                raise ValueError(
-                    f"analytic_snr_degradation expects matching prediction shapes across arms, "
-                    f"got {tuple(p_ref.shape)} and {tuple(pa.shape)}."
-                )
+            pa = _validate_spectral_pred(
+                preds[arm_name], name=f"predict_fn[{arm_name}]", batch_size=bs, ref=p_ref
+            )
             drift = _l2(pa.to(dtype=torch.float64) - p_ref.to(dtype=torch.float64))
             entry: dict[str, Any] = {
                 "nominal_snr_db": ev["nominal_snr_db"][arm_name],

@@ -141,10 +141,8 @@ def _crop_and_view(
 def _default_pfn_view_chain(
     *,
     seq_len: int,
-    channels: int,
     colored_noise_prob: float,
     artifact_profile: Literal["none", "light", "full"],
-    permute_channels: bool,
 ) -> ViewChain:
     steps: list[Any] = [
         DenseLatentView(),
@@ -177,8 +175,6 @@ def _default_pfn_view_chain(
                 PersistentSampleHoldView(hold_prob=0.10),
             ]
         )
-    if permute_channels and channels > 1:
-        steps.append(VariatePermutationView(share_across_views=True))
     return ViewChain(*steps)
 
 
@@ -298,15 +294,14 @@ class PFNEpisodeSampler(IterableDataset[PFNEpisode]):
         self.grouped_context_len = grouped_context_len
         self.grouped_horizon = grouped_horizon
 
+        self.permute_channels = bool(permute_channels)
         self.view_chain: View = (
             view_chain
             if view_chain is not None
             else _default_pfn_view_chain(
                 seq_len=signal_scm.seq_len,
-                channels=signal_scm.total_channels,
                 colored_noise_prob=colored_noise_prob,
                 artifact_profile=artifact_profile,
-                permute_channels=permute_channels,
             )
         )
 
@@ -368,12 +363,24 @@ class PFNEpisodeSampler(IterableDataset[PFNEpisode]):
         ctx_view_seed = rng_derive_seed(ep_seed, 5, 0)
         qry_view_seed = rng_derive_seed(ep_seed, 5, 1)
 
+        ep_view_chain: View = self.view_chain
+        ep_channel_perm: torch.Tensor | None = None
+        if self.permute_channels and self.signal_scm.total_channels > 1:
+            # Share one episode-level permutation across context and query so channel identity stays aligned.
+            perm_rng = torch.Generator(device=device).manual_seed(rng_derive_seed(ep_seed, 6, 0))
+            ep_channel_perm = torch.randperm(
+                self.signal_scm.total_channels, generator=perm_rng, device=device, dtype=torch.int64
+            )
+            ep_view_chain = ViewChain(
+                self.view_chain, VariatePermutationView(fixed_perm=ep_channel_perm)
+            )
+
         ctx_obs, ctx_y, ctx_perm = _crop_and_view(
             ctx_latents,
             ctx_labels_list,
             node_name=self.signal_scm.node_name,
             history_len=self.signal_scm.history_len,
-            view_chain=self.view_chain,
+            view_chain=ep_view_chain,
             shuffle_seed=ctx_shuf_seed,
             view_seed=ctx_view_seed,
             device=device,
@@ -383,7 +390,7 @@ class PFNEpisodeSampler(IterableDataset[PFNEpisode]):
             qry_labels_list,
             node_name=self.signal_scm.node_name,
             history_len=self.signal_scm.history_len,
-            view_chain=self.view_chain,
+            view_chain=ep_view_chain,
             shuffle_seed=qry_shuf_seed,
             view_seed=qry_view_seed,
             device=device,
@@ -396,6 +403,9 @@ class PFNEpisodeSampler(IterableDataset[PFNEpisode]):
             "recipes": [r.to_dict() for r in recipes],
             "context_shuffle_perm": ctx_perm.detach().clone(),
             "query_shuffle_perm": qry_perm.detach().clone(),
+            "channel_perm": (
+                ep_channel_perm.detach().clone() if ep_channel_perm is not None else None
+            ),
             "context_view_seed": ctx_view_seed,
             "query_view_seed": qry_view_seed,
         }
@@ -477,13 +487,22 @@ class PFNEpisodeSampler(IterableDataset[PFNEpisode]):
                 merged_meta["firewall_has_origin_fitted_transform"] = True
             if has_dropped:
                 merged_meta["contract_dropped"] = True
+            contracts = [o.contract for o in obs_list]
+            if all(c is None for c in contracts):
+                merged_contract: ChannelContract | None = None
+            elif any(c is None for c in contracts):
+                raise ValueError(
+                    "PFNEpisodeSampler received mixed contract / contractless observations across episodes."
+                )
+            else:
+                merged_contract = _concat_contracts(
+                    [c for c in contracts if c is not None]
+                )
             return Observation(
                 x=torch.cat([o.x for o in obs_list], dim=0),
                 y={},
                 meta=merged_meta,
-                contract=_concat_contracts(
-                    [o.contract for o in obs_list if o.contract is not None]
-                ),
+                contract=merged_contract,
             )
 
         merged_ctx = _merge_obs(ctx_obs_list)
@@ -491,17 +510,17 @@ class PFNEpisodeSampler(IterableDataset[PFNEpisode]):
         ctx_labels = torch.stack(ctx_y_list, dim=0)  # [B, N_ctx]
         qry_labels = torch.stack(qry_y_list, dim=0)  # [B, N_qry]
 
-        fill: Literal["zero", "nan"] = "nan" if self.include_grouped else "zero"
+        # Always zero-fill public ModelInputs so dropout masks do not inject NaNs when include_grouped=True.
         ctx_mi = ModelInput.from_observation(
             merged_ctx,
             mask_unavailable=True,
-            unavailable_fill=fill,
+            unavailable_fill="zero",
             require_streaming=self.require_streaming,
         )
         qry_mi = ModelInput.from_observation(
             merged_qry,
             mask_unavailable=True,
-            unavailable_fill=fill,
+            unavailable_fill="zero",
             require_streaming=self.require_streaming,
         )
 
@@ -509,8 +528,20 @@ class PFNEpisodeSampler(IterableDataset[PFNEpisode]):
         grouped_qry: GroupedForecastBatch | None = None
         if self.include_grouped:
             assert self.grouped_context_len is not None and self.grouped_horizon is not None
+            ctx_mi_nan = ModelInput.from_observation(
+                merged_ctx,
+                mask_unavailable=True,
+                unavailable_fill="nan",
+                require_streaming=self.require_streaming,
+            )
+            qry_mi_nan = ModelInput.from_observation(
+                merged_qry,
+                mask_unavailable=True,
+                unavailable_fill="nan",
+                require_streaming=self.require_streaming,
+            )
             grouped_ctx = to_grouped_forecast_batch(
-                ctx_mi,
+                ctx_mi_nan,
                 context_len=self.grouped_context_len,
                 horizon=self.grouped_horizon,
                 binary_mode="declared",
@@ -519,7 +550,7 @@ class PFNEpisodeSampler(IterableDataset[PFNEpisode]):
                 streaming=self.require_streaming,
             )
             grouped_qry = to_grouped_forecast_batch(
-                qry_mi,
+                qry_mi_nan,
                 context_len=self.grouped_context_len,
                 horizon=self.grouped_horizon,
                 binary_mode="declared",
