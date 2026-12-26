@@ -8,7 +8,7 @@ Design note:
     standardization, zero Cholesky decompositions, and zero PD retry syncs),
     plus exact Davies-Harte circulant embedding for fGn/fBm.
 
-Lean: ``lean/Aiono/GP/{Kernels,Circulant}.lean``.
+Lean: ``lean/Aiono/GP/{Kernels,Circulant,Sampling}.lean``.
 """
 
 from __future__ import annotations

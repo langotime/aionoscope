@@ -6,6 +6,7 @@ public import Mathlib.Analysis.Real.Sqrt
 public import Mathlib.Analysis.SpecificLimits.Basic
 public import Mathlib.Analysis.SpecificLimits.Normed
 public import Mathlib.Analysis.SpecialFunctions.Gamma.Basic
+public import Mathlib.Analysis.SpecialFunctions.Gaussian.GaussianIntegral
 public import Mathlib.Analysis.SpecialFunctions.Trigonometric.Basic
 public import Mathlib.Data.Matrix.Basic
 public import Mathlib.Data.Matrix.Mul
@@ -26,9 +27,10 @@ subspace-projection theorems mirroring:
 - `aiono/processes/roots_v2.py::RootDirichletMixupNode.forward`
 - `aiono/processes/long_range.py::LongRangePrecedentNode.forward`
 - `aiono/processes/stochastic.py::GarchNode`
+- `aiono/processes/stochastic.py::StochasticVolNode`
 - `aiono/processes/stochastic.py::FFTArmaNode.forward`
-- `aiono/processes/coupling.py::LinearFactorCouplingNode` & `CointegrationRootNode`
-  (`LinearFactorCouplingNode.forward`, `CointegrationRootNode.forward`).
+- `aiono/processes/coupling.py::LinearFactorCouplingNode`, `CointegrationRootNode`, & `CointegrationCouplingNode`
+  (`LinearFactorCouplingNode.forward`, `CointegrationRootNode.forward`, `CointegrationCouplingNode.forward`).
 
 Using an algebraic expectation functional `ExpectationModel` over a commutative `ℝ`-algebra
 keeps all moment proofs elementary and free of `MeasureTheory` boilerplate. -/
@@ -822,5 +824,343 @@ theorem cointegration_nullspace_finrank {C r : ℕ} (Λ : Matrix (Fin C) (Fin r)
   rw [hdom, htr, hrank] at hnull
   have heq : Module.finrank ℝ (LinearMap.ker Λᵀ.mulVecLin) = C - r := by omega
   exact ⟨by omega, heq⟩
+
+/-! ## 6. `StochasticVolNode` EGARCH Analytical Variance (`stochastic.py::StochasticVolNode`) -/
+
+/-- Exact EGARCH forcing shock mean and variance (certifying `stochastic.py::StochasticVolNode`):
+for standard symmetric innovation `z` with `E[z] = 0`, `E[z²] = 1`, `E[|z|] = √(2/π)`,
+`|z|² = z²`, and `E[z·|z|] = 0`, the shock `0.25 * (|z| - √(2/π)) + λ * z` has mean `0`
+and exact variance `0.0625 * (1 - 2 / π) + λ²`. -/
+theorem egarch_forcing_moments {A : Type*} [CommRing A] [Algebra ℝ A]
+    (M : ExpectationModel A) (z absZ : A) (lam : ℝ)
+    (hEz : M.E z = 0) (hEz2 : M.E (z ^ 2) = 1)
+    (hEabs : M.E absZ = Real.sqrt (2 / Real.pi))
+    (habs_sq : absZ ^ 2 = z ^ 2)
+    (hEz_abs : M.E (z * absZ) = 0) :
+    let shock : A := (1 / 4 : ℝ) • (absZ - algebraMap ℝ A (Real.sqrt (2 / Real.pi))) + lam • z
+    M.E shock = 0 ∧
+      M.var shock = (1 / 16 : ℝ) * (1 - 2 / Real.pi) + lam ^ 2 := by
+  intro shock
+  have hc_nn : 0 ≤ 2 / Real.pi := by positivity
+  have hsqrt_sq : Real.sqrt (2 / Real.pi) ^ 2 = 2 / Real.pi := Real.sq_sqrt hc_nn
+  have hEshock : M.E shock = 0 := by
+    dsimp only [shock]
+    rw [map_add, map_smul, map_sub, map_smul, M.E_algebraMap, hEabs, hEz]
+    simp
+  have hE_abs_c : M.E (absZ - algebraMap ℝ A (Real.sqrt (2 / Real.pi))) = 0 := by
+    rw [map_sub, M.E_algebraMap, hEabs, sub_self]
+  have hvar_abs : M.var (absZ - algebraMap ℝ A (Real.sqrt (2 / Real.pi))) = 1 - 2 / Real.pi := by
+    unfold ExpectationModel.var ExpectationModel.center
+    rw [hE_abs_c, map_zero, sub_zero]
+    have hexp : (absZ - algebraMap ℝ A (Real.sqrt (2 / Real.pi))) ^ 2 =
+        absZ ^ 2 - (2 * Real.sqrt (2 / Real.pi)) • absZ +
+          algebraMap ℝ A (Real.sqrt (2 / Real.pi) ^ 2) := by
+      simp only [Algebra.smul_def, map_mul, map_ofNat, map_pow]
+      ring
+    rw [hexp, habs_sq, map_add, map_sub, map_smul, M.E_algebraMap, hEz2, hEabs, smul_eq_mul, hsqrt_sq]
+    nlinarith [hsqrt_sq]
+  have hcov_zero : M.cov (absZ - algebraMap ℝ A (Real.sqrt (2 / Real.pi))) z = 0 := by
+    unfold ExpectationModel.cov ExpectationModel.center
+    rw [hE_abs_c, hEz, map_zero, sub_zero, sub_zero]
+    have hexp : (absZ - algebraMap ℝ A (Real.sqrt (2 / Real.pi))) * z =
+        z * absZ - Real.sqrt (2 / Real.pi) • z := by
+      simp only [Algebra.smul_def]; ring
+    rw [hexp, map_sub, map_smul, hEz_abs, hEz, smul_eq_mul, mul_zero, sub_zero]
+  have hvar_z : M.var z = 1 := by
+    unfold ExpectationModel.var ExpectationModel.center
+    rw [hEz, map_zero, sub_zero, hEz2]
+  have hvar_shock : M.var shock = (1 / 16 : ℝ) * (1 - 2 / Real.pi) + lam ^ 2 := by
+    dsimp only [shock]
+    rw [M.var_add_eq, M.var_smul, M.var_smul, hvar_abs, hvar_z]
+    have hcov_s :
+        M.cov ((1 / 4 : ℝ) • (absZ - algebraMap ℝ A (Real.sqrt (2 / Real.pi)))) (lam • z) = 0 := by
+      unfold ExpectationModel.cov
+      rw [M.center_smul, M.center_smul, smul_mul_smul_comm, map_smul, smul_eq_mul]
+      change ((1 / 4 : ℝ) * lam) * M.cov (absZ - algebraMap ℝ A (Real.sqrt (2 / Real.pi))) z = 0
+      rw [hcov_zero, mul_zero]
+    rw [hcov_s]
+    ring
+  exact ⟨hEshock, hvar_shock⟩
+
+/-- Exact **conditional** (fixed sampled parameters) mean `-σ_stat² / 2` and stationary variance
+`σ_stat²` of `log_var_t` for ALL `t : ℕ` (including `t = 0` at `history_len = 0`) in
+`stochastic.py::StochasticVolNode`, using the random pre-sample draw `z_prev0` (before post-scan
+clamping to `[-10, 10]`). Note: for `levOn = 1`, non-Gaussian skewness in `shock` induces drift in
+`E[exp(log_var_t)]` both at `t = 0` (e.g. `≈ 1.014` at `λ = -0.35`, `≈ 1.769` at `λ = -3` prior to
+clamping) and accumulating for `t > 0` (e.g. `≈ 1.26` at `φ = 0.98, λ = -0.35`). -/
+theorem egarch_logvar_moments {A : Type*} [CommRing A] [Algebra ℝ A]
+    (M : ExpectationModel A) {φ sigmaEta lam levOn : ℝ} (hφ : |φ| < 1)
+    (hlev : levOn = 0 ∨ levOn = 1)
+    (logVar η zPrev absZPrev : ℕ → A)
+    (y0 : A)
+    (hrec0 :
+      let egarchVar := levOn * ((1 / 16 : ℝ) * (1 - 2 / Real.pi) + lam ^ 2)
+      let statVar := (sigmaEta ^ 2 + egarchVar) / (1 - φ ^ 2)
+      let mu := -(statVar / 2)
+      let shock0 := (1 / 4 : ℝ) • (absZPrev 0 - algebraMap ℝ A (Real.sqrt (2 / Real.pi))) +
+        lam • zPrev 0
+      logVar 0 = φ • y0 +
+        (algebraMap ℝ A (mu * (1 - φ)) + sigmaEta • η 0 + levOn • shock0))
+    (hrec : ∀ t,
+      let egarchVar := levOn * ((1 / 16 : ℝ) * (1 - 2 / Real.pi) + lam ^ 2)
+      let statVar := (sigmaEta ^ 2 + egarchVar) / (1 - φ ^ 2)
+      let mu := -(statVar / 2)
+      let shock := (1 / 4 : ℝ) • (absZPrev (t + 1) - algebraMap ℝ A (Real.sqrt (2 / Real.pi))) +
+        lam • zPrev (t + 1)
+      logVar (t + 1) = φ • logVar t +
+        (algebraMap ℝ A (mu * (1 - φ)) + sigmaEta • η (t + 1) + levOn • shock))
+    (hEy0 : M.E y0 = -( ((sigmaEta ^ 2 + levOn * ((1 / 16 : ℝ) * (1 - 2 / Real.pi) + lam ^ 2)) /
+        (1 - φ ^ 2)) / 2 ))
+    (hVy0 : M.var y0 = (sigmaEta ^ 2 + levOn * ((1 / 16 : ℝ) * (1 - 2 / Real.pi) + lam ^ 2)) /
+        (1 - φ ^ 2))
+    (hEη : ∀ t, M.E (η t) = 0) (hVη : ∀ t, M.var (η t) = 1)
+    (hEz : ∀ t, M.E (zPrev t) = 0) (hEz2 : ∀ t, M.E (zPrev t ^ 2) = 1)
+    (hEabs : ∀ t, M.E (absZPrev t) = Real.sqrt (2 / Real.pi))
+    (habs_sq : ∀ t, absZPrev t ^ 2 = zPrev t ^ 2)
+    (hEz_abs : ∀ t, M.E (zPrev t * absZPrev t) = 0)
+    (hcov_η_shock : ∀ t, M.cov (η t)
+      ((1 / 4 : ℝ) • (absZPrev t - algebraMap ℝ A (Real.sqrt (2 / Real.pi))) + lam • zPrev t) = 0)
+    (hcov_y0_η : M.cov y0 (η 0) = 0)
+    (hcov_y0_shock : M.cov y0
+      ((1 / 4 : ℝ) • (absZPrev 0 - algebraMap ℝ A (Real.sqrt (2 / Real.pi))) + lam • zPrev 0) = 0)
+    (hcov_lv_η : ∀ t, M.cov (logVar t) (η (t + 1)) = 0)
+    (hcov_lv_shock : ∀ t, M.cov (logVar t)
+      ((1 / 4 : ℝ) • (absZPrev (t + 1) - algebraMap ℝ A (Real.sqrt (2 / Real.pi))) +
+        lam • zPrev (t + 1)) = 0) :
+    let egarchVar := levOn * ((1 / 16 : ℝ) * (1 - 2 / Real.pi) + lam ^ 2)
+    let statVar := (sigmaEta ^ 2 + egarchVar) / (1 - φ ^ 2)
+    let mu := -(statVar / 2)
+    ∀ t : ℕ, M.E (logVar t) = mu ∧ M.var (logVar t) = statVar := by
+  intro egarchVar statVar mu
+  have h1φ : 0 < 1 - φ ^ 2 := by nlinarith [abs_lt.mp hφ]
+  have h1φ_ne : 1 - φ ^ 2 ≠ 0 := ne_of_gt h1φ
+  have hstep : ∀ (prev : A) (t : ℕ),
+      let shock := (1 / 4 : ℝ) • (absZPrev t - algebraMap ℝ A (Real.sqrt (2 / Real.pi))) +
+        lam • zPrev t
+      M.E prev = mu → M.var prev = statVar →
+      M.cov prev (η t) = 0 → M.cov prev shock = 0 →
+      let nxt := φ • prev + (algebraMap ℝ A (mu * (1 - φ)) + sigmaEta • η t + levOn • shock)
+      M.E nxt = mu ∧ M.var nxt = statVar := by
+    intro prev t shock hEp hVp hcpη hcpS nxt
+    have hsm := egarch_forcing_moments M (zPrev t) (absZPrev t) lam
+      (hEz t) (hEz2 t) (hEabs t) (habs_sq t) (hEz_abs t)
+    dsimp only at hsm
+    have hEnxt : M.E nxt = mu := by
+      dsimp only [nxt]
+      rw [map_add, map_add, map_add, map_smul, M.E_algebraMap, map_smul, map_smul,
+        smul_eq_mul, smul_eq_mul, smul_eq_mul, hEp, hEη t, hsm.1]
+      ring
+    have hcenter_const : ∀ (c : ℝ) (x : A), M.center (algebraMap ℝ A c + x) = M.center x := by
+      intro c x
+      unfold ExpectationModel.center
+      rw [map_add, M.E_algebraMap, map_add]
+      ring
+    have hvar_shift : ∀ (c : ℝ) (x : A), M.var (algebraMap ℝ A c + x) = M.var x := by
+      intro c x
+      unfold ExpectationModel.var
+      rw [hcenter_const]
+    have hcov_shift : ∀ (c : ℝ) (x y : A), M.cov x (algebraMap ℝ A c + y) = M.cov x y := by
+      intro c x y
+      unfold ExpectationModel.cov
+      rw [hcenter_const]
+    have hvar_noise : M.var (sigmaEta • η t + levOn • shock) =
+        sigmaEta ^ 2 + levOn ^ 2 * ((1 / 16 : ℝ) * (1 - 2 / Real.pi) + lam ^ 2) := by
+      rw [M.var_add_eq, M.var_smul, M.var_smul, hVη t, hsm.2]
+      have hcs : M.cov (sigmaEta • η t) (levOn • shock) = 0 := by
+        unfold ExpectationModel.cov
+        rw [M.center_smul, M.center_smul, smul_mul_smul_comm, map_smul, smul_eq_mul]
+        change (sigmaEta * levOn) * M.cov (η t) shock = 0
+        rw [hcov_η_shock t, mul_zero]
+      rw [hcs]; ring
+    have hcov_prev_noise : M.cov (φ • prev) (sigmaEta • η t + levOn • shock) = 0 := by
+      unfold ExpectationModel.cov
+      rw [M.center_smul, M.center_add, M.center_smul, M.center_smul, mul_add, map_add,
+        smul_mul_smul_comm, smul_mul_smul_comm, map_smul, map_smul, smul_eq_mul, smul_eq_mul]
+      change (φ * sigmaEta) * M.cov prev (η t) + (φ * levOn) * M.cov prev shock = 0
+      rw [hcpη, hcpS]; ring
+    have hlev_sq : levOn ^ 2 = levOn := by rcases hlev with rfl | rfl <;> norm_num
+    refine ⟨hEnxt, ?_⟩
+    dsimp only [nxt]
+    rw [M.var_add_eq, add_assoc (algebraMap ℝ A (mu * (1 - φ))), hvar_shift, hcov_shift,
+      M.var_smul, hVp, hvar_noise, hcov_prev_noise, hlev_sq]
+    dsimp only [statVar, egarchVar]
+    field_simp [h1φ_ne]
+    ring
+  intro t
+  induction t with
+  | zero =>
+    rw [hrec0]
+    exact hstep y0 0 hEy0 hVy0 hcov_y0_η hcov_y0_shock
+  | succ t ih =>
+    rw [hrec t]
+    exact hstep (logVar t) (t + 1) ih.1 ih.2 (hcov_lv_η t) (hcov_lv_shock t)
+
+/-- Exact Gaussian MGF identity for `μ = -v / 2` (`v ≥ 0`):
+`∫ x, exp(-v / 2 + √v * x) * (1 / √(2 π)) * exp(-x² / 2) = 1`.
+This yields exact unit initial variance `E[exp(log_var_0)] = 1` when `log_var_0 ~ N(-v/2, v)`
+(i.e. `lev_on = 0` in `StochasticVolNode`, conditional on fixed sampled parameters and before the
+post-scan `[-10, 10]` clamp). It does not certify exact unit exponential moment when `lev_on = 1`,
+where `shock_t` introduces non-Gaussian skewness. -/
+theorem gaussian_mgf_unit_exp_var {v : ℝ} (hv : 0 ≤ v) :
+    ∫ x : ℝ, Real.exp (-(v / 2) + Real.sqrt v * x) *
+      ((1 / Real.sqrt (2 * Real.pi)) * Real.exp (-(x ^ 2 / 2))) = 1 := by
+  have hsq : Real.sqrt v ^ 2 = v := Real.sq_sqrt hv
+  have hrew : ∀ x : ℝ,
+      Real.exp (-(v / 2) + Real.sqrt v * x) *
+        ((1 / Real.sqrt (2 * Real.pi)) * Real.exp (-(x ^ 2 / 2))) =
+      (1 / Real.sqrt (2 * Real.pi)) * Real.exp (-(1 / 2 : ℝ) * (x - Real.sqrt v) ^ 2) := by
+    intro x
+    calc Real.exp (-(v / 2) + Real.sqrt v * x) *
+            ((1 / Real.sqrt (2 * Real.pi)) * Real.exp (-(x ^ 2 / 2)))
+        = (1 / Real.sqrt (2 * Real.pi)) *
+            (Real.exp (-(v / 2) + Real.sqrt v * x) * Real.exp (-(x ^ 2 / 2))) := by ring
+      _ = (1 / Real.sqrt (2 * Real.pi)) *
+            Real.exp (-(1 / 2 : ℝ) * (x - Real.sqrt v) ^ 2) := by
+            rw [← Real.exp_add]
+            congr 2
+            nlinarith [hsq]
+  simp_rw [hrew]
+  rw [MeasureTheory.integral_const_mul]
+  rw [MeasureTheory.integral_sub_right_eq_self (fun u : ℝ => Real.exp (-(1 / 2 : ℝ) * u ^ 2)) (Real.sqrt v)]
+  rw [integral_gaussian (1 / 2 : ℝ)]
+  have hpi : Real.pi / (1 / 2 : ℝ) = 2 * Real.pi := by ring
+  rw [hpi]
+  have hpos : Real.sqrt (2 * Real.pi) ≠ 0 := ne_of_gt (Real.sqrt_pos.mpr (by positivity))
+  field_simp [hpos]
+
+/-! ## 7. `CointegrationCouplingNode(preserve_residuals=True)` Residual-Preserving Projection -/
+
+/-- For orthonormal active loadings `Λ` (`Λᵀ * Λ = 1`; when `effective_rank < rank`, inactive
+columns are zeroed in Python, so `Λ` denotes the active column submatrix) and
+`P_⊥ = 1 - Λ * Λᵀ`, decomposing an **unscaled** input `x = Λ *ᵥ f + u` with stationary residual
+`u ∈ ker(Λᵀ)` recovers `Λ *ᵥ (Λᵀ *ᵥ x) = Λ *ᵥ f`, annihilates the common `I(1)` trend under
+`P_⊥`, and preserves `u` unchanged inside `ker(Λᵀ)`. -/
+theorem cointegration_preserve_residuals_decomp {C r : ℕ} (Λ : Matrix (Fin C) (Fin r) ℝ)
+    (hΛ : Λᵀ * Λ = 1) (f : Fin r → ℝ) (u : Fin C → ℝ) (hu : Λᵀ *ᵥ u = 0) :
+    let Pperp := (1 : Matrix (Fin C) (Fin C) ℝ) - Λ * Λᵀ
+    let x := Λ *ᵥ f + u
+    Λ *ᵥ (Λᵀ *ᵥ x) = Λ *ᵥ f ∧
+      Pperp *ᵥ x = u ∧
+      Λᵀ *ᵥ (Pperp *ᵥ x) = 0 := by
+  intro Pperp x
+  have hLx : Λᵀ *ᵥ x = f := by
+    dsimp only [x]
+    rw [Matrix.mulVec_add, Matrix.mulVec_mulVec, hΛ, Matrix.one_mulVec, hu, add_zero]
+  have htrend : Λ *ᵥ (Λᵀ *ᵥ x) = Λ *ᵥ f := by rw [hLx]
+  have hres : Pperp *ᵥ x = u := by
+    dsimp only [Pperp]
+    rw [Matrix.sub_mulVec, Matrix.one_mulVec, ← Matrix.mulVec_mulVec, hLx]
+    dsimp only [x]
+    abel
+  have hker : Λᵀ *ᵥ (Pperp *ᵥ x) = 0 := by rwa [hres]
+  exact ⟨htrend, hres, hker⟩
+
+/-- For **unscaled** causal first differences `dx_t = x_t - x_{t-1}` (or equal per-channel scales;
+see `cointegration_preserve_residuals_scaled_diff` and
+`cointegration_preserve_residuals_scaled_leak_counterexample` for Python's per-channel `p_std`
+scaling before `P_⊥`), `P_⊥` annihilates `Λ *ᵥ (f_t - f_{t-1})` identically and leaves `u_t - u_{t-1}`. -/
+theorem cointegration_preserve_residuals_diff {C r : ℕ} (Λ : Matrix (Fin C) (Fin r) ℝ)
+    (hΛ : Λᵀ * Λ = 1) (f₁ f₀ : Fin r → ℝ) (u₁ u₀ : Fin C → ℝ)
+    (hu₁ : Λᵀ *ᵥ u₁ = 0) (hu₀ : Λᵀ *ᵥ u₀ = 0) :
+    let Pperp := (1 : Matrix (Fin C) (Fin C) ℝ) - Λ * Λᵀ
+    Pperp *ᵥ ((Λ *ᵥ f₁ + u₁) - (Λ *ᵥ f₀ + u₀)) = u₁ - u₀ := by
+  intro Pperp
+  have hrew : (Λ *ᵥ f₁ + u₁) - (Λ *ᵥ f₀ + u₀) = Λ *ᵥ (f₁ - f₀) + (u₁ - u₀) := by
+    rw [Matrix.mulVec_sub]; abel
+  have hker : Λᵀ *ᵥ (u₁ - u₀) = 0 := by
+    rw [Matrix.mulVec_sub, hu₁, hu₀, sub_self]
+  rw [hrew]
+  exact (cointegration_preserve_residuals_decomp Λ hΛ (f₁ - f₀) (u₁ - u₀) hker).2.1
+
+/-- Modeling `CointegrationCouplingNode(preserve_residuals=True)`'s actual per-channel prefix-std
+scaling `D = Matrix.diagonal d` applied **before** `P_⊥`:
+1. In general, `P_⊥ (D (Λ Δf + Δu)) = P_⊥ (D Λ Δf) + P_⊥ (D Δu)` (still inside `ker(Λᵀ)`), and
+2. Under uniform scaling `∀ c, d c = d0`, the common trend increment is annihilated identically
+   and `P_⊥ (D (Λ Δf + Δu)) = d0 • Δu`. -/
+theorem cointegration_preserve_residuals_scaled_diff {C r : ℕ} (Λ : Matrix (Fin C) (Fin r) ℝ)
+    (hΛ : Λᵀ * Λ = 1) (d : Fin C → ℝ) (f₁ f₀ : Fin r → ℝ) (u₁ u₀ : Fin C → ℝ)
+    (hu₁ : Λᵀ *ᵥ u₁ = 0) (hu₀ : Λᵀ *ᵥ u₀ = 0) :
+    let Pperp := (1 : Matrix (Fin C) (Fin C) ℝ) - Λ * Λᵀ
+    let D := Matrix.diagonal d
+    Pperp *ᵥ (D *ᵥ ((Λ *ᵥ f₁ + u₁) - (Λ *ᵥ f₀ + u₀))) =
+      Pperp *ᵥ (D *ᵥ (Λ *ᵥ (f₁ - f₀))) + Pperp *ᵥ (D *ᵥ (u₁ - u₀)) ∧
+    (∀ d0 : ℝ, (∀ c, d c = d0) →
+      Pperp *ᵥ (D *ᵥ ((Λ *ᵥ f₁ + u₁) - (Λ *ᵥ f₀ + u₀))) = d0 • (u₁ - u₀)) := by
+  intro Pperp D
+  refine ⟨?_, fun d0 hd0 => ?_⟩
+  · have hrew : (Λ *ᵥ f₁ + u₁) - (Λ *ᵥ f₀ + u₀) = Λ *ᵥ (f₁ - f₀) + (u₁ - u₀) := by
+      rw [Matrix.mulVec_sub]; abel
+    rw [hrew, Matrix.mulVec_add, Matrix.mulVec_add]
+  · have hD : D = d0 • (1 : Matrix (Fin C) (Fin C) ℝ) := by
+      ext i j; simp [D, Matrix.diagonal_apply, hd0 i, Matrix.one_apply]
+    rw [hD, Matrix.smul_mulVec, Matrix.one_mulVec, Matrix.mulVec_smul,
+      cointegration_preserve_residuals_diff Λ hΛ f₁ f₀ u₁ u₀ hu₁ hu₀]
+
+/-- Counterexample showing that unequal per-channel scaling `D` before `P_⊥` does **not** commute
+with `P_⊥`: for `Λ = (3/5, 4/5)ᵀ` (`Λᵀ Λ = 1`) and `D = diag(5/3, 5/4)` (`D Λ = (1, 1)ᵀ`),
+a pure common-trend increment `Δf = 1, Δu = 0` leaks `(4/25, -3/25) ≠ 0` into `orth_innov`. -/
+theorem cointegration_preserve_residuals_scaled_leak_counterexample :
+    let Λ : Matrix (Fin 2) (Fin 1) ℝ := ![![3 / 5], ![4 / 5]]
+    let D : Matrix (Fin 2) (Fin 2) ℝ := Matrix.diagonal ![5 / 3, 5 / 4]
+    let Pperp : Matrix (Fin 2) (Fin 2) ℝ := 1 - Λ * Λᵀ
+    Λᵀ * Λ = 1 ∧
+      Pperp *ᵥ (D *ᵥ (Λ *ᵥ ![1])) = ![4 / 25, -(3 / 25)] ∧
+      Pperp *ᵥ (D *ᵥ (Λ *ᵥ ![1])) ≠ 0 := by
+  intro Λ D Pperp
+  have h1 : Λ *ᵥ ![1] = ![3 / 5, 4 / 5] := by
+    funext i; fin_cases i <;> simp [Λ, Matrix.mulVec, dotProduct]
+  have h2 : D *ᵥ ![3 / 5, 4 / 5] = ![1, 1] := by
+    funext i; fin_cases i <;> simp [D, Matrix.mulVec_diagonal]
+  have h3 : Λᵀ *ᵥ ![1, 1] = ![7 / 5] := by
+    funext i; fin_cases i
+    change ∑ k : Fin 2, Λ k 0 * ![1, 1] k = 7 / 5
+    simp [Λ, Fin.sum_univ_two]; norm_num
+  have h4 : Λ *ᵥ ![7 / 5] = ![21 / 25, 28 / 25] := by
+    funext i; fin_cases i <;> simp [Λ, Matrix.mulVec, dotProduct] <;> norm_num
+  have hvec : Pperp *ᵥ (D *ᵥ (Λ *ᵥ ![1])) = ![4 / 25, -(3 / 25)] := by
+    rw [h1, h2]
+    dsimp only [Pperp]
+    rw [Matrix.sub_mulVec, Matrix.one_mulVec, ← Matrix.mulVec_mulVec, h3, h4]
+    funext i; fin_cases i <;> norm_num
+  refine ⟨?_, hvec, ?_⟩
+  · ext i j; fin_cases i; fin_cases j
+    change ∑ k : Fin 2, Λ k 0 * Λ k 0 = 1
+    simp [Λ, Fin.sum_univ_two]; norm_num
+  · intro hz; rw [hvec] at hz; have h0 := congrFun hz 0; norm_num at h0
+
+/-- The residual-preserving Blelloch-OU spread recursion stays strictly in `ker(Λᵀ)` for all
+`t : ℕ` (here `dx` represents the **post-scaling** `dx_scaled` tensor passed into `P_⊥`), so every
+cointegrating vector `β ∈ ker(Λᵀ)` annihilates the projected trend component identically and
+recovers `spreadRatio * (β ⬝ᵥ s_t)`. -/
+theorem cointegration_preserve_residuals_ou_mem_ker {C r : ℕ} (Λ : Matrix (Fin C) (Fin r) ℝ)
+    (hΛ : Λᵀ * Λ = 1) (φ g spreadRatio : ℝ) (dx : ℕ → Fin C → ℝ) (s : ℕ → Fin C → ℝ)
+    (hs0 : s 0 = g • (((1 : Matrix (Fin C) (Fin C) ℝ) - Λ * Λᵀ) *ᵥ dx 0))
+    (hsrec : ∀ t, s (t + 1) = φ • s t +
+      g • (((1 : Matrix (Fin C) (Fin C) ℝ) - Λ * Λᵀ) *ᵥ dx (t + 1))) :
+    (∀ t, Λᵀ *ᵥ s t = 0) ∧
+    (∀ t (trend : Fin r → ℝ) (β : Fin C → ℝ), Λᵀ *ᵥ β = 0 →
+      β ⬝ᵥ (Λ *ᵥ trend + spreadRatio • s t) = spreadRatio * (β ⬝ᵥ s t)) := by
+  let Pperp := (1 : Matrix (Fin C) (Fin C) ℝ) - Λ * Λᵀ
+  have hPker : ∀ v : Fin C → ℝ, Λᵀ *ᵥ (Pperp *ᵥ v) = 0 := by
+    intro v
+    dsimp only [Pperp]
+    rw [Matrix.sub_mulVec, Matrix.one_mulVec, ← Matrix.mulVec_mulVec,
+      Matrix.mulVec_sub, Matrix.mulVec_mulVec, hΛ, Matrix.one_mulVec, sub_self]
+  have hmem : ∀ t, Λᵀ *ᵥ s t = 0 := by
+    intro t
+    induction t with
+    | zero =>
+      rw [hs0, Matrix.mulVec_smul, hPker, smul_zero]
+    | succ t ih =>
+      rw [hsrec t, Matrix.mulVec_add, Matrix.mulVec_smul, Matrix.mulVec_smul, ih, hPker,
+        smul_zero, smul_zero, add_zero]
+  refine ⟨hmem, fun t trend β hβ => ?_⟩
+  rw [dotProduct_add]
+  have htrend0 : β ⬝ᵥ (Λ *ᵥ trend) = 0 := by
+    calc β ⬝ᵥ (Λ *ᵥ trend)
+        = (β ᵥ* Λ) ⬝ᵥ trend := Matrix.dotProduct_mulVec β Λ trend
+      _ = (Λᵀ *ᵥ β) ⬝ᵥ trend := by rw [← Matrix.mulVec_transpose]
+      _ = 0 := by rw [hβ, zero_dotProduct]
+  rw [htrend0, zero_add, dotProduct_smul, smul_eq_mul]
 
 end Aiono.Stochastic

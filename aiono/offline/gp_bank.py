@@ -23,7 +23,7 @@ harmonic truncation error). Linear kernels use marginal variance
 ``t_norm^2 + 0.25`` for ``t_norm`` in ``[-1, 1]``.
 Zero extra dependencies beyond PyTorch.
 
-Lean: ``lean/Aiono/GP/{Kernels,JacobiAnger,Circulant}.lean``.
+Lean: ``lean/Aiono/GP/{Kernels,JacobiAnger,Circulant,Sampling}.lean``.
 """
 
 from __future__ import annotations

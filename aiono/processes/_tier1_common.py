@@ -1,4 +1,7 @@
-"""Shared internal helpers for Tier-1 GPU process nodes."""
+"""Shared internal helpers for Tier-1 GPU process nodes.
+
+Lean: ``lean/Aiono/GP/Sampling.lean``.
+"""
 
 from __future__ import annotations
 
@@ -220,7 +223,11 @@ def parseval_unit_variance_irfft(
     rng: torch.Generator,
     device: torch.device,
 ) -> torch.Tensor:
-    """Sample a real stationary process with analytical unit variance via ``irfft``."""
+    """Sample a real stationary process with analytical unit variance via ``irfft``.
+
+    For spectral energy ``D > 0``, idealized variance is ``D / max(D, 1e-12)``
+    (unit variance on ``D >= 1e-12``, ``0`` when ``D = 0``; computed in ``float32``).
+    """
     leading_shape = psd.shape[:-1]
     safe_psd = psd.to(dtype=torch.float32).clamp(min=0.0)  # [..., F]
     if fft_len % 2 == 0:
